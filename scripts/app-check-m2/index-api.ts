@@ -1,0 +1,145 @@
+// `index-api`: `getIndexView` through the reader client in the built app, for each
+// range, timed. It drives the index readout on `#/readouts`, which marks every reply.
+//
+//   node scripts/app-check.mjs scan --cold --timeout 300      once, to leave your profile
+//   node scripts/app-check.mjs index-api --timeout 120        your logs, from that profile
+//   node scripts/app-check.mjs index-api --corpus --timeout 300   the 10,000-run corpus
+//
+// Per range: the reader's reply time at p50 and p95 over 20 requests that each miss the cache,
+// one that hits it, the reply's size as JSON, runs, visible runs, projects and strip days.
+// Then the label with the most runs is hidden and the totals must drop by exactly its runs;
+// then a brush outside the range and an unknown time zone must each be `invalid-request`.
+//
+// Your labels are machine names, so it prints counts only, never a label.
+
+import type { CheckContext } from '../app-check/check-api.ts'
+import { defineCheck } from '../app-check/check-api.ts'
+import type { Mark } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, num, openReadouts, seedWarmProfile, sleep, str, Stream } from '../app-check-m1/scan.ts'
+import { prepareCorpusProfile } from './corpus-check.ts'
+
+const TIMES = 20
+const RANGES = ['24h', '7d', '30d', 'all'] as const
+
+function prepare(profile: string, args: readonly string[]): void {
+  if (args.includes('--corpus')) prepareCorpusProfile(profile, [])
+  else seedWarmProfile(profile, ['--warm'])
+}
+
+const quantile = (xs: readonly number[], q: number): number => {
+  const sorted = [...xs].sort((a, b) => a - b)
+  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? 0
+}
+
+async function fill(ctx: CheckContext, fields: Readonly<Record<string, string>>): Promise<void> {
+  for (const [id, value] of Object.entries(fields)) await ctx.page.getByTestId(id).fill(value)
+}
+
+/** Clicks the readout's button and waits for `times + 1` replies. */
+async function ask(ctx: CheckContext, fields: Readonly<Record<string, string>>, times: number): Promise<Mark[]> {
+  await fill(ctx, { 'index-hidden': '', 'index-brush': '', 'index-zone': '', ...fields, 'index-times': String(times) })
+  const from = (await marksFrom(ctx, 'runs:index-reply', 0)).length
+  await ctx.page.getByTestId('index-run').click()
+  const deadline = Date.now() + ctx.timeoutSeconds * 1000
+  for (;;) {
+    const marks = await marksFrom(ctx, 'runs:index-reply', from)
+    if (marks.length >= times + 1) return marks
+    if (Date.now() > deadline) throw new Error(`${String(marks.length)} of ${String(times + 1)} getIndexView replies came`)
+    await sleep(200)
+  }
+}
+
+interface Group { readonly label: string; readonly runCount: number; readonly enabled: boolean }
+const groupsOf = (m: Mark): Group[] =>
+  Array.isArray(m.detail['groups'])
+    ? m.detail['groups'].filter(isRecord).map((g) => ({ label: str(g['label']), runCount: num(g['runCount']), enabled: g['enabled'] === true }))
+    : []
+
+async function run(ctx: CheckContext): Promise<void> {
+  const corpus = ctx.args.includes('--corpus')
+  ctx.info('data', corpus ? 'the 10,000-run corpus, written into the profile' : 'your logs, from the profile the last scan --cold left')
+
+  await openReadouts(ctx, 'index-readout')
+  await ctx.step('the launch scan finishes on the readouts route', async () => {
+    await ctx.page.reload()
+    await ctx.page.getByTestId('scan-readout').waitFor({ timeout: 30_000 })
+    const stream = new Stream(ctx)
+    const done = await stream.until('scan-finished', () => stream.of('scan-finished')[0])
+    if (done.detail['outcome'] !== 'done') throw new Error(`The launch scan ended ${str(done.detail['outcome'])}`)
+    ctx.info('launch scan', `${(num(done.detail['elapsed']) / 1000).toFixed(1)} s`)
+  })
+
+  const byRange = new Map<string, Mark>()
+  for (const range of RANGES) {
+    await ctx.step(`getIndexView ${range}: ${String(TIMES)} requests and a cached one`, async () => {
+      const marks = await ask(ctx, { 'index-range': range }, TIMES)
+      const failed = marks.find((m) => m.detail['ok'] !== true)
+      if (failed !== undefined) throw new Error(`A reply failed: ${JSON.stringify(failed.detail['error'])}`)
+      const built = marks.filter((m) => m.detail['cached'] !== true)
+      const reader = built.map((m) => num(m.detail['elapsed']))
+      const page = built.map((m) => num(m.detail['wallMs']))
+      const cached = marks.find((m) => m.detail['cached'] === true)
+      const last = built.at(-1)
+      if (last === undefined || cached === undefined) throw new Error('No replies')
+      byRange.set(range, last)
+      const d = last.detail
+      ctx.info(
+        `${range} reply`,
+        `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${quantile(reader, 0.95).toFixed(0)} ms; page p50 ${quantile(page, 0.5).toFixed(0)} ms, p95 ${quantile(page, 0.95).toFixed(0)} ms; cached ${num(cached.detail['elapsed']).toFixed(0)} ms`,
+      )
+      ctx.info(
+        `${range} figures`,
+        `${(num(d['bytes']) / 1000).toFixed(0)} KB, ${String(num(d['runs']))} runs, ${String(num(d['visibleRuns']))} visible, ${String(num(d['projects']))} projects, ${String(num(d['days']))} days`,
+      )
+    })
+  }
+
+  await ctx.step('hiding the label with the most runs fades exactly its runs', async () => {
+    const shown = byRange.get('all')
+    if (shown === undefined) throw new Error('No all-range reply')
+    const groups = groupsOf(shown).sort((a, b) => b.runCount - a.runCount)
+    const target = groups[0]
+    if (target === undefined || target.runCount === 0) throw new Error('No label holds runs')
+    const [hidden] = await ask(ctx, { 'index-range': 'all', 'index-hidden': target.label }, 1)
+    if (hidden?.detail['ok'] !== true) throw new Error(`The reply failed: ${JSON.stringify(hidden?.detail['error'])}`)
+    const s = shown.detail
+    const h = hidden.detail
+    const faded = isRecord(h['fadedByLabel']) ? h['fadedByLabel'] : {}
+    const fadedOthers = Object.entries(faded).filter(([label]) => label !== target.label)
+    const checks: [string, boolean][] = [
+      ['totalRuns unchanged', num(h['runs']) === num(s['runs'])],
+      ['visibleRuns drop by its runs', num(h['visibleRuns']) === num(s['visibleRuns']) - target.runCount],
+      ['strip visible drops by its runs', num(h['stripVisible']) === num(s['stripVisible']) - target.runCount],
+      ['every one of its runs is faded', num(faded[target.label]) === target.runCount],
+      ['no other label is faded', fadedOthers.length === 0],
+      ['its group says disabled', groupsOf(hidden).find((g) => g.label === target.label)?.enabled === false],
+      ['visible tokens drop', num(h['visibleTokens']) < num(s['visibleTokens']) || target.runCount === num(s['runs'])],
+    ]
+    const off = checks.filter(([, ok]) => !ok).map(([what]) => what)
+    if (off.length > 0) throw new Error(`Hiding a label: ${off.join('; ')}`)
+    ctx.info('hidden label', `label 1 of ${String(groups.length)} by runs: ${String(target.runCount)} of ${String(num(s['runs']))} runs faded; visible ${String(num(s['visibleRuns']))} to ${String(num(h['visibleRuns']))}`)
+  })
+
+  await ctx.step('a brush outside the range and an unknown time zone are invalid requests', async () => {
+    const [brush] = await ask(ctx, { 'index-range': '30d', 'index-brush': '1,2' }, 1)
+    const [zone] = await ask(ctx, { 'index-range': '30d', 'index-zone': 'Mars/Olympus_Mons' }, 1)
+    for (const [what, m, field] of [['brush', brush, 'brush'], ['time zone', zone, 'timeZone']] as const) {
+      const error = m?.detail['error']
+      if (!isRecord(error) || error['kind'] !== 'invalid-request' || error['field'] !== field) {
+        throw new Error(`The ${what} came back ${JSON.stringify(error ?? m?.detail ?? null)}`)
+      }
+    }
+    ctx.info('refused', 'brush: invalid-request (brush); time zone: invalid-request (timeZone)')
+  })
+
+  await ctx.step('screenshot', async () => {
+    await ctx.screenshot(corpus ? 'index-api-corpus' : 'index-api')
+  })
+}
+
+export default defineCheck({
+  description: 'getIndexView through the reader client for each range, timed; a hidden label; two refusals. --corpus uses the 10,000-run corpus.',
+  flags: ['--corpus'],
+  prepare,
+  run,
+})

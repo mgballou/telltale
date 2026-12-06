@@ -1,0 +1,45 @@
+# app-check
+
+Drives the built Windows Runs app from WSL.
+
+```bash
+node scripts/app-check.mjs smoke                 # launch, read, screenshot, print time to first paint, close
+node scripts/app-check.mjs smoke --record 5      # also save a 5 s MP4 of the window
+node scripts/app-check.mjs gallery               # every primitive state, screenshots and keyboard checks
+node scripts/app-check.mjs canvas-bench          # RendererCore on generated dots: bench, idle frames, resizes, 0 x 0
+node scripts/app-check.mjs --list                # the checks
+node scripts/app-check.mjs scan --cold           # an option after the check name goes to the check (Check.flags)
+node scripts/app-check.mjs --help                # every option
+```
+
+A failed check exits 1 and prints `FAILED at step "<name>": <reason>`. A usage mistake exits 2.
+
+## What it does
+
+1. `scripts/app-check.mjs` (WSL Node) takes `browser.lock`, then starts `driver.ts` under Windows Node 26 (`/mnt/c/Program Files/nodejs/node.exe`). Node strips the TypeScript types itself.
+2. The driver launches `runs.exe` with `RUNS_PROFILE=<scratch folder in Windows %TEMP%>` and `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<free port>`, attaches Playwright with `chromium.connectOverCDP`, and runs the check. The driver launches the app, so one clock times launch to first paint.
+3. It prints one line per step, timing, screenshot and recording, then stops the app (`taskkill /T`) and deletes the scratch profile (`--keep-profile` keeps it).
+4. With `--record <s>`, the driver saves CDP `Page.startScreencast` frames. The host joins them with `ffmpeg` (H.264, 30 fps) and measures the file with `ffprobe`. The recording shows the webview, not the OS window frame, and lasts at least `<s>` seconds.
+
+Screenshots and recordings go to `~/.cache/run-explorer-lab/app-check/<UTC time>-<check>/` (`--out` or `APP_CHECK_OUT` changes the root). The script refuses an output folder inside the repo.
+
+Windows Node needs `playwright-core`. The first run installs the version pinned in `windows/package.json` into `C:\Users\<user>\AppData\Local\run-explorer-build\check`. It needs no browser download: it attaches to WebView2. Keep that pin equal to the `playwright-core` dev dependency here (a test checks it).
+
+The app must exist. Use `--build` (runs `apps/runs/scripts/win.py build`), or `pnpm --filter runs build:win`. The default is the debug build.
+
+## Lock
+
+The check takes `~/projects/.worktrees/.locks/browser.lock` and waits up to `--lock-timeout` seconds (default 120). If another agent holds it longer, the check fails with step `shared lock`. `--no-lock` skips it. Do not wrap `--build` in another `flock` on the same file: `win.py` takes it itself.
+
+## Add a check
+
+Add `checks/<name>.ts` that default-exports `defineCheck({ description, run(ctx) })`. The name is the command. `ctx` (see `check-api.ts`) gives a Playwright `page`, `step(name, fn)`, `screenshot(name)`, `timing`, `info`, `msFromLaunchToMark(mark)` and `windowTitle()`. A check runs under Windows Node: import only `node:` modules and Node-safe TypeScript with `.ts` extensions. Read timings from `performance.mark` names the app sets; the app has no test hooks.
+
+## Typecheck and test
+
+```bash
+pnpm --filter app-check typecheck
+pnpm --filter app-check test
+```
+
+The tests cover the parts (arguments, paths, event parsing, the ffmpeg list). Only a real run against `runs.exe` checks the whole.

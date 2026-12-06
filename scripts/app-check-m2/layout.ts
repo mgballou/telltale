@@ -1,0 +1,197 @@
+// `layout`: every project keeps its galaxy center. It starts from the profile the last
+// `scan --cold` left, so its launch is a relaunch over your real logs, and reads the centers
+// from the snapshot the app saves.
+//
+//   node scripts/app-check.mjs scan --cold --timeout 300    once, to leave a profile
+//   node scripts/app-check.mjs layout --timeout 120
+//
+// 1. After a rescan: per project, its center, its radius and the gap to the nearest hull,
+//    written as numbers to `layout.csv` in the output folder. No two hulls overlap.
+// 2. A folder of the package's fictional fixture runs is added, a new project: every earlier
+//    center is unchanged to the last digit, and the new one is clear of every hull.
+// 3. The window reloads, so the reader starts again from the snapshot, and the fixture folder is
+//    removed so the app saves again: every slot, the fixture project's too, reads back the same.
+//
+// Project ids are your folder paths, so it prints counts and numbers only, never an id.
+
+import { cpSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import type { CheckContext } from '../app-check/check-api.ts'
+import { defineCheck } from '../app-check/check-api.ts'
+import { invokeError, isRecord, marksFrom, seedWarmProfile, sleep, SNAPSHOT } from '../app-check-m1/scan.ts'
+
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs', 'claude')
+const fixtureRoot = (profile: string): string => join(profile, 'fixture', '.claude', 'projects')
+
+interface Field {
+  readonly centers: ReadonlyMap<string, { readonly x: number; readonly y: number }>
+  readonly runs: ReadonlyMap<string, number>
+  readonly mtimeMs: number
+}
+
+function fieldOf(profile: string): Field | null {
+  const file = join(profile, 'data', SNAPSHOT)
+  if (!existsSync(file)) return null
+  const mtimeMs = statSync(file).mtimeMs
+  const raw: unknown = JSON.parse(readFileSync(file, 'utf8'))
+  if (!isRecord(raw) || !Array.isArray(raw['layout']) || !Array.isArray(raw['entries'])) return null
+  const centers = new Map<string, { x: number; y: number }>()
+  for (const row of raw['layout'] as unknown[]) {
+    if (isRecord(row) && typeof row['projectId'] === 'string' && typeof row['x'] === 'number' && typeof row['y'] === 'number') {
+      centers.set(row['projectId'], { x: row['x'], y: row['y'] })
+    }
+  }
+  const runs = new Map<string, number>()
+  for (const e of raw['entries'] as unknown[]) {
+    if (isRecord(e) && typeof e['projectId'] === 'string') runs.set(e['projectId'], (runs.get(e['projectId']) ?? 0) + 1)
+  }
+  return { centers, runs, mtimeMs }
+}
+
+/** The id the app gave the fixture folder, from the profile's saved source list. */
+function fixtureSourceId(profile: string): string {
+  const raw: unknown = JSON.parse(readFileSync(join(profile, 'config', 'sources.json'), 'utf8'))
+  const sources = isRecord(raw) && Array.isArray(raw['sources']) ? (raw['sources'] as unknown[]) : []
+  const root = fixtureRoot(profile).toLowerCase()
+  for (const s of sources) {
+    if (isRecord(s) && typeof s['id'] === 'string' && typeof s['rootPath'] === 'string' && s['rootPath'].toLowerCase().replace(/[\\/]+$/, '') === root) return s['id']
+  }
+  throw new Error('The saved source list has no fixture folder')
+}
+
+const radius = (runs: number): number => 9.5 * Math.sqrt(runs)
+
+/** Per project with runs: the gap from its hull to the nearest other hull. */
+function gaps(field: Field): { readonly id: string; readonly x: number; readonly y: number; readonly r: number; readonly gap: number }[] {
+  const live = [...field.centers].filter(([id]) => (field.runs.get(id) ?? 0) > 0)
+  return live.map(([id, c]) => {
+    const r = radius(field.runs.get(id) ?? 0)
+    let gap = Number.POSITIVE_INFINITY
+    for (const [other, o] of live) {
+      if (other === id) continue
+      gap = Math.min(gap, Math.hypot(c.x - o.x, c.y - o.y) - r - radius(field.runs.get(other) ?? 0))
+    }
+    return { id, x: c.x, y: c.y, r, gap }
+  })
+}
+
+/** Clicks Rescan all on Sources and waits for a snapshot newer than `after` that `ready` accepts. */
+async function rescanAndRead(ctx: CheckContext, after: number, ready: (f: Field) => boolean): Promise<Field> {
+  await ctx.page.evaluate("window.location.hash = '#/sources'")
+  await ctx.page.getByRole('button', { name: 'Rescan all' }).click({ timeout: 20_000 })
+  const deadline = Date.now() + ctx.timeoutSeconds * 1000
+  for (;;) {
+    const field = fieldOf(ctx.profile)
+    if (field !== null && field.mtimeMs > after && ready(field)) return field
+    if (Date.now() > deadline) throw new Error('No saved snapshot with a layout came after the rescan')
+    await sleep(500)
+  }
+}
+
+async function openPage(ctx: CheckContext): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await ctx.page.waitForLoadState('load')
+      await ctx.page.evaluate("window.location.hash = '#/sources'")
+      await ctx.page.getByRole('button', { name: 'Rescan all' }).waitFor({ timeout: 10_000 })
+      return
+    } catch (thrown) {
+      if (attempt >= 5) throw thrown
+      await sleep(1000)
+    }
+  }
+}
+
+export default defineCheck({
+  description: 'Every project keeps its galaxy center through a rescan, a new project and a reload.',
+  prepare(profile) {
+    seedWarmProfile(profile, ['--warm'])
+    cpSync(FIXTURES, fixtureRoot(profile), { recursive: true })
+  },
+  async run(ctx) {
+    await ctx.step('the app is up on Sources', () => openPage(ctx))
+    // Let the launch rescan end, so the click below starts a scan of its own.
+    await sleep(8000)
+
+    const first = await ctx.step('a rescan saves a layout for every project', () =>
+      rescanAndRead(ctx, 0, (f) => [...f.runs.keys()].every((id) => f.centers.has(id))),
+    )
+    const rows = gaps(first)
+    writeFileSync(
+      join(ctx.outDir, 'layout.csv'),
+      ['n,x,y,radius,nearest_gap', ...rows.map((r, i) => `${String(i + 1)},${String(r.x)},${String(r.y)},${r.r.toFixed(2)},${r.gap.toFixed(2)}`)].join('\n'),
+    )
+    const least = Math.min(...rows.map((r) => r.gap))
+    ctx.info('projects with runs', String(rows.length))
+    ctx.info('layout slots', String(first.centers.size))
+    ctx.info('nearest gap between two hulls', `${least.toFixed(2)} world units`)
+    ctx.info('largest radius', `${Math.max(...rows.map((r) => r.r)).toFixed(1)} world units`)
+    await ctx.step('no two hulls overlap', () => {
+      if (!(least > 0)) throw new Error(`${String(rows.filter((r) => r.gap <= 0).length)} hulls touch or overlap another`)
+      return Promise.resolve()
+    })
+    await ctx.screenshot('layout-sources')
+
+    const added = await ctx.step('a new project from a fixture folder lands clear, and no center moves', async () => {
+      const refused = await invokeError(ctx, 'add_source_folder', { path: fixtureRoot(ctx.profile), runner: 'claude_code' })
+      if (refused !== null) throw new Error(`add_source_folder refused the fixture folder: ${refused}`)
+      const field = await rescanAndRead(ctx, first.mtimeMs, (f) => f.centers.size > first.centers.size)
+      for (const [id, c] of first.centers) {
+        const now = field.centers.get(id)
+        if (now?.x !== c.x || now.y !== c.y) throw new Error('A center moved when a project was added')
+      }
+      const fresh = [...field.centers.keys()].filter((id) => !first.centers.has(id))
+      const all = gaps(field)
+      for (const id of fresh) {
+        const gap = all.find((r) => r.id === id)?.gap ?? Number.NaN
+        if (!(gap > 0)) throw new Error(`The new project's hull is ${gap.toFixed(2)} from the nearest`)
+        ctx.info('new project: gap to the nearest hull', `${gap.toFixed(2)} world units`)
+      }
+      ctx.info('new projects', String(fresh.length))
+      return field
+    })
+
+    await ctx.step('after a reload, removing the fixture folder saves every slot as it was', async () => {
+      await ctx.page.reload()
+      await openPage(ctx)
+      // The app saves the index only when it changes, so make it change: remove the fixture
+      // source. Its project keeps its slot, and every other center must read back the same.
+      const id = fixtureSourceId(ctx.profile)
+      await ctx.page.evaluate("window.location.hash = '#/readouts'")
+      await ctx.page.getByTestId('sources-id').fill(id)
+      // The reload's launch rescan refuses a remove until it ends: try again until it takes.
+      const reloadedAt = Date.now()
+      const deadline = Date.now() + ctx.timeoutSeconds * 1000
+      for (;;) {
+        await ctx.page.getByTestId('sources-remove').click()
+        await sleep(300)
+        const said = await ctx.page.getByTestId('sources-readout').innerText()
+        if (!said.includes('scan-running')) break
+        if (Date.now() > deadline) throw new Error('The launch rescan after the reload never ended')
+        await sleep(1000)
+      }
+      ctx.timing('reload to the launch rescan letting a remove through', Date.now() - reloadedAt)
+      const scanLine = /scan done in [\d.]+ s/.exec(await ctx.page.getByTestId('scan-readout').innerText())
+      if (scanLine !== null) ctx.info('launch rescan after the reload', scanLine[0])
+      for (const m of await marksFrom(ctx, 'runs:reader-note', 0)) {
+        if (m.detail['kind'] !== 'wsl-scanned') continue
+        const d = m.detail
+        ctx.info('WSL reader after the reload', `${String(d['outcome'])}: ${String(d['ms'])} ms in all, ${String(d['scanMs'])} ms scanning, ${String(d['filesRead'])} files read`)
+      }
+      let field = fieldOf(ctx.profile)
+      while (field === null || field.mtimeMs <= added.mtimeMs || [...field.runs.keys()].length === [...added.runs.keys()].length) {
+        if (Date.now() > deadline) throw new Error('No snapshot was saved after the fixture source was removed')
+        await sleep(500)
+        field = fieldOf(ctx.profile)
+      }
+      if (field.centers.size !== added.centers.size) throw new Error(`${String(added.centers.size)} slots before, ${String(field.centers.size)} after`)
+      for (const [pid, c] of added.centers) {
+        const now = field.centers.get(pid)
+        if (now?.x !== c.x || now.y !== c.y) throw new Error('A center moved across the reload')
+      }
+      ctx.info('slots compared after the reload', `${String(field.centers.size)}, of which ${String(field.centers.size - field.runs.size)} hold no runs now`)
+    })
+  },
+})

@@ -1,0 +1,124 @@
+// `search-api`: `search` through the reader client in the built app, timed, for a
+// fixed list of generic queries. It drives the search readout on `#/readouts`, which marks
+// every reply with the length of each list and never the matches.
+//
+//   node scripts/app-check.mjs scan --cold --timeout 300         once, to leave your profile
+//   node scripts/app-check.mjs search-api --timeout 120          your logs, from that profile
+//   node scripts/app-check.mjs search-api --corpus --timeout 300 the 10,000-run corpus
+//
+// The queries are generic on purpose: a tool name, a file extension, a model
+// family, one letter, a word that is nowhere. Never put a word from your titles or paths here.
+// The first request of all builds the search index; its time is printed on its own.
+
+import type { CheckContext } from '../app-check/check-api.ts'
+import { defineCheck } from '../app-check/check-api.ts'
+import type { Mark } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, num, openReadouts, seedWarmProfile, sleep, str, Stream } from '../app-check-m1/scan.ts'
+import { prepareCorpusProfile } from './corpus-check.ts'
+
+const TIMES = 20
+const LIMIT = 5
+const FILES_TOOLS_MAX = 20
+const QUERIES: readonly { readonly what: string; readonly query: string }[] = [
+  { what: 'a tool name', query: 'read' },
+  { what: 'a file extension', query: '.ts' },
+  { what: 'a model family', query: 'claude' },
+  { what: 'one letter', query: 'e' },
+  { what: 'a word with no match', query: 'zqxjvw' },
+]
+
+function prepare(profile: string, args: readonly string[]): void {
+  if (args.includes('--corpus')) prepareCorpusProfile(profile, [])
+  else seedWarmProfile(profile, ['--warm'])
+}
+
+const quantile = (xs: readonly number[], q: number): number => {
+  const sorted = [...xs].sort((a, b) => a - b)
+  return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? 0
+}
+
+/** Fills the fields, clicks `button` and waits for `count` replies. */
+async function ask(ctx: CheckContext, query: string, times: number, button: string, count: number): Promise<Mark[]> {
+  await ctx.page.getByTestId('search-query').fill(query)
+  await ctx.page.getByTestId('search-range').fill('all')
+  await ctx.page.getByTestId('search-limit').fill(String(LIMIT))
+  await ctx.page.getByTestId('search-times').fill(String(times))
+  const from = (await marksFrom(ctx, 'runs:search-reply', 0)).length
+  await ctx.page.getByTestId(button).click()
+  const deadline = Date.now() + ctx.timeoutSeconds * 1000
+  for (;;) {
+    const marks = await marksFrom(ctx, 'runs:search-reply', from)
+    if (marks.length >= count) return marks
+    if (Date.now() > deadline) throw new Error(`${String(marks.length)} of ${String(count)} search replies came`)
+    await sleep(100)
+  }
+}
+
+async function run(ctx: CheckContext): Promise<void> {
+  const corpus = ctx.args.includes('--corpus')
+  ctx.info('data', corpus ? 'the 10,000-run corpus, written into the profile' : 'your logs, from the profile the last scan --cold left')
+
+  await openReadouts(ctx, 'search-readout')
+  await ctx.step('the launch scan finishes on the readouts route', async () => {
+    await ctx.page.reload()
+    await ctx.page.getByTestId('scan-readout').waitFor({ timeout: 30_000 })
+    const stream = new Stream(ctx)
+    const done = await stream.until('scan-finished', () => stream.of('scan-finished')[0])
+    if (done.detail['outcome'] !== 'done') throw new Error(`The launch scan ended ${str(done.detail['outcome'])}`)
+    ctx.info('launch scan', `${(num(done.detail['elapsed']) / 1000).toFixed(1)} s`)
+  })
+
+  await ctx.step('the first search builds the search index', async () => {
+    const [first] = await ask(ctx, 'a', 1, 'search-run', 1)
+    if (first?.detail['ok'] !== true) throw new Error(`The first search failed: ${JSON.stringify(first?.detail['error'])}`)
+    ctx.info('first search (builds the index)', `reader ${num(first.detail['elapsed']).toFixed(0)} ms, page ${num(first.detail['wallMs']).toFixed(0)} ms`)
+  })
+
+  for (const { what, query } of QUERIES) {
+    await ctx.step(`search ${what}: ${String(TIMES)} requests`, async () => {
+      const marks = await ask(ctx, query, TIMES, 'search-run', TIMES)
+      const failed = marks.find((m) => m.detail['ok'] !== true)
+      if (failed !== undefined) throw new Error(`A reply failed: ${JSON.stringify(failed.detail['error'])}`)
+      const d = marks.at(-1)?.detail ?? {}
+      const broken = [
+        num(d['runs']) > LIMIT ? `runs ${String(num(d['runs']))} over the limit` : '',
+        num(d['files']) > FILES_TOOLS_MAX ? 'files over 20' : '',
+        num(d['tools']) > FILES_TOOLS_MAX ? 'tools over 20' : '',
+        num(d['byDaySum']) !== num(d['matched']) ? `matchedByDay sums to ${String(num(d['byDaySum']))}, not ${String(num(d['matched']))}` : '',
+      ].filter((x) => x !== '')
+      if (broken.length > 0) throw new Error(broken.join('; '))
+      const reader = marks.map((m) => num(m.detail['elapsed']))
+      const page = marks.map((m) => num(m.detail['wallMs']))
+      ctx.info(
+        `${what}`,
+        `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${quantile(reader, 0.95).toFixed(0)} ms; page p50 ${quantile(page, 0.5).toFixed(0)} ms, p95 ${quantile(page, 0.95).toFixed(0)} ms; ${(num(d['bytes']) / 1000).toFixed(1)} KB`,
+      )
+      ctx.info(
+        `${what} lists`,
+        `runs ${String(num(d['runs']))}, matched ${String(num(d['matched']))} over ${String(num(d['days']))} days, files ${String(num(d['files']))}, tools ${String(num(d['tools']))}, suggestions ${String(num(d['suggestions']))}`,
+      )
+    })
+  }
+
+  await ctx.step('an empty query is an invalid request, and a replaced call is cancelled', async () => {
+    const [empty] = await ask(ctx, '', 1, 'search-run', 1)
+    const error = empty?.detail['error']
+    if (!isRecord(error) || error['kind'] !== 'invalid-request' || error['field'] !== 'query') throw new Error(`The empty query came back ${JSON.stringify(empty?.detail ?? null)}`)
+    const [replaced, replacement] = await ask(ctx, 'read', 1, 'search-replace', 2)
+    const cancelled = replaced?.detail['error']
+    if (!isRecord(cancelled) || cancelled['kind'] !== 'cancelled') throw new Error(`The replaced call came back ${JSON.stringify(replaced?.detail ?? null)}`)
+    if (replacement?.detail['ok'] !== true) throw new Error('The replacing call failed')
+    ctx.info('refused', 'empty query: invalid-request (query); replaced call: cancelled; its replacement answered')
+  })
+
+  await ctx.step('screenshot', async () => {
+    await ctx.screenshot(corpus ? 'search-api-corpus' : 'search-api')
+  })
+}
+
+export default defineCheck({
+  description: 'search through the reader client for five generic queries, timed; an empty query; a replaced call. --corpus uses the 10,000-run corpus.',
+  flags: ['--corpus'],
+  prepare,
+  run,
+})

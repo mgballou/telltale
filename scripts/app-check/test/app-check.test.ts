@@ -1,0 +1,132 @@
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { describe, expect, it } from 'vitest'
+
+import { UsageError, parseArgs } from '../args.ts'
+import { isFrameManifest, parseEvent } from '../events.ts'
+import { listChecks } from '../host.ts'
+import { isInside, isWindowsPath, toWindowsPath, toWslPath } from '../paths.ts'
+import { concatList, evenSize, parseProbe } from '../record.ts'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+
+describe('parseArgs', () => {
+  it('reads a check and its options', () => {
+    const o = parseArgs(['smoke', '--record', '5', '--out=/tmp/x', '--no-lock', '--timeout', '10'])
+    expect(o.check).toBe('smoke')
+    expect(o.recordSeconds).toBe(5)
+    expect(o.out).toBe('/tmp/x')
+    expect(o.lock).toBe(false)
+    expect(o.timeoutSeconds).toBe(10)
+  })
+
+  it('defaults to the lock, 30 s waits and no recording', () => {
+    const o = parseArgs(['smoke'])
+    expect(o).toMatchObject({ lock: true, lockSeconds: 120, timeoutSeconds: 30, recordSeconds: null, build: false })
+  })
+
+  it("passes options after the check name that it does not know to the check", () => {
+    expect(parseArgs(['scan', '--cold', '--timeout', '60'])).toMatchObject({ check: 'scan', checkArgs: ['--cold'], timeoutSeconds: 60 })
+    expect(parseArgs(['smoke']).checkArgs).toEqual([])
+  })
+
+  it('rejects bad input with a usage error', () => {
+    expect(() => parseArgs(['smoke', '--record'])).toThrow(UsageError)
+    expect(() => parseArgs(['smoke', '--record', '0'])).toThrow(UsageError)
+    expect(() => parseArgs(['smoke', '--record', 'abc'])).toThrow(UsageError)
+    expect(() => parseArgs(['--bogus', 'smoke'])).toThrow(UsageError)
+    expect(() => parseArgs(['smoke', 'files'])).toThrow(UsageError)
+  })
+})
+
+describe('paths', () => {
+  it('maps WSL paths to Windows paths and back', () => {
+    expect(toWindowsPath('/mnt/c/Users/a/b', 'Ubuntu')).toBe('C:\\Users\\a\\b')
+    expect(toWindowsPath('/home/a/x y', 'Ubuntu')).toBe('\\\\wsl.localhost\\Ubuntu\\home\\a\\x y')
+    expect(toWslPath('C:\\Users\\a\\b', 'Ubuntu')).toBe('/mnt/c/Users/a/b')
+    expect(toWslPath('\\\\wsl.localhost\\Ubuntu\\home\\a', 'Ubuntu')).toBe('/home/a')
+    expect(toWindowsPath('C:\\x')).toBe('C:\\x')
+  })
+
+  it('tells Windows paths from WSL paths', () => {
+    expect(isWindowsPath('C:\\a')).toBe(true)
+    expect(isWindowsPath('\\\\wsl.localhost\\Ubuntu')).toBe(true)
+    expect(isWindowsPath('/mnt/c/a')).toBe(false)
+  })
+
+  it('finds a path inside a folder, and not a sibling that shares a prefix', () => {
+    expect(isInside('/a/repo', '/a/repo/out')).toBe(true)
+    expect(isInside('/a/repo', '/a/repo')).toBe(true)
+    expect(isInside('/a/repo', '/a/repo-out')).toBe(false)
+  })
+})
+
+describe('driver events', () => {
+  it('parses each event kind and ignores other lines', () => {
+    expect(parseEvent('{"kind":"launch","pid":1,"port":2}')).toEqual({ kind: 'launch', pid: 1, port: 2 })
+    expect(parseEvent('{"kind":"step","name":"a","ok":true,"ms":3}')).toMatchObject({ ok: true })
+    expect(parseEvent('{"kind":"step","name":"a","ok":false,"ms":3,"error":"x"}')).toMatchObject({ ok: false, error: 'x' })
+    expect(parseEvent('{"kind":"step","name":"a","ok":false,"ms":3}')).toBeNull()
+    expect(parseEvent('{"kind":"done","ok":true}')).toEqual({ kind: 'done', ok: true })
+    expect(parseEvent('warning: something')).toBeNull()
+    expect(parseEvent('{not json')).toBeNull()
+  })
+
+  it('checks a frame manifest', () => {
+    expect(isFrameManifest({ frames: [{ file: 'a.jpg', tMs: 0 }], endMs: 10 })).toBe(true)
+    expect(isFrameManifest({ frames: [{ file: 'a.jpg' }], endMs: 10 })).toBe(false)
+  })
+})
+
+describe('recording', () => {
+  it('gives each frame the time until the next, and the last until the end', () => {
+    const list = concatList({
+      frames: [
+        { file: '000001.jpg', tMs: 0 },
+        { file: '000002.jpg', tMs: 1500 },
+      ],
+      endMs: 5000,
+    })
+    expect(list).toBe(
+      [
+        'ffconcat version 1.0',
+        "file '000001.jpg'",
+        'duration 1.500',
+        "file '000002.jpg'",
+        'duration 3.500',
+        "file '000002.jpg'",
+        '',
+      ].join('\n'),
+    )
+  })
+
+  it('rounds sizes down to even numbers for h264', () => {
+    expect(evenSize(1281, 821)).toEqual({ width: 1280, height: 820 })
+  })
+
+  it('reads ffprobe output, and says when it has no video', () => {
+    const json = JSON.stringify({ streams: [{ codec_name: 'h264', width: 4, height: 2 }], format: { duration: '5.03' } })
+    expect(parseProbe(json)).toEqual({ seconds: 5.03, width: 4, height: 2, codec: 'h264' })
+    expect(() => parseProbe('{"streams":[],"format":{}}')).toThrow('no video stream')
+  })
+})
+
+describe('checks', () => {
+  it('lists smoke, and every check file default-exports defineCheck', () => {
+    const names = listChecks()
+    expect(names).toContain('smoke')
+    for (const name of names) {
+      expect(readFileSync(join(HERE, '..', 'checks', `${name}.ts`), 'utf8')).toMatch(/export default defineCheck\(/)
+    }
+  })
+
+  it('pins the same playwright-core for the Windows install and for types', () => {
+    const win: unknown = JSON.parse(readFileSync(join(HERE, '..', 'windows', 'package.json'), 'utf8'))
+    const local: unknown = JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8'))
+    const pin = (v: unknown, key: string): unknown =>
+      typeof v === 'object' && v !== null && key in v ? (v as Record<string, Record<string, unknown>>)[key]?.['playwright-core'] : undefined
+    expect(pin(win, 'dependencies')).toBe(pin(local, 'devDependencies'))
+  })
+})

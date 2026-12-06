@@ -1,0 +1,17 @@
+{
+  "name": "app-check",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "pnpm --filter agent-logs build && tsc --noEmit",
+    "test": "pnpm --filter agent-logs build && vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^26.5.1",
+    "agent-logs": "workspace:*",
+    "playwright-core": "1.65.1",
+    "typescript": "~6.0.3",
+    "vitest": "^5.0.0"
+  }
+}
