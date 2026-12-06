@@ -6,6 +6,9 @@
 // opened (the `⌘K` input, `+ Add folder` ...) and focuses it again on close.
 // The panel is centered by layout (inset-0 and auto margins), not by translate(-50%), so its
 // hairlines land on whole pixels instead of blurring across two rows.
+// `bare` is for the search palette: no header row (the title is for screen readers only), no
+// padding, no dimming backdrop so the canvas behind stays readable, and the panel sits high in the
+// window rather than centered.
 
 import { Dialog as DialogPrimitive } from 'radix-ui'
 import { useRef, type ReactNode } from 'react'
@@ -21,6 +24,7 @@ export interface ModalProps {
   readonly onOpenChange: (open: boolean) => void;
   readonly children: ReactNode;
   readonly footer?: ReactNode;
+  readonly bare?: boolean; // the caller draws everything inside the panel
 }
 
 const WIDTH: Record<NonNullable<ModalProps['width']>, string> = {
@@ -38,6 +42,7 @@ export function Modal({
   onOpenChange,
   children,
   footer,
+  bare = false,
 }: ModalProps) {
   const describedBy = description === undefined ? { 'aria-describedby': undefined } : {}
   // Read the opener while rendering the open: by the time Radix's onOpenAutoFocus runs, an
@@ -57,11 +62,12 @@ export function Modal({
       <DialogPrimitive.Portal>
         <DialogPrimitive.Overlay
           data-slot="modal-backdrop"
-          className="fixed inset-0 z-50 bg-[var(--rx-backdrop)]"
+          className={cn('fixed inset-0 z-50', bare ? 'bg-transparent' : 'bg-[var(--rx-backdrop)]')}
         />
         <DialogPrimitive.Content
           data-slot="modal"
           data-width={width}
+          data-bare={bare || undefined}
           aria-modal="true"
           {...describedBy}
           onCloseAutoFocus={(event) => {
@@ -76,11 +82,19 @@ export function Modal({
             if (!closeOnBackdrop) event.preventDefault()
           }}
           className={cn(
-            'fixed inset-0 z-50 m-auto flex h-fit max-h-[80vh] max-w-[calc(100vw-32px)] flex-col',
+            'fixed z-50 flex h-fit flex-col',
+            bare ? 'inset-x-0 top-[12vh] mx-auto max-h-[70vh] max-w-[90vw]' : 'inset-0 m-auto max-h-[80vh] max-w-[calc(100vw-32px)]',
             'rounded-md border border-rx-border bg-rx-panel text-rx-fg outline-none',
             WIDTH[width],
           )}
         >
+          {bare ? (
+            <>
+              <DialogPrimitive.Title className="sr-only">{title}</DialogPrimitive.Title>
+              {children}
+            </>
+          ) : (
+            <>
           <div className="flex shrink-0 items-start gap-[var(--rx-space-md)] px-[var(--rx-space-lg)] pt-[var(--rx-space-lg)]">
             <div className="flex min-w-0 flex-1 flex-col gap-[var(--rx-space-xs)]">
               <DialogPrimitive.Title className="m-0 font-sans text-body font-semibold text-rx-fg">{title}</DialogPrimitive.Title>
@@ -111,6 +125,8 @@ export function Modal({
               {footer}
             </div>
           ) : null}
+            </>
+          )}
         </DialogPrimitive.Content>
       </DialogPrimitive.Portal>
     </DialogPrimitive.Root>

@@ -1,6 +1,6 @@
 # Primitives
 
-`Button`, `Badge`, `KeyHint`, `Tabs`, `Input` and `Modal`: the app's shared controls.
+`Button`, `Badge`, `Chip`, `KeyHint`, `Tabs`, `Input` and `Modal`: the app's shared controls.
 
 ## The gallery check
 
@@ -26,6 +26,9 @@ The three faults it caught:
 | `Tabs` | `shadcn add tabs` (Radix) | A switcher with no panels. Selection follows focus. Arrow keys, Home and End, and disabled tabs are skipped. |
 | `Input` | `shadcn add input` | `onChange` hands back the string. |
 | `Modal` | `shadcn add dialog` (Radix) | Focus trap, Esc, and focus back to the opener. Centered by layout, not `translate`, so its hairlines stay crisp. |
+| `Chip` | Bespoke | A filter pill, 22px. A removable one ends in an `×` button that also takes Backspace and Delete. |
+
+`Modal` has a `bare` form for the search palette: no header row (the title is for screen readers), no padding, no dimming backdrop, and the panel sits high in the window.
 
 The shadcn CLI imported `cn` from an unrelated npm package named `cn`, because the app had no `lib/utils`. `src/lib/utils.ts` now supplies `cn` (`clsx` and `tailwind-merge`), and tailwind-merge knows the type-scale sizes, so `text-data` is not dropped beside `text-rx-fg`.
 

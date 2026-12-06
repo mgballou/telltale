@@ -96,7 +96,18 @@ export interface TimeStripState {
   /** Columns drawn dim, outside the brush. */
   readonly dimmed: number
   readonly ticks: number
+  /** Search matches are on show: days without one are gray. */
+  readonly searchActive: boolean
+  /** Days ringed white for holding a match, and the matches they hold. */
+  readonly searchDays: number
+  readonly searchRuns: number
   readonly frames: number
+}
+
+/** The search palette's matches per local day (day start, epoch ms, to count), numbered by the call that found them. */
+export interface StripSearch {
+  readonly seq: number
+  readonly byDay: ReadonlyMap<number, number>
 }
 
 export interface StripSceneOptions {
@@ -134,7 +145,7 @@ export class StripScene {
   private geometry: StripGeometry = geometryOf(0, 0, 0)
   private markPending = false
   private frames = 0
-  private drawn: Omit<TimeStripState, 'width' | 'height' | 'range' | 'indexVersion' | 'asOf' | 'committed' | 'brushRange' | 'geometry' | 'dragging' | 'frames'> = {
+  private drawn: Omit<TimeStripState, 'width' | 'height' | 'range' | 'indexVersion' | 'asOf' | 'committed' | 'brushRange' | 'geometry' | 'dragging' | 'frames' | 'searchActive'> = {
     days: 0,
     per: 1,
     maxCount: 0,
@@ -142,7 +153,11 @@ export class StripScene {
     brush: null,
     dimmed: 0,
     ticks: 0,
+    searchDays: 0,
+    searchRuns: 0,
   }
+  private search: StripSearch | null = null
+  private searchMarkPending = false
 
   /** `box` holds the canvas and the two handles; pointer input is read on it. */
   constructor(box: HTMLElement, canvas: HTMLCanvasElement, options: StripSceneOptions) {
@@ -172,6 +187,14 @@ export class StripScene {
     this.pending = null
     if (this.drag === null) this.draft = null
     this.markPending = true
+    this.surface.wake()
+  }
+
+  /** Shows the search palette's matches: days without one turn gray, days with one keep their colors and get a white ring. Null restores them. */
+  setSearch(search: StripSearch | null): void {
+    if (search === this.search) return
+    this.search = search
+    this.searchMarkPending = true
     this.surface.wake()
   }
 
@@ -210,6 +233,7 @@ export class StripScene {
       indexVersion: this.meta?.indexVersion ?? 0,
       asOf: this.meta?.asOf ?? 0,
       committed: this.committed,
+      searchActive: this.search !== null,
       dragging: this.drag?.moved === true,
       frames: this.frames,
     }
@@ -234,6 +258,12 @@ export class StripScene {
         detail: { range: this.meta.range, indexVersion: this.meta.indexVersion, days: this.drawn.days, per: this.drawn.per, brush: this.committed, width, height },
       })
     }
+    if (this.searchMarkPending) {
+      this.searchMarkPending = false
+      performance.mark('runs:strip-search-frame', {
+        detail: { seq: this.search?.seq ?? null, active: this.search !== null, expectedDays: this.search?.byDay.size ?? 0, days: this.drawn.searchDays, runs: this.drawn.searchRuns },
+      })
+    }
     queueMicrotask(() => {
       this.publish()
     })
@@ -250,7 +280,7 @@ export class StripScene {
     if (this.view === null || days.length === 0) {
       // Loading: a flat baseline.
       this.baseline(ctx)
-      this.drawn = { days: 0, per: 1, maxCount: 0, columns: [], brush: null, dimmed: 0, ticks: 0 }
+      this.drawn = { days: 0, per: 1, maxCount: 0, columns: [], brush: null, dimmed: 0, ticks: 0, searchDays: 0, searchRuns: 0 }
       return
     }
 
@@ -276,6 +306,9 @@ export class StripScene {
     const order = familyOrder(days)
     const columns: StripColumn[] = []
     let dimmed = 0
+    const search = this.search
+    const ringed: { x: number; top: number }[] = []
+    let searchRuns = 0
     this.buckets.clear()
     for (const [i, d] of days.entries()) {
       const dots = columnDots(d, per, order)
@@ -283,14 +316,36 @@ export class StripScene {
       if (!inside) dimmed += 1
       const alpha = inside ? 1 : OUTSIDE_ALPHA
       const x = columnX(g, i)
+      const matches = search?.byDay.get(Number(d.date)) ?? 0
+      // Under a search, a day without a match is all gray.
+      const gray = search !== null && matches === 0
       for (const [j, family] of dots.entries()) {
         // A run a source or filter hides is gray; no fade between the two yet.
-        const color = family === null ? p.dimDot : p.swatches[modelSwatchOf(family)]
+        const color = family === null || gray ? p.dimDot : p.swatches[modelSwatchOf(family)]
         this.buckets.add(color, alpha, x, g.dotBase - j * DOT_STEP_PX, DOT_RADIUS_PX)
+      }
+      if (matches > 0 && dots.length > 0) {
+        ringed.push({ x, top: g.dotBase - (dots.length - 1) * DOT_STEP_PX })
+        searchRuns += matches
       }
       columns.push({ date: Number(d.date), total: d.totalRuns, visible: d.visibleRuns, dots: dots.length })
     }
     this.buckets.fill(ctx)
+
+    // A white ring around each day that holds a match: the column's dots, 2 px clear of them.
+    if (ringed.length > 0) {
+      const pad = DOT_RADIUS_PX + 2
+      ctx.strokeStyle = p.focus
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      for (const c of ringed) {
+        const w = Math.max(2, Math.round(pad * 2))
+        const left = Math.round(c.x - w / 2) + 0.5
+        const top = Math.round(c.top - pad) + 0.5
+        ctx.roundRect(left, top, w, Math.round(g.dotBase + pad - (c.top - pad)), w / 2)
+      }
+      ctx.stroke()
+    }
 
     if (maxCount === 0) {
       // Empty: the baseline and "0 runs".
@@ -321,7 +376,7 @@ export class StripScene {
       ctx.fillText(text, x, g.labelBaseline)
     }
 
-    this.drawn = { days: days.length, per, maxCount, columns, brush: span, dimmed, ticks: ticks.length }
+    this.drawn = { days: days.length, per, maxCount, columns, brush: span, dimmed, ticks: ticks.length, searchDays: ringed.length, searchRuns }
   }
 
   private baseline(ctx: CanvasRenderingContext2D): void {
