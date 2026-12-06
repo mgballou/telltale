@@ -2,15 +2,25 @@
 // an effect and hands it each new view; the scene keeps the camera, fades and hover outside React.
 // What the field drew goes straight to `data-state` on its box, as JSON
 // counts, not through React state.
+//
+// The snap HUD: the scene
+// draws the brackets on the canvas and tells React only when the badge's project or the zoom figure
+// changes. The badge follows its galaxy each frame through a style write, not a render.
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
-import type { IndexRow, IndexView } from '../reader/api'
+import { KeyHint } from '@/components/primitives/key-hint'
+
+import type { IndexRow, IndexView, ProjectGalaxy } from '../reader/api'
 import { GalaxyScene, readPalette } from './galaxy-scene'
-import type { GalaxyFieldState, ViewMeta } from './galaxy-scene'
+import type { GalaxyFieldState, SnapHudView, ViewMeta } from './galaxy-scene'
+import { snapBadgeText } from './snap'
 
 export const GALAXY_FIELD_TEST_ID = 'galaxy-field'
+
+/** The badge keeps this far inside the field when its galaxy's brackets run off an edge. */
+const BADGE_MARGIN_PX = 8
 
 export interface GalaxyFieldProps {
   readonly mode: 'index'
@@ -22,6 +32,8 @@ export interface GalaxyFieldProps {
   readonly onHoverRun?: (run: IndexRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
   /** Project mode opens Record. The Index passes none: a click on the full index opens nothing. */
   readonly onClickRun?: (run: IndexRow) => void
+  /** F or double-click picked a project; the camera snaps to it either way (opening the Project screen is not built yet). */
+  readonly onSnapProject?: (project: ProjectGalaxy['project']) => void
   /** Overlays over the canvas: the loading and empty prompts, the error banner, the key hint. */
   readonly children?: ReactNode
 }
@@ -31,18 +43,33 @@ function writeState(el: HTMLElement | null, state: GalaxyFieldState): void {
   el.dataset['state'] = JSON.stringify(state)
 }
 
-export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, onHoverRun, onClickRun, children }: GalaxyFieldProps) {
+/** Puts the badge's top-left corner at (x, y), kept inside the field. */
+function placeBadge(badge: HTMLElement | null, box: HTMLElement | null, at: { readonly x: number; readonly y: number } | null): void {
+  if (badge === null || box === null || at === null) return
+  const maxX = Math.max(BADGE_MARGIN_PX, box.clientWidth - badge.offsetWidth - BADGE_MARGIN_PX)
+  const maxY = Math.max(BADGE_MARGIN_PX, box.clientHeight - badge.offsetHeight - BADGE_MARGIN_PX)
+  const x = Math.min(maxX, Math.max(BADGE_MARGIN_PX, at.x))
+  const y = Math.min(maxY, Math.max(BADGE_MARGIN_PX, at.y))
+  badge.style.transform = `translate(${String(Math.round(x))}px, ${String(Math.round(y))}px)`
+}
+
+export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, onHoverRun, onClickRun, onSnapProject, children }: GalaxyFieldProps) {
   const boxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
+  const badgeRef = useRef<HTMLDivElement>(null)
+  const badgeAt = useRef<{ readonly x: number; readonly y: number } | null>(null)
   const sceneRef = useRef<GalaxyScene | null>(null)
   const fitKeyRef = useRef<string | null>(null)
+  const [hud, setHud] = useState<SnapHudView | null>(null)
   // The scene reads the newest callbacks without being rebuilt when they change.
   const hoverRef = useRef(onHoverRun)
   const clickRef = useRef(onClickRun)
+  const snapRef = useRef(onSnapProject)
   useEffect(() => {
     hoverRef.current = onHoverRun
     clickRef.current = onClickRun
-  }, [onHoverRun, onClickRun])
+    snapRef.current = onSnapProject
+  }, [onHoverRun, onClickRun, onSnapProject])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -54,6 +81,14 @@ export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, onHoverRun, o
       },
       onClickRun: (run) => {
         clickRef.current?.(run)
+      },
+      onSnapProject: (project) => {
+        snapRef.current?.(project)
+      },
+      onSnapHud: setHud,
+      placeSnapBadge: (x, y) => {
+        badgeAt.current = { x, y }
+        placeBadge(badgeRef.current, boxRef.current, badgeAt.current)
       },
       onState: (state) => {
         writeState(boxRef.current, state)
@@ -75,9 +110,24 @@ export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, onHoverRun, o
     scene.setView(view, meta, refit)
   }, [view, meta, fitKey])
 
+  // A badge that has just appeared, or whose name changed width, goes where the last frame asked.
+  useLayoutEffect(() => {
+    placeBadge(badgeRef.current, boxRef.current, badgeAt.current)
+  }, [hud])
+
   return (
     <div ref={boxRef} className="relative h-full w-full overflow-hidden bg-rx-field" data-testid={GALAXY_FIELD_TEST_ID} data-mode={mode}>
       <canvas ref={canvasRef} className="block h-full w-full touch-none" role="application" aria-label={ariaLabel} data-testid="galaxy-canvas" />
+      {hud !== null ? (
+        <>
+          <div ref={badgeRef} className="pointer-events-none absolute top-0 left-0" data-testid="snap-badge">
+            <KeyHint variant="snapBadge" keys={snapBadgeText(hud.name)} />
+          </div>
+          <div className="pointer-events-none absolute top-[var(--rx-space-md)] right-[var(--rx-space-md)]" data-testid="snap-zoom">
+            <KeyHint variant="hud" keys={hud.zoomText} />
+          </div>
+        </>
+      ) : null}
       {children}
     </div>
   )
