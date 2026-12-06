@@ -26,9 +26,14 @@ export function checkRecordViewRequest(params: unknown): Checked<RecordViewReque
   return brandOf('runId', () => ({ runId: runIdOf(runId) }))
 }
 
+/** The rule alone, so the record page can apply it to an index row when the file is gone. */
+export function playbackModeFor(wallDuration: number, stepCount: number): 'short' | 'long' {
+  return wallDuration <= SHORT_WALL_MS || stepCount <= SHORT_STEPS ? 'short' : 'long'
+}
+
 export function playbackModeOf(record: RunRecord): 'short' | 'long' {
   const { run } = record
-  return Number(run.wallDuration) <= SHORT_WALL_MS || run.stepCount <= SHORT_STEPS ? 'short' : 'long'
+  return playbackModeFor(Number(run.wallDuration), run.stepCount)
 }
 
 /** The stats strip: the run's own figures, with each tool category's share of the tokens. */
