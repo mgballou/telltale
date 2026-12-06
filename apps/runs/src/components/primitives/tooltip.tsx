@@ -29,7 +29,6 @@ export interface RunTooltipData {
   readonly subAgentCount: number;
   readonly sourceLabel: string;
 }
-// Note: per-run planWindowDelta dropped from v1. No plan % shows in the MVP; later.
 
 export interface StepTooltipData {
   readonly kind: 'step';
