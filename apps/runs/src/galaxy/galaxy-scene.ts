@@ -7,8 +7,13 @@
 // to rest, and each new view's first frame sets a `runs:index-frame` mark, so a check can read
 // what was drawn without a test hook.
 //
-// F, double-click, Esc, the snap HUD and the snap ease are not built yet; this file wires only the
-// wheel zoom and drag pan that let a person reach the 1.4x ring threshold.
+// The camera's keys: F snaps to the galaxy whose hull holds the view's center, or in a gap to the
+// one whose hull edge is nearest, double-click to the project under the pointer, both in the
+// 300 ms cubic ease, and Esc flies back to the full view. Above 1.6x the snap HUD brackets the
+// project F would pick; the scene draws the
+// brackets and tells React only when the badge's project or zoom figure changes. Each camera move
+// ends with a `runs:camera-move` mark: how it began, its project, its frame times and draw times.
+// The rules themselves are in ./snap.ts.
 
 import {
   ArcBuckets,
@@ -16,29 +21,35 @@ import {
   HitGrid,
   alphaStepIndex,
   cameraAt,
+  flyTo,
+  isEmptyViewport,
   isUsableCamera,
   panFrom,
   projection,
   restingFade,
   retarget,
   stepFade,
+  toWorld,
   zoomAt,
 } from '../canvas'
 import type { Camera2D, CameraAnimation, FadeState, Viewport } from '../canvas'
-import type { IndexRow, IndexView } from '../reader/api'
+import type { IndexRow, IndexView, ProjectGalaxy } from '../reader/api'
 import { ALL_TOKENS } from '../tokens/tokens'
 import { SWATCH_TOKEN, modelSwatchOf } from '../tokens/model-swatch'
 import type { ModelSwatch } from '../tokens/model-swatch'
 import { brightnessOf, dotRadiusPx, fitAllCamera, labelText, layoutGalaxies, placeLabels, satellitesOf } from './layout'
 import type { GalaxyDot, GalaxyLayout, LabelBox } from './layout'
+import { BRACKET_PAD, fSnapTarget, galaxyRadiusOf, hudShows, hullUnder, isAt, maxScaleFor, snapCamera, zoomText } from './snap'
 
 /** Sub-agent rings draw past this zoom over the full view (`--rx-ring-zoom-min`). */
 export const RING_ZOOM_MIN = 1.4
-/** Wheel zoom stays between these multiples of the full view. */
-export const MIN_ZOOM = 0.6
-export const MAX_ZOOM = 40
 /** A press that moves less than this many px is a click, not a drag. */
 const CLICK_SLOP_PX = 3
+/** A wheel gesture ends, and its `runs:camera-move` mark is set, this long after its last event. */
+const WHEEL_IDLE_MS = 200
+/** The snap brackets' arms, and the badge's place above the top-left one. */
+const BRACKET_ARM_PX = 18
+const BADGE_RISE_PX = 26
 const GRID_STEP_PX = 80
 const CROSSHAIR_INSET_PX = 20
 const CROSSHAIR_ARM_PX = 7
@@ -126,7 +137,11 @@ export interface GalaxyFieldState {
   readonly hoverRings: number
   /** Scale over the full view's scale. */
   readonly zoom: number
+  /** The deepest the wheel goes, over the full view's scale. */
+  readonly maxZoom: number
   readonly camera: { readonly x: number; readonly y: number; readonly s: number }
+  /** The project the snap HUD brackets, or null while it hides. */
+  readonly hud: string | null
   readonly frames: number
 }
 
@@ -137,14 +152,44 @@ export interface ViewMeta {
   readonly scanning: boolean
 }
 
+/** What the snap HUD shows: the bracketed project and the zoom figure. */
+export interface SnapHudView {
+  readonly projectId: string
+  readonly name: string
+  /** `zoom 3.4×` */
+  readonly zoomText: string
+}
+
+/** What began a camera move. */
+export type CameraVia = 'wheel' | 'drag' | 'f' | 'dblclick' | 'esc'
+
+const EASED: ReadonlySet<CameraVia> = new Set(['f', 'dblclick', 'esc'])
+
+interface CameraMove {
+  readonly via: CameraVia
+  readonly projectId: string | null
+  readonly startMs: number
+  readonly zoomFrom: number
+  readonly frameAt: number[]
+  readonly drawMs: number[]
+}
+
 export interface GalaxySceneOptions {
   readonly palette: GalaxyPalette
   /** The hovered run changed; `anchor` is in window coordinates. */
   readonly onHoverRun?: (run: IndexRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
   /** Project mode opens Record; the Index passes none, so a click opens nothing. */
   readonly onClickRun?: (run: IndexRow) => void
+  /** F or double-click picked a project. The camera snaps either way; the Project screen will open here. */
+  readonly onSnapProject?: (project: ProjectGalaxy['project']) => void
+  /** The snap HUD's project or zoom figure changed, or it hid (null). Called outside a frame. */
+  readonly onSnapHud?: (hud: SnapHudView | null) => void
+  /** Each frame the HUD shows: where the badge's top-left corner goes, in canvas px. */
+  readonly placeSnapBadge?: (x: number, y: number) => void
   readonly onState?: (state: GalaxyFieldState) => void
 }
+
+const round2 = (n: number): number => Math.round(n * 100) / 100
 
 export class GalaxyScene {
   private readonly options: GalaxySceneOptions
@@ -155,20 +200,31 @@ export class GalaxyScene {
   private readonly colorOfFamily = new Map<string, string>()
   private readonly labelWidths = new Map<string, number>()
   private layout: GalaxyLayout = { hulls: [], dots: [], bounds: null }
+  /** The reply's galaxies, in the order of `layout.hulls`, so a snap can hand on its `Project`. */
+  private galaxies: readonly ProjectGalaxy[] = []
   private fades = new Map<string, FadeState>()
   private meta: ViewMeta | null = null
   private markPending = false
   private viewport: Viewport = { width: 0, height: 0 }
   private camera: Camera2D = { x: 0, y: 0, s: 1 }
   private fitScale = 1
+  private maxScale = 1
   private animation: CameraAnimation | null = null
+  /** The move under way, from its first input to its last frame. */
+  private move: CameraMove | null = null
+  private moveIdle: ReturnType<typeof setTimeout> | null = null
+  /** The last press was a drag, so a double-click it ends is not a snap. */
+  private pressMoved = false
+  /** The galaxy the HUD brackets, and what React last heard about it. */
+  private hudTarget: number | null = null
+  private hudKey = ''
   /** The camera follows the full view across resizes and new views until the person zooms or pans. */
   private fitted = true
   private hover: GalaxyDot | null = null
   /** The pointer's last place over the canvas, in canvas px, so hover can be found again after the camera moves. */
   private pointer: { readonly x: number; readonly y: number } | null = null
   private press: { readonly x: number; readonly y: number; readonly camera: Camera2D; moved: boolean } | null = null
-  private counts: Omit<GalaxyFieldState, 'width' | 'height' | 'galaxies' | 'hovered' | 'zoom' | 'camera' | 'frames' | 'expected' | 'visibleExpected'> = {
+  private counts: Omit<GalaxyFieldState, 'width' | 'height' | 'galaxies' | 'hovered' | 'zoom' | 'maxZoom' | 'camera' | 'hud' | 'frames' | 'expected' | 'visibleExpected'> = {
     projects: 0,
     labels: 0,
     dots: 0,
@@ -195,7 +251,30 @@ export class GalaxyScene {
 
   destroy(): void {
     for (const cleanup of this.cleanups) cleanup()
+    if (this.moveIdle !== null) clearTimeout(this.moveIdle)
+    this.moveIdle = null
+    this.move = null
     this.surface.destroy()
+  }
+
+  /**
+   * F: snaps to the galaxy whose hull holds the view's center (the nearest center if several
+   * do), or in a gap to the galaxy whose hull edge is nearest. False when there is none.
+   */
+  snapNearest(): boolean {
+    const i = fSnapTarget(this.layout.hulls, this.camera.x, this.camera.y)
+    return i !== null && this.snapTo(i, 'f')
+  }
+
+  /** Esc: flies back to the full view. False, and nothing moves, when the camera is there or on its way. */
+  zoomOut(): boolean {
+    const full = fitAllCamera(this.layout.bounds, this.viewport.width, this.viewport.height)
+    if (full === null) return false
+    const heading = this.animation?.to ?? this.camera
+    if (isAt(heading, full)) return false
+    this.fitted = true
+    this.fly(full, 'esc', null)
+    return true
   }
 
   /**
@@ -205,7 +284,8 @@ export class GalaxyScene {
    */
   setView(view: IndexView | null, meta: ViewMeta, refit: boolean): void {
     const nowMs = performance.now()
-    this.layout = layoutGalaxies(view?.projectGalaxies ?? [])
+    this.galaxies = view?.projectGalaxies ?? []
+    this.layout = layoutGalaxies(this.galaxies)
     const fades = new Map<string, FadeState>()
     for (const dot of this.layout.dots) {
       const target = dot.visible ? 1 : 0
@@ -236,10 +316,91 @@ export class GalaxyScene {
       expected: this.layout.dots.length,
       visibleExpected,
       hovered: this.hover?.row.runId ?? null,
-      zoom: this.fitScale > 0 ? this.camera.s / this.fitScale : 0,
+      zoom: this.zoom(),
+      maxZoom: this.fitScale > 0 ? this.maxScale / this.fitScale : 0,
       camera: { x: this.camera.x, y: this.camera.y, s: this.camera.s },
+      hud: this.hudTarget === null ? null : (this.layout.hulls[this.hudTarget]?.id ?? null),
       frames: this.frames,
     }
+  }
+
+  private zoom(): number {
+    return this.fitScale > 0 ? this.camera.s / this.fitScale : 0
+  }
+
+  /** Picks galaxy `i`: tells the caller, and eases the camera there unless it is there already. */
+  private snapTo(i: number, via: CameraVia): boolean {
+    const hull = this.layout.hulls[i]
+    if (hull === undefined) return false
+    const target = snapCamera(hull, this.viewport, this.fitScale)
+    if (target === null) return false
+    this.fitted = false
+    if (!(this.animation === null && isAt(this.camera, target))) this.fly(target, via, hull.id)
+    const project = this.galaxies[i]?.project
+    if (project !== undefined) this.options.onSnapProject?.(project)
+    return true
+  }
+
+  /** Starts a 300 ms ease to `target`, as a new camera move. */
+  private fly(target: Camera2D, via: CameraVia, projectId: string | null): void {
+    const startMs = performance.now()
+    const animation = flyTo(this.camera, target, startMs)
+    if (animation === null) return
+    this.endMove(true)
+    this.animation = animation
+    this.move = { via, projectId, startMs, zoomFrom: this.zoom(), frameAt: [], drawMs: [] }
+    this.surface.wake()
+  }
+
+  /** A wheel or a drag takes the camera from an ease, wherever it has got to. */
+  private stopAnimation(): void {
+    if (this.animation === null) return
+    this.animation = null
+    if (this.move !== null && EASED.has(this.move.via)) this.endMove(true)
+  }
+
+  /** Opens a wheel or drag move, or carries on the one under way. A wheel move ends once the wheel rests. */
+  private track(via: 'wheel' | 'drag'): void {
+    if (this.move?.via !== via) {
+      this.endMove(true)
+      this.move = { via, projectId: null, startMs: performance.now(), zoomFrom: this.zoom(), frameAt: [], drawMs: [] }
+    }
+    if (via !== 'wheel') return
+    if (this.moveIdle !== null) clearTimeout(this.moveIdle)
+    this.moveIdle = setTimeout(() => {
+      this.moveIdle = null
+      if (this.move?.via === 'wheel') this.endMove(false)
+    }, WHEEL_IDLE_MS)
+  }
+
+  /**
+   * Closes the move under way with a `runs:camera-move` mark: frame times in ms between frames,
+   * draw times, and, for an ease, the time from the key or double-click to the frame that landed.
+   */
+  private endMove(interrupted: boolean): void {
+    const move = this.move
+    if (move === null) return
+    this.move = null
+    if (this.moveIdle !== null) clearTimeout(this.moveIdle)
+    this.moveIdle = null
+    const frameMs: number[] = []
+    for (let i = 1; i < move.frameAt.length; i += 1) frameMs.push(round2((move.frameAt[i] ?? 0) - (move.frameAt[i - 1] ?? 0)))
+    const lastAt = move.frameAt.at(-1) ?? move.startMs
+    performance.mark('runs:camera-move', {
+      detail: {
+        via: move.via,
+        projectId: move.projectId,
+        interrupted,
+        startMs: round2(move.startMs),
+        durationMs: round2(lastAt - move.startMs),
+        frames: move.frameAt.length,
+        frameMs,
+        drawMs: move.drawMs.map(round2),
+        zoomFrom: move.zoomFrom,
+        zoomTo: this.zoom(),
+        camera: { x: this.camera.x, y: this.camera.y, s: this.camera.s },
+      },
+    })
   }
 
   private colorOf(family: string): string {
@@ -260,9 +421,10 @@ export class GalaxyScene {
     const full = fitAllCamera(this.layout.bounds, this.viewport.width, this.viewport.height)
     if (full === null) return
     this.fitScale = full.s
+    this.maxScale = maxScaleFor(this.layout.hulls, this.viewport, full.s)
     if (this.fitted) {
+      this.stopAnimation()
       this.camera = { ...full }
-      this.animation = null
     }
   }
 
@@ -287,17 +449,28 @@ export class GalaxyScene {
   private frame(ctx: CanvasRenderingContext2D, nowMs: number, width: number, height: number): boolean {
     this.frames += 1
     let moved = false
+    let landed = false
     if (this.animation !== null) {
       const at = cameraAt(this.animation, nowMs)
       if (isUsableCamera(at.camera)) this.camera = at.camera
-      if (at.done) this.animation = null
+      if (at.done) {
+        this.animation = null
+        landed = true
+      }
       moved = true
     }
     let fading = false
     for (const fade of this.fades.values()) {
       if (stepFade(fade, nowMs)) fading = true
     }
+    const drawStart = performance.now()
     this.draw(ctx, width, height)
+    const move = this.move
+    if (move !== null) {
+      move.frameAt.push(nowMs)
+      move.drawMs.push(performance.now() - drawStart)
+      if (landed && EASED.has(move.via)) this.endMove(false)
+    }
     if (this.markPending && this.meta !== null) {
       this.markPending = false
       performance.mark('runs:index-frame', {
@@ -311,6 +484,9 @@ export class GalaxyScene {
           rings: this.counts.rings,
           width,
           height,
+          // Each galaxy's center and radius in world units, so a check can tell which project F and
+          // double-click should pick without asking the app.
+          hulls: this.layout.hulls.map((h) => ({ id: h.id, x: h.cx, y: h.cy, r: galaxyRadiusOf(h), runs: h.totalRuns })),
         },
       })
     }
@@ -489,7 +665,60 @@ export class GalaxyScene {
       hoverRings = 1
     }
 
+    this.drawSnapHud(ctx, s, ox, oy)
+
     this.counts = { projects: onScreen.filter(Boolean).length, labels, dots, rings, ringRuns, subAgentRunsOnScreen, hoverRings }
+  }
+
+  /**
+   * The snap HUD: above 1.6x and more than 8% from the snap of the project F
+   * would pick, white corner brackets around that project, and the badge placed above the
+   * top-left one.
+   * It hides while the camera eases, so a snap does not flash a badge on its way past.
+   */
+  private snapHudTarget(s: number): number | null {
+    if (this.animation !== null || this.fitScale <= 0) return null
+    const i = fSnapTarget(this.layout.hulls, this.camera.x, this.camera.y)
+    const hull = i === null ? undefined : this.layout.hulls[i]
+    const snap = hull === undefined ? null : snapCamera(hull, this.viewport, this.fitScale)
+    return snap !== null && hudShows(s, this.fitScale, snap.s) ? i : null
+  }
+
+  private drawSnapHud(ctx: CanvasRenderingContext2D, s: number, ox: number, oy: number): void {
+    // The galaxy keeps its own tab too: the badge has no run count, and a filter's `visible / total`
+    // lives on the tab.
+    this.hudTarget = this.snapHudTarget(s)
+    const hull = this.hudTarget === null ? undefined : this.layout.hulls[this.hudTarget]
+    if (hull !== undefined) {
+      const x = ox + hull.cx * s
+      const y = oy + hull.cy * s
+      const h = galaxyRadiusOf(hull) * BRACKET_PAD * s
+      ctx.strokeStyle = this.options.palette.focus
+      ctx.lineWidth = 1.5
+      ctx.beginPath()
+      for (const [sx, sy] of [
+        [-1, -1],
+        [1, -1],
+        [-1, 1],
+        [1, 1],
+      ] as const) {
+        const cx = x + sx * h
+        const cy = y + sy * h
+        ctx.moveTo(cx, cy - sy * BRACKET_ARM_PX)
+        ctx.lineTo(cx, cy)
+        ctx.lineTo(cx - sx * BRACKET_ARM_PX, cy)
+      }
+      ctx.stroke()
+      this.options.placeSnapBadge?.(x - h, y - h - BADGE_RISE_PX)
+    }
+    const text = zoomText(this.zoom())
+    const key = hull === undefined ? '' : `${hull.id}\n${text}`
+    if (key === this.hudKey) return
+    this.hudKey = key
+    const hud: SnapHudView | null = hull === undefined ? null : { projectId: hull.id, name: hull.name, zoomText: text }
+    queueMicrotask(() => {
+      this.options.onSnapHud?.(hud)
+    })
   }
 
   /** The dot under the pointer's last place, looked up again: after a zoom, a pan, a resize or a new view. */
@@ -540,9 +769,11 @@ export class GalaxyScene {
         // A trackpad pinch arrives as a wheel with ctrlKey; either way it zooms the field, not the page.
         event.preventDefault()
         if (this.fitScale <= 0 || this.layout.dots.length === 0) return
-        this.animation = null
+        this.stopAnimation()
+        this.track('wheel')
         this.fitted = false
-        this.camera = zoomAt(this.camera, this.viewport, event.offsetX, event.offsetY, event.deltaY, this.fitScale * MIN_ZOOM, this.fitScale * MAX_ZOOM)
+        // From the full view in to past the deepest snap (./snap.ts).
+        this.camera = zoomAt(this.camera, this.viewport, event.offsetX, event.offsetY, event.deltaY, this.fitScale, this.maxScale)
         this.pointer = { x: event.offsetX, y: event.offsetY }
         this.findHoverAgain()
         this.surface.wake()
@@ -560,6 +791,8 @@ export class GalaxyScene {
       if (press === null) return
       if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId)
       this.pointer = { x: event.offsetX, y: event.offsetY }
+      this.pressMoved = press.moved
+      if (press.moved && this.move?.via === 'drag') this.endMove(false)
       if (!press.moved) {
         const hit = this.hitAt(event.offsetX, event.offsetY)
         if (hit !== null) this.options.onClickRun?.(hit.row)
@@ -568,6 +801,7 @@ export class GalaxyScene {
     })
     on('pointercancel', () => {
       this.press = null
+      if (this.move?.via === 'drag') this.endMove(true)
     })
     on('pointermove', (event) => {
       const press = this.press
@@ -576,7 +810,8 @@ export class GalaxyScene {
         const dy = event.clientY - press.y
         if (!press.moved && Math.hypot(dx, dy) < CLICK_SLOP_PX) return
         press.moved = true
-        this.animation = null
+        this.stopAnimation()
+        this.track('drag')
         this.fitted = false
         this.camera = panFrom(press.camera, dx, dy)
         this.setHover(null)
@@ -590,6 +825,30 @@ export class GalaxyScene {
       if (this.press !== null) return
       this.pointer = null
       this.setHover(null)
+    })
+    // Double-click snaps to the project under the pointer, even when another is nearer the center.
+    on('dblclick', (event) => {
+      if (this.pressMoved || this.fitScale <= 0) return
+      const at = toWorld(this.camera, this.viewport, event.offsetX, event.offsetY)
+      const i = hullUnder(this.layout.hulls, at.x, at.y, this.camera.s)
+      if (i !== null) this.snapTo(i, 'dblclick')
+    })
+
+    // F and Esc, unless a field, a dialog or a modified key has them (the ⌘K palette is not built yet).
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+      const target = event.target
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, [role="dialog"]') !== null)) return
+      if (!canvas.isConnected || isEmptyViewport(this.viewport)) return
+      if (event.key === 'f' || event.key === 'F') {
+        if (this.snapNearest()) event.preventDefault()
+      } else if (event.key === 'Escape') {
+        if (this.zoomOut()) event.preventDefault()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    this.cleanups.push(() => {
+      window.removeEventListener('keydown', onKey)
     })
   }
 }

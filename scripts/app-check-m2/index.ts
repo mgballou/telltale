@@ -89,7 +89,7 @@ function readScreen(): Screen {
 
 const screenNow = (ctx: CheckContext): Promise<Screen> => ctx.page.evaluate(readScreen)
 
-async function until<T>(ctx: CheckContext, what: string, seconds: number, probe: () => Promise<T | undefined>): Promise<T> {
+export async function until<T>(ctx: CheckContext, what: string, seconds: number, probe: () => Promise<T | undefined>): Promise<T> {
   const deadline = Date.now() + seconds * 1000
   for (;;) {
     const found = await probe()
@@ -100,14 +100,14 @@ async function until<T>(ctx: CheckContext, what: string, seconds: number, probe:
 }
 
 /** The canvas's rectangle in the window and its pixel ratio. */
-interface CanvasBox {
+export interface CanvasBox {
   readonly left: number
   readonly top: number
   readonly width: number
   readonly height: number
 }
 
-async function canvasBox(ctx: CheckContext): Promise<CanvasBox> {
+export async function canvasBox(ctx: CheckContext): Promise<CanvasBox> {
   return ctx.page.evaluate(() => {
     const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="galaxy-canvas"]')
     if (canvas === null) throw new Error('No galaxy canvas')
@@ -233,8 +233,13 @@ function diffShots([a, b]: readonly [string, string]): { readonly changed: numbe
 
 const marks = (ctx: CheckContext, name: string): Promise<Mark[]> => marksFrom(ctx, name, 0)
 
+/** An error's `kind` alone: its message can hold your paths. */
+function errorKind(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'kind' in error && typeof error.kind === 'string' ? error.kind : 'an error with no kind'
+}
+
 /** The field at rest: no scan, the last view drawn whole, and no new frame mark for a second and a half. */
-async function settled(ctx: CheckContext, seconds: number): Promise<Screen> {
+export async function settled(ctx: CheckContext, seconds: number): Promise<Screen> {
   let lastCount = -1
   let quietSince = Date.now()
   return until(ctx, 'settled field (scan done, every dot drawn)', seconds, async () => {
@@ -250,7 +255,7 @@ async function settled(ctx: CheckContext, seconds: number): Promise<Screen> {
   })
 }
 
-async function pickRange(ctx: CheckContext, label: string): Promise<void> {
+export async function pickRange(ctx: CheckContext, label: string): Promise<void> {
   await ctx.page.getByTestId('topbar-range').getByRole('tab', { name: label, exact: true }).click()
 }
 
@@ -322,8 +327,17 @@ async function run(ctx: CheckContext): Promise<void> {
         if (!prompted) throw new Error('The field never showed the scanning prompt')
         for (const text of seen) if (text !== 'Scanning logs…') throw new Error(`The scanning prompt read ${JSON.stringify(text)}`)
         fillCounts = frames.filter((m) => m.detail['scanning'] === true).map((m) => num(m.detail['dots']))
-        const growing = new Set(fillCounts.filter((n) => n > 0)).size
-        if (growing < 1) throw new Error(`No frame drew dots while the scan ran (${String(fillCounts.length)} scanning frames)`)
+        // "Fills in" means the dots grew while the scan ran: at least two counts, each above every
+        // count before it. One scanning frame with dots is a field that appeared, not one that filled.
+        let most = 0
+        let rises = 0
+        for (const n of fillCounts) {
+          if (n > most) {
+            most = n
+            rises += 1
+          }
+        }
+        if (rises < 2) throw new Error(`The dots did not rise twice while the scan ran: ${fillCounts.join(' → ') || 'no scanning frames'}`)
         ctx.info(
           'first scan',
           `prompt "Scanning logs…" ${scanningSeen ? 'seen on screen' : 'marked (gone before the check looked)'}; ${String(fillCounts.length)} frames while scanning, dots ${fillCounts.join(' → ')}`,
@@ -490,7 +504,7 @@ async function run(ctx: CheckContext): Promise<void> {
     const from = (await marks(ctx, 'runs:index-reply')).length
     await ctx.page.getByTestId('index-run').click()
     const reply = await until(ctx, 'readout reply', 30, async () => (await marksFrom(ctx, 'runs:index-reply', from)).find((m) => m.detail['cached'] !== true))
-    if (reply.detail['ok'] !== true) throw new Error(`The readout's call failed: ${JSON.stringify(reply.detail['error'])}`)
+    if (reply.detail['ok'] !== true) throw new Error(`The readout's call failed: ${errorKind(reply.detail['error'])}`)
     const runs = num(reply.detail['runs'])
     if (runs !== want) throw new Error(`The Index drew ${String(want)} dots for ${key}; getIndexView says ${String(runs)} runs`)
     ctx.info('readout', `${key}: getIndexView ${String(runs)} runs, ${String(num(reply.detail['projects']))} projects; the Index drew ${String(want)} dots`)

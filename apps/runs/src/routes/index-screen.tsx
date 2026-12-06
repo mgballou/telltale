@@ -26,6 +26,8 @@ export const INDEX_HINT = 'scroll to zoom · F snap · ⌘K search'
 export const SCANNING_TEXT = 'Scanning logs…'
 export const NO_SOURCES_TEXT = 'No sources configured — open Sources to add log folders'
 export const NO_RUNS_TEXT = 'No runs match active filters'
+/** F and double-click only move the camera until the Project screen is built and opens here. */
+const SNAP_STAYS_ON_INDEX = (): void => undefined
 
 interface Shown {
   readonly view: IndexView
@@ -152,7 +154,7 @@ export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) 
   let runs = 0
   for (const g of view?.projectGalaxies ?? []) runs += g.totalRuns
   const projects = view?.projectGalaxies.length ?? 0
-  const ariaLabel = `All projects: ${String(projects)} projects, ${String(runs)} runs. Scroll to zoom and drag to pan; ⌘K searches runs, files and tools.`
+  const ariaLabel = `All projects: ${String(projects)} projects, ${String(runs)} runs. Scroll to zoom and drag to pan; F or a double-click snaps to a project and Esc zooms out; ⌘K searches runs, files and tools.`
 
   return (
     <div
@@ -164,7 +166,7 @@ export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) 
       {/* The rail is not built yet. */}
       <aside className="border-r border-rx-border bg-rx-bar" data-testid="index-rail" aria-label="Legend" />
       <div className="relative min-h-0 min-w-0">
-        <GalaxyField mode="index" view={view} meta={meta} fitKey={meta.range} ariaLabel={ariaLabel}>
+        <GalaxyField mode="index" view={view} meta={meta} fitKey={meta.range} ariaLabel={ariaLabel} onSnapProject={SNAP_STAYS_ON_INDEX}>
           {state.error !== null ? (
             <div
               className="absolute inset-x-0 top-0 border-b border-[var(--rx-bad)] bg-rx-panel px-[var(--rx-space-md)] py-1 font-mono text-micro text-[var(--rx-bad)]"
