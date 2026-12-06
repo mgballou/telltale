@@ -59,8 +59,8 @@ const WHY_KINDS: readonly (readonly [RegExp, string])[] = [
   [/task stopped/, 'task-stopped'],
 ]
 
-/** Error names and codes in a `why`: WSL's own (`Wsl/Service/E_UNEXPECTED`, `0x8000ffff`) and Node's (`EACCES`). */
-const CODES = /\b(?:Wsl\/[\w/]+|E_[A-Z_]+|0x[0-9a-fA-F]{8}|E[A-Z]{3,}|UtilAcceptVsock|exited -?\d+|exited null)\b/g
+/** Error names and codes in a `why`: WSL's own (`Wsl/Service/E_UNEXPECTED`, `0x8000ffff`) and Node's (`EACCES`), named one by one so no other capital word gets through. */
+const CODES = /\b(?:Wsl\/[\w/]+|E_[A-Z_]+|0x[0-9a-fA-F]{8}|EACCES|EPERM|ENOENT|ENOTDIR|EISDIR|EBUSY|EMFILE|ENFILE|EIO|ETIMEDOUT|ECONNRESET|EPIPE|UtilAcceptVsock|exited -?\d+|exited null)\b/g
 
 /** A `wsl-scanned` note as its outcome, counts, times and the kind of its `why`. */
 function wslNoteLine(d: Readonly<Record<string, unknown>>): string {

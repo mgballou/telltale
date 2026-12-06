@@ -528,6 +528,31 @@ describe('the app with the WSL reader', () => {
     expect(saved?.entries).toHaveLength(4)
   })
 
+  it('a reader that cannot start never swaps the runs the app holds for an older file of fewer', async () => {
+    const { root, roots } = home()
+    const index = join(root, 'wsl-index.json')
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const first = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, inProcessWsl(index)))
+    await first.service.idle()
+    // The reader's file holds one run of the four the app saved.
+    const file: unknown = JSON.parse(await readFile(index, 'utf8'))
+    if (typeof file !== 'object' || file === null || !('entries' in file) || !Array.isArray(file.entries)) throw new Error('no reader index')
+    const fewer = new TextEncoder().encode(JSON.stringify({ ...file, entries: file.entries.slice(0, 1) }))
+
+    const failedStart: WslReaderPort = {
+      scan: () => Promise.resolve({ code: -1, last: null, stderr: '', elapsedMs: 30_000 }),
+      stop: () => Promise.resolve(),
+      readIndex: () => Promise.resolve(fewer),
+    }
+    const h = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, failedStart))
+    await h.service.ready
+    expect(h.service.runCount).toBe(4)
+    await h.service.idle()
+
+    expect(h.notes.find((n) => n.kind === 'wsl-scanned')).toMatchObject({ outcome: 'unreachable' })
+    expect(h.service.runCount).toBe(4)
+  })
+
   it('a fresh profile whose probe finds nothing saves no source list, so the next launch probes again', async () => {
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
     const h = launch(services(() => Promise.resolve([]), disk, downWsl))
