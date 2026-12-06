@@ -102,6 +102,7 @@ export function expectedTabOrder(): string[] {
   }
   order.push('modal-open-add', 'modal-open-remove')
   order.push(...tableTabStops())
+  order.push(...railTabStops())
   return order
 }
 
@@ -113,6 +114,8 @@ export const GALLERY_SECTIONS = [
   'gallery-input',
   'gallery-modal',
   'gallery-table',
+  'gallery-checkbox',
+  'gallery-rail',
 ] as const
 
 // ---- Table -------------------------------------------------------------------------------
@@ -175,5 +178,50 @@ export function tableTabStops(): string[] {
     for (const column of cell.columns) if (column.sortable === true) out.push(cell.id)
     if (cell.focusable) out.push(cell.id)
   }
+  return out
+}
+
+// ---- Checkbox, Tooltip and LegendRail ---------------------------------------------------
+
+export interface CheckboxCell {
+  readonly id: string
+  readonly caption: string
+  readonly label: string
+  readonly checked: boolean
+  readonly indeterminate?: boolean
+  readonly disabled?: boolean
+  readonly trailingCount?: number
+  readonly description?: string
+}
+
+/** Source rows and the storage setting. */
+export const CHECKBOX_CELLS: readonly CheckboxCell[] = [
+  { id: 'cb-checked', caption: 'checked', label: 'dana-mbp', checked: true, trailingCount: 402 },
+  { id: 'cb-unchecked', caption: 'unchecked', label: 'raj-desktop', checked: false, trailingCount: 89 },
+  { id: 'cb-zero', caption: 'empty count', label: 'team-export', checked: true, trailingCount: 0 },
+  { id: 'cb-mixed', caption: 'indeterminate', label: 'All sources', checked: false, indeterminate: true },
+  { id: 'cb-disabled', caption: 'disabled', label: 'ci-vm-02', checked: true, disabled: true, trailingCount: 318 },
+  { id: 'cb-description', caption: 'description', label: 'Keep a copy in app storage', checked: true, description: 'Copies each log into the app folder, so a deleted log stays readable' },
+]
+
+export interface RailCell {
+  readonly id: string
+  readonly caption: string
+  /** Its SOURCE rows, each one Tab stop. */
+  readonly sources: number
+}
+
+export const RAIL_CELLS: readonly RailCell[] = [
+  { id: 'rail-priced', caption: 'priced', sources: 4 },
+  { id: 'rail-partial', caption: 'partial', sources: 2 },
+  { id: 'rail-unmeasured', caption: 'unmeasured · error', sources: 1 },
+  { id: 'rail-loading', caption: 'loading', sources: 0 },
+  { id: 'rail-empty', caption: 'empty', sources: 2 },
+]
+
+export function railTabStops(): string[] {
+  const out: string[] = []
+  for (const cell of CHECKBOX_CELLS) if (cell.disabled !== true) out.push(cell.id)
+  for (const cell of RAIL_CELLS) for (let i = 0; i < cell.sources; i += 1) out.push(cell.id)
   return out
 }
