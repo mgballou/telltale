@@ -25,10 +25,11 @@ any run to show its steps, its waits and its estimated cost.</p>
 The Index. Each project is a galaxy, each dot one run. Color is the model, size is tokens.
 The logs here are made up.
 
-<img src="docs/assets/record.png" alt="The Record page for one run: its title, estimated cost and tokens, and a strip of counts for steps, reads, commands, edits, web calls, sub-agents, turns and waits. The panels for the river and the step table are still empty." />
+<img src="docs/assets/record.png" alt="The Record page for one run: its title, estimated cost and tokens; the river, a time line with one dot per step colored by tool, two waits on the user marked in red and a 17-minute idle gap folded out; and a strip of counts for steps, reads, commands, edits, web calls, sub-agents, turns and waits. The step table's panels are still empty." />
 
-The Record page for one run, estimated dollars first. The empty panels are where the river
-of steps and the step table go next.
+The Record page for one run, estimated dollars first. The river draws each step on a time
+line, marks where the run waited on you, and folds long idle gaps away. The empty panels
+are where the step table goes next.
 
 ---
 
@@ -49,7 +50,7 @@ of steps and the step table go next.
 - **You use more than one tool.** Claude Code, Codex and Antigravity runs sit side by side, in the same units.
 - **Your plan hides the dollar figure.** Est. $ tells you what the same work would cost at list prices.
 
-**Status:** early. On `main`, the Sources screen and the Index's galaxies work. The zoom, the rail, the tooltip, the day strip and the Record page shown above are in review. Next come search, which opens a run from the Index, and the Record page's river of steps. The Project and Compare screens are not built yet. The app is built and tested on Windows, with logs inside WSL.
+**Status:** early. The Sources screen, the Index (galaxies, zoom, rail, tooltip, day strip) and search work, and so does the Record page's header and river of steps. Next comes the Record page's step table. The Project and Compare screens are not built yet. The app is built and tested on Windows, with logs inside WSL.
 
 ---
 
