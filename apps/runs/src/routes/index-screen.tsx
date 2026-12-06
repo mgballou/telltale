@@ -78,7 +78,8 @@ const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
 /**
  * `getIndexView` for `range` and the strip's picked days, asked again on `index-changed`; a newer
- * ask drops the older reply. A pick the reader refuses (its days left the range) calls `onBadPick`.
+ * ask drops the older reply. A pick the reader refuses (its days left the range), or one whose ask
+ * fails, calls `onBadPick`.
  */
 export function useIndexView(client: ReaderClient | null, range: TimeRangeKey, pick: DayPick | null = null, onBadPick?: () => void): IndexState {
   const [state, setState] = useState<IndexState>({ shown: null, error: null, scanning: false })
@@ -117,6 +118,8 @@ export function useIndexView(client: ReaderClient | null, range: TimeRangeKey, p
             return
           }
           setState((s) => ({ ...s, error: reply.error }))
+          // The brush it carried was never applied: drop the pick, so the same days can be picked again.
+          if (request.brush !== null) badPickRef.current?.()
           return
         }
         const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning }
