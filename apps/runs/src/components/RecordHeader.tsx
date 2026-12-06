@@ -12,7 +12,7 @@ import { costText, tokensText } from '@/lib/usage-format'
 import { countText, dateSpanText, durationText } from '@/lib/time-format'
 import { cn } from '@/lib/utils'
 
-import { useHoverTip } from './Tooltip'
+import { useHoverTip } from './primitives/tooltip'
 
 export interface RecordHeaderProps {
   readonly title: Run['title'];

@@ -14,8 +14,9 @@ import { dropKeyOfName, dropOf, splitDropKey } from '../src/status-drop.js'
  * every reset and the shape of the payload are the account's own.
  *
  * Four panes were working (`wE5`, `wE8`, `wE9`, `wEA`) and wrote a `five_hour`
- * block and a weekly figure of 1 and 6. Three had been idle for hours (`wDT`,
- * `wDV`, `wDZ`) and wrote no `five_hour` block and weekly figures of 36, 37 and * 38. Same account, same `resets_at`, a thirty-six-point spread.
+ * block and weekly figures of 2 and 4. Three had been idle for hours (`wDT`,
+ * `wDV`, `wDZ`) and wrote no `five_hour` block and weekly figures of 36, 37 and
+ * 38. Same account, same `resets_at`, a thirty-six-point spread.
  *
  * `week-reading-from-the-drop.test.ts` in `helm-core` also fed these drops
  * through `status-line.ts` and `weekReading`. Those stay behind. This file keeps
@@ -131,7 +132,7 @@ describe('the seven payloads of 4 September', () => {
   })
 
   /**
-   * The forty-seven points that made this milestone. The working panes were at
+   * The weekly figures, a thirty-six-point spread. The working panes were at
    * 2 and 4; the panes nobody had spoken to since the afternoon were at 36, 37
    * and 38, and a scrape cannot tell the two apart.
    */

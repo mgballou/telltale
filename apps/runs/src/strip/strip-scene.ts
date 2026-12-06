@@ -198,6 +198,13 @@ export class StripScene {
     this.surface.wake()
   }
 
+  /** The reader failed the last ask: draw the reply's brush again, not the one sent. */
+  cancelPending(): void {
+    if (this.pending === null) return
+    this.pending = null
+    this.surface.wake()
+  }
+
   /** The brush as drawn now: a drag's, a sent one still on its way, or the reply's. */
   span(): DaySpan | null {
     if (this.draft !== null) return this.draft

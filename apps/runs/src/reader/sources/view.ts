@@ -54,7 +54,7 @@ export function sourceOf(
     ...counted,
     unknownEventCount: summary?.unknownEventCount ?? 0,
     status: statusOf(counted, health, scanning),
-    // No plan-window readings are indexed yet, and no v1 screen reads them.
+    // No plan-window readings are indexed yet, and no screen reads them.
     hasPlanWindow: false,
   }
 }

@@ -28,6 +28,8 @@ export interface TimeStripProps {
   readonly search?: StripSearch | null
   /** The person picked days (null: the whole range). The Index asks `getIndexView` with them. */
   readonly onPick: (pick: DayPick | null) => void
+  /** The Index's last ask failed, so a brush sent with it was never applied. Each failure is a new object. */
+  readonly failure?: object | null
 }
 
 const HANDLE = cn(
@@ -40,7 +42,7 @@ function writeState(el: HTMLElement | null, state: TimeStripState): void {
   el.dataset['state'] = JSON.stringify(state)
 }
 
-export function TimeStrip({ view, meta, timeZone, search = null, onPick }: TimeStripProps) {
+export function TimeStrip({ view, meta, timeZone, search = null, onPick, failure = null }: TimeStripProps) {
   const rootRef = useRef<HTMLDivElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -95,6 +97,10 @@ export function TimeStrip({ view, meta, timeZone, search = null, onPick }: TimeS
   useEffect(() => {
     sceneRef.current?.setSearch(search)
   }, [search, timeZone])
+
+  useEffect(() => {
+    if (failure !== null) sceneRef.current?.cancelPending()
+  }, [failure])
 
   const days = view?.dailyStrip ?? []
   const committed = spanOfBrush(days, view?.brushRange ?? null)

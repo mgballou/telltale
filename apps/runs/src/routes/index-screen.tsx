@@ -345,7 +345,7 @@ export function IndexScreen({
         </div>
       </div>
       <div className="col-span-2 min-h-0 border-t border-rx-border bg-rx-bar" data-testid="index-strip" aria-label="Runs per day">
-        <TimeStrip view={view} meta={stripMeta} timeZone={timeZone()} search={stripSearch} onPick={onPick} />
+        <TimeStrip view={view} meta={stripMeta} timeZone={timeZone()} search={stripSearch} onPick={onPick} failure={state.error} />
       </div>
       {tooltip}
     </div>
