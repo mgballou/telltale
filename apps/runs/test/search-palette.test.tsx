@@ -169,6 +169,38 @@ describe('useSearch', () => {
     expect(result.current.result).toBeNull()
   })
 
+  it('clears the last error when a new call starts, and ignores a reply to a call it aborted', async () => {
+    // A client that fails its first call, and answers later calls only when told, abort or not.
+    const later: { query: string; resolve: (r: SearchResult) => void }[] = []
+    let first = true
+    const client = {
+      search: (request: SearchRequest) => {
+        if (first) {
+          first = false
+          return Promise.resolve({ ok: false, error: { kind: 'internal', why: 'disk full' } })
+        }
+        return new Promise<Reply<SearchResult>>((resolve) => {
+          later.push({ query: request.query, resolve: (value) => { resolve({ ok: true, value, meta: META }) } })
+        })
+      },
+      subscribe: () => () => undefined,
+    } as unknown as ReaderClient
+    const { result, rerender } = renderHook(({ query }: { query: string }) => useSearch(client, true, query, SCOPE, 'UTC'), { initialProps: { query: 'we' } })
+    await act(() => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS))
+    expect(result.current.error).toMatchObject({ kind: 'internal' })
+    // A new key: searching, and the old error gone at once.
+    rerender({ query: 'web' })
+    expect(result.current).toMatchObject({ loading: true, error: null })
+    await act(() => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS))
+    // Another key aborts the 'web' call; its reply, landing late, must not show.
+    rerender({ query: 'webh' })
+    await act(async () => {
+      later[0]?.resolve(fullResult())
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(result.current).toMatchObject({ result: null, loading: true })
+  })
+
   it('marks each call and reply with counts only', async () => {
     const s = searchClient()
     const calls = performance.getEntriesByName('runs:palette-call').length
@@ -267,6 +299,14 @@ describe('SearchPalette', () => {
     await user.keyboard('{ArrowDown}')
     const options = screen.getAllByRole('option')
     expect(options.filter((o) => o.textContent.includes(OPEN_HINT))).toEqual([options[1]])
+  })
+
+  it('opens nothing on Enter while a new query is still on its way', async () => {
+    const user = userEvent.setup()
+    // The list still holds the last query's reply; the new one has not landed.
+    const { picked } = renderPalette({ loading: true })
+    await user.keyboard('{Enter}')
+    expect(picked).toEqual([])
   })
 
   it('picks on a click, and follows the pointer', async () => {

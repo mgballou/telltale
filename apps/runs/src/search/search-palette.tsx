@@ -202,7 +202,8 @@ export function SearchPalette({
       setActiveKey(items[next]?.key ?? null)
     } else if (event.key === 'Enter') {
       const item = items[active]
-      if (item === undefined || event.nativeEvent.isComposing) return
+      // While a typed query's reply is on its way, the list is the last query's: open none of it.
+      if (item === undefined || event.nativeEvent.isComposing || (typed && loading)) return
       event.preventDefault()
       pick(item)
     }
