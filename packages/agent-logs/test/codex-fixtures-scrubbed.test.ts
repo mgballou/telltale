@@ -108,6 +108,15 @@ describe('the Codex fixtures carry nothing of a real machine or session', () => 
     )
   })
 
+  it('reads "runner" as a word on a hosted CI machine, and still catches its home path', () => {
+    // GitHub's hosted machines run as `runner`, a word this code uses for Claude, Codex and Antigravity.
+    const ci = { username: 'runner', home: '/home/runner' }
+    expect(leaksIn(JSON.stringify({ runner: 'codex', note: 'the runner wrote it' }), ci)).toEqual([])
+    expect(leaksIn('/home/runner/work/app', ci).map((l) => l.what)).toEqual(
+      expect.arrayContaining(['the current user’s home path', 'a /home/ path other than /home/dev/']),
+    )
+  })
+
   it('lets the placeholders through', () => {
     const clean = JSON.stringify({
       cwd: '/home/dev/projects/example-app',
