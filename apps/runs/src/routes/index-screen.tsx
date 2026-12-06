@@ -85,7 +85,7 @@ const NO_FILTERS: readonly IndexFilter[] = []
 /**
  * `getIndexView` for `range`, the strip's picked days and the filter chips, asked again on
  * `index-changed`; a newer ask drops the older reply. A pick the reader refuses (its days left the
- * range) calls `onBadPick`.
+ * range), or one whose ask fails, calls `onBadPick`.
  */
 export function useIndexView(
   client: ReaderClient | null,
@@ -136,6 +136,8 @@ export function useIndexView(
             return
           }
           setState((s) => ({ ...s, error: reply.error }))
+          // The brush it carried was never applied: drop the pick, so the same days can be picked again.
+          if (request.brush !== null) badPickRef.current?.()
           return
         }
         const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning }

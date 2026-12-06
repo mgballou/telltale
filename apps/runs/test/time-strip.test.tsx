@@ -425,18 +425,44 @@ describe('TimeStrip and the Index', () => {
   })
 
   it('draws no brush the reader failed to apply, and shows the error', async () => {
-    const f = fakeClient((r) => (r.brush === null ? ok(viewWith(strip30())) : { ok: false, error: { kind: 'internal', why: 'disk full' } as never }))
+    const cancel = vi.spyOn(StripScene.prototype, 'cancelPending')
+    // The asks before the pick work; every ask after it fails, the one without a brush too.
+    let broken = false
+    const f = fakeClient(() => (broken ? { ok: false, error: { kind: 'internal', why: 'disk full' } as never } : ok(viewWith(strip30()))))
     render(<IndexScreen client={f.client} range="all" onOpenSources={() => undefined} />)
     await act(flush)
+    const before = f.requests.length
+    broken = true
     await act(async () => {
       fireEvent.keyDown(screen.getByRole('slider', { name: 'Start date' }), { key: 'ArrowRight' })
       await flush()
       await flush()
+      await flush()
     })
-    expect(f.requests.map((r) => r.brush === null)).toEqual([true, false])
-    const state = JSON.parse(screen.getByTestId('time-strip').dataset['state'] ?? '{}') as { brush?: unknown }
-    expect(state.brush).toBeNull()
+    expect(f.requests[before]?.brush).not.toBeNull()
+    expect(cancel).toHaveBeenCalled()
     expect(screen.getByRole('alert')).toBeTruthy()
+  })
+
+  it('drops a pick whose ask failed, so picking the same days again asks again', async () => {
+    let fail = true
+    const f = fakeClient((r) => (r.brush !== null && fail ? { ok: false, error: { kind: 'internal', why: 'disk full' } as never } : ok(viewWith(strip30(), r.brush))))
+    render(<IndexScreen client={f.client} range="all" onOpenSources={() => undefined} />)
+    await act(flush)
+    const nudge = async (): Promise<void> => {
+      await act(async () => {
+        fireEvent.keyDown(screen.getByRole('slider', { name: 'Start date' }), { key: 'ArrowRight' })
+        await flush()
+        await flush()
+        await flush()
+      })
+    }
+    await nudge()
+    expect(f.requests.map((r) => r.brush === null)).toEqual([true, false, true])
+    fail = false
+    await nudge()
+    expect(f.requests.map((r) => r.brush === null)).toEqual([true, false, true, false])
+    expect(f.requests[3]?.brush).toEqual(f.requests[1]?.brush)
   })
 
   it('drops a pick the reader refuses, and asks again without it', async () => {
