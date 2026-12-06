@@ -73,7 +73,7 @@ describe('strip layout', () => {
     expect(columnDots(day(2, {}), 2, order)).toEqual([])
   })
 
-  it('puts five date ticks on 30 days, weekly, as 01 does', () => {
+  it('puts five date ticks on 30 days, a week apart', () => {
     expect(tickIndices(30)).toEqual([0, 7, 14, 21, 29])
     expect(tickIndices(42)).toEqual([0, 10, 20, 30, 41])
     expect(tickIndices(368)).toEqual([0, 92, 184, 276, 367])
@@ -332,6 +332,16 @@ describe('StripScene', () => {
     scene.destroy()
   })
 
+  it('gives back the reply\'s brush when the reader fails the one it was sent', () => {
+    const { scene, commits } = mountScene(viewWith(strip30()))
+    scene.commit({ first: 2, last: 4 })
+    expect(commits).toEqual([{ first: 2, last: 4 }])
+    expect(scene.span()).toEqual({ first: 2, last: 4 })
+    scene.cancelPending()
+    expect(scene.span()).toBeNull()
+    scene.destroy()
+  })
+
   it('takes the brush from the reply, and draws an empty range as a baseline and 0 runs', async () => {
     const days = strip30()
     const { scene, texts } = mountScene(viewWith(days, { start: instant(OCT_23 + 2 * DAY), end: instant(OCT_23 + 5 * DAY) }))
@@ -412,6 +422,21 @@ describe('TimeStrip and the Index', () => {
     await act(flush)
     expect(f.requests.at(-1)?.range).toBe('7d')
     expect(f.requests.at(-1)?.brush).toBeNull()
+  })
+
+  it('draws no brush the reader failed to apply, and shows the error', async () => {
+    const f = fakeClient((r) => (r.brush === null ? ok(viewWith(strip30())) : { ok: false, error: { kind: 'internal', why: 'disk full' } as never }))
+    render(<IndexScreen client={f.client} range="all" onOpenSources={() => undefined} />)
+    await act(flush)
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('slider', { name: 'Start date' }), { key: 'ArrowRight' })
+      await flush()
+      await flush()
+    })
+    expect(f.requests.map((r) => r.brush === null)).toEqual([true, false])
+    const state = JSON.parse(screen.getByTestId('time-strip').dataset['state'] ?? '{}') as { brush?: unknown }
+    expect(state.brush).toBeNull()
+    expect(screen.getByRole('alert')).toBeTruthy()
   })
 
   it('drops a pick the reader refuses, and asks again without it', async () => {
