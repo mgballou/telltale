@@ -130,7 +130,8 @@ pub fn start_failed(done: &Streamed) -> bool {
 /// Calls `attempt` until the reader starts, a stop comes, or `window` has passed since the
 /// first try, with `pause` between tries; returns the last try. Only a run that printed
 /// nothing and failed to start is tried again: a reader that ran, even one that failed,
-/// is not.
+/// is not. The window bounds when the last try starts, not when it ends: a try that hangs
+/// runs until the idle kill, so a scan that never starts can take the window plus that.
 pub fn start_with_retries(
     window: Duration,
     pause: Duration,
@@ -547,23 +548,55 @@ mod tests {
 
     #[test]
     fn a_reader_that_ran_or_a_stop_is_not_tried_again() {
-        let tries = std::cell::Cell::new(0_u32);
-        let ran = start_with_retries(
-            START_WINDOW,
-            START_PAUSE,
-            || Duration::ZERO,
-            |_| {},
-            || false,
-            || {
-                tries.set(tries.get() + 1);
-                ended(1, 1)
-            },
-        );
-        assert_eq!(ran.unwrap().code, Some(1));
-        assert_eq!(tries.get(), 1);
+        // A reader that printed a line ran, however it ended: with a failure, or killed
+        // (`-1`, which on its own reads as a failed start).
+        // Each try takes 10 s, so a wrong retry ends at the window instead of looping.
+        for code in [1, -1] {
+            let now = std::cell::Cell::new(Duration::ZERO);
+            let tries = std::cell::Cell::new(0_u32);
+            let ran = start_with_retries(
+                START_WINDOW,
+                START_PAUSE,
+                || now.get(),
+                |d| now.set(now.get() + d),
+                || false,
+                || {
+                    tries.set(tries.get() + 1);
+                    now.set(now.get() + Duration::from_secs(10));
+                    ended(1, code)
+                },
+            );
+            assert_eq!(ran.unwrap().code, Some(code));
+            assert_eq!(tries.get(), 1, "exit {code}");
+        }
         let (stopped, tries) = tries_with(u32::MAX, Some(1));
         assert_eq!(stopped.unwrap().lines, 0);
         assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn a_stop_during_the_pause_ends_the_tries() {
+        use std::cell::Cell;
+        let stop = Cell::new(false);
+        let now = Cell::new(Duration::ZERO);
+        let tries = Cell::new(0_u32);
+        let result = start_with_retries(
+            START_WINDOW,
+            START_PAUSE,
+            || now.get(),
+            |d| {
+                now.set(now.get() + d);
+                stop.set(true);
+            },
+            || stop.get(),
+            || {
+                tries.set(tries.get() + 1);
+                now.set(now.get() + Duration::from_secs(10));
+                ended(0, -1)
+            },
+        );
+        assert_eq!(result.unwrap().lines, 0);
+        assert_eq!(tries.get(), 1);
     }
 
     #[test]
