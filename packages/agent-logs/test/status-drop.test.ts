@@ -131,7 +131,7 @@ describe('the seven payloads of 4 September', () => {
   })
 
   /**
-   * The forty-seven points that made this milestone. The working panes were at
+   * The fixture's forty-seven readings. The working panes were at
    * 2 and 4; the panes nobody had spoken to since the afternoon were at 36, 37
    * and 38, and a scrape cannot tell the two apart.
    */

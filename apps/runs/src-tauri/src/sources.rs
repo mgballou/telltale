@@ -37,7 +37,7 @@ pub enum Runner {
     ClaudeCode,
     Codex,
     Agy,
-    /// A folder the user added that is no runner's default root (data-model 4.1).
+    /// A folder the user added that is no runner's default root.
     Mixed,
 }
 
