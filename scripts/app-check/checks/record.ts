@@ -1,5 +1,5 @@
-// This check lives in scripts/app-check-m1/record.ts.
-import check from '../../app-check-m1/record.ts'
+// This check lives in scripts/app-check-m2/record.ts.
+import record from '../../app-check-m2/record.ts'
 import { defineCheck } from '../check-api.ts'
 
-export default defineCheck(check)
+export default defineCheck(record)

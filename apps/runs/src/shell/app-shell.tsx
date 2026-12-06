@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import { breadcrumbsFor, rangeTabsActive } from '../routes'
-import type { Navigate, Route } from '../routes'
+import type { Navigate, RecordNames, Route } from '../routes'
 import type { ReaderClient } from '../reader/api'
 import { TopBar } from './top-bar'
 import type { TimeRangeKey } from './top-bar'
@@ -26,10 +26,12 @@ export interface AppShellProps {
   /** The range in force. The App owns it, since the Index reads it; left out, the shell keeps its own. */
   readonly range?: TimeRangeKey
   readonly onRangeChange?: (range: TimeRangeKey) => void
+  /** The Record screen's project and title for the breadcrumb; null until its call answers. */
+  readonly recordNames?: RecordNames | null
   readonly children: ReactNode
 }
 
-export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, children }: AppShellProps) {
+export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, recordNames = null, children }: AppShellProps) {
   // ui.range feeds getIndexView and getProjectView.
   const [ownRange, setOwnRange] = useState<TimeRangeKey>('30d')
   const range = rangeProp ?? ownRange
@@ -58,7 +60,7 @@ export function AppShell({ appName, route, navigate, client, range: rangeProp, o
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-rx-bar text-rx-fg" data-testid="app-shell" data-screen={route.screen}>
       <TopBar
         appName={appName}
-        breadcrumbs={breadcrumbsFor(route, navigate)}
+        breadcrumbs={breadcrumbsFor(route, navigate, recordNames)}
         showEscProjectButton={onProject}
         range={range}
         rangeTabsActive={rangeTabsActive(route)}
