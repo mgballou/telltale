@@ -136,6 +136,16 @@ export async function marksFrom(ctx: CheckContext, name: string, from: number): 
 }
 
 /**
+ * Fails when this page's reader could not reach a WSL reader: its sources then show only what
+ * a reader last saved, which after a `SCAN_INDEX_FORMAT` change can be nothing, and every count
+ * after that misleads. Names the outcome and time only; its `why` can hold paths.
+ */
+export async function noUnreachableWsl(ctx: CheckContext): Promise<void> {
+  const bad = (await marksFrom(ctx, 'runs:reader-note', 0)).find((n) => n.detail['kind'] === 'wsl-scanned' && n.detail['outcome'] === 'unreachable')
+  if (bad !== undefined) throw new Error(`The WSL reader could not be reached (unreachable after ${String(num(bad.detail['ms']))} ms), so its sources were not scanned`)
+}
+
+/**
  * Opens the readouts route and waits for one readout. The app is often still loading its
  * first page when a check starts, and a hash change then lands in a context the load
  * replaces ("Execution context was destroyed"), so wait for the load and try again.

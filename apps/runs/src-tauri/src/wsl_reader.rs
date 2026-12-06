@@ -110,8 +110,13 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::rename(&temp, path).map_err(|e| format!("could not replace {}: {e}", path.display()))
 }
 
-/// Tries at a `wsl.exe` that fails to start a program in the distro.
-const START_ATTEMPTS: u32 = 3;
+/// How long a scan keeps trying a `wsl.exe` that fails to start the reader. Each failed
+/// start takes about 10 s (`accept4 failed 110` is a timeout). On 4 Dec such failures went
+/// on for about 85 s, so three tries back to back (30 s) gave up, and a first launch after a
+/// `SCAN_INDEX_FORMAT` change, which has no saved runs to show, opened on an empty Index.
+pub const START_WINDOW: Duration = Duration::from_secs(150);
+/// The pause between two tries.
+pub const START_PAUSE: Duration = Duration::from_secs(2);
 
 /// `wsl.exe` could not start the program at all (`UtilAcceptVsock ... accept4 failed`),
 /// as on 1 and 2 Dec; worth another try, unlike a reader that ran and failed.
@@ -120,6 +125,31 @@ pub fn start_failed(done: &Streamed) -> bool {
     matches!(done.code, None | Some(-1))
         || text.contains("utilacceptvsock")
         || text.contains("failed to respond")
+}
+
+/// Calls `attempt` until the reader starts, a stop comes, or `window` has passed since the
+/// first try, with `pause` between tries; returns the last try. Only a run that printed
+/// nothing and failed to start is tried again: a reader that ran, even one that failed,
+/// is not.
+pub fn start_with_retries(
+    window: Duration,
+    pause: Duration,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    stopped: impl Fn() -> bool,
+    mut attempt: impl FnMut() -> Result<Streamed, String>,
+) -> Result<Streamed, String> {
+    loop {
+        let result = attempt();
+        let failed_start = matches!(&result, Ok(done) if done.lines == 0 && start_failed(done));
+        if !failed_start || stopped() || elapsed() + pause >= window {
+            return result;
+        }
+        sleep(pause);
+        if stopped() {
+            return result;
+        }
+    }
 }
 
 /// How a run ended.
@@ -352,23 +382,25 @@ pub async fn wsl_reader_scan(
         readers.insert(&distro, Arc::clone(&stdin));
         let args = wsl_args(&distro, &script, &job_path);
         let idle = Duration::from_secs(idle_secs.clamp(5, 600));
-        let mut result = Err("the WSL reader never started".to_owned());
-        for _ in 0..START_ATTEMPTS {
-            result = stream("wsl.exe", &args, idle, &stdin, |line| {
-                let _ = app.emit(
-                    "wsl-reader-line",
-                    LineEvent {
-                        distro: &distro,
-                        line,
-                    },
-                );
-            });
-            let stopped = stdin.lock().is_ok_and(|held| held.stopped);
-            match &result {
-                Ok(done) if done.lines == 0 && start_failed(done) && !stopped => continue,
-                _ => break,
-            }
-        }
+        let began = Instant::now();
+        let result = start_with_retries(
+            START_WINDOW,
+            START_PAUSE,
+            || began.elapsed(),
+            thread::sleep,
+            || stdin.lock().is_ok_and(|held| held.stopped),
+            || {
+                stream("wsl.exe", &args, idle, &stdin, |line| {
+                    let _ = app.emit(
+                        "wsl-reader-line",
+                        LineEvent {
+                            distro: &distro,
+                            line,
+                        },
+                    );
+                })
+            },
+        );
         readers.remove(&distro);
         result
     })
@@ -458,6 +490,80 @@ mod tests {
     fn the_embedded_reader_is_the_bundle() {
         assert!(READER_SCRIPT.len() > 10_000);
         assert!(READER_SCRIPT.contains("--job"));
+    }
+
+    /// A try as `wsl.exe` ends it: `lines` printed, then exit `code`.
+    fn ended(lines: u64, code: i32) -> Result<Streamed, String> {
+        Ok(Streamed {
+            code: Some(code),
+            lines,
+            last: (lines > 0).then(|| "{\"type\":\"done\"}".to_owned()),
+            stderr: String::new(),
+            elapsed_ms: 10_000.0,
+        })
+    }
+
+    /// `start_with_retries` on a clock where each try takes 10 s, as a failed start did on
+    /// 4 Dec; the first `failures` tries fail to start. Returns the result and the tries.
+    fn tries_with(failures: u32, stop_after: Option<u32>) -> (Result<Streamed, String>, u32) {
+        use std::cell::Cell;
+        let now = Cell::new(Duration::ZERO);
+        let tries = Cell::new(0_u32);
+        let result = start_with_retries(
+            START_WINDOW,
+            START_PAUSE,
+            || now.get(),
+            |d| now.set(now.get() + d),
+            || stop_after.is_some_and(|n| tries.get() >= n),
+            || {
+                tries.set(tries.get() + 1);
+                now.set(now.get() + Duration::from_secs(10));
+                if tries.get() <= failures {
+                    ended(0, -1)
+                } else {
+                    ended(3, 0)
+                }
+            },
+        );
+        (result, tries.get())
+    }
+
+    #[test]
+    fn a_start_that_fails_for_85_seconds_is_tried_until_the_reader_runs() {
+        // Seven failed starts and their pauses take 84 s; the eighth runs.
+        let (result, tries) = tries_with(7, None);
+        assert_eq!(tries, 8);
+        assert_eq!(result.unwrap().lines, 3);
+    }
+
+    #[test]
+    fn a_start_that_never_works_gives_up_once_the_window_has_passed() {
+        let (result, tries) = tries_with(u32::MAX, None);
+        // 12 s a try with its pause: the 13th ends at 154 s, past the 150 s window.
+        assert_eq!(tries, 13);
+        let done = result.unwrap();
+        assert_eq!((done.lines, done.code), (0, Some(-1)));
+    }
+
+    #[test]
+    fn a_reader_that_ran_or_a_stop_is_not_tried_again() {
+        let tries = std::cell::Cell::new(0_u32);
+        let ran = start_with_retries(
+            START_WINDOW,
+            START_PAUSE,
+            || Duration::ZERO,
+            |_| {},
+            || false,
+            || {
+                tries.set(tries.get() + 1);
+                ended(1, 1)
+            },
+        );
+        assert_eq!(ran.unwrap().code, Some(1));
+        assert_eq!(tries.get(), 1);
+        let (stopped, tries) = tries_with(u32::MAX, Some(1));
+        assert_eq!(stopped.unwrap().lines, 0);
+        assert_eq!(tries, 1);
     }
 
     #[test]
