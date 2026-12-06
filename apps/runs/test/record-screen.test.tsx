@@ -74,7 +74,7 @@ describe('durations and dates', () => {
 })
 
 // ---------------------------------------------------------------------------------------------
-// Fixtures: a run like 06's, priced, and its index row.
+// Fixtures: a long run, priced, and its index row.
 
 const V = 'test-prices'
 const PRICED: CostEstimate = { kind: 'priced', dollars: dollars(3.2), priceTableVersion: V }
@@ -174,11 +174,11 @@ describe('the stats strip', () => {
   })
 
   it('shows Active and Tokens in place of the tools on a long run, every token in the tooltip', () => {
-    const run = runOf({ stepCount: 2210, wallDuration: duration((15 * 24 + 6) * 3_600_000), activeDuration: duration(22 * 3_600_000), tokensTotal: 613_004_512 })
+    const run = runOf({ stepCount: 2210, wallDuration: duration((15 * 24 + 6) * 3_600_000), activeDuration: duration(22 * 3_600_000), tokensTotal: 540_128_903 })
     const items = stripItems(figuresOfView(viewOf(run, 'long')))
     expect(items.map((i) => i.label)).toEqual(['Est. $', 'Steps', 'Active', 'Tokens', 'Sub-agents', 'Turns', 'Waits'])
-    expect(items.slice(1, 4).map((i) => i.value)).toEqual(['2,210', '22h', '613.0M'])
-    expect(items[3]?.secondary).toBe('613,004,512 tok')
+    expect(items.slice(1, 4).map((i) => i.value)).toEqual(['2,210', '22h', '540.1M'])
+    expect(items[3]?.secondary).toBe('540,128,903 tok')
   })
 
   it('reads est. — with no price, never $0, and $X+ with the unpriced count beside a partial sum', () => {
@@ -421,6 +421,8 @@ describe('the record page', () => {
     await s.reply()
     expect(screen.getByTestId('screen-record').dataset['state']).toBe('error')
     expect(screen.getByTestId('record-error').textContent).toContain('Run not found')
+    // One alert: the header says it, and the strip below stays quiet.
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
     found = true
     s.emit({ kind: 'index-changed', indexVersion: 2 } as ReaderEvent)
     await s.reply()

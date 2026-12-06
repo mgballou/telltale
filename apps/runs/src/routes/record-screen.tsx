@@ -329,7 +329,7 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
       </section>
 
       <div className="mx-[10px]">
-        <StatStrip layout="spaced" items={figures !== null ? stripItems(figures) : state.kind === 'error' ? [] : LOADING_ITEMS} loading={loading} error={state.kind === 'error' ? errorText(state.error) : null} />
+        <StatStrip layout="spaced" items={figures !== null ? stripItems(figures) : state.kind === 'error' ? [] : LOADING_ITEMS} loading={loading} />
       </div>
 
       {/* The lower split: the step table and the step detail will go here. */}
