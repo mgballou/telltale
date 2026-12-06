@@ -47,6 +47,7 @@ function entry(at: string, more: Partial<ScanIndexEntry> = {}): ScanIndexEntry {
     toolCounts: { Read: 1, Command: 0, Edit: 0, Web: 0, Agent: 0, Other: 0 },
     tokens: { kind: 'unmeasured', why: 'test' },
     tokensByModel: [],
+    tokensBySession: [[]],
     tokensTotal: 1000,
     costEstimate: PRICED,
     filesTouched: [],
@@ -221,7 +222,7 @@ describe('getIndexView: visibility and totals', () => {
     expect(visibleCount(v)).toBe(4)
     const web = v.projectGalaxies.find((g) => g.project.name === 'web-app')
     expect(web?.runs.map((r) => new Date(r.row.startedAt).toISOString().slice(0, 10))).toEqual(['2026-11-13', '2026-11-11', '2026-11-10'])
-    for (const key of ['fileFingerprints', 'filesTouched', 'toolsUsed', 'tokens', 'models']) expect(Object.keys(web?.runs[0]?.row ?? {})).not.toContain(key)
+    for (const key of ['fileFingerprints', 'filesTouched', 'toolsUsed', 'tokens', 'models', 'tokensBySession']) expect(Object.keys(web?.runs[0]?.row ?? {})).not.toContain(key)
   })
 
   it('a hidden label marks its runs not visible and drops the totals by exactly its runs', () => {
@@ -241,6 +242,22 @@ describe('getIndexView: visibility and totals', () => {
     const v = view(runs)
     expect(v.visibleCostEstimate).toMatchObject({ kind: 'unpriced', pricedRunCount: 3, totalRunCount: 4 })
     expect(v.visibleCostEstimate.kind === 'unpriced' ? Number(v.visibleCostEstimate.partialDollars) : 0).toBeCloseTo(1.26)
+  })
+
+  it('counts an unmeasured run as unpriced, and a run that is a partial sum of its sessions as one run', () => {
+    const unmeasured: CostEstimate = { kind: 'unmeasured', priceTableVersion: PRICES_VERSION, why: 'no token usage to price' }
+    // A run of four sessions, one priced: within the run N is 3 sessions.
+    const sessions: CostEstimate = { kind: 'unpriced', priceTableVersion: PRICES_VERSION, unpricedModels: [], why: 'no token usage to price', partialDollars: dollars(1), pricedRunCount: 1, totalRunCount: 4 }
+    const mixed = [
+      entry('2026-11-12T10:00:00Z', { costEstimate: PRICED }),
+      entry('2026-11-12T11:00:00Z', { costEstimate: unmeasured, tokensTotal: 0 }),
+      entry('2026-11-12T12:00:00Z', { costEstimate: sessions }),
+    ]
+    const v = view(mixed)
+    expect(v.visibleCostEstimate).toMatchObject({ kind: 'unpriced', pricedRunCount: 1, totalRunCount: 3 })
+    expect(v.visibleCostEstimate.kind === 'unpriced' ? Number(v.visibleCostEstimate.partialDollars) : 0).toBeCloseTo(1.42)
+    // Every run unmeasured: the rail still reads est. —.
+    expect(view([entry('2026-11-12T10:00:00Z', { costEstimate: unmeasured })]).visibleCostEstimate.kind).toBe('unmeasured')
   })
 
   it.each<[IndexFilter, number]>([

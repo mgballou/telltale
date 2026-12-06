@@ -6,7 +6,9 @@
 //   node scripts/app-check.mjs index-api --corpus --timeout 300   the 10,000-run corpus
 //
 // Per range: the reader's reply time at p50 and p95 over 20 requests that each miss the cache,
-// one that hits it, the reply's size as JSON, runs, visible runs, projects and strip days.
+// one that hits it, the reply's size as JSON, runs, visible runs, projects and strip days, and
+// the est. $ sum's kind, N and whether it holds dollars (never the figure). A range with tokens
+// must not sum to unmeasured, and a partial sum must count its visible runs.
 // Then the label with the most runs is hidden and the totals must drop by exactly its runs;
 // then a brush outside the range and an unknown time zone must each be `invalid-request`.
 //
@@ -47,6 +49,14 @@ async function ask(ctx: CheckContext, fields: Readonly<Record<string, string>>, 
     if (Date.now() > deadline) throw new Error(`${String(marks.length)} of ${String(times + 1)} getIndexView replies came`)
     await sleep(200)
   }
+}
+
+/** The est. $ sum as kind, N and whether dollars are there; never the dollar figure. */
+function costLineOf(d: Readonly<Record<string, unknown>>): string {
+  const priced = d['costPricedRuns']
+  const total = d['costTotalRuns']
+  const counts = typeof priced === 'number' && typeof total === 'number' ? `; N ${String(total - priced)} unpriced of ${String(total)} runs` : ''
+  return `kind ${str(d['cost'])}${counts}; dollars ${d['costDollars'] === true ? 'present' : 'absent'}`
 }
 
 /** Why a WSL reader was unreachable, as a kind; its text can hold paths, so it is never printed. */
@@ -122,6 +132,7 @@ async function run(ctx: CheckContext): Promise<void> {
         `${range} figures`,
         `${(num(d['bytes']) / 1000).toFixed(0)} KB, ${String(num(d['runs']))} runs, ${String(num(d['visibleRuns']))} visible, ${String(num(d['projects']))} projects, ${String(num(d['days']))} days`,
       )
+      ctx.info(`${range} est. $`, costLineOf(d))
     })
   }
 
@@ -161,6 +172,20 @@ async function run(ctx: CheckContext): Promise<void> {
       }
     }
     ctx.info('refused', 'brush: invalid-request (brush); time zone: invalid-request (timeZone)')
+  })
+
+  await ctx.step('no range with tokens sums to unmeasured, and N in (N unpriced) counts runs', async () => {
+    const off: string[] = []
+    for (const range of RANGES) {
+      const d = byRange.get(range)?.detail
+      if (d === undefined) continue
+      if (d['cost'] === 'unmeasured' && num(d['visibleTokens']) > 0) off.push(`${range} reads unmeasured over ${String(num(d['visibleTokens']))} tokens`)
+      if (d['costTotalRuns'] !== null && d['costTotalRuns'] !== undefined && num(d['costTotalRuns']) !== num(d['visibleRuns'])) {
+        off.push(`${range} counts ${String(num(d['costTotalRuns']))} in its total, not its ${String(num(d['visibleRuns']))} visible runs`)
+      }
+    }
+    if (off.length > 0) throw new Error(off.join('; '))
+    ctx.info('est. $ sums', `${String(RANGES.length)} ranges: none unmeasured over tokens; every partial total counts its visible runs`)
   })
 
   await ctx.step('screenshot', async () => {

@@ -2,7 +2,8 @@
  * Cost rollup helpers.
  *
  * Unmeasured and unpriced estimates remain explicit union variants and are never
- * coerced to `$0`.
+ * coerced to `$0`. In a rollup, an unmeasured part counts as unpriced, so known
+ * spend still shows as `$X+ (N unpriced)`.
  */
 
 import type { TokenSums } from './pricing.js'
@@ -24,7 +25,7 @@ export interface ModelCostPart {
  *
  * Empty input yields `'unmeasured'` rather than `$0`. A mix of priced and
  * unpriced models carries `partialDollars`, `pricedRunCount: 0`, and
- * `totalRunCount: 1`.
+ * `totalRunCount: 1`: the one session (or run) priced here is not fully priced.
  */
 export function costEstimateOf(byModel: readonly ModelCostPart[]): CostEstimate {
   if (byModel.length === 0) {
@@ -91,13 +92,40 @@ function resolveTableVersion(parts: readonly CostEstimate[]): string {
   return first.priceTableVersion
 }
 
+const NO_RATE = 'no published rate for '
+
 /**
- * Roll up `CostEstimate` parts across sessions, runs, or calls.
+ * One `why` for a rollup that is not fully priced: the models with no published rate, then
+ * every other distinct reason a part gave, such as a part with no token usage.
+ */
+function rollupWhy(models: readonly string[], whys: ReadonlySet<string>): string {
+  const reasons = new Set<string>()
+  if (models.length > 0) reasons.add(`${NO_RATE}${models.join(', ')}`)
+  for (const why of whys) {
+    for (const reason of why.split('; ')) if (reason !== '' && !reason.startsWith(NO_RATE)) reasons.add(reason)
+  }
+  return reasons.size === 0 ? 'unpriced model' : [...reasons].join('; ')
+}
+
+/**
+ * Roll up `CostEstimate` parts into one total.
  *
- * - Empty input or any `'unmeasured'` part stays `'unmeasured'`, never `$0`.
- * - All `'priced'` parts sum into `'priced'`.
- * - A mix of `'priced'` and `'unpriced'` parts returns `'unpriced'` with
- *   `partialDollars`, `pricedRunCount`, and `totalRunCount` (`$X+ (N unpriced)`).
+ * **Each part counts as one.** A part is one unit of the level being summed: a session when
+ * a run sums its sessions, a run when the Index or a project sums its runs. N in
+ * `$X+ (N unpriced)` is `totalRunCount - pricedRunCount`: the parts that are not fully
+ * priced. A part's own `pricedRunCount` and `totalRunCount` are not carried up, so a run that
+ * is itself a partial sum of its sessions counts as one run that is not priced. Sum leaves,
+ * never totals of totals.
+ *
+ * - Empty input is `'unmeasured'`, never `$0`.
+ * - Every part `'priced'`: `'priced'`, the dollars summed.
+ * - Every part `'unmeasured'`: `'unmeasured'`.
+ * - Otherwise `'unpriced'`. An `'unmeasured'` part counts toward the total as a part that is
+ *   not priced, as an `'unpriced'` part does: unmeasured runs count as unpriced. When
+ *   any part carries dollars (a `'priced'` part, or an `'unpriced'` part's `partialDollars`),
+ *   the result carries `partialDollars`, `pricedRunCount` and `totalRunCount`. When none
+ *   does, it carries none of the three, and reads `est. —`.
+ * - `why` names the models with no published rate, then each other reason a part gave.
  */
 export function sumCostEstimates(parts: readonly CostEstimate[]): CostEstimate {
   if (parts.length === 0) {
@@ -111,38 +139,45 @@ export function sumCostEstimates(parts: readonly CostEstimate[]): CostEstimate {
   const priceTableVersion = resolveTableVersion(parts)
   const unmeasuredWhys = new Set<string>()
   const unpricedModels = new Set<string>()
-  const unpricedWhys = new Set<string>()
+  const whys = new Set<string>()
 
-  let partialSum = 0
-  let hasPartial = false
-  let pricedRunCount = 0
-  let totalRunCount = 0
+  let sum = 0
+  let hasDollars = false
+  let pricedCount = 0
+  let unmeasuredCount = 0
 
   for (const part of parts) {
     switch (part.kind) {
       case 'unmeasured':
         unmeasuredWhys.add(part.why)
+        whys.add(part.why)
+        unmeasuredCount += 1
         break
       case 'priced':
-        partialSum += part.dollars
-        hasPartial = true
-        pricedRunCount += 1
-        totalRunCount += 1
+        sum += part.dollars
+        hasDollars = true
+        pricedCount += 1
         break
       case 'unpriced':
         for (const model of part.unpricedModels) unpricedModels.add(model)
-        unpricedWhys.add(part.why)
+        whys.add(part.why)
         if (part.partialDollars !== undefined) {
-          partialSum += part.partialDollars
-          hasPartial = true
+          sum += part.partialDollars
+          hasDollars = true
         }
-        pricedRunCount += part.pricedRunCount ?? 0
-        totalRunCount += part.totalRunCount ?? 1
         break
     }
   }
 
-  if (unmeasuredWhys.size > 0) {
+  if (pricedCount === parts.length) {
+    return {
+      kind: 'priced',
+      dollars: dollars(sum),
+      priceTableVersion,
+    }
+  }
+
+  if (unmeasuredCount === parts.length) {
     return {
       kind: 'unmeasured',
       priceTableVersion,
@@ -150,21 +185,10 @@ export function sumCostEstimates(parts: readonly CostEstimate[]): CostEstimate {
     }
   }
 
-  if (unpricedModels.size === 0 && unpricedWhys.size === 0) {
-    return {
-      kind: 'priced',
-      dollars: dollars(partialSum),
-      priceTableVersion,
-    }
-  }
-
   const models = [...unpricedModels]
-  const why =
-    unpricedWhys.size === 1 && models.length <= 1
-      ? ([...unpricedWhys][0] ?? 'unpriced model')
-      : `no published rate for ${models.join(', ')}`
+  const why = rollupWhy(models, whys)
 
-  if (!hasPartial) {
+  if (!hasDollars) {
     return {
       kind: 'unpriced',
       priceTableVersion,
@@ -178,8 +202,8 @@ export function sumCostEstimates(parts: readonly CostEstimate[]): CostEstimate {
     priceTableVersion,
     unpricedModels: models,
     why,
-    partialDollars: dollars(partialSum),
-    pricedRunCount,
-    totalRunCount,
+    partialDollars: dollars(sum),
+    pricedRunCount: pricedCount,
+    totalRunCount: parts.length,
   }
 }
