@@ -46,8 +46,8 @@ export const RANGE_ITEMS: readonly { readonly value: TimeRangeKey; readonly labe
   { value: 'all', label: 'All' },
 ]
 
-/** Search opens nothing until the palette is built; the trigger says so on hover. */
-export const SEARCH_PENDING_TITLE = 'Search runs, files and tools. Not built yet.'
+/** The trigger's hover text: what it searches, and its keys. */
+export const SEARCH_TITLE = 'Search runs, files and tools (⌘K or Ctrl+K)'
 
 const DOT_CLASS: Record<Exclude<SourceDot, null>, string> = {
   scanning: 'bg-rx-dim',
@@ -144,7 +144,7 @@ export function TopBar({
 
       <button
         type="button"
-        title={SEARCH_PENDING_TITLE}
+        title={SEARCH_TITLE}
         aria-label="Search runs, files, tools"
         data-testid="topbar-search"
         className={cn(

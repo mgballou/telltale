@@ -28,10 +28,14 @@ export interface AppShellProps {
   readonly onRangeChange?: (range: TimeRangeKey) => void
   /** The Record screen's project and title for the breadcrumb; null until its call answers. */
   readonly recordNames?: RecordNames | null
+  /** The top bar's search trigger. */
+  readonly onOpenSearch?: () => void
   readonly children: ReactNode
 }
 
-export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, recordNames = null, children }: AppShellProps) {
+const NOTHING = (): void => undefined
+
+export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, recordNames = null, onOpenSearch = NOTHING, children }: AppShellProps) {
   // ui.range feeds getIndexView and getProjectView.
   const [ownRange, setOwnRange] = useState<TimeRangeKey>('30d')
   const range = rangeProp ?? ownRange
@@ -68,7 +72,7 @@ export function AppShell({ appName, route, navigate, client, range: rangeProp, o
         sourceDot={sources.dot}
         sourcesActive={route.screen === 'sources'}
         windowInset={windowInset()}
-        onOpenSearch={() => undefined}
+        onOpenSearch={onOpenSearch}
         onRangeChange={setRange}
         onOpenSources={() => {
           navigate({ screen: 'sources' })

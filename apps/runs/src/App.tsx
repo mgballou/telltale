@@ -1,12 +1,14 @@
 import { invoke } from '@tauri-apps/api/core'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { APP_NAME } from './app-name'
+import type { IndexView } from './reader/api'
 import type { StartedReader } from './reader/start-reader'
 import { ComingScreen, useRoute } from './routes'
 import type { Navigate, RecordNames, Route } from './routes'
 import { CanvasBench } from './routes/canvas-bench'
 import { IndexScreen } from './routes/index-screen'
+import type { IndexSearch } from './routes/index-screen'
 import { RecordScreen } from './routes/record-screen'
 import { Gallery } from './routes/gallery'
 import { SourcesScreen } from './routes/sources'
@@ -16,6 +18,11 @@ import { IndexReadout } from './index-readout'
 import { RecordReadout } from './record-readout'
 import { SearchReadout } from './search-readout'
 import { SourcesReadout } from './sources-readout'
+import { chipOfFile, chipOfSuggestion, chipOfTool, filtersOf, withChip, withoutChip } from './search/filter-chips'
+import type { FilterChip } from './search/filter-chips'
+import { recentRuns } from './search/palette-items'
+import { SearchPalette } from './search/search-palette'
+import { useSearch } from './search/use-search'
 import { AppShell } from './shell/app-shell'
 import type { TimeRangeKey } from './shell/top-bar'
 
@@ -94,9 +101,19 @@ interface ScreenProps {
   readonly profile: ProfileInfo | null
   readonly reader: StartedReader | null
   readonly onRecordNames: (names: RecordNames | null) => void
+  readonly chips: readonly FilterChip[]
+  readonly onChips: (update: (chips: readonly FilterChip[]) => readonly FilterChip[]) => void
+  readonly search: IndexSearch | null
+  readonly onView: (view: IndexView) => void
 }
 
-function Screen({ route, navigate, range, profile, reader, onRecordNames }: ScreenProps) {
+const NO_HIDDEN_LABELS: readonly string[] = []
+const NO_CHIPS: readonly FilterChip[] = []
+const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
+
+function Screen({ route, navigate, range, profile, reader, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
+  const filters = useMemo(() => filtersOf(chips), [chips])
+  const barChips = useMemo(() => chips.map((c) => ({ id: c.id, label: c.label, title: c.filter.value })), [chips])
   switch (route.screen) {
     case 'gallery':
       return <Gallery />
@@ -116,6 +133,16 @@ function Screen({ route, navigate, range, profile, reader, onRecordNames }: Scre
           onOpenSources={() => {
             navigate({ screen: 'sources' })
           }}
+          filters={filters}
+          chips={barChips}
+          onRemoveChip={(id) => {
+            onChips((c) => withoutChip(c, id))
+          }}
+          onResetFilters={() => {
+            onChips(() => NO_CHIPS)
+          }}
+          search={search}
+          onView={onView}
         />
       )
     case 'record':
@@ -125,6 +152,9 @@ function Screen({ route, navigate, range, profile, reader, onRecordNames }: Scre
       return <ComingScreen screen={route.screen} />
   }
 }
+
+/** ⌘K on a Mac, Ctrl+K elsewhere; either opens the palette, from any screen. */
+const isSearchKey = (event: KeyboardEvent): boolean => (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k'
 
 export function App({ reader }: { readonly reader: StartedReader | null }) {
   const profile = useProfile()
@@ -136,14 +166,92 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
     setRecordNames(names)
   }, [])
 
+  const client = reader?.client ?? null
+
+  // The search palette and the filter chips its picks add.
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const [query, setQuery] = useState('')
+  const [chips, setChips] = useState<readonly FilterChip[]>(NO_CHIPS)
+  // The Index's newest reply: the empty palette lists its newest runs without asking the reader.
+  const [heldView, setHeldView] = useState<IndexView | null>(null)
+  const zone = useMemo(timeZone, [])
+  const filters = useMemo(() => filtersOf(chips), [chips])
+  const searchScope = useMemo(() => ({ range, filters, hiddenSourceLabels: NO_HIDDEN_LABELS }), [range, filters])
+  const searched = useSearch(client, paletteOpen, query, searchScope, zone)
+  const recent = useMemo(() => recentRuns(heldView), [heldView])
+  const hasQuery = query.trim() !== ''
+  const { result, seq } = searched
+  const indexSearch = useMemo<IndexSearch | null>(() => (paletteOpen && hasQuery && result !== null ? { seq, result } : null), [paletteOpen, hasQuery, result, seq])
+
+  const openSearch = useCallback(() => {
+    setQuery('')
+    setPaletteOpen(true)
+  }, [])
+
   useEffect(() => {
     document.title = APP_NAME
     performance.mark('runs:first-paint')
   }, [])
 
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent): void => {
+      if (!isSearchKey(event) || event.defaultPrevented) return
+      // Another dialog (a confirm on Sources) keeps the keyboard until it closes.
+      if (!paletteOpen && document.querySelector('[role="dialog"]') !== null) return
+      event.preventDefault()
+      if (!paletteOpen) openSearch()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [paletteOpen, openSearch])
+
+  const addChip = (chip: FilterChip): void => {
+    setChips((c) => withChip(c, chip))
+    setPaletteOpen(false)
+    // The chip narrows the Index: show it there.
+    navigate({ screen: 'index' })
+  }
+
   return (
-    <AppShell appName={APP_NAME} route={route} navigate={navigate} client={reader?.client ?? null} range={range} onRangeChange={setRange} recordNames={recordNames}>
-      <Screen route={route} navigate={navigate} range={range} profile={profile} reader={reader} onRecordNames={onRecordNames} />
+    <AppShell appName={APP_NAME} route={route} navigate={navigate} client={client} range={range} onRangeChange={setRange} recordNames={recordNames} onOpenSearch={openSearch}>
+      <Screen
+        route={route}
+        navigate={navigate}
+        range={range}
+        profile={profile}
+        reader={reader}
+        onRecordNames={onRecordNames}
+        chips={chips}
+        onChips={setChips}
+        search={indexSearch}
+        onView={setHeldView}
+      />
+      <SearchPalette
+        open={paletteOpen}
+        query={query}
+        results={result}
+        recent={recent}
+        loading={searched.loading}
+        error={searched.error === null ? null : `Search failed (${searched.error.kind}).`}
+        onOpenChange={setPaletteOpen}
+        onQueryChange={setQuery}
+        onSelectRun={(row) => {
+          setPaletteOpen(false)
+          // The only jump from anywhere straight to a run.
+          navigate({ screen: 'record', runId: row.runId })
+        }}
+        onSelectFile={(hit) => {
+          addChip(chipOfFile(hit))
+        }}
+        onSelectTool={(hit) => {
+          addChip(chipOfTool(hit))
+        }}
+        onApplyFilter={(suggestion) => {
+          addChip(chipOfSuggestion(suggestion))
+        }}
+      />
     </AppShell>
   )
 }
