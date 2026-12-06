@@ -16,9 +16,9 @@ import { useHoverTip } from './Tooltip'
 export type StatCellStatus = 'ok' | 'loading' | 'unmeasured' | 'unavailable';
 
 export interface StatCellProps {
-  readonly label: string; // e.g., "EST.", "RUNS", "WALL", "ACTIVE", "TOKENS", "Steps", "Waits" (no "PLAN WINDOW" in the MVP)
+  readonly label: string; // e.g., "Est. $", "Steps", "Active", "Tokens", "Waits"
   readonly value: string; // formatted primary value, e.g., "$1,206", "286", "2 · 1m 36s"
-  readonly secondary?: string; // optional sub-text (e.g., "price table 2026-09-22" tooltip or sub-detail)
+  readonly secondary?: string; // optional sub-text, shown on hover (e.g., every token)
   readonly status?: StatCellStatus;
   readonly unavailableReason?: string; // e.g., "api_billed" or CostEstimate.why
   readonly emphasize?: boolean; // optional subtle emphasis for leading Est. $ cell

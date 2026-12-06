@@ -218,7 +218,7 @@ export interface ProjectTrendsRequest extends QueryScope {
   readonly splitBy: 'model' | 'source'
 }
 
-export interface ProjectTrends {                 // dm ProjectView.trends
+export interface ProjectTrends {                 // a project view's trend lines
   readonly granularity: 'day' | 'week'
   readonly splitBy: 'model' | 'source'
   readonly window: DateRangeValue
@@ -256,7 +256,7 @@ export interface RecordView {                    // steps come in StepPage
   readonly firstPage: StepPage                   // the whole run when it has <= 1,000 steps
 }
 
-export interface RecordStats {                   // dm RecordView.statsStrip
+export interface RecordStats {                   // the Record page's stats strip
   readonly costEstimate: CostEstimate
   readonly stepCount: number
   readonly toolCounts: Readonly<Record<ToolCategory, number>>
@@ -282,7 +282,7 @@ export type StepCursor = Brand<string, 'StepCursor'>   // new, opaque
 export type OmitEach<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never   // new
 export type StepRow = OmitEach<Step, 'outputPreview' | 'diffPreview'>
 
-export type RecordRow =                           // dm RecordView.stepRows: steps and waits in time order
+export type RecordRow =                           // one row of the step table: steps and waits in time order
   | { readonly kind: 'step'; readonly step: StepRow }
   | { readonly kind: 'wait'; readonly wait: Wait }
 

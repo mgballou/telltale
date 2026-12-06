@@ -335,7 +335,9 @@ export class GalaxyScene {
     const target = snapCamera(hull, this.viewport, this.fitScale)
     if (target === null) return false
     this.fitted = false
-    if (!(this.animation === null && isAt(this.camera, target))) this.fly(target, via, hull.id)
+    // Where the camera is heading, not where it is: a repeated F during the ease lets it run on.
+    const heading = this.animation?.to ?? this.camera
+    if (!isAt(heading, target)) this.fly(target, via, hull.id)
     const project = this.galaxies[i]?.project
     if (project !== undefined) this.options.onSnapProject?.(project)
     return true

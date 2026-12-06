@@ -196,6 +196,26 @@ describe('F', () => {
     m.scene.destroy()
   })
 
+  it('lets a second F during the ease run on to the same target, as a held key repeats', () => {
+    const m = mount(bigAndTiny())
+    centerOn(m, 350, 0)
+    const before = moveCount()
+    expect(key('f')).toBe(true)
+    runFrames(5)
+    expect(key('f')).toBe(true)
+    runFrames(5)
+    expect(key('f')).toBe(true)
+    runFrames()
+    const all = moves(before)
+    expect(all).toHaveLength(1)
+    expect(all[0]).toMatchObject({ via: 'f', projectId: '/p/tiny', interrupted: false })
+    expect(Number(all[0]?.['durationMs'])).toBeLessThanOrEqual(316)
+    const cam = m.scene.state().camera
+    expect([cam.x, cam.y]).toEqual([400, 0])
+    expect(cam.s).toBeCloseTo(snapScale(9.5), 6)
+    m.scene.destroy()
+  })
+
   it('from a gap nearer the small hull, snaps to the small galaxy', () => {
     const m = mount(bigAndTiny())
     // From (350, 0): the tiny hull's edge is 39.7 away, the big one's 144.8.

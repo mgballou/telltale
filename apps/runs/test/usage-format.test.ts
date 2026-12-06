@@ -59,8 +59,9 @@ describe('the est. $ and token formatter', () => {
     for (const [n, want] of cases) expect(tokensShort(n), String(n)).toBe(want)
   })
 
-  it('writes every token for a tooltip: 613,004,512 tok', () => {
-    expect(tokensExact(613_004_512)).toBe('613,004,512 tok')
+  it('writes every token for a tooltip: 540,128,903 tok', () => {
+    expect(tokensExact(540_128_903)).toBe('540,128,903 tok')
+    expect(tokensExact(Number.NaN)).toBe('—')
     expect(tokensExact(0)).toBe('0 tok')
   })
 

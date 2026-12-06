@@ -1,7 +1,7 @@
 // The Index camera's rules: which project F and double-click snap to, where a snap puts the camera,
 // how far the wheel may zoom, and when the snap HUD shows. Pure: no canvas, no clock.
 //
-// Three rules:
+// Two rules:
 // - F snaps to the galaxy whose dashed hull holds the view's center; where several do, the one
 //   whose center is nearest. In a gap it snaps to the galaxy whose hull edge is nearest. Taking
 //   the nearest center instead could fly from the edge of a large galaxy to a one-run project.

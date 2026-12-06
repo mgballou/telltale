@@ -11,7 +11,7 @@ import type { StatCellProps } from './StatCell'
 
 export interface StatStripProps {
   readonly items: readonly StatCellProps[];
-  readonly layout: 'joined' | 'spaced'; // 'joined' with internal 1px dividers (04), 'spaced' 8px gap cards (06, 07)
+  readonly layout: 'joined' | 'spaced'; // 'joined': cells split by 1px dividers; 'spaced': cards with an 8px gap
   readonly loading?: boolean;
   readonly error?: string | null;
 }

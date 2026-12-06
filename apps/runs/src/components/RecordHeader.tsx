@@ -1,6 +1,6 @@
 // `RecordHeader`: the Record screen's title band. The
-// title and one mono line of facts on the left; est. $ as the hero on the right, tokens beneath
-// ("Usage: estimated dollars lead"). No plan %.
+// title and one mono line of facts on the left; est. $ as the hero on the right, tokens beneath.
+// Estimated dollars lead; no plan %.
 //
 // est. $ sits in the hero, not in the facts line, so the line ends at turns. Each fact is its
 // own span with a `data-field`, so `app-check record` reads
