@@ -1,6 +1,6 @@
 // The run tooltip over the galaxy field.
 //
-// React hears only when the hovered run changes (renderer-core rule 7): the scene calls
+// React hears only when the hovered run changes: the scene calls
 // `onHoverRun` once per change, and the pointer's place lives in a ref. The card shows at the
 // pointer, +14 px, and stays put while the pointer stays on the same dot. It hides while the
 // field pans (the scene drops the hover), on a wheel zoom, and on Esc, F and a double-click (the
