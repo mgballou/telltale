@@ -1,0 +1,19 @@
+{
+  "name": "scratch-report",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "eslint --config ../../eslint.config.js --max-warnings 0 .",
+    "prestart": "pnpm --filter agent-logs build",
+    "start": "node --experimental-strip-types src/main.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "agent-logs": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.5.1",
+    "typescript": "~6.0.3"
+  }
+}
