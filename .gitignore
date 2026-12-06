@@ -1,0 +1,7 @@
+__pycache__/
+node_modules/
+dist/
+apps/runs/dist-wsl-reader/
+
+# Machine-specific notes for agents; never committed.
+CLAUDE.local.md

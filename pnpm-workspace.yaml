@@ -1,0 +1,8 @@
+packages:
+  - packages/*
+  - scratch/*
+  - scripts/app-check
+  - apps/*
+
+allowBuilds:
+  esbuild: true
