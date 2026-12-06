@@ -48,6 +48,12 @@ export interface ScanIndexEntry {
   readonly tokens: UsageMeasurement
   /** Per-model deduplicated tokens so `PRICES_VERSION` updates reprice without rescanning. */
   readonly tokensByModel: readonly ModelTokens[]
+  /**
+   * Each session's own tokens by model, the root first; `[]` for a session with no token
+   * usage. A reprice sums the sessions one by one, as `Run.costEstimate` does, so N in
+   * `$X+ (N unpriced)` still counts sessions.
+   */
+  readonly tokensBySession: readonly (readonly ModelTokens[])[]
   readonly tokensTotal: number
   readonly costEstimate: CostEstimate
   readonly filesTouched: readonly AbsPath[]

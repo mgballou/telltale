@@ -36,6 +36,7 @@ function entry(at: string, more: Partial<ScanIndexEntry> = {}): ScanIndexEntry {
     toolCounts: { Read: 1, Command: 0, Edit: 0, Web: 0, Agent: 0, Other: 0 },
     tokens: { kind: 'unmeasured', why: 'test' },
     tokensByModel: [],
+    tokensBySession: [[]],
     tokensTotal: 1000,
     costEstimate: PRICED,
     filesTouched: [],

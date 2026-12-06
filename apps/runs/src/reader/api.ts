@@ -106,8 +106,9 @@ export interface IndexFilter {
 }
 
 /** One run as the index screens need it: a ScanIndexEntry without the per-file
- *  and per-tool lists, which would make a 10,000-run reply tens of megabytes. */
-export type IndexRow = Omit<ScanIndexEntry, 'fileFingerprints' | 'filesTouched' | 'toolsUsed' | 'tokens' | 'models'>
+ *  and per-tool lists, which would make a 10,000-run reply tens of megabytes, and
+ *  without the per-session tokens only a reprice reads. */
+export type IndexRow = Omit<ScanIndexEntry, 'fileFingerprints' | 'filesTouched' | 'toolsUsed' | 'tokens' | 'models' | 'tokensBySession'>
 
 /** A run on a galaxy, shown or faded. Hidden runs ship too, so a filter fades them in place. */
 export interface GalaxyRun { readonly row: IndexRow; readonly visible: boolean }
