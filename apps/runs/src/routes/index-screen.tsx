@@ -4,27 +4,38 @@
 //
 //   IndexScreen
 //   ├─ LegendRail (left 220 px): est. $, tokens, models, size key, sources
+//   ├─ FilterBar (36 px, only while a search filter is on): removable chips and Reset
 //   ├─ GalaxyField mode='index'
 //   │  ├─ "Scanning logs…" while a scan runs (centered until a dot lands, then in the corner)
 //   │  ├─ the empty prompts: no sources, or no runs match
 //   │  ├─ the error banner
 //   │  ├─ KeyHint, bottom right
 //   │  └─ the run tooltip on hover, est. $ first
-//   └─ TimeStrip slot (bottom 72 px; empty for now)
+//   └─ TimeStrip (bottom 72 px): runs per day and the brush
+//
+// The range tab, the strip's brush and the filter chips make one `getIndexView` request; its reply
+// feeds the rail, the field and the strip alike, so the rail's totals follow the brush.
+// While the search palette shows matches, the field and the strip ring them and gray the rest.
 
 import { instant } from 'agent-logs'
 import type { CostEstimate } from 'agent-logs'
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { KeyHint } from '@/components/primitives/key-hint'
+import { FilterBar } from '@/components/filter-bar'
+import type { FilterBarChip } from '@/components/filter-bar'
 import { LegendRail, railItemsOf, rangeLabelOf } from '@/components/legend-rail'
 
 import { GalaxyField } from '../galaxy/galaxy-field'
-import type { ViewMeta } from '../galaxy/galaxy-scene'
+import type { SearchMatches, ViewMeta } from '../galaxy/galaxy-scene'
 import { useRunTooltip } from '../galaxy/run-tooltip'
-import type { ApiError, IndexView, ReaderClient, TimeRangeKey } from '../reader/api'
+import type { ApiError, IndexFilter, IndexView, ReaderClient, SearchResult, TimeRangeKey } from '../reader/api'
+import { brushForRequest } from '../strip/strip-layout'
+import type { DayPick } from '../strip/strip-layout'
+import type { StripMeta, StripSearch } from '../strip/strip-scene'
+import { TimeStrip } from '../strip/time-strip'
 
 export const INDEX_HINT = 'scroll to zoom · F snap · ⌘K search'
 export const SCANNING_TEXT = 'Scanning logs…'
@@ -38,6 +49,8 @@ const SNAP_STAYS_ON_INDEX = (): void => undefined
 interface Shown {
   readonly view: IndexView
   readonly meta: ViewMeta
+  /** The request's `asOf`: the strip's check asks `getIndexView` again with it. */
+  readonly asOf?: number
 }
 
 export interface IndexState {
@@ -67,9 +80,33 @@ export function promptOf(state: IndexState): FieldPrompt {
 
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
-/** `getIndexView` for `range`, asked again on `index-changed`; a newer ask drops the older reply. */
-export function useIndexView(client: ReaderClient | null, range: TimeRangeKey): IndexState {
+const NO_FILTERS: readonly IndexFilter[] = []
+
+/**
+ * `getIndexView` for `range`, the strip's picked days and the filter chips, asked again on
+ * `index-changed`; a newer ask drops the older reply. A pick the reader refuses (its days left the
+ * range), or one whose ask fails, calls `onBadPick`.
+ */
+export function useIndexView(
+  client: ReaderClient | null,
+  range: TimeRangeKey,
+  pick: DayPick | null = null,
+  onBadPick?: () => void,
+  filters: readonly IndexFilter[] = NO_FILTERS,
+): IndexState {
   const [state, setState] = useState<IndexState>({ shown: null, error: null, scanning: false })
+  const badPickRef = useRef(onBadPick)
+  useEffect(() => {
+    badPickRef.current = onBadPick
+  }, [onBadPick])
+  // The filters by value: a new array holding the same filters asks nothing new.
+  const filtersRef = useRef(filters)
+  useEffect(() => {
+    filtersRef.current = filters
+  })
+  const filtersKey = JSON.stringify(filters)
+  const firstDay = pick?.firstDay ?? null
+  const lastDay = pick?.lastDay ?? null
 
   useEffect(() => {
     if (client === null) return
@@ -85,17 +122,26 @@ export function useIndexView(client: ReaderClient | null, range: TimeRangeKey): 
       inFlight?.abort()
       const controller = new AbortController()
       inFlight = controller
-      const request = { range, brush: null, asOf: instant(Date.now()), timeZone: timeZone(), hiddenSourceLabels: [], filters: [] }
+      const asOf = Date.now()
+      const zone = timeZone()
+      const days = firstDay === null || lastDay === null ? null : { firstDay, lastDay }
+      const request = { range, brush: brushForRequest(days, range, asOf, zone), asOf: instant(asOf), timeZone: zone, hiddenSourceLabels: [], filters: filtersRef.current }
       void client.getIndexView(request, { signal: controller.signal }).then((reply) => {
         if (!live || mine !== asked) return
         inFlight = null
         if (!reply.ok) {
           if (reply.error.kind === 'cancelled') return
+          if (reply.error.kind === 'invalid-request' && reply.error.field === 'brush' && request.brush !== null) {
+            badPickRef.current?.()
+            return
+          }
           setState((s) => ({ ...s, error: reply.error }))
+          // The brush it carried was never applied: drop the pick, so the same days can be picked again.
+          if (request.brush !== null) badPickRef.current?.()
           return
         }
         const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning }
-        setState({ shown: { view: reply.value, meta }, error: null, scanning: reply.meta.scanning })
+        setState({ shown: { view: reply.value, meta, asOf }, error: null, scanning: reply.meta.scanning })
       })
     }
 
@@ -126,7 +172,7 @@ export function useIndexView(client: ReaderClient | null, range: TimeRangeKey): 
       inFlight?.abort()
       stop()
     }
-  }, [client, range])
+  }, [client, range, firstDay, lastDay, filtersKey])
 
   return state
 }
@@ -139,14 +185,54 @@ function Prompt({ children }: { readonly children: ReactNode }) {
   )
 }
 
+/** The search palette's newest reply while it is open with a query. */
+export interface IndexSearch {
+  readonly seq: number
+  readonly result: SearchResult
+}
+
 export interface IndexScreenProps {
   readonly client: ReaderClient | null
   readonly range: TimeRangeKey
   readonly onOpenSources: () => void
+  /** The filters the search palette added, sent with `getIndexView`. */
+  readonly filters?: readonly IndexFilter[]
+  /** The same filters as the bar's chips. */
+  readonly chips?: readonly FilterBarChip[]
+  readonly onRemoveChip?: (id: string) => void
+  readonly onResetFilters?: () => void
+  readonly search?: IndexSearch | null
+  /** Each reply the screen shows, so the palette can list the newest runs without asking. */
+  readonly onView?: (view: IndexView) => void
 }
 
-export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) {
-  const state = useIndexView(client, range)
+const NO_CHIPS: readonly FilterBarChip[] = []
+const NOTHING = (): void => undefined
+
+export function IndexScreen({
+  client,
+  range,
+  onOpenSources,
+  filters = NO_FILTERS,
+  chips = NO_CHIPS,
+  onRemoveChip = NOTHING,
+  onResetFilters = NOTHING,
+  search = null,
+  onView,
+}: IndexScreenProps) {
+  // The strip's picked days belong to the range they were picked in; a new range shows all of it.
+  const [picked, setPicked] = useState<{ readonly range: TimeRangeKey; readonly pick: DayPick } | null>(null)
+  const pick = picked?.range === range ? picked.pick : null
+  const dropPick = useCallback(() => {
+    setPicked(null)
+  }, [])
+  const state = useIndexView(client, range, pick, dropPick, filters)
+  const onPick = useCallback(
+    (next: DayPick | null) => {
+      setPicked(next === null ? null : { range, pick: next })
+    },
+    [range],
+  )
   const prompt = promptOf(state)
   const { onHoverRun, tooltip } = useRunTooltip()
   // The rail draws the SOURCE boxes and keeps what is unchecked here; nothing sends it to getIndexView yet.
@@ -158,8 +244,24 @@ export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) 
     performance.mark('runs:index-prompt', { detail: { prompt, scanning: state.scanning } })
   }, [prompt, state.scanning])
   const view = state.shown?.view ?? null
+  const onViewRef = useRef(onView)
+  useEffect(() => {
+    onViewRef.current = onView
+  }, [onView])
+  useEffect(() => {
+    if (view !== null) onViewRef.current?.(view)
+  }, [view])
+  const fieldSearch = useMemo<SearchMatches | null>(() => (search === null ? null : { seq: search.seq, runIds: new Set(search.result.matchedRunIds) }), [search])
+  const stripSearch = useMemo<StripSearch | null>(
+    () => (search === null ? null : { seq: search.seq, byDay: new Map(search.result.matchedByDay.map((d) => [Number(d.date), d.count])) }),
+    [search],
+  )
   const rail = useMemo(() => (view === null ? null : railItemsOf(view, unchecked)), [view, unchecked])
   const meta = useMemo<ViewMeta>(() => state.shown?.meta ?? { range, indexVersion: 0, scanning: state.scanning }, [state.shown, range, state.scanning])
+  const stripMeta = useMemo<StripMeta | null>(
+    () => (state.shown === null ? null : { range: state.shown.view.range, indexVersion: state.shown.meta.indexVersion, asOf: state.shown.asOf ?? 0 }),
+    [state.shown],
+  )
 
   let runs = 0
   for (const g of view?.projectGalaxies ?? []) runs += g.totalRuns
@@ -191,13 +293,16 @@ export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) 
           }}
         />
       </aside>
-      <div className="relative min-h-0 min-w-0">
+      <div className="flex min-h-0 min-w-0 flex-col">
+        <FilterBar chips={chips} onRemoveChip={onRemoveChip} onResetAll={onResetFilters} />
+        <div className="relative min-h-0 flex-1">
         <GalaxyField
           mode="index"
           view={view}
           meta={meta}
           fitKey={meta.range}
           ariaLabel={ariaLabel}
+          search={fieldSearch}
           onHoverRun={onHoverRun}
           onSnapProject={SNAP_STAYS_ON_INDEX}
         >
@@ -239,9 +344,11 @@ export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) 
             </div>
           ) : null}
         </GalaxyField>
+        </div>
       </div>
-      {/* The day strip is not built yet. */}
-      <div className="col-span-2 border-t border-rx-border bg-rx-bar" data-testid="index-strip" aria-label="Runs per day" />
+      <div className="col-span-2 min-h-0 border-t border-rx-border bg-rx-bar" data-testid="index-strip" aria-label="Runs per day">
+        <TimeStrip view={view} meta={stripMeta} timeZone={timeZone()} search={stripSearch} onPick={onPick} failure={state.error} />
+      </div>
       {tooltip}
     </div>
   )

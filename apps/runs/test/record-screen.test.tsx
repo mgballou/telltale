@@ -5,7 +5,7 @@
 
 import { absPath, dollars, duration, instant, projectId, runId, sourceId } from 'agent-logs'
 import type { CostEstimate, Project, Run, Session, ToolCategory } from 'agent-logs'
-import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { headerFacts } from '../src/components/RecordHeader'
@@ -343,9 +343,13 @@ describe('the record page', () => {
     const read = screen.getAllByTestId('stat-cell').find((c) => c.dataset['label'] === 'Read')
     if (read === undefined) throw new Error('no Read cell')
     fireEvent.mouseEnter(read)
-    expect(within(read).getByRole('tooltip').textContent).toBe('1.2M tok')
+    const tipId = read.getAttribute('aria-describedby')
+    expect(tipId).not.toBeNull()
+    expect(screen.getByRole('tooltip').id).toBe(tipId)
+    expect(screen.getByRole('tooltip').textContent).toBe('1.2M tok')
     fireEvent.mouseLeave(read)
-    expect(within(read).queryByRole('tooltip')).toBeNull()
+    expect(screen.queryByRole('tooltip')).toBeNull()
+    expect(read.getAttribute('aria-describedby')).toBeNull()
     fireEvent.mouseEnter(screen.getByTestId('record-hero'))
     expect(screen.getByRole('tooltip').textContent).toBe(`price table ${V}`)
   })

@@ -142,7 +142,19 @@ export interface GalaxyFieldState {
   readonly camera: { readonly x: number; readonly y: number; readonly s: number }
   /** The project the snap HUD brackets, or null while it hides. */
   readonly hud: string | null
+  /** Search matches are on show: every other dot is gray. */
+  readonly searchActive: boolean
+  /** Runs in the view that the search matched, on screen or not. */
+  readonly searchMatched: number
+  /** White match rings drawn on screen. */
+  readonly searchRings: number
   readonly frames: number
+}
+
+/** The search palette's matches, numbered by the call that found them. */
+export interface SearchMatches {
+  readonly seq: number
+  readonly runIds: ReadonlySet<string>
 }
 
 /** Rides along with a view into its `runs:index-frame` mark. */
@@ -224,7 +236,7 @@ export class GalaxyScene {
   /** The pointer's last place over the canvas, in canvas px, so hover can be found again after the camera moves. */
   private pointer: { readonly x: number; readonly y: number } | null = null
   private press: { readonly x: number; readonly y: number; readonly camera: Camera2D; moved: boolean } | null = null
-  private counts: Omit<GalaxyFieldState, 'width' | 'height' | 'galaxies' | 'hovered' | 'zoom' | 'maxZoom' | 'camera' | 'hud' | 'frames' | 'expected' | 'visibleExpected'> = {
+  private counts: Omit<GalaxyFieldState, 'width' | 'height' | 'galaxies' | 'hovered' | 'zoom' | 'maxZoom' | 'camera' | 'hud' | 'frames' | 'expected' | 'visibleExpected' | 'searchActive'> = {
     projects: 0,
     labels: 0,
     dots: 0,
@@ -232,7 +244,14 @@ export class GalaxyScene {
     ringRuns: 0,
     subAgentRunsOnScreen: 0,
     hoverRings: 0,
+    searchMatched: 0,
+    searchRings: 0,
   }
+  /** The matches on show, and how far the field has faded to them (0 colors, 1 gray with rings). */
+  private search: SearchMatches | null = null
+  private readonly searchFade: FadeState = restingFade(0)
+  /** New matches: the next frame sets a `runs:search-frame` mark. */
+  private searchMarkPending = false
   private frames = 0
   private readonly cleanups: (() => void)[] = []
 
@@ -304,6 +323,18 @@ export class GalaxyScene {
     this.surface.wake()
   }
 
+  /**
+   * Shows the search palette's matches: over 180 ms every other dot turns one gray, and each match
+   * turns white with a ring. Null fades the colors back. Tabs keep their counts either way.
+   */
+  setSearch(search: SearchMatches | null): void {
+    if (search === this.search) return
+    this.search = search
+    retarget(this.searchFade, search === null ? 0 : 1, performance.now())
+    this.searchMarkPending = true
+    this.surface.wake()
+  }
+
   state(): GalaxyFieldState {
     const size = this.surface.size
     let visibleExpected = 0
@@ -320,6 +351,7 @@ export class GalaxyScene {
       maxZoom: this.fitScale > 0 ? this.maxScale / this.fitScale : 0,
       camera: { x: this.camera.x, y: this.camera.y, s: this.camera.s },
       hud: this.hudTarget === null ? null : (this.layout.hulls[this.hudTarget]?.id ?? null),
+      searchActive: this.search !== null,
       frames: this.frames,
     }
   }
@@ -465,6 +497,7 @@ export class GalaxyScene {
     for (const fade of this.fades.values()) {
       if (stepFade(fade, nowMs)) fading = true
     }
+    if (stepFade(this.searchFade, nowMs)) fading = true
     const drawStart = performance.now()
     this.draw(ctx, width, height)
     const move = this.move
@@ -490,6 +523,12 @@ export class GalaxyScene {
           // double-click should pick without asking the app.
           hulls: this.layout.hulls.map((h) => ({ id: h.id, x: h.cx, y: h.cy, r: galaxyRadiusOf(h), runs: h.totalRuns })),
         },
+      })
+    }
+    if (this.searchMarkPending) {
+      this.searchMarkPending = false
+      performance.mark('runs:search-frame', {
+        detail: { seq: this.search?.seq ?? null, active: this.search !== null, expected: this.search?.runIds.size ?? 0, matched: this.counts.searchMatched, rings: this.counts.searchRings },
       })
     }
     const moving = this.animation !== null || fading
@@ -563,22 +602,32 @@ export class GalaxyScene {
     ctx.stroke()
     ctx.setLineDash([])
 
-    // Dots: one path per color and alpha step. A faded run leaves a gray ghost.
+    // Dots: one path per color and alpha step. A faded run leaves a gray ghost. Under a search,
+    // the color gives way to one gray (`t` is how far): white for a match, `--rx-dim-dot` for the rest.
+    const search = this.search
+    const t = this.searchFade.alpha
+    const keep = 1 - t
     this.buckets.clear()
     let dots = 0
     let subAgentRunsOnScreen = 0
+    let searchMatched = 0
+    const matchedOnScreen: { x: number; y: number; r: number }[] = []
     for (const dot of this.layout.dots) {
+      const matched = search?.runIds.has(dot.row.runId) === true
+      if (matched) searchMatched += 1
       const x = ox + dot.x * s
       const y = oy + dot.y * s
       const r = this.dotPx(dot)
       if (x < -r || y < -r || x > width + r || y > height + r) continue
       const alpha = this.fadeOf(dot)
       const bright = brightnessOf(dot.ageNorm)
-      this.buckets.add(this.colorOf(dot.family), bright * alpha, x, y, r)
-      const ghost = alphaStepIndex(bright * 0.35 * (1 - alpha))
+      this.buckets.add(this.colorOf(dot.family), bright * alpha * keep, x, y, r)
+      const ghost = alphaStepIndex(bright * 0.35 * (1 - alpha) * keep)
       if (ghost > 0) this.buckets.add(palette.dimDot, Math.max(ghost / 6, 0.5), x, y, r)
-      if (alphaStepIndex(bright * alpha) > 0 || ghost > 0) dots += 1
+      if (t > 0) this.buckets.add(matched ? palette.focus : palette.dimDot, t, x, y, r)
+      if (alphaStepIndex(bright * alpha * keep) > 0 || ghost > 0 || alphaStepIndex(t) > 0) dots += 1
       if (alpha >= 0.5 && dot.row.subAgentCount > 0) subAgentRunsOnScreen += 1
+      if (matched) matchedOnScreen.push({ x, y, r })
     }
     this.buckets.fill(ctx)
 
@@ -656,6 +705,22 @@ export class GalaxyScene {
       ctx.fillText(text, bx + 7, by + 14)
     }
 
+    // Search matches: a white ring each, dotR + 3, 1.5 px, faded in with the gray.
+    let searchRings = 0
+    if (search !== null && t > 0 && matchedOnScreen.length > 0) {
+      ctx.strokeStyle = palette.focus
+      ctx.lineWidth = 1.5
+      ctx.globalAlpha = t
+      ctx.beginPath()
+      for (const m of matchedOnScreen) {
+        ctx.moveTo(m.x + m.r + 3, m.y)
+        ctx.arc(m.x, m.y, m.r + 3, 0, FULL_TURN)
+      }
+      ctx.stroke()
+      ctx.globalAlpha = 1
+      searchRings = matchedOnScreen.length
+    }
+
     // The hovered run: one white ring, dotR + 3, 1.5 px.
     let hoverRings = 0
     if (this.hover !== null) {
@@ -669,7 +734,7 @@ export class GalaxyScene {
 
     this.drawSnapHud(ctx, s, ox, oy)
 
-    this.counts = { projects: onScreen.filter(Boolean).length, labels, dots, rings, ringRuns, subAgentRunsOnScreen, hoverRings }
+    this.counts = { projects: onScreen.filter(Boolean).length, labels, dots, rings, ringRuns, subAgentRunsOnScreen, hoverRings, searchMatched, searchRings }
   }
 
   /**
@@ -836,7 +901,7 @@ export class GalaxyScene {
       if (i !== null) this.snapTo(i, 'dblclick')
     })
 
-    // F and Esc, unless a field, a dialog or a modified key has them (the ⌘K palette is not built yet).
+    // F and Esc, unless a field, a dialog (the ⌘K palette among them) or a modified key has them.
     const onKey = (event: KeyboardEvent): void => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
       const target = event.target

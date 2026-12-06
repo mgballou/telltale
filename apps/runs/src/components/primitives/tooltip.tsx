@@ -9,9 +9,14 @@
 // from lib/usage-format.ts; line 2 is title · project · model · date · wall · sub-agents · source.
 // A `step` card does the same for a River dot: est. $ and tokens, then number · tool · time ·
 // summary. A string is plain text. No plan reading appears.
+//
+// `useHoverTip` gives a DOM trigger (the record header's est. $, a stats-strip cell) the same
+// card with string content: open on hover and on keyboard focus, closed by Escape, and named by
+// the trigger's `aria-describedby`.
 
 import type { CostEstimate, Duration, Instant, ToolCategory } from 'agent-logs'
-import { useLayoutEffect, useRef } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
+import type { FocusEvent, KeyboardEvent, MouseEvent, ReactElement } from 'react'
 import { createPortal } from 'react-dom'
 
 import { costText, tokensText } from '@/lib/usage-format'
@@ -47,6 +52,8 @@ export interface TooltipProps {
   readonly anchor: { readonly x: number; readonly y: number } | null; // viewport coords for Canvas virtual mode
   readonly content: RunTooltipData | StepTooltipData | string | null;
   readonly maxWidthPx?: number; // default 360
+  /** Set for a DOM trigger's `aria-describedby`; a card without one is hidden from assistive tech. */
+  readonly id?: string;
 }
 
 /** The card's offset from the anchor (`+14px`). */
@@ -186,7 +193,7 @@ export function TooltipCard({ content, maxWidthPx = 360, className }: { readonly
   )
 }
 
-export function Tooltip({ open, anchor, content, maxWidthPx = 360 }: TooltipProps) {
+export function Tooltip({ open, anchor, content, maxWidthPx = 360, id }: TooltipProps) {
   const boxRef = useRef<HTMLDivElement>(null)
   const shown = open && anchor !== null && content !== null
 
@@ -204,8 +211,9 @@ export function Tooltip({ open, anchor, content, maxWidthPx = 360 }: TooltipProp
   return createPortal(
     <div
       ref={boxRef}
+      id={id}
       role="tooltip"
-      aria-hidden="true"
+      aria-hidden={id === undefined ? 'true' : undefined}
       data-testid="tooltip"
       className="pointer-events-none fixed z-50"
       style={{ left: 0, top: 0, visibility: 'hidden' }}
@@ -214,4 +222,48 @@ export function Tooltip({ open, anchor, content, maxWidthPx = 360 }: TooltipProp
     </div>,
     document.body,
   )
+}
+
+/** What a DOM trigger spreads on itself, and the card to render beside it. */
+export interface HoverTip {
+  readonly bind: {
+    readonly onMouseEnter: (event: MouseEvent<HTMLElement>) => void
+    readonly onMouseLeave: () => void
+    readonly onFocus: (event: FocusEvent<HTMLElement>) => void
+    readonly onBlur: () => void
+    readonly onKeyDown: (event: KeyboardEvent<HTMLElement>) => void
+    readonly 'aria-describedby': string | undefined
+  }
+  readonly card: ReactElement | null
+}
+
+/** Opens `content` below the trigger on hover or focus. A null content gives no card. */
+export function useHoverTip(content: string | null): HoverTip {
+  const id = useId()
+  const [anchor, setAnchor] = useState<{ readonly x: number; readonly y: number } | null>(null)
+  const show = (el: HTMLElement): void => {
+    const box = el.getBoundingClientRect()
+    setAnchor({ x: box.left, y: box.bottom - TOOLTIP_OFFSET_PX / 2 })
+  }
+  const hide = (): void => {
+    setAnchor(null)
+  }
+  const open = anchor !== null && content !== null
+  return {
+    bind: {
+      onMouseEnter: (event) => {
+        show(event.currentTarget)
+      },
+      onMouseLeave: hide,
+      onFocus: (event) => {
+        show(event.currentTarget)
+      },
+      onBlur: hide,
+      onKeyDown: (event) => {
+        if (event.key === 'Escape') hide()
+      },
+      'aria-describedby': open ? id : undefined,
+    },
+    card: content === null ? null : <Tooltip open={open} anchor={anchor} content={content} id={id} />,
+  }
 }
