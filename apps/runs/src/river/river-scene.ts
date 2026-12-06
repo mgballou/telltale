@@ -1,0 +1,533 @@
+// `River` on RendererCore: the main stream of one run, its waits and its squeezed idle.
+//
+// Everything that changes per frame lives on this object, outside React: the view span (the
+// camera), the hovered step and the selected one. React hears when the hovered step changes, and
+// the river's counts go to `onState` after each frame. The first frame that draws a run's whole
+// main stream sets a `runs:river-frame` mark with what it drew, so a check reads the drawing
+// without a test hook.
+//
+// Scroll zooms about the pointer's place on the axis, dragging pans, Left and Right move the
+// selection one step and bring it into view, and a click selects the dot under the pointer.
+// What is drawn where comes from ./model.ts; this file paints it.
+
+import type { ToolCategory } from 'agent-logs'
+
+import { ArcBuckets, CanvasSurface } from '../canvas'
+import { ALL_TOKENS } from '../tokens/tokens'
+import { BREAK_PX, panned, uOfX, WHOLE, zoomed } from './axis'
+import type { ViewSpan } from './axis'
+import { dotAt, nextStep, riverFrame, riverLayout, viewShowing } from './model'
+import type { DotMark, RiverData, RiverFrame, RiverLayout, RiverStep } from './model'
+
+/** The main stream's line: solid gray. */
+const STREAM_COLOR = '#6B7280'
+const STREAM_WIDTH_PX = 1.2
+/** A wait's dashes. */
+export const WAIT_DASH: readonly [number, number] = [5, 4]
+/** The ring on a hovered or selected dot: 1.5 px, 3 px out from the dot. */
+const RING_WIDTH_PX = 1.5
+const RING_GAP_PX = 3
+/** A break's zigzag: four strokes, 3 px either side of the line, 3 px in from each end. */
+const ZIG_HALF_PX = 3
+const ZIG_INSET_PX = 3
+const ZIG_STROKES = 4
+const TICK_PX = 5
+const TICK_TEXT_PX = 17
+/** A press that moves less than this is a click, not a drag. */
+const CLICK_SLOP_PX = 3
+/** How fast the wheel zooms: a factor of e per this many wheel units. */
+const WHEEL_UNITS_PER_E = 1 / 0.0018
+/** The deepest zoom: this share of the axis across the plot. */
+export const MIN_SPAN = 1e-4
+const FULL_TURN = Math.PI * 2
+
+export interface RiverPalette {
+  readonly tools: Readonly<Record<ToolCategory, string>>
+  readonly wait: string
+  readonly dim: string
+  readonly axis: string
+  readonly ring: string
+  readonly fontMono: string
+}
+
+function fallback(name: string): string {
+  return ALL_TOKENS.find((t) => t.name === name)?.value ?? '#9CA3AF'
+}
+
+/** Reads the tool colors and the rest once, at mount: Canvas needs color strings, not `var(...)`. */
+export function readRiverPalette(root: Element | null): RiverPalette {
+  const style = root === null || typeof getComputedStyle !== 'function' ? null : getComputedStyle(root)
+  const read = (name: string): string => {
+    const value = style?.getPropertyValue(name).trim() ?? ''
+    return value === '' ? fallback(name) : value
+  }
+  return {
+    tools: {
+      Read: read('--rx-tool-read'),
+      Command: read('--rx-tool-command'),
+      Edit: read('--rx-tool-edit'),
+      Web: read('--rx-tool-web'),
+      Agent: read('--rx-tool-agent'),
+      Other: read('--rx-tool-other'),
+    },
+    wait: read('--rx-wait'),
+    dim: read('--rx-fg-dim'),
+    axis: read('--rx-border-strong'),
+    ring: read('--rx-focus-ring'),
+    fontMono: read('--rx-font-mono'),
+  }
+}
+
+/** What the river drew in its last frame, for `data-state` and the check. Counts and ids only. */
+export interface RiverState {
+  readonly runId: string | null
+  readonly width: number
+  readonly height: number
+  /** Main-stream steps the river holds, and whether it holds them all. */
+  readonly steps: number
+  readonly complete: boolean
+  readonly dots: number
+  readonly waits: number
+  /** Waits drawn as dashed gaps, and waits squeezed inside a break. */
+  readonly waitGaps: number
+  readonly waitsInBreaks: number
+  readonly idleGaps: number
+  readonly breaks: number
+  /** Each break in view: where the stream and the axis stop and start again. */
+  readonly breakXs: readonly { readonly stream: readonly [number, number]; readonly axis: readonly [number, number] }[]
+  readonly labels: number
+  readonly ticks: number
+  readonly view: ViewSpan
+  readonly plot: { readonly left: number; readonly width: number; readonly y0: number; readonly axisY: number }
+  readonly hovered: string | null
+  /** White rings drawn on the hovered dot: 0 or 1. */
+  readonly hoverRings: number
+  readonly selected: string | null
+  readonly selectedSequence: number | null
+  readonly frames: number
+}
+
+export interface RiverMeta {
+  readonly runId: string
+  /** True once the river holds the whole main stream. */
+  readonly complete: boolean
+  /** Rides along into the `runs:river-frame` mark: what the reply says the run holds. */
+  readonly expected: Readonly<Record<string, unknown>>
+}
+
+type Anchor = { readonly x: number; readonly y: number } | null
+
+export interface RiverSceneOptions {
+  readonly palette: RiverPalette
+  /** The hovered step changed; `anchor` is the dot's center in window coordinates. */
+  readonly onHoverStep?: (step: RiverStep | null, anchor: Anchor) => void
+  readonly onSelectStep?: (step: RiverStep) => void
+  readonly onState?: (state: RiverState) => void
+  /** The zone the axis's clock times are written in; the system's when not given. */
+  readonly timeZone?: string
+}
+
+const round = (n: number, places: number): number => {
+  const k = 10 ** places
+  return Math.round(n * k) / k
+}
+
+export class RiverScene {
+  private readonly options: RiverSceneOptions
+  private readonly canvas: HTMLCanvasElement
+  private readonly surface: CanvasSurface
+  private readonly buckets = new ArcBuckets()
+  private readonly widths = new Map<string, number>()
+  private ctx: CanvasRenderingContext2D | null = null
+  private data: RiverData | null = null
+  private meta: RiverMeta | null = null
+  private layout: RiverLayout | null = null
+  private frameModel: RiverFrame | null = null
+  private view: ViewSpan = WHOLE
+  private hover: number | null = null
+  private selected: number | null = null
+  private selectedId: string | null = null
+  private pointer: { readonly x: number; readonly y: number } | null = null
+  private press: { readonly x: number; readonly view: ViewSpan; moved: boolean; readonly id: number } | null = null
+  private markPending = false
+  private frames = 0
+  private readonly cleanups: (() => void)[] = []
+
+  constructor(canvas: HTMLCanvasElement, options: RiverSceneOptions) {
+    this.canvas = canvas
+    this.options = options
+    // The surface first: it throws when the webview has no 2D context, and then no listener
+    // has been added to leak. It may measure and draw inside its constructor.
+    this.surface = new CanvasSurface(canvas, {
+      onResize: (width) => {
+        this.relayout(width)
+      },
+      onFrame: (ctx, _nowMs, width, height) => this.frame(ctx, width, height),
+    })
+    this.listen()
+  }
+
+  destroy(): void {
+    for (const cleanup of this.cleanups) cleanup()
+    this.surface.destroy()
+  }
+
+  /** A new run, or more of the same run's steps. A new run goes back to the whole view. */
+  setData(data: RiverData | null, meta: RiverMeta | null): void {
+    const newRun = meta?.runId !== this.meta?.runId
+    this.data = data
+    this.meta = meta
+    if (newRun) {
+      this.view = WHOLE
+      this.selectedId = null
+    }
+    this.hover = null
+    this.options.onHoverStep?.(null, null)
+    this.selected = this.selectedId === null ? null : (data?.steps.findIndex((s) => s.id === this.selectedId) ?? -1)
+    if (this.selected === -1) this.selected = null
+    this.relayout(this.surface.size.width)
+    this.markPending = meta?.complete === true
+    this.surface.wake()
+  }
+
+  state(): RiverState {
+    const f = this.frameModel
+    const d = this.data
+    const size = this.surface.size
+    const hovered = this.hover === null ? null : (d?.steps[this.hover] ?? null)
+    const selected = this.selected === null ? null : (d?.steps[this.selected] ?? null)
+    return {
+      runId: this.meta?.runId ?? null,
+      width: size.width,
+      height: size.height,
+      steps: d?.steps.length ?? 0,
+      complete: this.meta?.complete ?? false,
+      dots: f?.dots.length ?? 0,
+      waits: d?.waits.length ?? 0,
+      waitGaps: f?.waits.length ?? 0,
+      waitsInBreaks: f?.waitsInBreaks.length ?? 0,
+      idleGaps: d?.idleGaps.length ?? 0,
+      breaks: f?.breaks.length ?? 0,
+      breakXs: (f?.breaks ?? []).map((b) => ({ stream: [round(b.stream.x0, 2), round(b.stream.x1, 2)], axis: [round(b.axis.x0, 2), round(b.axis.x1, 2)] })),
+      labels: f?.labels.length ?? 0,
+      ticks: f?.ticks.length ?? 0,
+      view: { startU: this.view.startU, endU: this.view.endU },
+      plot: { left: f?.left ?? 0, width: f?.plotWidth ?? 0, y0: f?.y0 ?? 0, axisY: f?.axisY ?? 0 },
+      hovered: hovered?.id ?? null,
+      hoverRings: hovered !== null && f?.dots.some((m) => m.index === this.hover) === true ? 1 : 0,
+      selected: selected?.id ?? null,
+      selectedSequence: selected?.sequenceIndex ?? null,
+      frames: this.frames,
+    }
+  }
+
+  private relayout(width: number): void {
+    this.layout = this.data === null || width <= 0 ? null : riverLayout(this.data, width)
+  }
+
+  private readonly measure = (text: string): number => {
+    let w = this.widths.get(text)
+    if (w === undefined) {
+      w = this.ctx?.measureText(text).width ?? text.length * 7
+      this.widths.set(text, w)
+    }
+    return w
+  }
+
+  private frame(ctx: CanvasRenderingContext2D, width: number, height: number): boolean {
+    this.frames += 1
+    this.ctx = ctx
+    ctx.font = `11px ${this.options.palette.fontMono}`
+    ctx.clearRect(0, 0, width, height)
+    const layout = this.layout
+    if (layout === null) {
+      this.frameModel = null
+      queueMicrotask(this.publish)
+      return false
+    }
+    const frame = riverFrame(layout, this.view, { width, height }, { measure: this.measure, ...(this.options.timeZone === undefined ? {} : { timeZone: this.options.timeZone }) })
+    this.frameModel = frame
+    this.paint(ctx, frame)
+    if (this.markPending && this.meta !== null) {
+      this.markPending = false
+      performance.mark('runs:river-frame', { detail: this.markDetail(layout, frame) })
+    }
+    queueMicrotask(this.publish)
+    return false
+  }
+
+  private readonly publish = (): void => {
+    this.options.onState?.(this.state())
+  }
+
+  /** What the frame drew, for the check: every dot's place, every gap and break, and the reply's own counts. */
+  private markDetail(layout: RiverLayout, f: RiverFrame): Record<string, unknown> {
+    return {
+      ...this.meta?.expected,
+      runId: this.meta?.runId ?? null,
+      width: f.width,
+      height: f.height,
+      plot: { left: f.left, width: f.plotWidth, y0: f.y0, axisY: f.axisY },
+      view: { ...this.view },
+      steps: layout.data.steps.length,
+      dots: f.dots.length,
+      dotX: f.dots.map((d) => round(d.x, 2)),
+      dotR: f.dots.map((d) => round(d.r, 2)),
+      dotU: Array.from(layout.stepU, (u) => round(u, 7)),
+      dotSeq: layout.data.steps.map((s) => s.sequenceIndex),
+      unmeasured: layout.data.steps.filter((s) => s.tokens === null).length,
+      unmeasuredR: f.dots.filter((d) => layout.data.steps[d.index]?.tokens === null).map((d) => round(d.r, 2)),
+      segments: f.segments.length,
+      axisSegments: f.axisSegments.length,
+      waits: layout.data.waits.length,
+      waitGaps: f.waits.map((w) => ({ id: w.id, x0: round(w.x0, 2), x1: round(w.x1, 2) })),
+      dashedSegments: f.segments.filter((s) => s.kind === 'wait').length,
+      waitsInBreaks: f.waitsInBreaks,
+      idleGaps: layout.data.idleGaps.length,
+      breaks: f.breaks.map((b) => ({ id: b.id, wait: b.wait, stream: { x0: round(b.stream.x0, 2), x1: round(b.stream.x1, 2) }, axis: { x0: round(b.axis.x0, 2), x1: round(b.axis.x1, 2) } })),
+      labels: f.labels.map((l) => ({ kind: l.kind, text: l.text, x: round(l.x, 1) })),
+      ticks: f.ticks.length,
+    }
+  }
+
+  private paint(ctx: CanvasRenderingContext2D, f: RiverFrame): void {
+    const p = this.options.palette
+
+    // The axis, broken at each idle break, with its clock times.
+    ctx.lineWidth = 1
+    ctx.strokeStyle = p.axis
+    ctx.beginPath()
+    for (const s of f.axisSegments) {
+      ctx.moveTo(s.x0, f.axisY + 0.5)
+      ctx.lineTo(s.x1, f.axisY + 0.5)
+    }
+    for (const t of f.ticks) {
+      ctx.moveTo(Math.round(t.x) + 0.5, f.axisY)
+      ctx.lineTo(Math.round(t.x) + 0.5, f.axisY + TICK_PX)
+    }
+    ctx.stroke()
+    ctx.fillStyle = p.dim
+    for (const t of f.ticks) ctx.fillText(t.label, t.labelX, f.axisY + TICK_TEXT_PX)
+
+    // The main stream: solid, dashed in the wait color across each wait.
+    ctx.lineWidth = STREAM_WIDTH_PX
+    ctx.strokeStyle = STREAM_COLOR
+    ctx.beginPath()
+    for (const s of f.segments) {
+      if (s.kind !== 'stream') continue
+      ctx.moveTo(s.x0, f.y0)
+      ctx.lineTo(s.x1, f.y0)
+    }
+    ctx.stroke()
+    ctx.strokeStyle = p.wait
+    ctx.setLineDash(WAIT_DASH)
+    ctx.beginPath()
+    for (const s of f.segments) {
+      if (s.kind !== 'wait') continue
+      ctx.moveTo(s.x0, f.y0)
+      ctx.lineTo(s.x1, f.y0)
+    }
+    ctx.stroke()
+    ctx.setLineDash([])
+
+    // Each break: a zigzag across the gap on the stream and on the axis, nothing else inside.
+    ctx.lineWidth = 1
+    // A break that holds a wait is in the wait color on the stream; the axis stays gray.
+    // A break whose middle is off the plot draws no mark.
+    const marked = f.breaks.filter((b) => {
+      const mid = (b.stream.x0 + b.stream.x1) / 2
+      return mid >= f.left && mid <= f.left + f.plotWidth
+    })
+    for (const b of marked) {
+      ctx.strokeStyle = b.wait ? p.wait : p.dim
+      ctx.beginPath()
+      zigzag(ctx, b.stream.x0, b.stream.x1, f.y0)
+      ctx.stroke()
+    }
+    ctx.strokeStyle = p.dim
+    ctx.beginPath()
+    for (const b of marked) zigzag(ctx, b.axis.x0, b.axis.x1, f.axisY + 0.5)
+    ctx.stroke()
+
+    // Dots, one path and one fill per color.
+    const steps = this.data?.steps ?? []
+    this.buckets.clear()
+    for (const d of f.dots) {
+      const s = steps[d.index]
+      if (s !== undefined) this.buckets.add(p.tools[s.category], 1, d.x, d.y, d.r)
+    }
+    this.buckets.fill(ctx)
+
+    // One white ring on the hovered dot, and one on the selected dot.
+    ctx.strokeStyle = p.ring
+    ctx.lineWidth = RING_WIDTH_PX
+    for (const i of new Set([this.hover, this.selected])) {
+      if (i === null) continue
+      const d = this.dotOf(f, i)
+      if (d === null) continue
+      ctx.beginPath()
+      ctx.arc(d.x, d.y, d.r + RING_GAP_PX, 0, FULL_TURN)
+      ctx.stroke()
+    }
+
+    for (const l of f.labels) {
+      ctx.fillStyle = l.kind === 'wait' ? p.wait : p.dim
+      ctx.fillText(l.text, l.x, l.y)
+    }
+  }
+
+  private dotOf(f: RiverFrame, index: number): DotMark | null {
+    // Dots come in step order, less those off screen: a short search from the index down.
+    for (let k = Math.min(index, f.dots.length - 1); k >= 0; k -= 1) {
+      const d = f.dots[k]
+      if (d === undefined) continue
+      if (d.index === index) return d
+      if (d.index < index) break
+    }
+    return null
+  }
+
+  private setView(view: ViewSpan): void {
+    if (view.startU === this.view.startU && view.endU === this.view.endU) return
+    this.view = view
+    this.surface.wake()
+  }
+
+  private localPoint(event: MouseEvent): { x: number; y: number } {
+    const rect = this.canvas.getBoundingClientRect()
+    return { x: event.clientX - rect.left, y: event.clientY - rect.top }
+  }
+
+  private setHover(index: number | null): void {
+    if (index === this.hover) return
+    this.hover = index
+    this.surface.wake()
+    const f = this.frameModel
+    const step = index === null ? null : (this.data?.steps[index] ?? null)
+    const d = index === null || f === null ? null : this.dotOf(f, index)
+    if (step === null || d === null) {
+      this.options.onHoverStep?.(null, null)
+      return
+    }
+    const rect = this.canvas.getBoundingClientRect()
+    this.options.onHoverStep?.(step, { x: rect.left + d.x, y: rect.top + d.y })
+  }
+
+  /** The dot under the pointer's last place, once the next frame has drawn. */
+  private findHoverAgain(): void {
+    const f = this.frameModel
+    const at = this.pointer
+    this.setHover(f === null || at === null || this.press?.moved === true ? null : (dotAt(f, at.x, at.y)?.index ?? null))
+  }
+
+  private select(index: number | null, reveal: boolean): void {
+    const steps = this.data?.steps ?? []
+    if (index === null) return
+    const step = steps[index]
+    if (step === undefined) return
+    this.selected = index
+    this.selectedId = step.id
+    if (reveal && this.layout !== null) this.setView(viewShowing(this.view, this.layout.stepU[index] ?? 0))
+    this.surface.wake()
+    this.options.onSelectStep?.(step)
+  }
+
+  private listen(): void {
+    const canvas = this.canvas
+    const on = <K extends keyof HTMLElementEventMap>(type: K, handler: (event: HTMLElementEventMap[K]) => void, options?: AddEventListenerOptions): void => {
+      canvas.addEventListener(type, handler, options)
+      this.cleanups.push(() => {
+        canvas.removeEventListener(type, handler, options)
+      })
+    }
+
+    on(
+      'wheel',
+      (event) => {
+        const f = this.frameModel
+        if (f === null) return
+        event.preventDefault()
+        const at = this.localPoint(event)
+        const anchorU = uOfX(at.x - f.left, this.view, f.plotWidth)
+        this.setView(zoomed(this.view, anchorU, Math.exp(-event.deltaY / WHEEL_UNITS_PER_E), MIN_SPAN))
+        this.setHover(null)
+      },
+      { passive: false },
+    )
+
+    on('pointerdown', (event) => {
+      if (event.button !== 0) return
+      const at = this.localPoint(event)
+      this.press = { x: at.x, view: this.view, moved: false, id: event.pointerId }
+      canvas.setPointerCapture(event.pointerId)
+    })
+
+    on('pointermove', (event) => {
+      const at = this.localPoint(event)
+      this.pointer = at
+      const press = this.press
+      const f = this.frameModel
+      if (press !== null && f !== null) {
+        const dx = at.x - press.x
+        if (Math.abs(dx) > CLICK_SLOP_PX) press.moved = true
+        if (press.moved) {
+          this.setHover(null)
+          this.setView(panned(press.view, (-dx / f.plotWidth) * (press.view.endU - press.view.startU)))
+          return
+        }
+      }
+      this.setHover(f === null ? null : (dotAt(f, at.x, at.y)?.index ?? null))
+    })
+
+    const release = (event: PointerEvent): void => {
+      const press = this.press
+      this.press = null
+      if (press === null) return
+      if (canvas.hasPointerCapture(press.id)) canvas.releasePointerCapture(press.id)
+      if (!press.moved && event.type === 'pointerup') {
+        const f = this.frameModel
+        const at = this.localPoint(event)
+        const hit = f === null ? null : dotAt(f, at.x, at.y)
+        if (hit !== null) this.select(hit.index, false)
+      }
+      queueMicrotask(() => {
+        this.findHoverAgain()
+      })
+    }
+    on('pointerup', release)
+    on('pointercancel', release)
+
+    on('pointerleave', () => {
+      this.pointer = null
+      if (this.press === null) this.setHover(null)
+    })
+
+    on('keydown', (event) => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+      if (event.altKey || event.ctrlKey || event.metaKey) return
+      const count = this.data?.steps.length ?? 0
+      if (count === 0) return
+      event.preventDefault()
+      this.select(nextStep(count, this.selected, event.key === 'ArrowLeft' ? -1 : 1), true)
+    })
+  }
+}
+
+/**
+ * The break's mark in the middle of x0 to x1 on the line at y: 26 px at most, flat for 3 px at
+ * each end and a zigzag between. A break zoomed wider than that stays empty either side of it.
+ */
+function zigzag(ctx: CanvasRenderingContext2D, from: number, to: number, y: number): void {
+  const half = Math.min(to - from, BREAK_PX) / 2
+  const x0 = (from + to) / 2 - half
+  const x1 = (from + to) / 2 + half
+  const a = x0 + ZIG_INSET_PX
+  const b = x1 - ZIG_INSET_PX
+  ctx.moveTo(x0, y)
+  if (b > a) {
+    ctx.lineTo(a, y)
+    for (let k = 1; k < ZIG_STROKES; k += 1) ctx.lineTo(a + ((b - a) * k) / ZIG_STROKES, y + (k % 2 === 1 ? -ZIG_HALF_PX : ZIG_HALF_PX))
+    ctx.lineTo(b, y)
+  }
+  ctx.lineTo(x1, y)
+}

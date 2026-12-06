@@ -276,8 +276,9 @@ describe('the reader', () => {
 
   it('paces progress to ten a second and index-changed to one a second during a first scan', async () => {
     const { folders } = corpus()
-    // About 2 s of reads: long enough for both limits to bite.
-    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 15 }))
+    // The waits alone take about 2.7 s, so the scan outlasts the first one-second tick however
+    // fast the disk is. At 15 ms a read, a fast runner finished in under a second and sent one.
+    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 50 }))
     await h.next('scan-finished')
 
     const progress = h.seen.filter((s) => s.event.kind === 'scan-progress')

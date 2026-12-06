@@ -17,7 +17,7 @@ import type { StartedReader } from '../src/reader/start-reader'
 import { chipOfFile, chipOfSuggestion, chipOfTool, shortPath, withChip, withoutChip } from '../src/search/filter-chips'
 import { itemsOf, recentRuns, sectionsOf } from '../src/search/palette-items'
 import { SearchPalette, emptyText, OPEN_HINT, SEARCHING_TEXT } from '../src/search/search-palette'
-import { PALETTE_LIMIT, SEARCH_DEBOUNCE_MS, useSearch } from '../src/search/use-search'
+import { PALETTE_LIMIT, SEARCH_DEBOUNCE_MS, useSearch, type SearchState } from '../src/search/use-search'
 import type { SearchScope } from '../src/search/use-search'
 import { StripScene, readStripPalette } from '../src/strip/strip-scene'
 import type { TimeStripState } from '../src/strip/strip-scene'
@@ -199,6 +199,40 @@ describe('useSearch', () => {
       await vi.advanceTimersByTimeAsync(0)
     })
     expect(result.current).toMatchObject({ result: null, loading: true })
+  })
+
+  it('reads as loading from the first render after a key, and drops the list when the new query fails', async () => {
+    let failNext = false
+    const later: ((r: Reply<SearchResult>) => void)[] = []
+    const client = {
+      search: () =>
+        failNext
+          ? Promise.resolve({ ok: false, error: { kind: 'internal', why: 'disk full' } })
+          : new Promise<Reply<SearchResult>>((resolve) => {
+              later.push(resolve)
+            }),
+      subscribe: () => () => undefined,
+    } as unknown as ReaderClient
+    const renders: { query: string; state: SearchState }[] = []
+    const { result, rerender } = renderHook(({ query }: { query: string }) => {
+      const state = useSearch(client, true, query, SCOPE, 'UTC')
+      renders.push({ query, state })
+      return state
+    }, { initialProps: { query: 'we' } })
+    await act(() => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS))
+    await act(async () => {
+      later[0]?.({ ok: true, value: fullResult(), meta: META })
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(result.current).toMatchObject({ loading: false, error: null })
+    expect(result.current.result).not.toBeNull()
+    // The very first render with the new query, before any effect has run, already reads loading.
+    rerender({ query: 'wex' })
+    expect(renders.find((r) => r.query === 'wex')?.state.loading).toBe(true)
+    // That query fails: the error stands alone, with no list from the query before.
+    failNext = true
+    await act(() => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS))
+    expect(result.current).toMatchObject({ result: null, loading: false, error: { kind: 'internal' } })
   })
 
   it('marks each call and reply with counts only', async () => {
