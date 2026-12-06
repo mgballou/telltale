@@ -1,0 +1,48 @@
+// `ColorLegend`: a compact key of swatches and short labels beside a chart or timeline.
+// One row that wraps when narrow. A swatch is a 7 px dot, or a short dashed line for a mark
+// drawn as dashes (a wait on the river). The swatches are decorative; the labels carry the
+// meaning.
+
+import { cn } from '@/lib/utils'
+
+export interface ColorLegendItem {
+  readonly id: string
+  readonly label: string
+  /** A color token as CSS, such as `var(--rx-tool-read)`. */
+  readonly color: string
+  /** `dot` by default; `dash` for a mark drawn as a dashed line. */
+  readonly swatch?: 'dot' | 'dash'
+}
+
+export interface ColorLegendProps {
+  readonly items: readonly ColorLegendItem[]
+  readonly swatchSizePx?: number
+  readonly ariaLabel: string
+  readonly className?: string
+}
+
+/** A dash swatch's width: two dashes and the gap between. */
+const DASH_WIDTH_PX = 14
+
+export function ColorLegend({ items, swatchSizePx = 7, ariaLabel, className }: ColorLegendProps) {
+  if (items.length === 0) return null
+  return (
+    <ul
+      role="list"
+      aria-label={ariaLabel}
+      data-testid="color-legend"
+      className={cn('m-0 flex list-none flex-wrap items-center gap-x-[12px] gap-y-[2px] p-0 font-mono text-micro font-normal leading-[18px] text-rx-fg', className)}
+    >
+      {items.map((item) => (
+        <li key={item.id} data-item={item.id} className="flex items-center gap-[6px] whitespace-nowrap">
+          {item.swatch === 'dash' ? (
+            <span aria-hidden="true" className="inline-block" style={{ width: DASH_WIDTH_PX, height: 0, borderTop: `2px dashed ${item.color}` }} />
+          ) : (
+            <span aria-hidden="true" className="inline-block rounded-full" style={{ width: swatchSizePx, height: swatchSizePx, backgroundColor: item.color }} />
+          )}
+          <span>{item.label}</span>
+        </li>
+      ))}
+    </ul>
+  )
+}

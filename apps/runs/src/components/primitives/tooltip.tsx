@@ -7,8 +7,8 @@
 //
 // The `run` card leads with est. $: line 1 is `costLine` then `tokensText`, both
 // from lib/usage-format.ts; line 2 is title · project · model · date · wall · sub-agents · source.
-// A `step` card does the same for a River dot; a string is plain text. No plan
-// reading appears.
+// A `step` card does the same for a River dot: est. $ and tokens, then number · tool · time ·
+// summary. A string is plain text. No plan reading appears.
 //
 // `useHoverTip` gives a DOM trigger (the record header's est. $, a stats-strip cell) the same
 // card with string content: open on hover and on keyboard focus, closed by Escape, and named by
@@ -43,6 +43,8 @@ export interface StepTooltipData {
   readonly tokenShareTotal: number;
   readonly costShare: CostEstimate;
   readonly summary: string;
+  /** True when the log gives no tokens for the step: the card says so rather than `0 tok`. */
+  readonly tokensUnmeasured?: boolean;
 }
 
 export interface TooltipProps {
@@ -89,6 +91,14 @@ const MONTH_DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numer
 /** `Nov 20`, in the local time zone. */
 export const dayText = (at: Instant): string => MONTH_DAY.format(new Date(at))
 
+const CLOCK = new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+
+/** `Nov 20 22:15:00`, in the local time zone: a step's time. */
+export const stepTimeText = (at: Instant): string => `${dayText(at)} ${CLOCK.format(new Date(at))}`
+
+/** A step's tool as the card names it: a spawn reads `Sub-agent`. */
+export const toolText = (category: ToolCategory): string => (category === 'Agent' ? 'Sub-agent' : category)
+
 /** `1h 12m`, `14m`, `42s`: a run's wall time. */
 export function wallText(ms: Duration): string {
   const seconds = Math.max(0, Math.round(ms / 1000))
@@ -115,7 +125,7 @@ export function runParts(run: RunTooltipData): readonly { readonly part: string;
 }
 
 /** Line 1: est. $ in 14px medium, its note muted, then tokens. Reads as `costLine` + `tokensText`. */
-function CostLead({ cost, tokens }: { readonly cost: CostEstimate; readonly tokens: number }) {
+function CostLead({ cost, tokens, unmeasured = false }: { readonly cost: CostEstimate; readonly tokens: number; readonly unmeasured?: boolean }) {
   const t = costText(cost)
   return (
     <div data-slot="tooltip-line-1" className="whitespace-nowrap">
@@ -124,7 +134,7 @@ function CostLead({ cost, tokens }: { readonly cost: CostEstimate; readonly toke
         {t.note !== null ? <span className="text-data font-normal text-rx-dim">{` (${t.note})`}</span> : null}
       </span>{' '}
       <span data-slot="tooltip-tokens" className="text-rx-dim">
-        {tokensText(tokens)}
+        {unmeasured ? 'tokens unmeasured' : tokensText(tokens)}
       </span>
     </div>
   )
@@ -168,12 +178,12 @@ export function TooltipCard({ content, maxWidthPx = 360, className }: { readonly
         </>
       ) : (
         <>
-          <CostLead cost={content.costShare} tokens={content.tokenShareTotal} />
+          <CostLead cost={content.costShare} tokens={content.tokenShareTotal} unmeasured={content.tokensUnmeasured === true} />
           <Parts
             parts={[
               { part: 'step', text: `#${String(content.sequenceIndex)}` },
-              { part: 'category', text: content.category },
-              { part: 'date', text: dayText(content.startedAt) },
+              { part: 'category', text: toolText(content.category) },
+              { part: 'time', text: stepTimeText(content.startedAt) },
               { part: 'summary', text: content.summary },
             ]}
           />
