@@ -1,0 +1,1 @@
+{"agentType": "general-purpose", "description": "Check the palette", "isBuiltIn": true, "parentAgentId": "a0000000000000001", "pickedEffortModel": "default", "requestNonInteractive": false, "requestShape": "standard", "spawnDepth": 2, "toolUseId": "toolu_000000000000000000000002", "finished": true, "sparkleLevel": 3}

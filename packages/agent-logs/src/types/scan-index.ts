@@ -1,0 +1,55 @@
+/**
+ * Cached per-run scan index entry.
+ */
+
+import type {
+  AbsPath,
+  Duration,
+  Instant,
+  ProjectId,
+  RunId,
+  SourceId,
+} from '../primitives.js'
+import type { RunnerKind } from '../runner.js'
+import type { ToolCategory } from './step.js'
+import type { CostEstimate, ModelCount, ModelTokens, UsageMeasurement } from './usage.js'
+
+/** Incremental invalidation key for one log file in a run. */
+export interface FileFingerprint {
+  readonly path: AbsPath
+  readonly mtimeMs: Instant
+  readonly sizeBytes: number
+  readonly byteOffset: number
+}
+
+/** Cached per-run summary row persisted between launches. */
+export interface ScanIndexEntry {
+  readonly runId: RunId
+  readonly sourceId: SourceId
+  readonly sourceLabel: string
+  readonly projectId: ProjectId
+  readonly projectName: string
+  readonly runner: RunnerKind
+  readonly rootFilePath: AbsPath
+  readonly fileFingerprints: readonly FileFingerprint[]
+  readonly title: string
+  readonly primaryModel: string
+  readonly models: readonly ModelCount[]
+  readonly startedAt: Instant
+  readonly endedAt: Instant
+  readonly wallDuration: Duration
+  readonly activeDuration: Duration
+  readonly stepCount: number
+  readonly subAgentCount: number
+  readonly turnCount: number
+  readonly waitCount: number
+  readonly totalWaitDuration: Duration
+  readonly toolCounts: Readonly<Record<ToolCategory, number>>
+  readonly tokens: UsageMeasurement
+  /** Per-model deduplicated tokens so `PRICES_VERSION` updates reprice without rescanning. */
+  readonly tokensByModel: readonly ModelTokens[]
+  readonly tokensTotal: number
+  readonly costEstimate: CostEstimate
+  readonly filesTouched: readonly AbsPath[]
+  readonly toolsUsed: readonly string[]
+}

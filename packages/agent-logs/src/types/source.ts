@@ -1,0 +1,57 @@
+/**
+ * Registered log sources, tracked files, projects, and storage policy.
+ */
+
+import type { AbsPath, Instant, ProjectId, SourceId } from '../primitives.js'
+import type { RunnerKind } from '../runner.js'
+
+/** One root folder registered by the user. */
+export interface Source {
+  readonly id: SourceId
+  readonly label: string
+  readonly runner: RunnerKind | 'mixed'
+  readonly rootPath: AbsPath
+  readonly fileCount: number
+  readonly totalBytes: number
+  readonly minStartedAt: Instant | null
+  readonly maxEndedAt: Instant | null
+  readonly lastScannedAt: Instant | null
+  readonly malformedLineCount: number
+  readonly unreadableFileCount: number
+  readonly unknownEventCount: number
+  readonly hasRecoveredHistory: boolean
+  readonly status: 'ok' | 'scanning' | 'warning' | 'error'
+  readonly hasPlanWindow: boolean
+}
+
+/** One `.jsonl` transcript or rollout file on disk. */
+export interface LogFile {
+  readonly path: AbsPath
+  readonly sourceId: SourceId
+  readonly runner: RunnerKind
+  readonly sizeBytes: number
+  readonly mtimeMs: Instant
+  readonly byteOffset: number
+  readonly isSubAgentFile: boolean
+  readonly malformedLineCount: number
+  readonly unknownEventCount: number
+  readonly cachedAt: Instant
+}
+
+/** One repository folding worktrees into a single galaxy. */
+export interface Project {
+  readonly id: ProjectId
+  readonly name: string
+  readonly repoRoot: AbsPath | null
+  readonly worktreePaths: readonly AbsPath[]
+  readonly galaxyCenter: { readonly x: number; readonly y: number }
+  readonly galaxyRadius: number
+}
+
+/** Optional duplication of external logs into app storage. */
+export interface StoragePolicy {
+  readonly keepCopy: boolean
+  readonly excludePatterns: readonly string[]
+  readonly estimatedCopyBytes: number
+  readonly storedCopyBytes: number
+}

@@ -1,0 +1,2 @@
+{"timestamp":"2026-10-02T03:00:30.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"premium","primary":null,"secondary":null}}}
+{"timestamp":"2026-10-02T03:00:31.000Z","type":"event_msg","payload":{"type":"task_complete","error":{"message":"Usage limit reached.","codex_error_info":"usage_limit_exceeded"}}}

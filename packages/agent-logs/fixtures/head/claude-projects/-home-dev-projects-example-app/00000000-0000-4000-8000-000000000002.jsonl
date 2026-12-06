@@ -1,0 +1,5 @@
+{"type":"last-prompt","lastPrompt":"Rename the toggle","leafUuid":"00000000-0000-4000-8000-00000000006f","sessionId":"00000000-0000-4000-8000-000000000002"}
+{"type":"mode","mode":"normal","sessionId":"00000000-0000-4000-8000-000000000002"}
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-11-21T10:00:00.000Z","sessionId":"00000000-0000-4000-8000-000000000002"}
+{"type":"queue-operation","operation":"dequeue","timestamp":"2026-11-21T10:00:00.500Z","sessionId":"00000000-0000-4000-8000-000000000002"}
+{"type":"user","sessionId":"00000000-0000-4000-8000-000000000002","message":{"role":"us

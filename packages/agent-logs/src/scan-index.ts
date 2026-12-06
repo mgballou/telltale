@@ -1,0 +1,1504 @@
+/**
+ * The scan index: one `ScanIndexEntry` per run, kept between launches, so the
+ * Index, Project and Compare screens never open every log.
+ *
+ * `update` walks each source through `FileAccess`, stats every log file, and
+ * reads only what moved:
+ *
+ * - A file whose `mtimeMs` and `sizeBytes` match its fingerprint is current,
+ *   and nothing of it is read ("One reader for current").
+ * - A new file's head is read to place it in a run (`Lineage`): a root's id is
+ *   its `RunId`, and a sub-agent joins `lineage.root`. A sub-agent whose root
+ *   is not indexed waits until the root appears; while it waits it is a
+ *   `FileProblem` of kind `no-root`, not a run.
+ * - A file that grew is read from its `byteOffset`. When this index still
+ *   holds the run's assembler from an earlier `update` (a "warm" run), only
+ *   the new lines are fed to it. Otherwise the run is assembled again from
+ *   every one of its files, since the summary of a run is not a sum of its
+ *   files' summaries: turns, waits, idle gaps and sub-agent joins cross files.
+ * - A file that shrank is read again from `0`, and its run assembled again.
+ * - A deleted root takes its run out of the index; a deleted sub-agent file
+ *   has its run assembled again without it.
+ *
+ * **Which runs stay warm.** Claude Code and Codex runs, at most `WARM_RUNS` of
+ * them, those with the newest files. An `agy` file's end closes every call
+ * still waiting for its result (`assemble/agy-events.ts`), so an `agy` run is
+ * always assembled again from `0`. A warm run lives in memory only: a snapshot
+ * loaded at the next launch holds entries, not assemblers, so a run that grew
+ * between launches is assembled again from its files.
+ *
+ * **Projects** fold worktrees: `ScanHost.gitCommonDir` is called once
+ * per distinct `cwd`, in one batch per update, and a `cwd` the snapshot
+ * already placed is never asked again. A run's project comes from its root's
+ * `cwd`; a run with none goes to `unassigned`.
+ *
+ * **Galaxy layout.** A project's `galaxyCenter` is set once, the first time the
+ * index holds a run of it, and saved in the snapshot's `layout`; `galaxy-layout.ts` holds
+ * the rule. A snapshot without a `layout` (an older one) has its projects placed on load.
+ *
+ * **Repricing.** A snapshot written under another `PRICES_VERSION` is
+ * repriced on load from each entry's `tokensByModel`, without a file read.
+ * Each model's tokens are priced at the run's `startedAt`, so a run that
+ * spans a dated rate change (`pricing.ts`, `changes`) is priced at the rate
+ * in force when it started.
+ *
+ * `filesTouched` keeps at most `FILES_TOUCHED_CAP` paths per run, or the
+ * snapshot would grow without limit.
+ *
+ * Pure: every read goes through `FileAccess` and `ScanHost`, the clock comes
+ * in as `now` (and, for progress pacing, `clock`), and the index never writes
+ * a file. The caller saves `snapshot()`.
+ *
+ * Written new. No code was copied.
+ */
+
+import type { GalaxySlot } from './galaxy-layout.js'
+import { galaxyRadius, placeGalaxies } from './galaxy-layout.js'
+import type { AgySummaryRow } from './agy-head.js'
+import { agyHistoryCwds, agyLogPathOf, agySummariesById } from './agy-head.js'
+import { agyRunOf, agySessionFile } from './assemble/agy.js'
+import { claudeSessionFile } from './assemble/claude.js'
+import { codexRunOf, codexSessionFile } from './assemble/codex.js'
+import type { RunRecord, SessionFile, StepSource } from './assemble/run-assembler.js'
+import { RunAssembler } from './assemble/run-assembler.js'
+import { claudeLogPathOf } from './claude-head.js'
+import { codexLogPathOf } from './codex-head.js'
+import type { FileAccessReason } from './errors.js'
+import { FileAccessError } from './errors.js'
+import { parseAgyLine } from './events/agy.js'
+import { parseClaudeLine } from './events/claude.js'
+import { parseCodexLine } from './events/codex.js'
+import type { DirEntry, FileAccess, FileStat } from './file-access.js'
+import { readLines } from './file-access.js'
+import { readLineRanges } from './line-ranges.js'
+import { PRICES_VERSION } from './pricing.js'
+import type { AbsPath, Instant, ProjectId, RunId, SessionId, SourceId, StepId } from './primitives.js'
+import { joinPath, projectId, runId } from './primitives.js'
+import { costEstimateOf } from './rollups.js'
+import type { RunnerKind } from './runner.js'
+import { projectRootOf } from './step-rules.js'
+import type { FileFingerprint, ScanIndexEntry } from './types/scan-index.js'
+import type { LogFile, Project, Source } from './types/source.js'
+
+/* ----------------------------------------------------------------- types -- */
+
+/** Bumped whenever the snapshot's shape changes; a snapshot of another format starts a full scan. */
+export const SCAN_INDEX_FORMAT = 1
+
+/** The most `filesTouched` paths one entry keeps. */
+export const FILES_TOUCHED_CAP = 500
+
+/** The most runs whose assemblers an index holds between updates. */
+export const WARM_RUNS = 32
+
+/** What `ScanIndex.openRun` found. */
+export type OpenedRun =
+  | {
+      readonly kind: 'open'
+      readonly record: RunRecord
+      /** The run's files as read, the root first; a sub-agent file gone since the scan is left out. */
+      readonly files: readonly LogFile[]
+      readonly bytes: number
+      /** Where each step's call and result lines are, for `readStepDetail`. */
+      readonly sources: ReadonlyMap<StepId, StepSource>
+    }
+  /** The run's root file is gone: Claude Code pruned it. */
+  | { readonly kind: 'missing'; readonly path: AbsPath }
+  | { readonly kind: 'not-found' }
+
+export interface OpenRunOptions {
+  readonly now: Instant
+  readonly signal?: AbortSignal
+  /** After each chunk read: bytes read so far, and the run's bytes in all. */
+  readonly onBytes?: (done: number, total: number) => void
+}
+
+/** A file kept in the snapshot that belongs to no entry yet. */
+export interface WaitingFile {
+  readonly path: AbsPath
+  /** The run it would join, when its head names one. */
+  readonly runId: RunId | null
+}
+
+export interface ScanIndexSnapshot {
+  /** `SCAN_INDEX_FORMAT` when written. */
+  readonly format: number
+  /** `PRICES_VERSION` when written. */
+  readonly pricesVersion: string
+  readonly files: readonly LogFile[]
+  readonly projects: readonly Project[]
+  readonly entries: readonly ScanIndexEntry[]
+  /** Sub-agent files whose root is not indexed. */
+  readonly waiting: readonly WaitingFile[]
+  /**
+   * Every galaxy center the index has given out, by project, including projects whose
+   * runs have all gone, so their place stays theirs. Absent in older snapshots.
+   */
+  readonly layout?: readonly GalaxyLayoutRow[]
+}
+
+/** One project's galaxy center in a snapshot. */
+export interface GalaxyLayoutRow {
+  readonly projectId: ProjectId
+  readonly x: number
+  readonly y: number
+}
+
+const isLayoutRow = (v: unknown): v is GalaxyLayoutRow =>
+  typeof v === 'object' &&
+  v !== null &&
+  'projectId' in v &&
+  typeof v.projectId === 'string' &&
+  'x' in v &&
+  typeof v.x === 'number' &&
+  Number.isFinite(v.x) &&
+  'y' in v &&
+  typeof v.y === 'number' &&
+  Number.isFinite(v.y)
+
+type Loose = Readonly<Record<string, unknown>>
+
+const isObject = (v: unknown): v is Loose => typeof v === 'object' && v !== null && !Array.isArray(v)
+const strings = (v: Loose, ...keys: readonly string[]): boolean => keys.every((k) => typeof v[k] === 'string')
+const numbers = (v: Loose, ...keys: readonly string[]): boolean => keys.every((k) => typeof v[k] === 'number')
+const arrays = (v: Loose, ...keys: readonly string[]): boolean => keys.every((k) => Array.isArray(v[k]))
+
+/* Each guard checks the fields the index keys on; the rest of a row is trusted, since only this module writes it. */
+const isLogFile = (v: unknown): v is LogFile =>
+  isObject(v) && strings(v, 'path', 'sourceId', 'runner') && numbers(v, 'sizeBytes', 'mtimeMs', 'byteOffset')
+const isProject = (v: unknown): v is Project => isObject(v) && strings(v, 'id', 'name') && arrays(v, 'worktreePaths')
+const isEntry = (v: unknown): v is ScanIndexEntry =>
+  isObject(v) &&
+  strings(v, 'runId', 'sourceId', 'projectId', 'runner', 'rootFilePath') &&
+  numbers(v, 'startedAt', 'endedAt') &&
+  arrays(v, 'fileFingerprints', 'tokensByModel') &&
+  isObject(v['costEstimate'])
+const isWaiting = (v: unknown): v is WaitingFile => isObject(v) && strings(v, 'path')
+
+/**
+ * A parsed snapshot file's value as a `ScanIndexSnapshot`, or `null` when its
+ * top level is not one. A row that fails its check is dropped, and its run
+ * is read again. A snapshot of another `format` passes, and `fromSnapshot`
+ * starts it over.
+ */
+export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
+  if (!isObject(value)) return null
+  const { format, pricesVersion, files, projects, entries, waiting, layout } = value
+  if (typeof format !== 'number' || typeof pricesVersion !== 'string') return null
+  if (!Array.isArray(files) || !Array.isArray(projects) || !Array.isArray(entries) || !Array.isArray(waiting)) {
+    return null
+  }
+  return {
+    format,
+    pricesVersion,
+    files: files.filter(isLogFile),
+    projects: projects.filter(isProject),
+    entries: entries.filter(isEntry),
+    waiting: waiting.filter(isWaiting),
+    ...(Array.isArray(layout) ? { layout: layout.filter(isLayoutRow) } : {}),
+  }
+}
+
+export interface ScanProgress {
+  readonly sourceId: SourceId
+  readonly filesDone: number
+  /** `null` while the walk is still listing. */
+  readonly filesTotal: number | null
+  readonly bytesDone: number
+  /** `null` until the files to read are known. */
+  readonly bytesTotal: number | null
+  readonly runsIndexed: number
+}
+
+export type FileProblem =
+  | { readonly kind: 'unreadable'; readonly reason: FileAccessReason }
+  | { readonly kind: 'malformed-lines'; readonly count: number }
+  | { readonly kind: 'unknown-events'; readonly count: number }
+  /** A sub-agent file whose run has no root file in its source. */
+  | { readonly kind: 'no-root'; readonly runId: RunId | null }
+  /** The assembler refused the run's events; the run keeps its last entry, if any. */
+  | { readonly kind: 'assembly-failed'; readonly why: string }
+
+export interface FileProblemReport {
+  readonly sourceId: SourceId
+  readonly path: AbsPath
+  readonly problem: FileProblem
+}
+
+export interface ScanUpdate {
+  readonly changedRunIds: readonly RunId[]
+  readonly removedRunIds: readonly RunId[]
+  readonly changedProjectIds: readonly ProjectId[]
+  readonly problems: readonly FileProblemReport[]
+}
+
+/** What the index needs from outside the package. Node runs `git`; Tauri asks Rust. */
+export interface ScanHost {
+  /** `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; `null` when it fails. */
+  gitCommonDir(cwd: AbsPath): Promise<AbsPath | null>
+  /** `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when it cannot be read. */
+  agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
+}
+
+/** What the index holds for one source: the indexed parts of `Source`. */
+export interface SourceSummary {
+  readonly runCount: number
+  readonly fileCount: number
+  readonly totalBytes: number
+  readonly minStartedAt: Instant | null
+  readonly maxEndedAt: Instant | null
+  readonly malformedLineCount: number
+  readonly unknownEventCount: number
+}
+
+type MutableSummary = { -readonly [K in keyof SourceSummary]: SourceSummary[K] }
+
+/** What `ScanIndex.removeSource` dropped. */
+export interface SourceRemoval {
+  readonly removedRunIds: readonly RunId[]
+  readonly changedProjectIds: readonly ProjectId[]
+  readonly removedFiles: number
+}
+
+/** What `ScanIndex.relabelSource` changed. */
+export interface SourceRelabel {
+  readonly changedRunIds: readonly RunId[]
+  readonly changedProjectIds: readonly ProjectId[]
+}
+
+export interface ScanOptions {
+  readonly now: Instant
+  /** `incremental` reads only what moved since the last update; `full` forgets everything first. */
+  readonly mode: 'incremental' | 'full'
+  /** Aborting stops within one file. The index keeps every run it finished, then the update rejects. */
+  readonly signal?: AbortSignal
+  readonly onProgress?: (progress: ScanProgress) => void
+  /**
+   * A monotonic clock in milliseconds, such as `performance.now`. With it,
+   * `onProgress` fires at most ten times a second; without it, at most once
+   * per hundredth of a source's files. Either way it fires as each source
+   * ends.
+   */
+  readonly clock?: () => number
+}
+
+/* ----------------------------------------------------------------- state -- */
+
+interface FileState {
+  log: LogFile
+  /** The run this file belongs to; `null` when its head names none. */
+  run: RunId | null
+  isRoot: boolean
+  /** In its run's entry. A file not yet in one is placed but unread: it waits, or its run failed. */
+  indexed: boolean
+}
+
+interface WarmSession {
+  readonly session: SessionId
+  lines: number
+}
+
+interface WarmRun {
+  readonly assembler: RunAssembler
+  readonly project: Project
+  readonly sessions: Map<AbsPath, WarmSession>
+}
+
+interface ProjectState {
+  readonly id: ProjectId
+  readonly name: string
+  readonly repoRoot: AbsPath | null
+  readonly cwds: Set<AbsPath>
+}
+
+interface Found {
+  readonly path: AbsPath
+  readonly relative: string
+  readonly runner: RunnerKind
+}
+
+/** A run to assemble in this update. */
+interface Plan {
+  readonly run: RunId
+  readonly runner: RunnerKind
+  /** Root first. */
+  readonly paths: AbsPath[]
+  cold: boolean
+  heads: Map<AbsPath, SessionFile> | null
+  cwd: AbsPath | null
+}
+
+const UNASSIGNED = projectId('unassigned')
+const RESUMABLE: ReadonlySet<RunnerKind> = new Set<RunnerKind>(['claude_code', 'codex'])
+const READ_CHUNK_BYTES = 1024 * 1024
+const PROGRESS_EVERY_MS = 100
+
+const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runner}:${session}`)
+
+const lastSegment = (path: string): string =>
+  path.split(/[\\/]/).filter((part) => part.length > 0).at(-1) ?? path
+
+const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.message : String(thrown))
+
+/* ------------------------------------------------------------- discovery -- */
+
+/** Which runner wrote the file at `relative`, judged by where it sits; `null` for anything else. */
+function runnerAt(relative: string, runner: Source['runner']): RunnerKind | null {
+  const claude = (): boolean => claudeLogPathOf(relative) !== null
+  const codex = (): boolean => codexLogPathOf(relative) !== null
+  const agy = (): boolean => agyLogPathOf(relative) !== null
+  switch (runner) {
+    case 'claude_code':
+      return claude() ? 'claude_code' : null
+    case 'codex':
+      return codex() ? 'codex' : null
+    case 'agy':
+      return agy() ? 'agy' : null
+    case 'mixed':
+      return agy() ? 'agy' : codex() ? 'codex' : claude() ? 'claude_code' : null
+  }
+}
+
+class Discovery {
+  readonly found = new Map<AbsPath, Found>()
+
+  readonly files: FileAccess
+  readonly source: Source
+  readonly problems: FileProblemReport[]
+  readonly signal: AbortSignal | undefined
+
+  /* Plain fields, not parameter properties: Node's type stripping, which app-check uses, refuses those. */
+  constructor(files: FileAccess, source: Source, problems: FileProblemReport[], signal: AbortSignal | undefined) {
+    this.files = files
+    this.source = source
+    this.problems = problems
+    this.signal = signal
+  }
+
+  /** The entries of `dir`, or `null`. A missing root and any unreadable folder are problems. */
+  async list(dir: AbsPath, isRoot: boolean): Promise<readonly DirEntry[] | null> {
+    this.signal?.throwIfAborted()
+    try {
+      return await this.files.list(dir)
+    } catch (thrown) {
+      if (!(thrown instanceof FileAccessError)) throw thrown
+      const quiet = !isRoot && (thrown.reason === 'not-found' || thrown.reason === 'not-a-directory')
+      if (!quiet) {
+        this.problems.push({
+          sourceId: this.source.id,
+          path: dir,
+          problem: { kind: 'unreadable', reason: thrown.reason },
+        })
+      }
+      return null
+    }
+  }
+
+  add(relative: string): void {
+    const runner = runnerAt(relative, this.source.runner)
+    if (runner === null) return
+    const path = joinPath(this.source.rootPath, relative)
+    this.found.set(path, { path, relative, runner })
+  }
+
+  async run(): Promise<ReadonlyMap<AbsPath, Found>> {
+    switch (this.source.runner) {
+      case 'claude_code':
+        await this.#claude()
+        break
+      case 'agy':
+        await this.#agy()
+        break
+      case 'codex':
+      case 'mixed':
+        await this.#walk(this.source.rootPath, '', true)
+        break
+    }
+    return this.found
+  }
+
+  /** `<slug>/<session>.jsonl` and `<slug>/<session>/subagents/agent-<id>.jsonl` only; never `tool-results/`. */
+  async #claude(): Promise<void> {
+    const root = this.source.rootPath
+    for (const slug of (await this.list(root, true)) ?? []) {
+      if (!slug.isDirectory) continue
+      for (const entry of (await this.list(joinPath(root, slug.name), false)) ?? []) {
+        if (!entry.isDirectory) {
+          this.add(`${slug.name}/${entry.name}`)
+          continue
+        }
+        const subagents = joinPath(root, slug.name, entry.name, 'subagents')
+        for (const sub of (await this.list(subagents, false)) ?? []) {
+          if (!sub.isDirectory) this.add(`${slug.name}/${entry.name}/subagents/${sub.name}`)
+        }
+      }
+    }
+  }
+
+  /** `brain/<cid>/.system_generated/logs/transcript_full.jsonl`; a folder without one drops out at `stat`. */
+  async #agy(): Promise<void> {
+    const brain = joinPath(this.source.rootPath, 'brain')
+    for (const entry of (await this.list(brain, false)) ?? []) {
+      if (entry.isDirectory) this.add(`brain/${entry.name}/.system_generated/logs/transcript_full.jsonl`)
+    }
+  }
+
+  async #walk(dir: AbsPath, prefix: string, isRoot: boolean): Promise<void> {
+    for (const entry of (await this.list(dir, isRoot)) ?? []) {
+      const relative = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`
+      if (entry.isDirectory) await this.#walk(joinPath(dir, entry.name), relative, false)
+      else this.add(relative)
+    }
+  }
+}
+
+/** An Antigravity root's `history.jsonl`, by session: where a session's folder comes from when no summary row names it. */
+async function agyHistoryOf(files: FileAccess, root: AbsPath): Promise<ReadonlyMap<SessionId, AbsPath>> {
+  const lines: string[] = []
+  try {
+    for await (const chunk of readLines(files, joinPath(root, 'history.jsonl'), 0)) lines.push(...chunk.lines)
+  } catch {
+    return new Map<SessionId, AbsPath>()
+  }
+  return agyHistoryCwds(lines)
+}
+
+/* --------------------------------------------------------------- feeding -- */
+
+interface FedFile {
+  readonly offset: number
+  readonly lines: number
+  readonly malformed: number
+  readonly unknown: number
+}
+
+/** Streams the lines of `path` from `from` into `assembler` as events of `session`. */
+async function feedFile(
+  files: FileAccess,
+  assembler: RunAssembler,
+  runner: RunnerKind,
+  session: SessionId,
+  path: AbsPath,
+  from: number,
+  linesBefore: number,
+  signal: AbortSignal | undefined,
+  onBytes: (bytes: number) => void,
+): Promise<FedFile> {
+  let offset = from
+  let lines = linesBefore
+  let malformed = 0
+  let unknown = 0
+  const options = signal === undefined ? { chunkBytes: READ_CHUNK_BYTES } : { chunkBytes: READ_CHUNK_BYTES, signal }
+  // A full read keeps each step's line ranges, so its detail can be read again.
+  const full = assembler.keep === 'full'
+  for await (const chunk of readLineRanges(files, path, from, options, full)) {
+    const starts = chunk.lineStarts
+    for (const [i, line] of chunk.lines.entries()) {
+      lines += 1
+      if (full) {
+        const start = starts[i] ?? chunk.endOffset
+        assembler.at({ path, offset: start, length: (starts[i + 1] ?? chunk.endOffset) - start - 1 })
+      }
+      let kind: 'record' | 'unknown' | 'malformed' | 'blank'
+      switch (runner) {
+        case 'claude_code': {
+          const outcome = parseClaudeLine(line, lines)
+          if (outcome.kind === 'record') assembler.addEvent(session, outcome.event)
+          kind = outcome.kind
+          break
+        }
+        case 'codex': {
+          const outcome = parseCodexLine(line, lines)
+          if (outcome.kind === 'record') assembler.addCodexEvent(session, outcome.event)
+          kind = outcome.kind
+          break
+        }
+        case 'agy': {
+          const outcome = parseAgyLine(line, lines)
+          if (outcome.kind === 'record') assembler.addAgyEvent(session, outcome.event)
+          kind = outcome.kind
+          break
+        }
+      }
+      if (kind === 'malformed') malformed += 1
+      else if (kind === 'unknown') unknown += 1
+    }
+    onBytes(chunk.endOffset - offset)
+    offset = chunk.endOffset
+  }
+  assembler.at(null)
+  assembler.endFile(session)
+  return { offset, lines, malformed, unknown }
+}
+
+/* ------------------------------------------------------------- the index -- */
+
+/** Per-run summaries kept between launches. */
+export class ScanIndex {
+  readonly #files = new Map<AbsPath, FileState>()
+  readonly #entries = new Map<RunId, ScanIndexEntry>()
+  readonly #warm = new Map<RunId, WarmRun>()
+  readonly #projects = new Map<ProjectId, ProjectState>()
+  readonly #cwdProject = new Map<AbsPath, ProjectId>()
+  /** Every center given out, kept for good. */
+  readonly #layout = new Map<ProjectId, GalaxySlot>()
+  #repriced = 0
+
+  private constructor() {
+    /* built by `fromSnapshot` */
+  }
+
+  /** A snapshot with another format starts empty, which forces a full scan. */
+  static fromSnapshot(snapshot: ScanIndexSnapshot | null): ScanIndex {
+    const index = new ScanIndex()
+    if (snapshot?.format !== SCAN_INDEX_FORMAT) return index
+    index.#load(snapshot)
+    index.#place()
+    return index
+  }
+
+  /** How many entries `fromSnapshot` repriced because the snapshot's `pricesVersion` was not `PRICES_VERSION`. */
+  get repricedOnLoad(): number {
+    return this.#repriced
+  }
+
+  /** How many runs hold an assembler that a grown file can resume. */
+  get warmRuns(): number {
+    return this.#warm.size
+  }
+
+  entries(): readonly ScanIndexEntry[] {
+    return [...this.#entries.values()]
+  }
+
+  entry(id: RunId): ScanIndexEntry | null {
+    return this.#entries.get(id) ?? null
+  }
+
+  /** Projects that hold at least one run. */
+  projects(): readonly Project[] {
+    const runs = new Map<ProjectId, number>()
+    for (const e of this.#entries.values()) runs.set(e.projectId, (runs.get(e.projectId) ?? 0) + 1)
+    const out: Project[] = []
+    for (const p of this.#projects.values()) {
+      const count = runs.get(p.id) ?? 0
+      if (count === 0) continue
+      out.push({
+        id: p.id,
+        name: p.name,
+        repoRoot: p.repoRoot,
+        worktreePaths: [...p.cwds].sort(),
+        galaxyCenter: this.#layout.get(p.id) ?? { x: 0, y: 0 },
+        galaxyRadius: galaxyRadius(count),
+      })
+    }
+    return out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  }
+
+  /**
+   * Reads one indexed run in full (`keep: 'full'`) for the record page: the same
+   * heads, parsers and assembler a scan uses, with every step, wait, idle gap and turn kept.
+   * The index itself does not change.
+   */
+  async openRun(files: FileAccess, host: ScanHost, id: RunId, sources: readonly Source[], options: OpenRunOptions): Promise<OpenedRun> {
+    const entry = this.#entries.get(id)
+    const source = sources.find((x) => x.id === entry?.sourceId)
+    const project = this.projects().find((p) => p.id === entry?.projectId)
+    if (entry === undefined || source === undefined || project === undefined) return { kind: 'not-found' }
+    const paths = [entry.rootFilePath, ...entry.fileFingerprints.map((f) => f.path).filter((p) => p !== entry.rootFilePath)]
+    const sizes = new Map<AbsPath, number>()
+    for (const path of paths) {
+      const info = await files.stat(path)
+      if (info === null || info.isDirectory) {
+        if (path === entry.rootFilePath) return { kind: 'missing', path }
+        continue
+      }
+      sizes.set(path, info.sizeBytes)
+    }
+    const total = [...sizes.values()].reduce((a, b) => a + b, 0)
+    const root = source.rootPath
+    const relativeOf = (path: AbsPath): string => path.slice(root.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
+    let agy: { rows: ReadonlyMap<string, AgySummaryRow>; history: ReadonlyMap<SessionId, AbsPath> } | null = null
+    const headOf = async (path: AbsPath): Promise<SessionFile | null> => {
+      switch (entry.runner) {
+        case 'claude_code':
+          return claudeSessionFile(files, root, relativeOf(path), source.id, options.now)
+        case 'codex':
+          return codexSessionFile(files, path, source.id, options.now)
+        case 'agy': {
+          agy ??= { rows: agySummariesById(await host.agySummaries(root).catch(() => [])), history: await agyHistoryOf(files, root) }
+          return agySessionFile(files, path, agy.rows, agy.history, source.id, options.now)
+        }
+      }
+    }
+    const rootHead = await headOf(entry.rootFilePath)
+    if (rootHead === null) return { kind: 'missing', path: entry.rootFilePath }
+    const assembler = new RunAssembler(rootHead, { sourceId: source.id, sourceLabel: source.label, project, keep: 'full' })
+    const read: LogFile[] = []
+    let done = 0
+    for (const path of paths) {
+      if (!sizes.has(path)) continue
+      const head = path === entry.rootFilePath ? rootHead : await headOf(path)
+      if (head === null) continue
+      if (path !== entry.rootFilePath) {
+        if (head.head.lineage.kind !== 'sub-agent') continue
+        assembler.addSession(head)
+      }
+      const fed = await feedFile(files, assembler, entry.runner, head.head.sessionId, path, 0, 0, options.signal, (bytes) => {
+        done += bytes
+        options.onBytes?.(done, total)
+      })
+      read.push({ ...head.file, byteOffset: fed.offset, malformedLineCount: fed.malformed, unknownEventCount: fed.unknown })
+    }
+    return { kind: 'open', record: assembler.finish(), files: read, bytes: total, sources: assembler.stepSources() }
+  }
+
+  logFilesOf(id: RunId): readonly LogFile[] {
+    const entry = this.#entries.get(id)
+    if (entry === undefined) return []
+    return entry.fileFingerprints.flatMap((fp) => {
+      const state = this.#files.get(fp.path)
+      return state === undefined ? [] : [state.log]
+    })
+  }
+
+  snapshot(): ScanIndexSnapshot {
+    const waiting: WaitingFile[] = []
+    for (const [path, state] of this.#files) {
+      if (!state.indexed) waiting.push({ path, runId: state.run })
+    }
+    return {
+      format: SCAN_INDEX_FORMAT,
+      pricesVersion: PRICES_VERSION,
+      files: [...this.#files.values()].map((s) => s.log),
+      projects: this.projects(),
+      entries: this.entries(),
+      waiting,
+      layout: [...this.#layout]
+        .map(([projectId, slot]) => ({ projectId, x: slot.x, y: slot.y }))
+        .sort((a, b) => (a.projectId < b.projectId ? -1 : a.projectId > b.projectId ? 1 : 0)),
+    }
+  }
+
+  /** Gives a center to every project that holds a run and has none yet. */
+  #place(): void {
+    const runs = new Map<ProjectId, number>()
+    const firstSeen = new Map<ProjectId, number>()
+    for (const e of this.#entries.values()) {
+      runs.set(e.projectId, (runs.get(e.projectId) ?? 0) + 1)
+      const at = Number(e.startedAt)
+      const seen = firstSeen.get(e.projectId)
+      if (seen === undefined || at < seen) firstSeen.set(e.projectId, at)
+    }
+    const fresh = [...runs.keys()]
+      .filter((id) => !this.#layout.has(id))
+      .map((id) => ({ id, firstSeen: firstSeen.get(id) ?? 0, runs: runs.get(id) ?? 0 }))
+    if (fresh.length === 0) return
+    const placed = [...this.#layout].map(([id, slot]) => ({ slot, runs: runs.get(id) ?? 0 }))
+    for (const [id, slot] of placeGalaxies(placed, fresh)) this.#layout.set(id, slot)
+  }
+
+  #load(snapshot: ScanIndexSnapshot): void {
+    const logs = new Map(snapshot.files.map((f) => [f.path, f]))
+    const reprice = snapshot.pricesVersion !== PRICES_VERSION
+    for (const stored of snapshot.entries) {
+      const entry = reprice ? repriced(stored) : stored
+      if (reprice) this.#repriced += 1
+      this.#entries.set(entry.runId, entry)
+      for (const fp of entry.fileFingerprints) {
+        const log = logs.get(fp.path) ?? logOfFingerprint(fp, entry)
+        this.#files.set(fp.path, { log, run: entry.runId, isRoot: fp.path === entry.rootFilePath, indexed: true })
+      }
+    }
+    for (const wait of snapshot.waiting) {
+      const log = logs.get(wait.path)
+      if (log === undefined || this.#files.has(wait.path)) continue
+      this.#files.set(wait.path, { log, run: wait.runId, isRoot: false, indexed: false })
+    }
+    for (const p of snapshot.projects) {
+      this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
+      for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
+    }
+    for (const row of snapshot.layout ?? []) this.#layout.set(row.projectId, { x: row.x, y: row.y })
+  }
+
+  /**
+   * Brings the index up to date with `sources`. Reads only new, grown and
+   * shrunk files, and the other files of a run that must be assembled again.
+   */
+  async update(
+    files: FileAccess,
+    host: ScanHost,
+    sources: readonly Source[],
+    options: ScanOptions,
+  ): Promise<ScanUpdate> {
+    if (options.mode === 'full') this.#forget(sources)
+    const changed = new Set<RunId>()
+    const removed = new Set<RunId>()
+    const projectsTouched = new Set<ProjectId>()
+    const problems: FileProblemReport[] = []
+    const newest = new Map<RunId, number>()
+
+    try {
+      for (const source of sources) {
+        await new SourceScan(this, files, host, source, options, problems, {
+          changed,
+          removed,
+          projectsTouched,
+          newest,
+        }).run()
+      }
+    } catch (thrown) {
+      if (options.signal?.aborted === true) this.#forgetUnfinished()
+      // A project first seen before the scan stopped keeps its runs, so it needs its center now,
+      // not at the next scan: `projects()` would put it at the origin until then.
+      this.#place()
+      throw thrown
+    }
+    this.#coolDown(newest)
+    this.#place()
+
+    for (const [path, state] of this.#files) {
+      if (state.indexed || (state.run !== null && this.#entries.has(state.run))) continue
+      problems.push({ sourceId: state.log.sourceId, path, problem: { kind: 'no-root', runId: state.run } })
+    }
+
+    return {
+      changedRunIds: [...changed].filter((id) => !removed.has(id) || this.#entries.has(id)),
+      removedRunIds: [...removed].filter((id) => !this.#entries.has(id)),
+      changedProjectIds: [...projectsTouched].sort(),
+      problems,
+    }
+  }
+
+  /**
+   * What the index holds for each source, for the Sources screen. One pass over
+   * the files and the entries; a source with nothing indexed is absent.
+   */
+  sourceSummaries(): ReadonlyMap<SourceId, SourceSummary> {
+    const out = new Map<SourceId, MutableSummary>()
+    const of = (id: SourceId): MutableSummary => {
+      let found = out.get(id)
+      if (found === undefined) {
+        found = {
+          runCount: 0,
+          fileCount: 0,
+          totalBytes: 0,
+          minStartedAt: null,
+          maxEndedAt: null,
+          malformedLineCount: 0,
+          unknownEventCount: 0,
+        }
+        out.set(id, found)
+      }
+      return found
+    }
+    for (const state of this.#files.values()) {
+      const s = of(state.log.sourceId)
+      s.fileCount += 1
+      s.totalBytes += state.log.sizeBytes
+      s.malformedLineCount += state.log.malformedLineCount
+      s.unknownEventCount += state.log.unknownEventCount
+    }
+    for (const e of this.#entries.values()) {
+      const s = of(e.sourceId)
+      s.runCount += 1
+      if (s.minStartedAt === null || e.startedAt < s.minStartedAt) s.minStartedAt = e.startedAt
+      if (s.maxEndedAt === null || e.endedAt > s.maxEndedAt) s.maxEndedAt = e.endedAt
+    }
+    return out
+  }
+
+  /**
+   * Drops every file and run of source `id` (`removeSource`). Projects left with
+   * no run stay known but out of `projects()`, so a source added back finds them again.
+   */
+  removeSource(id: SourceId): SourceRemoval {
+    const removedRunIds: RunId[] = []
+    const projects = new Set<ProjectId>()
+    let removedFiles = 0
+    for (const [path, state] of [...this.#files]) {
+      if (state.log.sourceId !== id) continue
+      this.#files.delete(path)
+      removedFiles += 1
+    }
+    for (const [runId, entry] of [...this.#entries]) {
+      if (entry.sourceId !== id) continue
+      this.#entries.delete(runId)
+      this.#warm.delete(runId)
+      removedRunIds.push(runId)
+      projects.add(entry.projectId)
+    }
+    return { removedRunIds, changedProjectIds: [...projects].sort(), removedFiles }
+  }
+
+  /**
+   * Writes `label` into each run of source `id` (`relabelSource`) and returns the
+   * runs it changed. Their warm assemblers hold the old label, so they go cold: the next
+   * change to such a run reads it again under the new one.
+   */
+  relabelSource(id: SourceId, label: string): SourceRelabel {
+    const changedRunIds: RunId[] = []
+    const projects = new Set<ProjectId>()
+    for (const [runId, entry] of this.#entries) {
+      if (entry.sourceId !== id) continue
+      this.#warm.delete(runId)
+      if (entry.sourceLabel === label) continue
+      this.#entries.set(runId, { ...entry, sourceLabel: label })
+      changedRunIds.push(runId)
+      projects.add(entry.projectId)
+    }
+    return { changedRunIds, changedProjectIds: [...projects].sort() }
+  }
+
+  /**
+   * Takes the files and runs of sources `ids` from `snapshot`, in place of what this
+   * index holds for them; every other source stays as it is. Another reader scanned
+   * those sources (the app's WSL reader writes such a snapshot), so this reads no file.
+   * Rows of other sources in `snapshot` are ignored. A snapshot of another `format`
+   * holds nothing usable and changes nothing. Projects merge: a cwd takes the
+   * snapshot's answer, and a project keeps the cwds it already knew.
+   */
+  adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[]): ScanUpdate {
+    const empty: ScanUpdate = { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems: [] }
+    if (snapshot.format !== SCAN_INDEX_FORMAT) return empty
+    const wanted = new Set(ids)
+    const before = new Map<RunId, ScanIndexEntry>()
+    for (const [id, entry] of this.#entries) if (wanted.has(entry.sourceId)) before.set(id, entry)
+
+    for (const [path, state] of [...this.#files]) if (wanted.has(state.log.sourceId)) this.#files.delete(path)
+    for (const id of before.keys()) {
+      this.#entries.delete(id)
+      this.#warm.delete(id)
+    }
+
+    const reprice = snapshot.pricesVersion !== PRICES_VERSION
+    const logs = new Map(snapshot.files.map((f) => [f.path, f]))
+    const after = new Map<RunId, ScanIndexEntry>()
+    for (const stored of snapshot.entries) {
+      if (!wanted.has(stored.sourceId)) continue
+      const entry = reprice ? repriced(stored) : stored
+      after.set(entry.runId, entry)
+      this.#entries.set(entry.runId, entry)
+      for (const fp of entry.fileFingerprints) {
+        const log = logs.get(fp.path) ?? logOfFingerprint(fp, entry)
+        this.#files.set(fp.path, { log, run: entry.runId, isRoot: fp.path === entry.rootFilePath, indexed: true })
+      }
+    }
+    for (const wait of snapshot.waiting) {
+      const log = logs.get(wait.path)
+      if (log === undefined || !wanted.has(log.sourceId) || this.#files.has(wait.path)) continue
+      this.#files.set(wait.path, { log, run: wait.runId, isRoot: false, indexed: false })
+    }
+    for (const p of snapshot.projects) {
+      const known = this.#projects.get(p.id)
+      if (known === undefined) {
+        this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
+      } else {
+        for (const cwd of p.worktreePaths) known.cwds.add(cwd)
+      }
+      for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
+    }
+
+    // The snapshot's own layout is another index's: centers here are this index's to give.
+    this.#place()
+
+    const changed: RunId[] = []
+    const removed: RunId[] = []
+    const projects = new Set<ProjectId>()
+    for (const [id, entry] of after) {
+      const old = before.get(id)
+      if (old !== undefined && JSON.stringify(old) === JSON.stringify(entry)) continue
+      changed.push(id)
+      projects.add(entry.projectId)
+      if (old !== undefined) projects.add(old.projectId)
+    }
+    for (const [id, old] of before) {
+      if (after.has(id)) continue
+      removed.push(id)
+      projects.add(old.projectId)
+    }
+    return { changedRunIds: changed.sort(), removedRunIds: removed.sort(), changedProjectIds: [...projects].sort(), problems: [] }
+  }
+
+  /**
+   * Forgets what `sources` hold before a full update. When they hold all of the
+   * index, it starts empty, projects and all; otherwise the other sources' runs stay.
+   */
+  #forget(sources: readonly Source[]): void {
+    const ids = new Set(sources.map((s) => s.id))
+    const all =
+      [...this.#files.values()].every((s) => ids.has(s.log.sourceId)) &&
+      [...this.#entries.values()].every((e) => ids.has(e.sourceId))
+    if (all) {
+      this.#files.clear()
+      this.#entries.clear()
+      this.#warm.clear()
+      this.#projects.clear()
+      this.#cwdProject.clear()
+      return
+    }
+    for (const [path, state] of [...this.#files]) if (ids.has(state.log.sourceId)) this.#files.delete(path)
+    for (const [id, entry] of [...this.#entries]) {
+      if (!ids.has(entry.sourceId)) continue
+      this.#entries.delete(id)
+      this.#warm.delete(id)
+    }
+  }
+
+  /**
+   * After an abort, forgets each root file the update placed but never indexed.
+   * Kept, it would wait unchanged in the snapshot, and no later update would read it.
+   * A root whose assembly failed in a finished update stays, as before, until it changes.
+   */
+  #forgetUnfinished(): void {
+    for (const [path, state] of [...this.#files]) {
+      if (state.isRoot && !state.indexed && (state.run === null || !this.#entries.has(state.run))) {
+        this.#files.delete(path)
+      }
+    }
+  }
+
+  /** Keeps at most `WARM_RUNS` warm runs: those whose files were written last. */
+  #coolDown(newest: ReadonlyMap<RunId, number>): void {
+    if (this.#warm.size <= WARM_RUNS) return
+    const age = (id: RunId): number => newest.get(id) ?? this.#entries.get(id)?.endedAt ?? 0
+    const keep = new Set([...this.#warm.keys()].sort((a, b) => age(b) - age(a)).slice(0, WARM_RUNS))
+    for (const id of [...this.#warm.keys()]) if (!keep.has(id)) this.#warm.delete(id)
+  }
+
+  /* --------------------------------------------- state for SourceScan -- */
+
+  /** @internal */
+  get _files(): Map<AbsPath, FileState> {
+    return this.#files
+  }
+
+  /** @internal */
+  get _entries(): Map<RunId, ScanIndexEntry> {
+    return this.#entries
+  }
+
+  /** @internal */
+  get _warm(): Map<RunId, WarmRun> {
+    return this.#warm
+  }
+
+  /** @internal Asks the host about every `cwd` not yet placed, all at once. */
+  async _resolveCwds(host: ScanHost, cwds: Iterable<AbsPath>): Promise<void> {
+    const unknown = [...new Set(cwds)].filter((cwd) => !this.#cwdProject.has(cwd))
+    const common = await Promise.all(unknown.map((cwd) => host.gitCommonDir(cwd).catch(() => null)))
+    unknown.forEach((cwd, i) => {
+      const repoRoot = projectRootOf(cwd, common[i] ?? null)
+      let id: ProjectId
+      try {
+        id = projectId(repoRoot)
+      } catch {
+        return
+      }
+      let project = this.#projects.get(id)
+      if (project === undefined) {
+        project = { id, name: lastSegment(repoRoot), repoRoot, cwds: new Set() }
+        this.#projects.set(id, project)
+      }
+      project.cwds.add(cwd)
+      this.#cwdProject.set(cwd, id)
+    })
+  }
+
+  /** @internal The project of a run whose root ran in `cwd`. Call `_resolveCwds` first. */
+  _projectOf(cwd: AbsPath | null): Project {
+    const id = cwd === null ? UNASSIGNED : (this.#cwdProject.get(cwd) ?? UNASSIGNED)
+    let state = this.#projects.get(id)
+    if (state === undefined) {
+      state = { id: UNASSIGNED, name: 'unassigned', repoRoot: null, cwds: new Set() }
+      this.#projects.set(UNASSIGNED, state)
+    }
+    return {
+      id: state.id,
+      name: state.name,
+      repoRoot: state.repoRoot,
+      worktreePaths: [],
+      galaxyCenter: { x: 0, y: 0 },
+      galaxyRadius: 0,
+    }
+  }
+}
+
+/** Every model's tokens priced again at the run's start. */
+function repriced(entry: ScanIndexEntry): ScanIndexEntry {
+  const parts = entry.tokensByModel.map((t) => ({ model: t.model, tokens: t.tokens, at: entry.startedAt }))
+  return { ...entry, costEstimate: costEstimateOf(parts) }
+}
+
+/** A `LogFile` rebuilt from an entry's fingerprint when the snapshot's `files` lacks it. */
+const logOfFingerprint = (fp: FileFingerprint, entry: ScanIndexEntry): LogFile => ({
+  path: fp.path,
+  sourceId: entry.sourceId,
+  runner: entry.runner,
+  sizeBytes: fp.sizeBytes,
+  mtimeMs: fp.mtimeMs,
+  byteOffset: fp.byteOffset,
+  isSubAgentFile: fp.path !== entry.rootFilePath,
+  malformedLineCount: 0,
+  unknownEventCount: 0,
+  cachedAt: entry.endedAt,
+})
+
+/* ------------------------------------------------------ one source scan -- */
+
+interface Tallies {
+  readonly changed: Set<RunId>
+  readonly removed: Set<RunId>
+  readonly projectsTouched: Set<ProjectId>
+  readonly newest: Map<RunId, number>
+}
+
+class SourceScan {
+  readonly #stats = new Map<AbsPath, FileStat>()
+  readonly #heads = new Map<AbsPath, SessionFile>()
+  #found: ReadonlyMap<AbsPath, Found> = new Map()
+  #agyRows: Promise<ReadonlyMap<string, AgySummaryRow>> | null = null
+  #agyHistory: Promise<ReadonlyMap<SessionId, AbsPath>> | null = null
+  #filesDone = 0
+  #filesTotal: number | null = null
+  #bytesDone = 0
+  #bytesTotal: number | null = null
+  #lastEmit: number | null = null
+  #lastEmitFiles = 0
+
+  readonly index: ScanIndex
+  readonly files: FileAccess
+  readonly host: ScanHost
+  readonly source: Source
+  readonly options: ScanOptions
+  readonly problems: FileProblemReport[]
+  readonly tallies: Tallies
+
+  constructor(
+    index: ScanIndex,
+    files: FileAccess,
+    host: ScanHost,
+    source: Source,
+    options: ScanOptions,
+    problems: FileProblemReport[],
+    tallies: Tallies,
+  ) {
+    this.index = index
+    this.files = files
+    this.host = host
+    this.source = source
+    this.options = options
+    this.problems = problems
+    this.tallies = tallies
+  }
+
+  get #signal(): AbortSignal | undefined {
+    return this.options.signal
+  }
+
+  async run(): Promise<void> {
+    this.#emit(true)
+    this.#found = await new Discovery(this.files, this.source, this.problems, this.#signal).run()
+    this.#filesTotal = this.#found.size
+
+    const unreadable = new Set<AbsPath>()
+    for (const found of this.#found.values()) {
+      this.#signal?.throwIfAborted()
+      try {
+        const info = await this.files.stat(found.path)
+        if (info !== null && !info.isDirectory) this.#stats.set(found.path, info)
+      } catch (thrown) {
+        if (!(thrown instanceof FileAccessError)) throw thrown
+        unreadable.add(found.path)
+        this.#problem(found.path, { kind: 'unreadable', reason: thrown.reason })
+      }
+    }
+    this.#filesTotal = this.#stats.size
+
+    const dirty = new Set<RunId>()
+    const cold = new Set<RunId>()
+    const fresh: AbsPath[] = []
+    const files = this.index._files
+    const entries = this.index._entries
+
+    /* what moved, by stat alone */
+    for (const [path, info] of this.#stats) {
+      const state = files.get(path)
+      const same = state?.log.mtimeMs === info.mtimeMs && state.log.sizeBytes === info.sizeBytes
+      const run = state?.run ?? null
+      const inRun = run !== null && entries.has(run)
+      /* new; placed in a run but never read into it; or waiting and changed */
+      if (state === undefined || (inRun && !state.indexed) || (!inRun && !same)) {
+        fresh.push(path)
+        continue
+      }
+      if (same || state.run === null) {
+        /* current, or waiting and unchanged: nothing to read */
+        this.#filesDone += 1
+        this.#emit(false)
+        continue
+      }
+      dirty.add(state.run)
+      if (info.sizeBytes < state.log.byteOffset) cold.add(state.run)
+    }
+
+    /* what is gone */
+    for (const [path, state] of [...files]) {
+      if (state.log.sourceId !== this.source.id) continue
+      if (this.#stats.has(path) || unreadable.has(path)) continue
+      files.delete(path)
+      if (!state.indexed || state.run === null || !entries.has(state.run)) continue
+      if (state.isRoot) this.#removeRun(state.run)
+      else {
+        dirty.add(state.run)
+        cold.add(state.run)
+      }
+    }
+
+    /* new files, and files still waiting for a root: read their heads */
+    for (const path of fresh) {
+      this.#signal?.throwIfAborted()
+      const head = await this.#headOf(path)
+      this.#filesDone += 1
+      this.#emit(false)
+      if (head === null) continue
+      const run = this.#runOf(path, head)
+      const isRoot = head.head.lineage.kind !== 'sub-agent'
+      const info = this.#stats.get(path)
+      if (info === undefined) continue
+      files.set(path, {
+        log: { ...head.file, sizeBytes: info.sizeBytes, mtimeMs: info.mtimeMs, byteOffset: 0 },
+        run,
+        isRoot,
+        indexed: false,
+      })
+      if (run === null) continue
+      dirty.add(run)
+      if (isRoot || !this.index._warm.has(run)) cold.add(run)
+    }
+
+    /* the plans */
+    const plans: Plan[] = []
+    for (const run of dirty) {
+      const plan = this.#plan(run, cold.has(run))
+      if (plan !== null) plans.push(plan)
+    }
+
+    /* heads and cwds for cold runs, then one batch of git calls */
+    for (const plan of plans) {
+      if (!plan.cold) continue
+      this.#signal?.throwIfAborted()
+      plan.heads = await this.#headsOf(plan)
+      const [rootPath] = plan.paths
+      const root = rootPath === undefined ? undefined : plan.heads?.get(rootPath)
+      plan.cwd = root?.head.cwd.kind === 'read' ? root.head.cwd.value : null
+    }
+    await this.index._resolveCwds(
+      this.host,
+      plans.flatMap((p) => (p.cwd === null ? [] : [p.cwd])),
+    )
+
+    this.#bytesTotal = plans.reduce((n, p) => n + this.#bytesToRead(p), 0)
+    this.#emit(true)
+
+    for (const plan of plans) {
+      this.#signal?.throwIfAborted()
+      try {
+        if (plan.cold) await this.#assembleCold(plan)
+        else await this.#resume(plan)
+      } catch (thrown) {
+        this.index._warm.delete(plan.run)
+        if (this.#signal?.aborted === true) throw thrown
+        if (thrown instanceof FileAccessError) {
+          this.#problem(thrown.path, { kind: 'unreadable', reason: thrown.reason })
+        } else {
+          const [rootPath] = plan.paths
+          if (rootPath !== undefined) this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
+        }
+      }
+    }
+    this.#emit(true)
+  }
+
+  /* ---------------------------------------------------------- planning -- */
+
+  #plan(run: RunId, cold: boolean): Plan | null {
+    const files = this.index._files
+    let root: AbsPath | null = null
+    const subs: AbsPath[] = []
+    for (const [path, state] of files) {
+      if (state.run !== run) continue
+      if (state.isRoot && root === null) root = path
+      else subs.push(path)
+    }
+    if (root === null) {
+      this.#removeRun(run)
+      return null
+    }
+    const runner = files.get(root)?.log.runner
+    if (runner === undefined) return null
+    subs.sort()
+    const warm = this.index._warm.get(run)
+    const paths = [root, ...subs]
+    const resumable =
+      !cold &&
+      warm !== undefined &&
+      RESUMABLE.has(runner) &&
+      warm.sessions.has(root) &&
+      paths.every((p) => warm.sessions.has(p) || this.#heads.has(p))
+    return { run, runner, paths, cold: !resumable, heads: null, cwd: null }
+  }
+
+  #bytesToRead(plan: Plan): number {
+    const files = this.index._files
+    let bytes = 0
+    for (const path of plan.paths) {
+      const size = this.#stats.get(path)?.sizeBytes ?? 0
+      const state = files.get(path)
+      const warm = this.index._warm.get(plan.run)
+      const from = !plan.cold && state !== undefined && warm?.sessions.has(path) === true ? state.log.byteOffset : 0
+      bytes += Math.max(0, size - from)
+    }
+    return bytes
+  }
+
+  async #headsOf(plan: Plan): Promise<Map<AbsPath, SessionFile> | null> {
+    const heads = new Map<AbsPath, SessionFile>()
+    for (const path of plan.paths) {
+      const head = this.#heads.get(path) ?? (await this.#headOf(path))
+      if (head === null) {
+        if (path === plan.paths[0]) return null
+        continue
+      }
+      heads.set(path, head)
+    }
+    return heads
+  }
+
+  async #headOf(path: AbsPath): Promise<SessionFile | null> {
+    const cached = this.#heads.get(path)
+    if (cached !== undefined) return cached
+    const found = this.#found.get(path)
+    if (found === undefined) return null
+    const now = this.options.now
+    const id = this.source.id
+    let head: SessionFile | null
+    switch (found.runner) {
+      case 'claude_code':
+        head = await claudeSessionFile(this.files, this.source.rootPath, found.relative, id, now)
+        break
+      case 'codex':
+        head = await codexSessionFile(this.files, path, id, now)
+        break
+      case 'agy':
+        head = await agySessionFile(this.files, path, await this.#rows(), await this.#history(), id, now)
+        break
+    }
+    if (head === null) {
+      this.#problem(path, { kind: 'unreadable', reason: 'io' })
+      return null
+    }
+    this.#heads.set(path, head)
+    return head
+  }
+
+  #runOf(path: AbsPath, head: SessionFile): RunId | null {
+    const runner = head.file.runner
+    switch (runner) {
+      case 'claude_code': {
+        const at = claudeLogPathOf(this.#found.get(path)?.relative ?? '')
+        return at === null ? null : runIdOf(runner, at.session)
+      }
+      case 'codex': {
+        const session = codexRunOf(head)
+        return session === null ? null : runIdOf(runner, session)
+      }
+      case 'agy': {
+        const session = agyRunOf(head)
+        return session === null ? null : runIdOf(runner, session)
+      }
+    }
+  }
+
+  /** Read once per update, and only when an `agy` head is needed. */
+  #rows(): Promise<ReadonlyMap<string, AgySummaryRow>> {
+    this.#agyRows ??= this.host
+      .agySummaries(this.source.rootPath)
+      .catch(() => [])
+      .then((rows) => agySummariesById(rows))
+    return this.#agyRows
+  }
+
+  #history(): Promise<ReadonlyMap<SessionId, AbsPath>> {
+    this.#agyHistory ??= agyHistoryOf(this.files, this.source.rootPath)
+    return this.#agyHistory
+  }
+
+  /* -------------------------------------------------------- assembling -- */
+
+  async #assembleCold(plan: Plan): Promise<void> {
+    const heads = plan.heads ?? (await this.#headsOf(plan))
+    const [rootPath] = plan.paths
+    const root = rootPath === undefined ? undefined : heads?.get(rootPath)
+    if (heads === null || root === undefined) return
+    const project = this.index._projectOf(plan.cwd)
+    const assembler = new RunAssembler(root, {
+      sourceId: this.source.id,
+      sourceLabel: this.source.label,
+      project,
+      keep: 'summary',
+    })
+    const sessions = new Map<AbsPath, WarmSession>()
+    const logs = new Map<AbsPath, LogFile>()
+    for (const path of plan.paths) {
+      const head = heads.get(path)
+      if (head === undefined) continue
+      if (path !== rootPath) {
+        if (head.head.lineage.kind !== 'sub-agent') continue
+        assembler.addSession(head)
+      }
+      const fed = await this.#feed(assembler, plan.runner, head.head.sessionId, path, 0, 0)
+      sessions.set(path, { session: head.head.sessionId, lines: fed.lines })
+      logs.set(path, this.#logAfter(head.file, path, fed, null))
+    }
+    this.#commit(plan, assembler, project, sessions, logs)
+  }
+
+  async #resume(plan: Plan): Promise<void> {
+    const warm = this.index._warm.get(plan.run)
+    if (warm === undefined) return
+    const files = this.index._files
+    const logs = new Map<AbsPath, LogFile>()
+    for (const path of plan.paths) {
+      const state = files.get(path)
+      const info = this.#stats.get(path)
+      if (state === undefined || info === undefined) continue
+      const known = warm.sessions.get(path)
+      if (known !== undefined) {
+        if (state.log.mtimeMs === info.mtimeMs && state.log.sizeBytes === info.sizeBytes) continue
+        const fed = await this.#feed(warm.assembler, plan.runner, known.session, path, state.log.byteOffset, known.lines)
+        known.lines = fed.lines
+        logs.set(path, this.#logAfter(state.log, path, fed, state.log))
+        continue
+      }
+      const head = this.#heads.get(path)
+      if (head?.head.lineage.kind !== 'sub-agent') continue
+      warm.assembler.addSession(head)
+      const fed = await this.#feed(warm.assembler, plan.runner, head.head.sessionId, path, 0, 0)
+      warm.sessions.set(path, { session: head.head.sessionId, lines: fed.lines })
+      logs.set(path, this.#logAfter(head.file, path, fed, null))
+    }
+    this.#commit(plan, warm.assembler, warm.project, warm.sessions, logs)
+  }
+
+  #feed(
+    assembler: RunAssembler,
+    runner: RunnerKind,
+    session: SessionId,
+    path: AbsPath,
+    from: number,
+    lines: number,
+  ): Promise<FedFile> {
+    return feedFile(this.files, assembler, runner, session, path, from, lines, this.#signal, (bytes) => {
+      this.#bytesDone += bytes
+      this.#emit(false)
+    })
+  }
+
+  #logAfter(base: LogFile, path: AbsPath, fed: FedFile, previous: LogFile | null): LogFile {
+    const info = this.#stats.get(path)
+    const malformed = fed.malformed + (previous?.malformedLineCount ?? 0)
+    const unknown = fed.unknown + (previous?.unknownEventCount ?? 0)
+    if (fed.malformed > 0) this.#problem(path, { kind: 'malformed-lines', count: malformed })
+    if (fed.unknown > 0) this.#problem(path, { kind: 'unknown-events', count: unknown })
+    return {
+      ...base,
+      sizeBytes: info?.sizeBytes ?? base.sizeBytes,
+      mtimeMs: info?.mtimeMs ?? base.mtimeMs,
+      byteOffset: fed.offset,
+      malformedLineCount: malformed,
+      unknownEventCount: unknown,
+      cachedAt: this.options.now,
+    }
+  }
+
+  /** Writes the run's entry and its files' fingerprints once every file is read. */
+  #commit(
+    plan: Plan,
+    assembler: RunAssembler,
+    project: Project,
+    sessions: Map<AbsPath, WarmSession>,
+    logs: ReadonlyMap<AbsPath, LogFile>,
+  ): void {
+    const files = this.index._files
+    const [rootPath] = plan.paths
+    for (const [path, log] of logs) {
+      files.set(path, { log, run: plan.run, isRoot: path === rootPath, indexed: sessions.has(path) })
+    }
+    const fingerprints: FileFingerprint[] = []
+    for (const path of plan.paths) {
+      const log = files.get(path)?.log
+      if (log === undefined || !sessions.has(path)) continue
+      fingerprints.push({ path, mtimeMs: log.mtimeMs, sizeBytes: log.sizeBytes, byteOffset: log.byteOffset })
+    }
+    const summary = assembler.summarize(fingerprints)
+    const entry: ScanIndexEntry = {
+      ...summary,
+      filesTouched: summary.filesTouched.slice(0, FILES_TOUCHED_CAP),
+    }
+    const before = this.index._entries.get(plan.run)
+    if (before !== undefined) this.tallies.projectsTouched.add(before.projectId)
+    this.index._entries.set(plan.run, entry)
+    this.tallies.changed.add(plan.run)
+    this.tallies.projectsTouched.add(entry.projectId)
+    this.tallies.newest.set(plan.run, fingerprints.reduce((n, f) => Math.max(n, f.mtimeMs), 0))
+    if (RESUMABLE.has(plan.runner)) this.index._warm.set(plan.run, { assembler, project, sessions })
+    else this.index._warm.delete(plan.run)
+  }
+
+  #removeRun(run: RunId): void {
+    const entry = this.index._entries.get(run)
+    if (entry === undefined) return
+    this.index._entries.delete(run)
+    this.index._warm.delete(run)
+    for (const state of this.index._files.values()) if (state.run === run) state.indexed = false
+    this.tallies.removed.add(run)
+    this.tallies.projectsTouched.add(entry.projectId)
+  }
+
+  /* ------------------------------------------------------- reporting -- */
+
+  #problem(path: AbsPath, problem: FileProblem): void {
+    this.problems.push({ sourceId: this.source.id, path, problem })
+  }
+
+  #emit(force: boolean): void {
+    const onProgress = this.options.onProgress
+    if (onProgress === undefined) return
+    const clock = this.options.clock
+    if (!force) {
+      if (clock !== undefined) {
+        const t = clock()
+        if (this.#lastEmit !== null && t - this.#lastEmit < PROGRESS_EVERY_MS) return
+        this.#lastEmit = t
+      } else {
+        const step = Math.max(1, Math.ceil((this.#filesTotal ?? 100) / 100))
+        if (this.#filesDone - this.#lastEmitFiles < step) return
+      }
+    } else if (clock !== undefined) {
+      this.#lastEmit = clock()
+    }
+    this.#lastEmitFiles = this.#filesDone
+    let runs = 0
+    for (const e of this.index._entries.values()) if (e.sourceId === this.source.id) runs += 1
+    onProgress({
+      sourceId: this.source.id,
+      filesDone: this.#filesDone,
+      filesTotal: this.#filesTotal,
+      bytesDone: this.#bytesDone,
+      bytesTotal: this.#bytesTotal,
+      runsIndexed: runs,
+    })
+  }
+}

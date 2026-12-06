@@ -1,0 +1,92 @@
+/**
+ * Assembles one Claude Code run from its files.
+ *
+ * `claudeSessionFile` reads a transcript's head and size, and
+ * `assembleClaudeRun` streams the root file and then each sub-agent file,
+ * a line at a time, into a `RunAssembler`. Neither holds a whole file.
+ *
+ * Written new. Pure: every read goes through `FileAccess`.
+ */
+
+import { claudeLogPathOf, readClaudeHeadFile } from '../claude-head.js'
+import type { EventTally } from '../events/common.js'
+import { parseClaudeLine } from '../events/claude.js'
+import type { FileAccess } from '../file-access.js'
+import { readLines } from '../file-access.js'
+import type { AbsPath, Instant, SourceId } from '../primitives.js'
+import { joinPath } from '../primitives.js'
+import type { RunAssemblerOptions, SessionFile } from './run-assembler.js'
+import { RunAssembler } from './run-assembler.js'
+
+export { claudeStepFacts, feedClaudeEvent } from './claude-events.js'
+
+/**
+ * A Claude Code transcript's head and file record, or `null` when `relative`
+ * is not a transcript path, the head could not be read, or the file is gone.
+ * `cachedAt` stamps the `LogFile`; the caller reads the clock.
+ */
+export async function claudeSessionFile(
+  files: FileAccess,
+  projectsRoot: AbsPath,
+  relative: string,
+  sourceId: SourceId,
+  cachedAt: Instant,
+): Promise<SessionFile | null> {
+  const at = claudeLogPathOf(relative)
+  if (at === null) return null
+  const path = joinPath(projectsRoot, relative)
+  const info = await files.stat(path)
+  if (info === null || info.isDirectory) return null
+  const head = await readClaudeHeadFile(files, projectsRoot, relative)
+  if (head.kind !== 'head') return null
+  return {
+    head: head.head,
+    file: {
+      path,
+      sourceId,
+      runner: 'claude_code',
+      sizeBytes: info.sizeBytes,
+      mtimeMs: info.mtimeMs,
+      byteOffset: 0,
+      isSubAgentFile: at.kind === 'sub-agent',
+      malformedLineCount: 0,
+      unknownEventCount: 0,
+      cachedAt,
+    },
+  }
+}
+
+async function feedFile(
+  files: FileAccess,
+  assembler: RunAssembler,
+  session: SessionFile,
+  tally: EventTally | undefined,
+): Promise<void> {
+  let lineNumber = 0
+  for await (const chunk of readLines(files, session.file.path, 0)) {
+    for (const line of chunk.lines) {
+      lineNumber += 1
+      const outcome = parseClaudeLine(line, lineNumber, tally)
+      if (outcome.kind === 'record') assembler.addEvent(session.head.sessionId, outcome.event)
+    }
+  }
+}
+
+/**
+ * Streams a Claude Code run's root file, then each sub-agent file, into a new
+ * `RunAssembler`, and returns it for `finish()` (full mode) or `summarize()`.
+ * A partly written last line is held back, as `readLines` does.
+ */
+export async function assembleClaudeRun(
+  files: FileAccess,
+  root: SessionFile,
+  subAgents: readonly SessionFile[],
+  options: RunAssemblerOptions,
+  tally?: EventTally,
+): Promise<RunAssembler> {
+  const assembler = new RunAssembler(root, options)
+  for (const sub of subAgents) assembler.addSession(sub)
+  await feedFile(files, assembler, root, tally)
+  for (const sub of subAgents) await feedFile(files, assembler, sub, tally)
+  return assembler
+}

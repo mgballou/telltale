@@ -1,0 +1,3 @@
+{"timestamp":"2026-10-02T03:00:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":97,"window_minutes":300,"resets_at":1790917200},"secondary":{"used_percent":40,"window_minutes":10080,"resets_at":1791342000}}}}
+{"timestamp":"2026-10-02T03:00:02.000Z","type":"event_msg","payload":{"type":"task_complete","error":{"message":"Usage limit reached.","codex_error_info":"usage_limit_exceeded"}}}
+{"timestamp":"2026-10-02T03:10:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":12,"window_minutes":300,"resets_at":1790917200},"secondary":{"used_percent":40,"window_minutes":10080,"resets_at":1791342000}}}}
