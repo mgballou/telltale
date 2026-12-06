@@ -33,6 +33,11 @@ function countsOf(view: IndexView) {
     projects: view.projectGalaxies.length,
     days: view.dailyStrip.length,
     stripVisible: view.dailyStrip.reduce((n, d) => n + d.visibleRuns, 0),
+    // Per day, for `app-check strip`: each day's start, all its runs and the shown ones.
+    dailyDates: view.dailyStrip.map((d) => Number(d.date)),
+    dailyTotal: view.dailyStrip.map((d) => d.totalRuns),
+    dailyVisible: view.dailyStrip.map((d) => d.visibleRuns),
+    brushRange: view.brushRange,
     visibleTokens: view.visibleTokens,
     cost: view.visibleCostEstimate.kind,
     // `app-check rail` matches the rail against these.
@@ -56,6 +61,7 @@ export function IndexReadout({ reader }: { readonly reader: StartedReader | null
   const [brush, setBrush] = useState('')
   const [zone, setZone] = useState('')
   const [times, setTimes] = useState('1')
+  const [asOfText, setAsOfText] = useState('')
   const [said, setSaid] = useState('')
 
   if (reader === null) return null
@@ -67,7 +73,8 @@ export function IndexReadout({ reader }: { readonly reader: StartedReader | null
       return
     }
     const count = Math.max(1, Math.min(100, Number(times) || 1))
-    const asOf = Date.now()
+    // A typed `asOf` asks what the Index asked (`app-check strip`); empty is now.
+    const asOf = asOfText.trim() === '' || !Number.isFinite(Number(asOfText)) ? Date.now() : Number(asOfText)
     const filters: IndexFilter[] = []
     const base: Omit<IndexViewRequest, 'asOf'> = {
       range: key,
@@ -84,7 +91,7 @@ export function IndexReadout({ reader }: { readonly reader: StartedReader | null
       const reply = await reader.client.getIndexView(request)
       const wallMs = performance.now() - t0
       const detail = reply.ok
-        ? { range: key, i, cached: i === count, ok: true, elapsed: reply.meta.elapsed, wallMs, bytes: JSON.stringify(reply.value).length, ...countsOf(reply.value) }
+        ? { range: key, i, cached: i === count, ok: true, indexVersion: reply.meta.indexVersion, elapsed: reply.meta.elapsed, wallMs, bytes: JSON.stringify(reply.value).length, ...countsOf(reply.value) }
         : { range: key, i, cached: i === count, ok: false, error: reply.error, wallMs }
       performance.mark('runs:index-reply', { detail })
       last = reply.ok ? `${key}: ${String(countsOf(reply.value).runs)} runs, ${String(countsOf(reply.value).visibleRuns)} visible` : `${key}: ${reply.error.kind}`
@@ -100,6 +107,7 @@ export function IndexReadout({ reader }: { readonly reader: StartedReader | null
         <input data-testid="index-brush" className={FIELD} placeholder="brush start,end (ms)" value={brush} onChange={(e) => { setBrush(e.target.value) }} />
         <input data-testid="index-zone" className={FIELD} placeholder="time zone" value={zone} onChange={(e) => { setZone(e.target.value) }} />
         <input data-testid="index-times" className={FIELD} placeholder="times" value={times} onChange={(e) => { setTimes(e.target.value) }} />
+        <input data-testid="index-asof" className={FIELD} placeholder="asOf (ms)" value={asOfText} onChange={(e) => { setAsOfText(e.target.value) }} />
         <button type="button" data-testid="index-run" className={BUTTON} onClick={() => { void run() }}>
           getIndexView
         </button>

@@ -157,6 +157,47 @@ describe('getIndexView: ranges and local days', () => {
     expect(new Set(v.dailyStrip.map((x) => wall(x.date, tz).slice(0, 10))).has('2011-12-30')).toBe(false)
   })
 
+  // Each case was checked in Node's Intl (ICU 78.3, tz 2026e). A clock change at midnight can
+  // skip it (the day starts later) or bring it twice (the day starts at the first).
+  it.each([
+    // zone, date, its start as local wall time and as UTC, hours in the day before and the day itself
+    ['America/Santiago', '2026-09-06', '2026-09-06 01:00', '2026-09-06T04:00:00Z', [24, 23]], // 00:00 -> 01:00
+    ['America/Santiago', '2026-04-05', '2026-04-05 00:00', '2026-04-05T04:00:00Z', [25, 24]], // 24:00 -> 23:00 the day before
+    ['Asia/Beirut', '2026-03-29', '2026-03-29 01:00', '2026-03-28T22:00:00Z', [24, 23]], // 00:00 -> 01:00
+    ['Asia/Beirut', '2026-10-25', '2026-10-25 00:00', '2026-10-24T22:00:00Z', [25, 24]], // 24:00 -> 23:00 the day before
+    ['America/Havana', '2026-11-01', '2026-11-01 00:00', '2026-11-01T04:00:00Z', [24, 25]], // 01:00 -> 00:00: midnight twice
+    ['Asia/Amman', '1995-09-15', '1995-09-15 00:00', '1995-09-14T21:00:00Z', [24, 25]], // midnight twice, east of UTC
+    ['America/Argentina/Salta', '1991-10-20', '1991-10-20 02:00', '1991-10-20T04:00:00Z', [24, 22]], // 00:00 -> 02:00
+    ['America/Montevideo', '1974-01-13', '1974-01-13 01:30', '1974-01-13T03:00:00Z', [24, 22.5]], // 00:00 -> 01:30
+    ['America/Danmarkshavn', '1996-01-01', '1996-01-01 03:00', '1996-01-01T03:00:00Z', [24, 21]], // 00:00 -> 03:00
+  ] as const)('starts %s %s at the real start of that day', (tz, date, local, utc, hours) => {
+    const at = Date.parse(utc)
+    const days = localDays(tz, at - 2 * DAY, at + 2 * DAY)
+    const i = days.indexOf(at)
+    expect(i, `${date} in ${days.map((d) => wall(d, tz)).join(', ')}`).toBeGreaterThan(0)
+    expect(wall(at, tz)).toBe(local)
+    // One second earlier is still the day before: no earlier instant has this date.
+    expect(wall(at - 1000, tz).slice(0, 10) < date).toBe(true)
+    const len = (k: number): number => ((days[k + 1] ?? NaN) - (days[k] ?? NaN)) / HOUR
+    expect([len(i - 1), len(i)]).toEqual(hours)
+    // Every date in the span appears once, in order.
+    const dates = days.map((d) => wall(d, tz).slice(0, 10))
+    expect(new Set(dates).size).toBe(dates.length)
+    expect([...dates].sort()).toEqual(dates)
+  })
+
+  it('puts a run in the hour that midnight repeats on the first of its two days', () => {
+    // Havana, 1 Nov 2026: 00:30 comes at 04:30 UTC (daylight time) and again at 05:30 (standard).
+    const tz = 'America/Havana'
+    const v = view([entry('2026-11-01T04:30:00Z'), entry('2026-11-01T05:30:00Z'), entry('2026-11-01T03:59:00Z')], {
+      range: '7d',
+      timeZone: tz,
+      asOf: instant(Date.parse('2026-11-03T17:00:00Z')),
+    })
+    const counted = v.dailyStrip.filter((d) => d.totalRuns > 0).map((d) => `${wall(d.date, tz)} ${String(d.totalRuns)}`)
+    expect(counted).toEqual(['2026-10-31 00:00 1', '2026-11-01 00:00 2'])
+  })
+
   it('puts a run at 23:59 local on its own day, and one at 00:00 on the next', () => {
     const tz = 'Europe/Berlin'
     const v = view([entry('2026-11-20T22:59:00Z'), entry('2026-11-20T23:00:00Z')], { timeZone: tz })
