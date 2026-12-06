@@ -86,14 +86,14 @@ function prepare(profile: string, args: readonly string[]): void {
   } else seedWarmProfile(profile, ['--warm'])
 }
 
-interface Row {
+export interface Row {
   readonly runId: string
   readonly path: string
   readonly wallMs: number
   readonly figures: Record<string, unknown>
 }
 
-function rowsOf(mark: Mark | undefined): Row[] {
+export function rowsOf(mark: Mark | undefined): Row[] {
   const rows = mark?.detail['rows']
   if (!Array.isArray(rows)) return []
   return rows.filter(isRecord).map((r) => ({
