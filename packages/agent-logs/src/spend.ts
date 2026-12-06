@@ -14,7 +14,7 @@
  *   Orrery's logs from before usage units, and Runs has none.
  * - A transcript spend must carry its tokens. In Orrery they were optional
  *   for old log lines.
- * - `runnerSpend` covers the three v1 runners, with `'agy'` restored from
+ * - `runnerSpend` covers the three runners, with `'agy'` restored from
  *   helm-core's copy, and it means something narrower here (see below).
  */
 
