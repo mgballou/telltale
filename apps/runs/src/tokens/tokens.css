@@ -1,0 +1,116 @@
+/*
+ * The design tokens as CSS custom properties.
+ *
+ * tokens.ts beside this file mirrors every name and value; test/tokens.test.ts holds them equal.
+ * The Tailwind entry (src/styles/tokens.css) imports this file and maps it into the theme.
+ *
+ * Hard rule: no shadows, no glass or blur, no gradients, no solid white buttons.
+ */
+
+:root {
+  /* Surfaces, borders and text (graphite instrument) */
+  --rx-bg-bar: #111318;
+  --rx-bg-field: #14171C;
+  --rx-bg-panel: #16191F;
+  --rx-bg-hover: #1F2530;
+  --rx-bg-input: #111318;
+  --rx-border: #262A33;
+  --rx-border-strong: #3A3F48;
+  --rx-fg: #D4D8E0;
+  --rx-fg-dim: #7A8190;
+  --rx-fg-muted: #4B5260;
+  --rx-grid-line: rgba(255, 255, 255, 0.035);
+  --rx-crosshair: rgba(255, 255, 255, 0.25);
+  --rx-hull-stroke: rgba(160, 168, 180, 0.28);
+  --rx-dim-dot: #3A3F48;
+  --rx-focus-ring: #FFFFFF;
+  --rx-backdrop: rgba(11, 13, 17, 0.72);
+
+  /* Model palette: a galaxy dot's color means its model and nothing else */
+  --rx-model-opus: #A78BFA;
+  --rx-model-sonnet: #38BDF8;
+  --rx-model-haiku: #34D399;
+  --rx-model-luna: #FBBF24;
+  --rx-model-sol: #FB7185;
+  --rx-model-other: #9CA3AF;
+
+  /* Tool palette: a river dot's color means its tool category and nothing else */
+  --rx-tool-read: #60A5FA;
+  --rx-tool-command: #FB923C;
+  --rx-tool-edit: #4ADE80;
+  --rx-tool-web: #2DD4BF;
+  --rx-tool-agent: #E879F9;
+  --rx-tool-other: #9CA3AF;
+
+  /* Status and polarity */
+  --rx-wait: #F87171;
+  --rx-good: #4ADE80;
+  --rx-bad: #F87171;
+  --rx-warn: #FBBF24;
+  --rx-diff-add-bg: rgba(74, 222, 128, 0.12);
+  --rx-diff-del-bg: rgba(248, 113, 113, 0.12);
+
+  /* Font families (bundled in src/fonts/) */
+  --rx-font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --rx-font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+
+  /* Type scale: size, line height, weight per role */
+  --rx-text-hero-kpi-size: 28px;
+  --rx-text-hero-kpi-lh: 1.1;
+  --rx-text-hero-kpi-weight: 500;
+  --rx-text-h1-size: 22px;
+  --rx-text-h1-lh: 1.25;
+  --rx-text-h1-weight: 600;
+  --rx-text-kpi-size: 18px;
+  --rx-text-kpi-lh: 1.2;
+  --rx-text-kpi-weight: 500;
+  --rx-text-brand-size: 15px;
+  --rx-text-brand-lh: 1.2;
+  --rx-text-brand-weight: 600;
+  --rx-text-body-size: 13px;
+  --rx-text-body-lh: 1.45;
+  --rx-text-body-weight: 400;
+  --rx-text-data-size: 12px;
+  --rx-text-data-lh: 1.4;
+  --rx-text-data-weight: 400;
+  --rx-text-micro-size: 11px;
+  --rx-text-micro-lh: 1.3;
+  --rx-text-micro-weight: 500;
+
+  /* Spacing, layout, radius and borders */
+  --rx-topbar-h: 44px;
+  --rx-rail-w: 220px;
+  --rx-timestrip-h: 56px;
+  --rx-drawer-w: 50%;
+  --rx-space-xs: 4px;
+  --rx-space-sm: 8px;
+  --rx-space-md: 12px;
+  --rx-space-lg: 18px;
+  --rx-radius-sm: 4px;
+  --rx-radius-md: 6px;
+  --rx-border-width: 1px;
+
+  /* Motion and scale */
+  --rx-snap-ms: 300ms;
+  --rx-snap-ease: cubic-bezier(0.65, 0, 0.35, 1);
+  --rx-fade-ms: 180ms;
+  --rx-zoom-space: log;
+  --rx-dot-zoom-exp: 0.55;
+  --rx-ring-zoom-min: 1.4;
+  --rx-snap-fit-mult: 2.5;
+  --rx-idle-break-px: 26px;
+  --rx-subagent-group-px: 4px;
+  --rx-motion-policy: triggered;
+}
+
+/* Base: the window is graphite and text is the primary foreground. `color-scheme: dark` makes the
+   WebView's own scrollbars and form controls dark instead of light gray. */
+html,
+body {
+  color-scheme: dark;
+  margin: 0;
+  background-color: var(--rx-bg-bar);
+  color: var(--rx-fg);
+  font-family: var(--rx-font-sans);
+  -webkit-font-smoothing: antialiased;
+}

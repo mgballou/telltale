@@ -1,0 +1,83 @@
+// `AppShell`: every route mounts inside it. `100vw × 100vh`, the top
+// bar, then the screen. No sidebars and no other navigation.
+
+import { useEffect, useState } from 'react'
+import type { ReactNode } from 'react'
+
+import { breadcrumbsFor, rangeTabsActive } from '../routes'
+import type { Navigate, Route } from '../routes'
+import type { ReaderClient } from '../reader/api'
+import { TopBar } from './top-bar'
+import type { TimeRangeKey } from './top-bar'
+import { useSourcesSummary } from './use-sources-summary'
+
+/** macOS draws its traffic lights over a framed window's top-left corner; Windows draws its own title bar. */
+const MAC_WINDOW_INSET = 72
+
+function windowInset(): number {
+  return navigator.userAgent.includes('Mac') ? MAC_WINDOW_INSET : 0
+}
+
+export interface AppShellProps {
+  readonly appName: string
+  readonly route: Route
+  readonly navigate: Navigate
+  readonly client: ReaderClient | null
+  /** The range in force. The App owns it, since the Index reads it; left out, the shell keeps its own. */
+  readonly range?: TimeRangeKey
+  readonly onRangeChange?: (range: TimeRangeKey) => void
+  readonly children: ReactNode
+}
+
+export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, children }: AppShellProps) {
+  // ui.range feeds getIndexView and getProjectView.
+  const [ownRange, setOwnRange] = useState<TimeRangeKey>('30d')
+  const range = rangeProp ?? ownRange
+  const setRange = onRangeChange ?? setOwnRange
+  const sources = useSourcesSummary(client)
+  const onProject = route.screen === 'project'
+
+  // Esc returns from Project to Index. A field or an open dialog keeps its own Esc.
+  useEffect(() => {
+    if (!onProject) return
+    const onKey = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      const target = event.target
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, [role="dialog"]') !== null)) {
+        return
+      }
+      navigate({ screen: 'index' })
+    }
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+    }
+  }, [onProject, navigate])
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-rx-bar text-rx-fg" data-testid="app-shell" data-screen={route.screen}>
+      <TopBar
+        appName={appName}
+        breadcrumbs={breadcrumbsFor(route, navigate)}
+        showEscProjectButton={onProject}
+        range={range}
+        rangeTabsActive={rangeTabsActive(route)}
+        sourceLabelCount={sources.labelCount}
+        sourceDot={sources.dot}
+        sourcesActive={route.screen === 'sources'}
+        windowInset={windowInset()}
+        onOpenSearch={() => undefined}
+        onRangeChange={setRange}
+        onOpenSources={() => {
+          navigate({ screen: 'sources' })
+        }}
+        onEscProject={() => {
+          navigate({ screen: 'index' })
+        }}
+      />
+      <main className="min-h-0 flex-1 overflow-auto" data-testid={`route-${route.screen}`}>
+        {children}
+      </main>
+    </div>
+  )
+}

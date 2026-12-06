@@ -1,0 +1,211 @@
+// The Index: every project's galaxy, one dot
+// per run, from `getIndexView` for the top bar's range. It asks again on `index-changed`, so a
+// first scan fills the field in as it goes.
+//
+//   IndexScreen
+//   ├─ LegendRail slot (left 220 px; empty for now)
+//   ├─ GalaxyField mode='index'
+//   │  ├─ "Scanning logs…" while a scan runs (centered until a dot lands, then in the corner)
+//   │  ├─ the empty prompts: no sources, or no runs match
+//   │  ├─ the error banner
+//   │  └─ KeyHint, bottom right
+//   └─ TimeStrip slot (bottom 72 px; empty for now)
+
+import { instant } from 'agent-logs'
+import { useEffect, useMemo, useState } from 'react'
+import type { ReactNode } from 'react'
+
+import { Button } from '@/components/primitives/button'
+import { KeyHint } from '@/components/primitives/key-hint'
+
+import { GalaxyField } from '../galaxy/galaxy-field'
+import type { ViewMeta } from '../galaxy/galaxy-scene'
+import type { ApiError, IndexView, ReaderClient, TimeRangeKey } from '../reader/api'
+
+export const INDEX_HINT = 'scroll to zoom · F snap · ⌘K search'
+export const SCANNING_TEXT = 'Scanning logs…'
+export const NO_SOURCES_TEXT = 'No sources configured — open Sources to add log folders'
+export const NO_RUNS_TEXT = 'No runs match active filters'
+
+interface Shown {
+  readonly view: IndexView
+  readonly meta: ViewMeta
+}
+
+export interface IndexState {
+  readonly shown: Shown | null
+  readonly error: ApiError | null
+  /** A scan is running, from the newest of: a reply's meta, a scan event, `getScanStatus`. */
+  readonly scanning: boolean
+}
+
+/** Which prompt the field shows, if any (Loading, Empty). */
+export type FieldPrompt = 'scanning' | 'no-sources' | 'no-runs' | null
+
+export function promptOf(state: IndexState): FieldPrompt {
+  const view = state.shown?.view
+  if (view === undefined) return state.scanning ? 'scanning' : null
+  let total = 0
+  let visible = 0
+  for (const g of view.projectGalaxies) {
+    total += g.totalRuns
+    visible += g.visibleRuns
+  }
+  if (total === 0 && state.scanning) return 'scanning'
+  if (view.sourceGroups.length === 0) return 'no-sources'
+  if (visible === 0) return 'no-runs'
+  return null
+}
+
+const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
+
+/** `getIndexView` for `range`, asked again on `index-changed`; a newer ask drops the older reply. */
+export function useIndexView(client: ReaderClient | null, range: TimeRangeKey): IndexState {
+  const [state, setState] = useState<IndexState>({ shown: null, error: null, scanning: false })
+
+  useEffect(() => {
+    if (client === null) return
+    let live = true
+    let asked = 0
+    let inFlight: AbortController | null = null
+    // A scan event is newer news than a `getScanStatus` reply still on its way.
+    let heard = false
+
+    const ask = (): void => {
+      asked += 1
+      const mine = asked
+      inFlight?.abort()
+      const controller = new AbortController()
+      inFlight = controller
+      const request = { range, brush: null, asOf: instant(Date.now()), timeZone: timeZone(), hiddenSourceLabels: [], filters: [] }
+      void client.getIndexView(request, { signal: controller.signal }).then((reply) => {
+        if (!live || mine !== asked) return
+        inFlight = null
+        if (!reply.ok) {
+          if (reply.error.kind === 'cancelled') return
+          setState((s) => ({ ...s, error: reply.error }))
+          return
+        }
+        const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning }
+        setState({ shown: { view: reply.value, meta }, error: null, scanning: reply.meta.scanning })
+      })
+    }
+
+    const stop = client.subscribe((event) => {
+      switch (event.kind) {
+        case 'index-changed':
+          ask()
+          return
+        case 'scan-started':
+          heard = true
+          setState((s) => ({ ...s, scanning: true }))
+          return
+        case 'scan-finished':
+          heard = true
+          setState((s) => ({ ...s, scanning: false }))
+          ask()
+          return
+        default:
+          return
+      }
+    })
+    void client.getScanStatus({}).then((reply) => {
+      if (live && !heard && reply.ok) setState((s) => ({ ...s, scanning: reply.value !== null }))
+    })
+    ask()
+    return () => {
+      live = false
+      inFlight?.abort()
+      stop()
+    }
+  }, [client, range])
+
+  return state
+}
+
+function Prompt({ children }: { readonly children: ReactNode }) {
+  return (
+    <div className="pointer-events-none absolute inset-0 flex items-center justify-center" data-testid="galaxy-prompt">
+      <div className="pointer-events-auto flex flex-col items-center gap-[var(--rx-space-sm)] text-center font-mono text-data text-rx-dim">{children}</div>
+    </div>
+  )
+}
+
+export interface IndexScreenProps {
+  readonly client: ReaderClient | null
+  readonly range: TimeRangeKey
+  readonly onOpenSources: () => void
+}
+
+export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) {
+  const state = useIndexView(client, range)
+  const prompt = promptOf(state)
+
+  // Each prompt change is a mark, so a check sees "Scanning logs…" even when it came and went
+  // before the check looked.
+  useEffect(() => {
+    performance.mark('runs:index-prompt', { detail: { prompt, scanning: state.scanning } })
+  }, [prompt, state.scanning])
+  const view = state.shown?.view ?? null
+  const meta = useMemo<ViewMeta>(() => state.shown?.meta ?? { range, indexVersion: 0, scanning: state.scanning }, [state.shown, range, state.scanning])
+
+  let runs = 0
+  for (const g of view?.projectGalaxies ?? []) runs += g.totalRuns
+  const projects = view?.projectGalaxies.length ?? 0
+  const ariaLabel = `All projects: ${String(projects)} projects, ${String(runs)} runs. Scroll to zoom and drag to pan; ⌘K searches runs, files and tools.`
+
+  return (
+    <div
+      className="grid h-full min-h-0 grid-cols-[220px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)_72px] bg-rx-bar"
+      data-testid="screen-index"
+      data-prompt={prompt ?? ''}
+      data-scanning={state.scanning ? 'true' : 'false'}
+    >
+      {/* The rail is not built yet. */}
+      <aside className="border-r border-rx-border bg-rx-bar" data-testid="index-rail" aria-label="Legend" />
+      <div className="relative min-h-0 min-w-0">
+        <GalaxyField mode="index" view={view} meta={meta} fitKey={meta.range} ariaLabel={ariaLabel}>
+          {state.error !== null ? (
+            <div
+              className="absolute inset-x-0 top-0 border-b border-[var(--rx-bad)] bg-rx-panel px-[var(--rx-space-md)] py-1 font-mono text-micro text-[var(--rx-bad)]"
+              role="alert"
+              data-testid="galaxy-error"
+            >
+              Could not read the index ({state.error.kind}). It will try again when the index changes.
+            </div>
+          ) : null}
+          {prompt === 'scanning' ? (
+            <Prompt>
+              <span>{SCANNING_TEXT}</span>
+            </Prompt>
+          ) : null}
+          {prompt === null && state.scanning ? (
+            <div className="pointer-events-none absolute top-[var(--rx-space-sm)] left-[var(--rx-space-md)] font-mono text-micro text-rx-dim" data-testid="galaxy-scanning">
+              {SCANNING_TEXT}
+            </div>
+          ) : null}
+          {prompt === 'no-sources' ? (
+            <Prompt>
+              <span>{NO_SOURCES_TEXT}</span>
+              <span data-testid="galaxy-add-sources">
+                <Button onClick={onOpenSources}>Add log folders</Button>
+              </span>
+            </Prompt>
+          ) : null}
+          {prompt === 'no-runs' ? (
+            <Prompt>
+              <span>{NO_RUNS_TEXT}</span>
+            </Prompt>
+          ) : null}
+          {prompt === null ? (
+            <div className="pointer-events-none absolute right-[var(--rx-space-md)] bottom-[var(--rx-space-md)]" data-testid="galaxy-hint">
+              <KeyHint variant="hud" keys={INDEX_HINT} />
+            </div>
+          ) : null}
+        </GalaxyField>
+      </div>
+      {/* The day strip is not built yet. */}
+      <div className="col-span-2 border-t border-rx-border bg-rx-bar" data-testid="index-strip" aria-label="Runs per day" />
+    </div>
+  )
+}

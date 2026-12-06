@@ -1,0 +1,91 @@
+//! The host side of the app's `ScanHost`: three read-only commands the webview
+//! cannot do itself. `git_common_dirs` folds worktrees, `agy_summaries` reads `agy`'s
+//! database, and `wsl_sources` finds the WSL distros and their default roots.
+//!
+//! Each command reads only. `agy_summaries` writes a temp copy of the database and
+//! deletes it; nothing else writes. Each runs off the main thread, so a slow `wsl.exe`
+//! never freezes the window.
+
+pub mod agy;
+pub mod git;
+pub mod wsl;
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// Where a source's logs live, and so where its paths make sense. A WSL source's logs
+/// record Linux paths, so git runs inside its distro. This is the host mapping a source's
+/// config keeps: `{ "kind": "wsl", "distro": "Ubuntu", "home": "/home/ada" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SourceHost {
+    /// The logs sit on the Windows disk and record Windows paths.
+    Windows,
+    /// The logs sit in a WSL distro and record its POSIX paths.
+    Wsl { distro: String, home: String },
+}
+
+async fn off_main<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("the host task stopped: {e}"))?
+}
+
+/// git's common dir for each `cwd`, in order; `null` where git said no.
+#[tauri::command]
+pub async fn git_common_dirs(
+    source: SourceHost,
+    cwds: Vec<String>,
+) -> Result<git::GitCommonDirs, String> {
+    off_main(move || git::common_dirs(&source, &cwds)).await
+}
+
+/// The rows of `<root>/conversation_summaries.db`, read through a temp copy.
+#[tauri::command]
+pub async fn agy_summaries(root: String) -> Result<agy::AgySummaries, String> {
+    off_main(move || {
+        let root = Path::new(root.trim());
+        if !root.is_absolute() {
+            return Err("the agy root must be an absolute path".to_owned());
+        }
+        Ok(agy::read_agy_summaries(root, &std::env::temp_dir()))
+    })
+    .await
+}
+
+/// Every WSL distro, the home of each running one, and its three default roots.
+#[tauri::command]
+pub async fn wsl_sources() -> Result<Vec<wsl::WslSource>, String> {
+    if !cfg!(windows) {
+        return Ok(Vec::new());
+    }
+    off_main(wsl::find_wsl_sources).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceHost;
+
+    #[test]
+    fn the_host_mapping_reads_and_writes_as_tagged_json() {
+        let wsl: SourceHost =
+            serde_json::from_str(r#"{"kind":"wsl","distro":"Ubuntu","home":"/home/ada"}"#)
+                .expect("wsl");
+        assert_eq!(
+            wsl,
+            SourceHost::Wsl {
+                distro: "Ubuntu".into(),
+                home: "/home/ada".into()
+            }
+        );
+        let windows: SourceHost = serde_json::from_str(r#"{"kind":"windows"}"#).expect("windows");
+        assert_eq!(windows, SourceHost::Windows);
+        assert_eq!(
+            serde_json::to_string(&wsl).expect("json"),
+            r#"{"kind":"wsl","distro":"Ubuntu","home":"/home/ada"}"#
+        );
+    }
+}

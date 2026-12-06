@@ -1,0 +1,305 @@
+/*
+ * Type sheet styles. Plain CSS on the --rx-* tokens, no Tailwind classes, so
+ * a static page can embed this file unchanged and look the same as the route.
+ * Flat graphite: hairline borders, no shadows, no gradients.
+ */
+
+.ts-sheet,
+.ts-sheet *,
+.ts-sheet *::before,
+.ts-sheet *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+.ts-sheet {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: var(--rx-space-lg) 24px 48px;
+  color: var(--rx-fg);
+  font-family: var(--rx-font-mono);
+  font-size: var(--rx-text-data-size);
+  line-height: var(--rx-text-data-lh);
+  font-weight: var(--rx-text-data-weight);
+}
+
+.ts-header {
+  margin-bottom: var(--rx-space-lg);
+}
+
+.ts-h1 {
+  font-family: var(--rx-font-sans);
+  font-size: var(--rx-text-h1-size);
+  line-height: var(--rx-text-h1-lh);
+  font-weight: var(--rx-text-h1-weight);
+  margin-bottom: var(--rx-space-xs);
+}
+
+.ts-body {
+  font-family: var(--rx-font-sans);
+  font-size: var(--rx-text-body-size);
+  line-height: var(--rx-text-body-lh);
+  font-weight: var(--rx-text-body-weight);
+}
+
+.ts-data {
+  font-size: var(--rx-text-data-size);
+  line-height: var(--rx-text-data-lh);
+}
+
+.ts-micro {
+  font-family: var(--rx-font-mono);
+  font-size: var(--rx-text-micro-size);
+  line-height: var(--rx-text-micro-lh);
+  font-weight: var(--rx-text-micro-weight);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.ts-hero {
+  font-size: var(--rx-text-hero-kpi-size);
+  line-height: var(--rx-text-hero-kpi-lh);
+  font-weight: var(--rx-text-hero-kpi-weight);
+  margin: var(--rx-space-xs) 0;
+}
+
+.ts-dim {
+  color: var(--rx-fg-dim);
+}
+
+.ts-faint {
+  color: var(--rx-fg-muted);
+}
+
+.ts-warn {
+  color: var(--rx-warn);
+}
+
+.ts-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-right {
+  text-align: right;
+}
+
+.ts-note {
+  color: var(--rx-fg-dim);
+  margin: 0 0 var(--rx-space-sm);
+}
+
+.ts-section {
+  margin-bottom: 28px;
+}
+
+.ts-section-title {
+  color: var(--rx-fg-dim);
+  margin-bottom: var(--rx-space-sm);
+}
+
+.ts-panel {
+  background: var(--rx-bg-panel);
+  border: var(--rx-border-width) solid var(--rx-border);
+  border-radius: var(--rx-radius-md);
+  padding: 14px;
+}
+
+.ts-rule {
+  height: 0;
+  border-top: var(--rx-border-width) solid var(--rx-border);
+  margin: var(--rx-space-md) 0;
+}
+
+.ts-grid-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: var(--rx-space-md);
+}
+
+/* Palettes */
+
+.ts-palette,
+.ts-swatches,
+.ts-rail {
+  list-style: none;
+}
+
+.ts-palette {
+  margin-top: var(--rx-space-sm);
+}
+
+.ts-palette-row {
+  display: grid;
+  grid-template-columns: 10px 1fr auto 64px;
+  grid-template-rows: auto auto;
+  column-gap: var(--rx-space-sm);
+  align-items: center;
+  padding: 5px 0;
+}
+
+.ts-palette-label {
+  font-size: var(--rx-text-body-size);
+}
+
+.ts-palette-name {
+  grid-column: 2 / 5;
+}
+
+.ts-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+}
+
+.ts-swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--rx-space-sm) var(--rx-space-md);
+  margin-top: var(--rx-space-sm);
+}
+
+.ts-swatch {
+  display: grid;
+  grid-template-columns: 28px 1fr;
+  column-gap: var(--rx-space-sm);
+  align-items: center;
+}
+
+.ts-swatch > :not(.ts-chip) {
+  grid-column: 2;
+}
+
+.ts-chip {
+  grid-row: 1 / 3;
+  display: inline-block;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--rx-radius-sm);
+  border: var(--rx-border-width) solid var(--rx-border-strong);
+}
+
+.ts-chip-sm {
+  width: 14px;
+  height: 14px;
+  vertical-align: middle;
+}
+
+.ts-swatch-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Type scale */
+
+.ts-type {
+  padding: 0;
+}
+
+.ts-type-head,
+.ts-type-row {
+  display: grid;
+  grid-template-columns: 180px 1fr 1fr;
+  column-gap: var(--rx-space-lg);
+  align-items: baseline;
+  padding: 10px 14px;
+}
+
+.ts-type-head {
+  border-bottom: var(--rx-border-width) solid var(--rx-border);
+}
+
+.ts-type-row + .ts-type-row {
+  border-top: var(--rx-border-width) solid var(--rx-border);
+}
+
+.ts-sample-alt {
+  color: var(--rx-fg-muted);
+}
+
+.ts-type > .ts-note {
+  padding: 10px 14px;
+  margin: 0;
+  border-top: var(--rx-border-width) solid var(--rx-border);
+}
+
+/* Dense table and labels on graphite */
+
+.ts-graphite {
+  display: grid;
+  grid-template-columns: var(--rx-rail-w) 1fr;
+  gap: var(--rx-space-md);
+  align-items: start;
+}
+
+.ts-labels .ts-micro {
+  margin-bottom: var(--rx-space-sm);
+}
+
+.ts-rail li {
+  display: grid;
+  grid-template-columns: 14px 1fr auto;
+  column-gap: var(--rx-space-sm);
+  align-items: center;
+  padding: 3px 0;
+  font-size: var(--rx-text-body-size);
+}
+
+.ts-box {
+  width: 12px;
+  height: 12px;
+  border: var(--rx-border-width) solid var(--rx-border-strong);
+  border-radius: 2px;
+}
+
+.ts-table-wrap {
+  padding: 0;
+  overflow: hidden;
+}
+
+.ts-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.ts-table th {
+  text-align: left;
+  font-weight: 400;
+  color: var(--rx-fg-dim);
+  background: var(--rx-bg-bar);
+  padding: 9px 12px;
+  border-bottom: var(--rx-border-width) solid var(--rx-border);
+  white-space: nowrap;
+}
+
+.ts-table td {
+  padding: 8px 12px;
+  border-bottom: var(--rx-border-width) solid var(--rx-border);
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.ts-table tbody:last-child tr:last-child td {
+  border-bottom: 0;
+}
+
+.ts-table th.ts-right,
+.ts-table td.ts-right {
+  text-align: right;
+}
+
+.ts-row-hover td {
+  background: var(--rx-bg-hover);
+}
+
+.ts-token-table td:last-child {
+  white-space: normal;
+}
+
+.ts-group-row td {
+  background: var(--rx-bg-bar);
+  padding-top: 12px;
+}

@@ -1,0 +1,405 @@
+// @vitest-environment jsdom
+// The Sources screen and SourcesTable over a scripted reader client. The real check is
+// `node scripts/app-check.mjs sources` and `sources-edit` against the built Windows app; these
+// cover the parts in jsdom. Every path and label here is fictional.
+
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+
+import { instant } from 'agent-logs'
+import type { Source } from 'agent-logs'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { userEvent } from '@testing-library/user-event'
+import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+
+import {
+  formatBytes,
+  formatLastScan,
+  formatRange,
+  splitPath,
+  runnerName,
+  statusOf,
+} from '../src/components/SourcesTable'
+import type { ReaderClient, ReaderEvent, Reply, ReplyMeta, RescanRequest, ScanId, ScanStatus, SourcesView } from '../src/reader/api'
+import { sourceOfFolder } from '../src/reader/sources'
+import { SOURCES_FOOTER, SourcesScreen } from '../src/routes/sources'
+
+const APP = resolve(import.meta.dirname, '..')
+
+afterEach(() => {
+  cleanup()
+})
+
+beforeAll(() => {
+  Element.prototype.scrollIntoView = function scrollIntoView() {
+    // No layout to scroll.
+  }
+})
+
+const NOW = Date.UTC(2026, 10, 21, 12, 0, 0)
+const MIN = 60_000
+
+function source(path: string, runner: Source['runner'], over: Partial<Source> = {}): Source {
+  return {
+    ...sourceOfFolder({ path, runner: runner === 'mixed' ? 'codex' : runner }),
+    runner,
+    fileCount: 1140,
+    totalBytes: 2_400_000_000,
+    minStartedAt: instant(Date.UTC(2026, 9, 23, 9)),
+    maxEndedAt: instant(Date.UTC(2026, 10, 21, 9)),
+    lastScannedAt: instant(NOW - 2 * MIN),
+    ...over,
+  }
+}
+
+const DANA_CLAUDE = source('C:\\Users\\dana\\.claude\\projects', 'claude_code', { label: 'dana-mbp' })
+const DANA_CODEX = source('C:\\Users\\dana\\.codex\\sessions', 'codex', { label: 'dana-mbp', fileCount: 760, totalBytes: 1_600_000_000 })
+const CI_VM = source('\\\\wsl.localhost\\ci-vm-02\\home\\ci\\.claude\\projects', 'claude_code', {
+  label: 'ci-vm-02',
+  fileCount: 702,
+  totalBytes: 610_000_000,
+  malformedLineCount: 7,
+  status: 'warning',
+  lastScannedAt: instant(NOW - 60 * MIN),
+})
+
+describe('restyled with tokens only', () => {
+  it('hard-codes no color', () => {
+    for (const file of ['src/components/SourcesTable.tsx', 'src/routes/sources.tsx']) {
+      const code = readFileSync(resolve(APP, file), 'utf8')
+        .split('\n')
+        .filter((line) => !line.trimStart().startsWith('//'))
+        .join('\n')
+      expect(code, file).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|oklch\(/)
+    }
+  })
+})
+
+describe('the formats', () => {
+  it('name each runner', () => {
+    expect((['claude_code', 'codex', 'agy', 'mixed'] as const).map(runnerName)).toEqual(['Claude Code', 'Codex', 'Antigravity', 'mixed'])
+  })
+
+  it('give sizes in decimal units', () => {
+    expect(formatBytes(2_400_000_000)).toBe('2.4 GB')
+    expect(formatBytes(610_000_000)).toBe('610 MB')
+    expect(formatBytes(1_600_000_000)).toBe('1.6 GB')
+    expect(formatBytes(48_200)).toBe('48 KB')
+    expect(formatBytes(0)).toBe('0 B')
+  })
+
+  it('give the range as dates, with the year only when it changes', () => {
+    expect(formatRange(Date.UTC(2026, 9, 23, 12), Date.UTC(2026, 10, 21, 12))).toBe('Oct 23 – Nov 21')
+    expect(formatRange(Date.UTC(2025, 11, 30, 12), Date.UTC(2026, 0, 2, 12))).toBe('Dec 30, 2025 – Jan 2')
+    expect(formatRange(null, null)).toBe('–')
+  })
+
+  it('give the last scan as relative time', () => {
+    expect(formatLastScan(null, NOW)).toBe('never')
+    expect(formatLastScan(NOW - 20_000, NOW)).toBe('just now')
+    expect(formatLastScan(NOW - 2 * MIN, NOW)).toBe('2 min ago')
+    expect(formatLastScan(NOW - 61 * MIN, NOW)).toBe('1 h ago')
+    expect(formatLastScan(NOW - 26 * 60 * MIN, NOW)).toBe('yesterday')
+    expect(formatLastScan(NOW - 3 * 24 * 60 * MIN, NOW)).toBe('3 days ago')
+  })
+
+  it('split a path so its last folders always show', () => {
+    expect(splitPath('\\\\wsl.localhost\\Ubuntu\\home\\someone\\.claude\\projects')).toEqual({
+      head: '\\\\wsl.localhost\\Ubuntu\\home\\someone',
+      tail: '\\.claude\\projects',
+    })
+    expect(splitPath('/home/someone/.gemini/antigravity-cli')).toEqual({ head: '/home/someone', tail: '/.gemini/antigravity-cli' })
+    expect(splitPath('/home/someone/.gemini/antigravity-cli-long')).toEqual({ head: '/home/someone/.gemini', tail: '/antigravity-cli-long' })
+    expect(splitPath('~/.codex/sessions')).toEqual({ head: '~', tail: '/.codex/sessions' })
+    expect(splitPath('logs')).toEqual({ head: 'logs', tail: '' })
+  })
+
+  it('say scanning with progress, the malformed count, and why a root failed', () => {
+    const scanning = { ...DANA_CLAUDE, status: 'scanning' as const }
+    expect(statusOf(scanning, undefined, undefined).label).toBe('scanning…')
+    const progress = { sourceId: DANA_CLAUDE.id, filesDone: 40, filesTotal: 100, bytesDone: 400, bytesTotal: 1000, runsIndexed: 12 }
+    expect(statusOf(scanning, progress, undefined).label).toBe('scanning… 40%')
+    expect(statusOf(scanning, { ...progress, bytesTotal: null }, undefined).label).toBe('scanning… 40/100')
+    expect(statusOf(CI_VM, undefined, undefined)).toMatchObject({ label: '7 malformed lines', tone: 'warning' })
+    expect(statusOf({ ...DANA_CODEX, status: 'warning', hasRecoveredHistory: true }, undefined, undefined).label).toBe('recovered history')
+    const broken = { ...DANA_CODEX, status: 'error' as const }
+    expect(statusOf(broken, undefined, 'not-found')).toMatchObject({ label: 'folder missing', tone: 'error' })
+    expect(statusOf(broken, undefined, 'permission-denied')).toMatchObject({ label: 'unreadable', tone: 'error' })
+    expect(statusOf(DANA_CLAUDE, undefined, undefined)).toMatchObject({ label: 'ok', tone: 'ok' })
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// The screen over a scripted client.
+
+const META: ReplyMeta = { indexVersion: 0, scanning: false, elapsed: 0 as ReplyMeta['elapsed'] }
+const SCAN = 'scan-1' as ScanId
+
+interface Scripted {
+  readonly client: ReaderClient
+  view: SourcesView
+  status: ScanStatus | null
+  readonly calls: { readonly name: string; readonly params: unknown }[]
+  emit(event: ReaderEvent): void
+}
+
+function viewOf(sources: readonly Source[]): SourcesView {
+  return {
+    sourceLabelCount: new Set(sources.map((s) => s.label)).size,
+    sources,
+    storagePolicy: { keepCopy: false, excludePatterns: [], estimatedCopyBytes: 0, storedCopyBytes: 0 },
+  }
+}
+
+function scriptedClient(sources: readonly Source[]): Scripted {
+  const handlers = new Set<(event: ReaderEvent) => void>()
+  const ok = <T,>(value: T): Promise<Reply<T>> => Promise.resolve({ ok: true, value, meta: META })
+  const unbuilt = (): Promise<never> => Promise.reject(new Error('not used by the Sources screen'))
+  const scripted: Scripted = {
+    view: viewOf(sources),
+    status: null,
+    calls: [],
+    emit(event) {
+      for (const h of [...handlers]) h(event)
+    },
+    client: {
+      getSourcesView: () => ok(scripted.view),
+      getScanStatus: () => ok(scripted.status),
+      subscribe(handler) {
+        handlers.add(handler)
+        return () => handlers.delete(handler)
+      },
+      addSource: (params) => {
+        scripted.calls.push({ name: 'addSource', params })
+        const added = source(params.rootPath, 'mixed', { label: 'fixture', fileCount: 0, totalBytes: 0, lastScannedAt: null, status: 'scanning' })
+        scripted.view = viewOf([...scripted.view.sources, added])
+        return ok({ source: added, scan: { scanId: SCAN, sourceIds: [added.id] } })
+      },
+      relabelSource: (params) => {
+        scripted.calls.push({ name: 'relabelSource', params })
+        scripted.view = viewOf(scripted.view.sources.map((s) => (s.id === params.sourceId ? { ...s, label: params.label } : s)))
+        const found = scripted.view.sources.find((s) => s.id === params.sourceId)
+        if (found === undefined) throw new Error('no such source')
+        return ok(found)
+      },
+      removeSource: (params) => {
+        scripted.calls.push({ name: 'removeSource', params })
+        scripted.view = viewOf(scripted.view.sources.filter((s) => s.id !== params.sourceId))
+        return ok({ removedRunCount: 3, freedBytes: 0 })
+      },
+      rescanSources: (params: RescanRequest) => {
+        scripted.calls.push({ name: 'rescanSources', params })
+        return ok({ scanId: SCAN, sourceIds: params.sourceIds ?? scripted.view.sources.map((s) => s.id) })
+      },
+      getIndexView: unbuilt,
+      search: unbuilt,
+      getProjectView: unbuilt,
+      getProjectTrends: unbuilt,
+      getRecordView: unbuilt,
+      getRecordSteps: unbuilt,
+      getStepDetail: unbuilt,
+      getCompareView: unbuilt,
+      cancelScan: unbuilt,
+      setStoragePolicy: unbuilt,
+    },
+  }
+  return scripted
+}
+
+const flush = async (): Promise<void> => {
+  for (let i = 0; i < 3; i += 1) await act(() => Promise.resolve())
+}
+
+const rowOf = (s: Source): HTMLElement => {
+  const row = document.querySelector<HTMLElement>(`tr[data-row-id="${s.id}"]`)
+  if (row === null) throw new Error(`no row for ${s.label}`)
+  return row
+}
+const statusText = (s: Source): string => within(rowOf(s)).getByTestId('source-status').textContent
+
+async function mount(sources: readonly Source[], pick: string | null = null): Promise<Scripted> {
+  const s = scriptedClient(sources)
+  render(
+    <SourcesScreen
+      client={s.client}
+      clock={() => NOW}
+      pickFolder={() => Promise.resolve(pick)}
+    />,
+  )
+  await flush()
+  return s
+}
+
+describe('the Sources screen', () => {
+  it('lists one row per folder, two rows sharing a label, with files and size right-aligned', async () => {
+    await mount([DANA_CLAUDE, DANA_CODEX, CI_VM])
+    expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Sources')
+    const rows = document.querySelectorAll('tbody tr[data-row-id]')
+    expect(rows).toHaveLength(3)
+
+    const cells = (s: Source): string[] => [...rowOf(s).querySelectorAll('td')].map((td) => td.textContent)
+    expect(cells(DANA_CLAUDE).slice(0, 8)).toEqual(['dana-mbp✎', 'Claude Code', 'C:\\Users\\dana\\.claude\\projects', '1,140', '2.4 GB', 'Oct 23 – Nov 21', '2 min ago', 'ok'])
+    expect(cells(DANA_CODEX)[0]).toBe('dana-mbp✎')
+    expect(cells(CI_VM)[6]).toBe('1 h ago')
+    expect(statusText(CI_VM)).toBe('7 malformed lines')
+    expect(within(rowOf(CI_VM)).getByTestId('source-status').querySelector('[data-tone]')?.getAttribute('data-tone')).toBe('warning')
+
+    const headers = [...document.querySelectorAll('thead th')].map((th) => [th.textContent, th.className.includes('text-right')])
+    expect(headers.slice(0, 8)).toEqual([
+      ['label', false],
+      ['runner', false],
+      ['path', false],
+      ['files', true],
+      ['size', true],
+      ['range', false],
+      ['last scan', false],
+      ['status', false],
+    ])
+    const files = rowOf(DANA_CLAUDE).querySelectorAll('td')[3]
+    expect(files?.className).toContain('text-right')
+  })
+
+  it('reads "Estimated dollars use list prices." at the foot, with no plan window and no storage card', async () => {
+    await mount([DANA_CLAUDE])
+    expect(screen.getByTestId('sources-footer').textContent).toBe(SOURCES_FOOTER)
+    expect(SOURCES_FOOTER).toBe('Estimated dollars use list prices.')
+    expect(document.body.textContent).not.toMatch(/plan[- ]window|Keep a copy|Storage/i)
+  })
+
+  it('shows scanning… with live progress during "Rescan all", a loading button, then the status again', async () => {
+    const s = await mount([DANA_CLAUDE, CI_VM])
+    const rescanAll = screen.getByRole('button', { name: 'Rescan all' })
+    await userEvent.click(rescanAll)
+    await flush()
+    expect(s.calls).toContainEqual({ name: 'rescanSources', params: { sourceIds: null, mode: 'incremental' } })
+    expect(rescanAll.getAttribute('aria-busy')).toBe('true')
+
+    s.view = viewOf([{ ...DANA_CLAUDE, status: 'scanning' }, { ...CI_VM, status: 'scanning' }])
+    act(() => {
+      s.emit({ kind: 'scan-started', scanId: SCAN, sourceIds: [DANA_CLAUDE.id, CI_VM.id], mode: 'incremental' })
+    })
+    await flush()
+    expect(statusText(DANA_CLAUDE)).toBe('scanning…')
+    act(() => {
+      s.emit({ kind: 'scan-progress', scanId: SCAN, progress: { sourceId: DANA_CLAUDE.id, filesDone: 250, filesTotal: 1140, bytesDone: 600_000_000, bytesTotal: 2_400_000_000, runsIndexed: 80 } })
+      s.emit({ kind: 'scan-progress', scanId: SCAN, progress: { sourceId: CI_VM.id, filesDone: 10, filesTotal: null, bytesDone: 0, bytesTotal: null, runsIndexed: 0 } })
+    })
+    expect(statusText(DANA_CLAUDE)).toBe('scanning… 25%')
+    expect(statusText(CI_VM)).toBe('scanning…')
+    expect(rescanAll.getAttribute('aria-busy')).toBe('true')
+
+    s.view = viewOf([DANA_CLAUDE, CI_VM])
+    act(() => {
+      s.emit({ kind: 'scan-finished', scanId: SCAN, outcome: 'done', elapsed: 900 as never, indexVersion: 2 })
+    })
+    await flush()
+    expect(statusText(DANA_CLAUDE)).toBe('ok')
+    expect(statusText(CI_VM)).toBe('7 malformed lines')
+    expect(rescanAll.getAttribute('aria-busy')).toBeNull()
+  })
+
+  it('picks up a scan already running when it mounts', async () => {
+    const s = scriptedClient([{ ...DANA_CLAUDE, status: 'scanning' }])
+    s.status = {
+      scanId: SCAN,
+      mode: 'incremental',
+      startedAt: instant(NOW - 5000),
+      progress: [{ sourceId: DANA_CLAUDE.id, filesDone: 5, filesTotal: 10, bytesDone: 0, bytesTotal: null, runsIndexed: 1 }],
+    }
+    render(<SourcesScreen client={s.client} clock={() => NOW} />)
+    await flush()
+    expect(statusText(DANA_CLAUDE)).toBe('scanning… 5/10')
+    expect(screen.getByRole('button', { name: 'Rescan all' }).getAttribute('aria-busy')).toBe('true')
+  })
+
+  it('adds the folder the picker returns, with no label of its own', async () => {
+    const s = await mount([DANA_CLAUDE], 'D:\\exports\\team')
+    await userEvent.click(screen.getByRole('button', { name: 'Add folder' }))
+    await flush()
+    expect(s.calls).toEqual([{ name: 'addSource', params: { rootPath: 'D:\\exports\\team', label: null } }])
+    expect(document.querySelectorAll('tbody tr[data-row-id]')).toHaveLength(2)
+    // Before its first scan the new folder's counts read as unknown, not as an empty folder.
+    const added = [...document.querySelectorAll('tbody tr[data-row-id]')][1]
+    expect([...(added?.querySelectorAll('td') ?? [])].slice(3, 5).map((td) => td.textContent)).toEqual(['–', '–'])
+  })
+
+  it('does nothing when the picker is cancelled', async () => {
+    const s = await mount([DANA_CLAUDE], null)
+    await userEvent.click(screen.getByRole('button', { name: 'Add folder' }))
+    await flush()
+    expect(s.calls).toEqual([])
+  })
+
+  it('relabels in place: Enter commits, Esc cancels, an empty label stays open', async () => {
+    const s = await mount([DANA_CLAUDE, DANA_CODEX])
+    await userEvent.click(within(rowOf(DANA_CODEX)).getByRole('button', { name: `Edit label for ${DANA_CODEX.rootPath}` }))
+    let field = within(rowOf(DANA_CODEX)).getByRole('textbox', { name: 'Label' })
+    expect(document.activeElement).toBe(field)
+    await userEvent.clear(field)
+    await userEvent.type(field, 'gone{Escape}')
+    await flush()
+    expect(within(rowOf(DANA_CODEX)).queryByRole('textbox')).toBeNull()
+    expect(s.calls).toEqual([])
+
+    await userEvent.click(within(rowOf(DANA_CODEX)).getByRole('button', { name: `Edit label for ${DANA_CODEX.rootPath}` }))
+    field = within(rowOf(DANA_CODEX)).getByRole('textbox', { name: 'Label' })
+    await userEvent.clear(field)
+    await userEvent.type(field, '   {Enter}')
+    expect(field.getAttribute('aria-invalid')).toBe('true')
+    expect(s.calls).toEqual([])
+
+    await userEvent.clear(field)
+    await userEvent.type(field, '  dana-laptop {Enter}')
+    await flush()
+    expect(s.calls).toEqual([{ name: 'relabelSource', params: { sourceId: DANA_CODEX.id, label: 'dana-laptop' } }])
+    expect(within(rowOf(DANA_CODEX)).getByTestId('source-label').textContent).toBe('dana-laptop✎')
+    expect(within(rowOf(DANA_CLAUDE)).getByTestId('source-label').textContent).toBe('dana-mbp✎')
+  })
+
+  it('rescans one row, and removes one only through the confirm dialog', async () => {
+    const s = await mount([DANA_CLAUDE, DANA_CODEX])
+    await userEvent.click(within(rowOf(DANA_CODEX)).getByRole('button', { name: `Rescan ${DANA_CODEX.rootPath}` }))
+    await flush()
+    expect(s.calls).toEqual([{ name: 'rescanSources', params: { sourceIds: [DANA_CODEX.id], mode: 'incremental' } }])
+
+    await userEvent.click(within(rowOf(DANA_CODEX)).getByRole('button', { name: `Remove ${DANA_CODEX.rootPath}` }))
+    let dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByTestId('remove-source-dialog').textContent).toContain(DANA_CODEX.rootPath)
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(s.calls).toHaveLength(1)
+
+    await userEvent.click(within(rowOf(DANA_CODEX)).getByRole('button', { name: `Remove ${DANA_CODEX.rootPath}` }))
+    dialog = screen.getByRole('dialog')
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Remove' }))
+    await flush()
+    expect(s.calls[1]).toEqual({ name: 'removeSource', params: { sourceId: DANA_CODEX.id, deleteStoredCopy: false } })
+    expect(document.querySelectorAll('tbody tr[data-row-id]')).toHaveLength(1)
+  })
+
+  it('shows "folder missing" in red when the scan cannot find a root', async () => {
+    const gone = source('D:\\gone\\logs', 'codex', { label: 'old-export', fileCount: 0, totalBytes: 0 })
+    const s = await mount([DANA_CLAUDE, gone])
+    act(() => {
+      s.emit({ kind: 'scan-started', scanId: SCAN, sourceIds: [gone.id], mode: 'incremental' })
+      s.emit({ kind: 'scan-problem', scanId: SCAN, report: { sourceId: gone.id, path: gone.rootPath, problem: { kind: 'unreadable', reason: 'not-found' } } as never })
+    })
+    s.view = viewOf([DANA_CLAUDE, { ...gone, status: 'error' }])
+    act(() => {
+      s.emit({ kind: 'scan-finished', scanId: SCAN, outcome: 'done', elapsed: 10 as never, indexVersion: 1 })
+    })
+    await flush()
+    expect(statusText(gone)).toBe('folder missing')
+    expect(within(rowOf(gone)).getByTestId('source-status').querySelector('[data-tone]')?.getAttribute('data-tone')).toBe('error')
+  })
+
+  it('says why an add failed, under the table', async () => {
+    const s = scriptedClient([DANA_CLAUDE])
+    const client: ReaderClient = { ...s.client, addSource: () => Promise.resolve({ ok: false, error: { kind: 'source-exists', sourceId: DANA_CLAUDE.id } }) }
+    render(<SourcesScreen client={client} clock={() => NOW} pickFolder={() => Promise.resolve(DANA_CLAUDE.rootPath)} />)
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: 'Add folder' }))
+    await flush()
+    expect(screen.getByRole('alert').textContent).toBe('That folder is already a source (dana-mbp).')
+  })
+})

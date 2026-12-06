@@ -1,0 +1,133 @@
+/*
+ * Tailwind entry for the Runs app (shadcn's components.json points here).
+ * The tokens themselves live in src/tokens/tokens.css; this file maps them into the
+ * shadcn variables and the Tailwind theme. Fonts load from src/fonts/fonts.css,
+ * imported in main.tsx so Vite resolves their files.
+ */
+
+@import "tailwindcss";
+@import "../tokens/tokens.css";
+
+/*
+ * Tailwind v4 wraps `hover:` in `@media (hover: hover)`. WebView2 on the dev PC reports
+ * `(hover: hover)` and `(pointer: fine)` as false even with a mouse (app-check gallery), so
+ * no hover style showed. Runs is a desktop app: hover means plain :hover.
+ */
+@custom-variant hover (&:hover);
+
+:root {
+  /* The shadcn theme bridge. `--input` is shadcn's input border color. */
+  --background: var(--rx-bg-bar);
+  --foreground: var(--rx-fg);
+  --card: var(--rx-bg-panel);
+  --card-foreground: var(--rx-fg);
+  --popover: var(--rx-bg-panel);
+  --popover-foreground: var(--rx-fg);
+  --primary: var(--rx-fg);
+  --primary-foreground: var(--rx-bg-bar);
+  --secondary: var(--rx-bg-panel);
+  --secondary-foreground: var(--rx-fg);
+  --muted: var(--rx-bg-panel);
+  --muted-foreground: var(--rx-fg-dim);
+  --accent: var(--rx-bg-hover);
+  --accent-foreground: var(--rx-fg);
+  --destructive: var(--rx-bad);
+  --destructive-foreground: var(--rx-bg-bar);
+  --border: var(--rx-border);
+  --input: var(--rx-border);
+  --ring: var(--rx-fg);
+  --radius: var(--rx-radius-md);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  /* Graphite surfaces and text by token name: bg-rx-panel, text-rx-dim, border-rx-border ... */
+  --color-rx-bar: var(--rx-bg-bar);
+  --color-rx-field: var(--rx-bg-field);
+  --color-rx-panel: var(--rx-bg-panel);
+  --color-rx-hover: var(--rx-bg-hover);
+  --color-rx-input: var(--rx-bg-input);
+  --color-rx-border: var(--rx-border);
+  --color-rx-border-strong: var(--rx-border-strong);
+  --color-rx-fg: var(--rx-fg);
+  --color-rx-dim: var(--rx-fg-dim);
+  --color-rx-muted: var(--rx-fg-muted);
+  --color-rx-focus: var(--rx-focus-ring);
+
+  /* Palettes: bg-model-opus, text-tool-read ... */
+  --color-model-opus: var(--rx-model-opus);
+  --color-model-sonnet: var(--rx-model-sonnet);
+  --color-model-haiku: var(--rx-model-haiku);
+  --color-model-luna: var(--rx-model-luna);
+  --color-model-sol: var(--rx-model-sol);
+  --color-model-other: var(--rx-model-other);
+  --color-tool-read: var(--rx-tool-read);
+  --color-tool-command: var(--rx-tool-command);
+  --color-tool-edit: var(--rx-tool-edit);
+  --color-tool-web: var(--rx-tool-web);
+  --color-tool-agent: var(--rx-tool-agent);
+  --color-tool-other: var(--rx-tool-other);
+  --color-wait: var(--rx-wait);
+  --color-good: var(--rx-good);
+  --color-bad: var(--rx-bad);
+  --color-warn: var(--rx-warn);
+
+  --font-sans: var(--rx-font-sans);
+  --font-mono: var(--rx-font-mono);
+
+  /* Type scale: text-hero-kpi, text-h1, text-kpi, text-brand, text-body, text-data, text-micro */
+  --text-hero-kpi: var(--rx-text-hero-kpi-size);
+  --text-hero-kpi--line-height: var(--rx-text-hero-kpi-lh);
+  --text-hero-kpi--font-weight: var(--rx-text-hero-kpi-weight);
+  --text-h1: var(--rx-text-h1-size);
+  --text-h1--line-height: var(--rx-text-h1-lh);
+  --text-h1--font-weight: var(--rx-text-h1-weight);
+  --text-kpi: var(--rx-text-kpi-size);
+  --text-kpi--line-height: var(--rx-text-kpi-lh);
+  --text-kpi--font-weight: var(--rx-text-kpi-weight);
+  --text-brand: var(--rx-text-brand-size);
+  --text-brand--line-height: var(--rx-text-brand-lh);
+  --text-brand--font-weight: var(--rx-text-brand-weight);
+  --text-body: var(--rx-text-body-size);
+  --text-body--line-height: var(--rx-text-body-lh);
+  --text-body--font-weight: var(--rx-text-body-weight);
+  --text-data: var(--rx-text-data-size);
+  --text-data--line-height: var(--rx-text-data-lh);
+  --text-data--font-weight: var(--rx-text-data-weight);
+  --text-micro: var(--rx-text-micro-size);
+  --text-micro--line-height: var(--rx-text-micro-lh);
+  --text-micro--font-weight: var(--rx-text-micro-weight);
+
+  --radius-sm: var(--rx-radius-sm);
+  --radius-md: var(--rx-radius-md);
+
+  /* No shadows anywhere. */
+  --shadow-*: initial;
+  --inset-shadow-*: initial;
+  --drop-shadow-*: initial;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}

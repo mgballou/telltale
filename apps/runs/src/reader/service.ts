@@ -1,0 +1,1354 @@
+// The reader: `ScanIndex` behind the calls `rescanSources`, `cancelScan`,
+// `getScanStatus` and an interim `getSourcesView`, with the scan events. It knows nothing about
+// workers or Tauri: its ports give it files, the host, the snapshot store, a clock and
+// a place to send events, so the same code runs in the app's worker and in a test.
+//
+// The index loads from the snapshot before any call is answered. It is saved after a
+// scan that changed it, including one that was cancelled, since "the index keeps
+// whatever it finished" (`cancelScan`).
+//
+// The sources: the saved config (`sources/config.ts`), the three WSL defaults
+// on a fresh profile, and `getSourcesView`, `addSource`, `relabelSource` and
+// `removeSource`. The index holds the runs of saved sources only: a launch drops the rest.
+//
+// The WSL reader: a source whose logs sit inside WSL is read
+// by a Node process inside WSL (`wsl-reader/`), not over `\\wsl.localhost`. A scan asks
+// the `wsl` port to run it, then takes its index in whole (`ScanIndex.adoptSources`). When
+// WSL does not answer, the source keeps the runs it had and shows an error; when the
+// distro has no Node, the reader falls back to reading the share itself. A launch with a
+// saved source list waits on nothing in WSL, so the index shows from the snapshot at once.
+
+import { absPath, duration, FileAccessError, instant, readStepDetail, ScanIndex, scanIndexSnapshotOf } from 'agent-logs'
+import type { AbsPath, FileAccess, Project, RunId, RunRecord, ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate, Source, SourceId, Step, StepId, StepSource } from 'agent-logs'
+
+import type {
+  ApiError,
+  CallName,
+  IndexView,
+  ReaderCalls,
+  RecordRow,
+  ReaderEvent,
+  ReplyMessage,
+  ReplyMeta,
+  ScanId,
+  ScanStatus,
+  ScanTicket,
+} from './api'
+import type { SourceFolder, SourceRunner } from './bridge'
+import type { SourceHost } from './host'
+import type { ConfigRead, SourceDefaults, SourceEntry, SourceHealth, SourcesConfig } from './sources'
+import {
+  checkAddSource,
+  checkRelabelSource,
+  checkRemoveSource,
+  conflictOf,
+  defaultLabelOf,
+  EMPTY_CONFIG,
+  encodeSourcesConfig,
+  HEALTHY,
+  mapEntries,
+  normalizedRoot,
+  readSourcesConfig,
+  refusalOf,
+  runnerOfRoot,
+  sourceIdOf,
+  sourceOf,
+  sourcesViewOf,
+  withoutSource,
+  withSource,
+} from './sources'
+import { checkIndexViewRequest, indexRowOf, indexViewKey, indexViewOf } from './index-view'
+import { checkRecordStepsRequest, checkStepDetailRequest, filterKeyOf, hashOf, pageOf, readCursor, rowsIn, stepDetailOf } from './record-steps'
+import type { RowFilter } from './record-steps'
+import { checkRecordViewRequest, recordViewOf, rowsOf } from './record-view'
+import { checkSearchRequest, SearchIndex } from './search'
+import { checkCancelScan, checkNoParams, checkRescan, scanId } from './wire'
+import type { WslJobSource } from './wsl-job'
+import { lineOf, NO_WSL_READER } from './wsl-job'
+
+/** The snapshot file, as bytes. An empty array means there is none yet. */
+export interface SnapshotStore {
+  read(): Promise<Uint8Array>
+  write(bytes: Uint8Array): Promise<void>
+}
+
+/** What the reader asks of the window about sources. */
+export interface SourcesPort {
+  /** The saved config's bytes; empty when there is none yet. */
+  readonly config: SnapshotStore
+  /** The folders Rust holds open to the reader. */
+  opened(): Promise<readonly SourceFolder[]>
+  /** Hears the list whenever Rust's changes. */
+  onOpened(handler: (folders: readonly SourceFolder[]) => void): void
+  /** Opens a folder to the reader; rejects with Rust's refusal. Returns every open folder. */
+  openFolder(path: AbsPath, runner: SourceRunner): Promise<readonly SourceFolder[]>
+  closeFolder(path: AbsPath): Promise<readonly SourceFolder[]>
+  defaults(): Promise<SourceDefaults>
+}
+
+/** How one run of the WSL reader ended, as Rust saw it (`wsl_reader_scan`). */
+export interface WslRun {
+  readonly code: number | null
+  /** The last line it printed: the reader's `done`, `cancelled`, `failed` or `busy`. */
+  readonly last: string | null
+  readonly stderr: string
+  readonly elapsedMs: number
+}
+
+/** The reader inside WSL, run through Rust. */
+export interface WslReaderPort {
+  /** Runs one scan; `onLine` hears each line as it prints. Rejects when `wsl.exe` did not answer. */
+  scan(distro: string, job: { readonly mode: 'incremental' | 'full'; readonly sources: readonly WslJobSource[]; readonly keep: readonly string[] }, onLine: (line: string) => void): Promise<WslRun>
+  stop(distro: string): Promise<void>
+  /** Its index file's bytes; empty when there is none. */
+  readIndex(distro: string): Promise<Uint8Array>
+}
+
+/** `sh` could not find `node` in the distro. */
+export const NO_NODE_EXIT = 127
+
+/** What the reader reports about itself for a readout; not part of the API. */
+export type ReaderNote =
+  | {
+      readonly kind: 'sources-loaded'
+      readonly state: ConfigRead['state']
+      readonly sources: number
+      /** Defaults added on a fresh profile. */
+      readonly added: number
+      /** Folders Rust held open that the config lacked. */
+      readonly adopted: number
+      /** Saved folders Rust would not open (gone, or moved). */
+      readonly unopened: number
+      /** Runs dropped from the index because their source is not saved. */
+      readonly pruned: number
+    }
+  | {
+      readonly kind: 'snapshot-loaded'
+      /** 'none' when there was no file; 'unreadable' when it was not a snapshot. */
+      readonly state: 'loaded' | 'none' | 'unreadable'
+      readonly bytes: number
+      readonly readMs: number
+      readonly parseMs: number
+      readonly runs: number
+      readonly repriced: number
+    }
+  | { readonly kind: 'snapshot-saved'; readonly bytes: number; readonly ms: number; readonly runs: number }
+  /** After each `getRecordView` that opened a run: the runs held and their files' bytes. */
+  | { readonly kind: 'records-held'; readonly opened: RunId; readonly runIds: readonly RunId[]; readonly bytes: number; readonly dropped: readonly RunId[] }
+  | {
+      readonly kind: 'wsl-scanned'
+      readonly distro: string
+      /** `unreachable`: no index came back, and the sources kept what they had. */
+      readonly outcome: 'done' | 'cancelled' | 'busy' | 'unreachable' | 'no-node'
+      /** From asking Rust to the reader's exit, in the window's worker. */
+      readonly ms: number
+      /** The reader's own times, inside WSL. */
+      readonly scanMs: number
+      readonly loadMs: number
+      readonly saveMs: number
+      readonly runs: number
+      readonly filesRead: number
+      readonly bytesRead: number
+      readonly changedRuns: number
+      readonly removedRuns: number
+      readonly why: string
+    }
+  | { readonly kind: 'snapshot-failed'; readonly why: string }
+  | {
+      readonly kind: 'scan-settled'
+      readonly scanId: string
+      readonly outcome: 'done' | 'cancelled' | 'failed'
+      readonly runs: number
+      readonly files: number
+      /** From the cancel to the scan letting go, for a cancelled scan. */
+      readonly stopMs: number | null
+      readonly changedRuns: number
+      readonly removedRuns: number
+      /** What the scan asked of the files: listings, stats, reads, bytes (`ScanFilesCounts`). */
+      readonly io: Readonly<Record<string, number>>
+    }
+
+export interface ReaderPorts {
+  /** A fresh view of the files for each scan, so a scan's caches end with it; it stops with `signal`. */
+  readonly files: (scan: { readonly signal: AbortSignal; readonly mode: 'incremental' | 'full' }) => FileAccess & {
+    readonly counts?: object
+  }
+  readonly host: ScanHost
+  readonly store: SnapshotStore
+  readonly emit: (event: ReaderEvent) => void
+  readonly note: (note: ReaderNote) => void
+  /** A monotonic clock in milliseconds. */
+  readonly clock: () => number
+  /** Epoch milliseconds. */
+  readonly now: () => number
+  readonly sources: SourcesPort
+  /** The reader inside WSL; without it, WSL sources are read over the share. */
+  readonly wsl?: WslReaderPort
+}
+
+/** At most this many `scan-progress` events a second. */
+export const PROGRESS_PER_SECOND = 10
+/** The reader spaces them a little wider, so delivery jitter cannot squeeze eleven into a second. */
+export const PROGRESS_GAP_MS = 110
+/** During a scan, `index-changed` at most once in this many milliseconds. */
+export const INDEX_CHANGED_GAP_MS = 1000
+/** At most this many `scan-problem` events per scan. */
+export const PROBLEMS_PER_SCAN = 100
+/** Sources added this close together scan as one. */
+export const ADD_SETTLE_MS = 250
+/** `getIndexView` replies kept per index version: the range tabs and a few brush or filter states. */
+export const INDEX_VIEWS_KEPT = 8
+/** Runs `getRecordView` keeps open for the paging calls, and the most their files may hold. */
+export const RECORDS_KEPT = 4
+export const RECORDS_BYTES_KEPT = 512 * 1024 * 1024
+/** A run whose files hold more than this sends `record-progress` while it opens. */
+export const RECORD_PROGRESS_BYTES = 8 * 1024 * 1024
+/** Runs whose steps and their lines are kept for `getStepDetail`, past the four kept whole. */
+export const DETAILS_KEPT = 16
+/** `record-progress` comes this often while a large run opens: at least every 250 ms, under ten a second. */
+export const RECORD_PROGRESS_MS = 250
+
+/** A run `getRecordView` opened, kept for `getRecordSteps` and `getStepDetail`. */
+export interface OpenRecord {
+  readonly record: RunRecord
+  readonly project: Project
+  readonly rows: readonly RecordRow[]
+  /** The files as the index knew them when the run opened; a different stamp means it changed. */
+  readonly stamp: string
+  /** Bytes of the run's files: what the 512 MB cap counts (a guess; the heap is not measured yet). */
+  readonly bytes: number
+}
+
+/**
+ * A run's steps by id, and where each one's lines are, for `getStepDetail`. Kept for the last
+ * `DETAILS_KEPT` runs opened, past the four kept whole: a step's detail reads its own two lines
+ * again, so it needs no open run.
+ */
+interface StepLookup {
+  readonly steps: ReadonlyMap<StepId, Step>
+  readonly sources: ReadonlyMap<StepId, StepSource>
+}
+
+type Mode = 'incremental' | 'full'
+
+interface RunningScan {
+  readonly id: ScanId
+  readonly mode: Mode
+  /**
+   * The mode asked for, before an empty index made it full. The WSL reader keeps its own
+   * index, so only a full scan someone asked for makes it read everything again.
+   */
+  readonly askedMode: Mode
+  readonly sources: readonly Source[]
+  readonly startedAt: number
+  readonly startClock: number
+  readonly controller: AbortController
+  readonly progress: Map<SourceId, ScanProgress>
+  cancelClock: number | null
+  /** The update has finished or stopped: nothing more is read, and a new request must wait. */
+  readDone: boolean
+  outcome: 'done' | 'cancelled' | 'failed' | null
+  /** Settles when the index lets go: the update finished or stopped. */
+  readonly stopped: Promise<number>
+  readonly done: Promise<void>
+}
+
+type Answer<N extends CallName> =
+  | { readonly ok: true; readonly value: ReaderCalls[N]['result'] }
+  | { readonly ok: false; readonly error: ApiError }
+
+const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.message : String(thrown))
+const ms = (n: number): number => Math.max(0, Math.round(n))
+
+/** Sends one queued item per slot, oldest source first, and can wait for the queue to empty. */
+class Pacer {
+  readonly #pending = new Map<SourceId, ScanProgress>()
+  #last: number
+  #timer: ReturnType<typeof setTimeout> | null = null
+  #drained: (() => void)[] = []
+
+  /** `last` is when the previous scan sent its last one, so back-to-back scans keep the gap. */
+  constructor(
+    private readonly gapMs: number,
+    private readonly clock: () => number,
+    private readonly send: (p: ScanProgress) => void,
+    last: number,
+  ) {
+    this.#last = last
+  }
+
+  get last(): number {
+    return this.#last
+  }
+
+  push(progress: ScanProgress): void {
+    this.#pending.set(progress.sourceId, progress)
+    this.#schedule()
+  }
+
+  drain(): Promise<void> {
+    if (this.#pending.size === 0) return Promise.resolve()
+    return new Promise((resolve) => this.#drained.push(resolve))
+  }
+
+  #schedule(): void {
+    if (this.#timer !== null || this.#pending.size === 0) return
+    const wait = Math.max(0, this.#last + this.gapMs - this.clock())
+    this.#timer = setTimeout(() => {
+      this.#flush()
+    }, wait)
+  }
+
+  #flush(): void {
+    this.#timer = null
+    const first = this.#pending.entries().next()
+    if (first.done === true) return
+    const [id, progress] = first.value
+    this.#pending.delete(id)
+    this.#last = this.clock()
+    this.send(progress)
+    if (this.#pending.size > 0) {
+      this.#schedule()
+      return
+    }
+    for (const resolve of this.#drained.splice(0)) resolve()
+  }
+}
+
+/** Changes whenever a run lands, leaves or grows. Cheap: one pass over the entries. */
+function stampOf(index: ScanIndex): string {
+  let ended = 0
+  let steps = 0
+  let tokens = 0
+  const entries = index.entries()
+  for (const e of entries) {
+    ended += e.endedAt % 1_000_000_007
+    steps += e.stepCount
+    tokens += e.tokensTotal
+  }
+  return `${String(entries.length)}:${String(ended)}:${String(steps)}:${String(tokens)}`
+}
+
+export class ReaderService {
+  #index = ScanIndex.fromSnapshot(null)
+  #version = 0
+  /** The last few `getIndexView` replies, by request, for `#viewsAt`'s index version. */
+  readonly #views = new Map<string, IndexView>()
+  #viewsAt = -1
+  /** `search`'s folded index, built once per index version. */
+  #searchIndex: { readonly version: number; readonly index: SearchIndex } | null = null
+  /** Runs open for the record page, oldest first. */
+  readonly #records = new Map<RunId, OpenRecord>()
+  /** Opens under way, so two calls for one run read it once. */
+  readonly #recordsOpening = new Map<RunId, Promise<OpenRecord | { readonly missing: AbsPath } | null>>()
+  /** Each open run's rows for the window and sessions last paged. */
+  readonly #filtered = new WeakMap<OpenRecord, { readonly key: string; readonly rows: readonly RecordRow[] }>()
+  /** Steps and their lines of the runs opened last, oldest first. */
+  readonly #lookups = new Map<RunId, StepLookup>()
+  /** WSL-read sources opened to Rust for a record's files. */
+  readonly #openedForRecords = new Set<SourceId>()
+  #config: SourcesConfig = EMPTY_CONFIG
+  /** The saved sources as the scan takes them. */
+  #sources: readonly Source[] = []
+  #machineName: string | null = null
+  /** Hosts of the WSL distros, from the default roots, for a folder added later. */
+  #hosts: readonly SourceHost[] = []
+  /** The window's probe of the machine and its WSL distros; asked once, and not waited on at launch. */
+  #defaults: Promise<SourceDefaults> | null = null
+  /** How each source's last finished scan went. */
+  readonly #health = new Map<SourceId, SourceHealth>()
+  /** Normalized roots an `addSource` is opening, so Rust's echo of them is not taken as a new folder. */
+  readonly #opening = new Set<string>()
+  /** Writes of the config and the snapshot, one at a time. */
+  #writes: Promise<void> = Promise.resolve()
+  #scan: RunningScan | null = null
+  #scanCount = 0
+  /** Sources waiting for the running scan to end, and the mode they asked for. */
+  #queued = new Map<SourceId, Mode>()
+  #addTimer: ReturnType<typeof setTimeout> | null = null
+  #added = new Set<SourceId>()
+  /** The index changed since the snapshot was written (a repricing on load, say). */
+  #dirty = false
+  /** When the last `index-changed` went out, on `ports.clock`. */
+  #lastChange = Number.NEGATIVE_INFINITY
+  /** When the last `scan-progress` went out, on `ports.clock`. */
+  #lastProgress = Number.NEGATIVE_INFINITY
+  /** The id promised to a request that queued behind a scan that was ending. */
+  #nextId: ScanId | null = null
+  readonly #ready: Promise<void>
+
+  constructor(private readonly ports: ReaderPorts) {
+    this.#ready = this.#load().then(() => this.#launch())
+    ports.sources.onOpened((folders) => {
+      void this.#ready.then(() => this.#adopt(folders))
+    })
+  }
+
+  /** Settles once the snapshot has loaded (or failed to). */
+  get ready(): Promise<void> {
+    return this.#ready
+  }
+
+  get indexVersion(): number {
+    return this.#version
+  }
+
+  /** The runs in the index now. */
+  get runCount(): number {
+    return this.#index.entries().length
+  }
+
+  /** Settles when the running scan, and any it queued, are over. */
+  async idle(): Promise<void> {
+    await this.#ready
+    while (this.#scan !== null || this.#addTimer !== null) {
+      if (this.#scan !== null) await this.#scan.done
+      else await new Promise((resolve) => setTimeout(resolve, ADD_SETTLE_MS))
+    }
+  }
+
+  /**
+   * The launch: read the saved sources, or start a fresh profile with the default
+   * roots the window found; open each folder to the reader; take in any folder Rust
+   * already holds; drop the runs of sources no longer saved; then rescan every source.
+   */
+  async #launch(): Promise<void> {
+    const port = this.ports.sources
+    let read: ConfigRead
+    try {
+      read = readSourcesConfig(await port.config.read())
+    } catch {
+      read = { state: 'unreadable' }
+    }
+    // A saved list needs nothing from the probe to show, so a launch never waits on `wsl.exe` for it.
+    const probe = this.#probe()
+    const defaults: SourceDefaults = read.state === 'loaded' ? { machineName: null, roots: [] } : await probe
+    let config = read.state === 'loaded' ? read.config : EMPTY_CONFIG
+    let added = 0
+    if (read.state !== 'loaded') {
+      for (const root of defaults.roots) {
+        const next = withSource(
+          config,
+          { rootPath: absPath(root.path), runner: root.runner, label: defaultLabelOf(root.path, this.#machineName), host: root.host },
+          this.ports.now(),
+        )
+        if (!next.ok) continue
+        config = next.value.config
+        added += 1
+      }
+    }
+    // A saved folder that is gone stays saved: its scan finds no root and shows an error. A folder
+    // the WSL reader reads is not opened here: opening it touches the share, which hangs when WSL does.
+    const refused = await Promise.all(
+      config.sources
+        .filter((e) => !this.#readInWsl(e))
+        .map((e) => port.openFolder(e.rootPath, e.runner).then(() => false, () => true)),
+    )
+    this.#setConfig(config)
+    const held = await port.opened().catch((): readonly SourceFolder[] => [])
+    const adopted = this.#adoptInto(held)
+    // A fresh profile whose probe found nothing saves nothing, so the next launch probes again.
+    // A config this build cannot read is left on disk, not replaced by the defaults.
+    const fresh = read.state === 'none' && added > 0
+    if (fresh || adopted.length > 0 || (read.state === 'loaded' && read.dropped > 0)) {
+      await this.#writeConfig().catch(() => undefined)
+    }
+
+    const saved = new Set(this.#config.sources.map((e) => e.id))
+    let pruned = 0
+    for (const id of this.#index.sourceSummaries().keys()) {
+      if (saved.has(id)) continue
+      pruned += this.#index.removeSource(id).removedRunIds.length
+    }
+    if (pruned > 0) this.#changed('all', 'all')
+
+    this.ports.note({
+      kind: 'sources-loaded',
+      state: read.state,
+      sources: this.#config.sources.length,
+      added,
+      adopted: adopted.length,
+      unopened: refused.filter(Boolean).length,
+      pruned,
+    })
+    if (this.#sources.length > 0) this.#request(this.#sources.map((s) => s.id), 'incremental')
+  }
+
+  /** Asks the window for the machine's name and the default roots, once. */
+  #probe(): Promise<SourceDefaults> {
+    this.#defaults ??= this.ports.sources
+      .defaults()
+      .catch((): SourceDefaults => ({ machineName: null, roots: [] }))
+      .then((defaults) => {
+        this.#machineName = defaults.machineName
+        this.#hosts = defaults.roots.flatMap((r) => (r.host === null ? [] : [r.host]))
+        // A probe that failed is asked again next time.
+        if (defaults.roots.length === 0 && defaults.machineName === null) this.#defaults = null
+        return defaults
+      })
+    return this.#defaults
+  }
+
+  /** The distro whose reader reads this source, or null when the app reads it itself. */
+  #wslDistroOf(entry: SourceEntry | undefined): string | null {
+    if (this.ports.wsl === undefined || entry?.host?.kind !== 'wsl') return null
+    return /^[\\/]{2}(?:wsl\.localhost|wsl\$)[\\/]/i.test(entry.rootPath) ? entry.host.distro : null
+  }
+
+  #readInWsl(entry: SourceEntry): boolean {
+    return this.#wslDistroOf(entry) !== null
+  }
+
+  #setConfig(config: SourcesConfig): void {
+    this.#config = config
+    this.#sources = config.sources.map((e) => sourceOf(e, undefined))
+    for (const id of [...this.#health.keys()]) if (!config.sources.some((e) => e.id === id)) this.#health.delete(id)
+  }
+
+  /** Runs `write` after the writes before it, so two never overlap. */
+  #serial(write: () => Promise<void>): Promise<void> {
+    const next = this.#writes.then(write, write)
+    this.#writes = next.catch(() => undefined)
+    return next
+  }
+
+  #writeConfig(): Promise<void> {
+    const bytes = encodeSourcesConfig(this.#config)
+    return this.#serial(async () => {
+      try {
+        await this.ports.sources.config.write(bytes)
+      } catch (thrown) {
+        this.ports.note({ kind: 'snapshot-failed', why: `sources config: ${reasonOf(thrown)}` })
+        throw thrown
+      }
+    })
+  }
+
+  /** Adds each folder Rust holds that the config lacks, with a default label. Returns the new ids. */
+  #adoptInto(folders: readonly SourceFolder[]): SourceId[] {
+    let config = this.#config
+    const ids: SourceId[] = []
+    for (const f of folders) {
+      if (this.#opening.has(normalizedRoot(f.path)) || conflictOf(config, f.path) !== null) continue
+      const next = withSource(
+        config,
+        { rootPath: absPath(f.path), runner: f.runner, label: defaultLabelOf(f.path, this.#machineName), host: this.#hostOf(f.path) },
+        this.ports.now(),
+      )
+      if (!next.ok) continue
+      config = next.value.config
+      ids.push(next.value.entry.id)
+    }
+    if (ids.length > 0) this.#setConfig(config)
+    return ids
+  }
+
+  /** A folder opened to the reader while it runs (an older check's `add_source_folder`) joins the sources. */
+  async #adopt(folders: readonly SourceFolder[]): Promise<void> {
+    await this.#probe()
+    const ids = this.#adoptInto(folders)
+    if (ids.length === 0) return
+    await this.#writeConfig().catch(() => undefined)
+    this.ports.emit({ kind: 'sources-changed' })
+    for (const id of ids) this.#added.add(id)
+    if (this.#addTimer !== null) return
+    // Folders added this close together scan as one.
+    this.#addTimer = setTimeout(() => {
+      this.#addTimer = null
+      const known = new Set(this.#sources.map((x) => x.id))
+      const queued = [...this.#added].filter((id) => known.has(id))
+      this.#added.clear()
+      if (queued.length > 0) this.#request(queued, 'incremental')
+    }, ADD_SETTLE_MS)
+  }
+
+  /** The host of a folder: its WSL distro, with the home the defaults found there, or Windows. */
+  #hostOf(path: string): SourceHost | null {
+    const share = /^[\\/]{2}(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)/i.exec(path)
+    if (share === null) return { kind: 'windows' }
+    const distro = (share[1] ?? '').toLowerCase()
+    return this.#hosts.find((h) => h.kind === 'wsl' && h.distro.toLowerCase() === distro) ?? null
+  }
+
+  #scanningIds(): ReadonlySet<SourceId> {
+    const scan = this.#scan
+    return new Set(scan === null || scan.readDone ? [] : scan.sources.map((x) => x.id))
+  }
+
+  /** The saved sources with what the index holds for each. Reads no disk. */
+  /** The files of a run as the index knows them now: path, size and time of each. */
+  #stampOf(runId: RunId): string {
+    return (this.#index.entry(runId)?.fileFingerprints ?? []).map((f) => `${f.path}|${String(f.sizeBytes)}|${String(f.mtimeMs)}`).join('\n')
+  }
+
+  /**
+   * The run open for the record page: the one kept, while the index says its files have not
+   * changed, or read again. Keeps the last `RECORDS_KEPT`, under `RECORDS_BYTES_KEPT`.
+   */
+  async #openRecord(runId: RunId): Promise<OpenRecord | { readonly missing: AbsPath } | null> {
+    const stamp = this.#stampOf(runId)
+    const kept = this.#records.get(runId)
+    if (kept?.stamp === stamp) {
+      // Most recently used goes last.
+      this.#records.delete(runId)
+      this.#records.set(runId, kept)
+      return kept
+    }
+    const pending = this.#recordsOpening.get(runId)
+    if (pending !== undefined) return pending
+    const opening = this.#readRecord(runId, stamp).finally(() => this.#recordsOpening.delete(runId))
+    this.#recordsOpening.set(runId, opening)
+    return opening
+  }
+
+  async #readRecord(runId: RunId, stamp: string): Promise<OpenRecord | { readonly missing: AbsPath } | null> {
+    // A source the WSL reader scans was never opened to Rust: opening it touches the share, which
+    // hangs when WSL does, so launch leaves it shut (#launch). A record reads its files here,
+    // over the share, so it opens the folder now, once.
+    const source = this.#config.sources.find((e) => e.id === this.#index.entry(runId)?.sourceId)
+    // Rust checks the folder off its main thread, so a hung WSL stalls this open, not the window.
+    // A refusal is tried again on the next open; the read then fails as the folder is shut.
+    if (source !== undefined && this.#readInWsl(source) && !this.#openedForRecords.has(source.id)) {
+      const opened = await this.ports.sources.openFolder(source.rootPath, source.runner).then(() => true, () => false)
+      if (opened) this.#openedForRecords.add(source.id)
+    }
+    const controller = new AbortController()
+    const files = this.ports.files({ signal: controller.signal, mode: 'incremental' })
+    let progress = { done: 0, total: 0 }
+    // A holder, since the callback below sets it.
+    const ticker: { id: ReturnType<typeof setInterval> | null } = { id: null }
+    const send = (): void => {
+      if (progress.total > RECORD_PROGRESS_BYTES) this.ports.emit({ kind: 'record-progress', runId, bytesDone: progress.done, bytesTotal: progress.total })
+    }
+    try {
+      const opened = await this.#index.openRun(files, this.ports.host, runId, this.#view(), {
+        now: instant(this.ports.now()),
+        signal: controller.signal,
+        onBytes: (done, total) => {
+          const first = progress.total === 0
+          progress = { done, total }
+          if (first && total > RECORD_PROGRESS_BYTES) {
+            send()
+            ticker.id = setInterval(send, RECORD_PROGRESS_MS)
+          }
+        },
+      })
+      if (opened.kind === 'not-found') return null
+      if (opened.kind === 'missing') return { missing: opened.path }
+      const project = this.#index.projects().find((p) => p.id === opened.record.run.projectId)
+      if (project === undefined) return null
+      const open: OpenRecord = { record: opened.record, project, rows: rowsOf(opened.record), stamp, bytes: opened.bytes }
+      this.#lookups.delete(runId)
+      this.#lookups.set(runId, { steps: new Map(opened.record.steps.map((x) => [x.id, x])), sources: opened.sources })
+      for (const id of this.#lookups.keys()) {
+        if (this.#lookups.size <= DETAILS_KEPT) break
+        this.#lookups.delete(id)
+      }
+      this.#records.delete(runId)
+      this.#records.set(runId, open)
+      const dropped: RunId[] = []
+      let bytes = [...this.#records.values()].reduce((n, r) => n + r.bytes, 0)
+      for (const [id, r] of this.#records) {
+        if (this.#records.size <= RECORDS_KEPT && bytes <= RECORDS_BYTES_KEPT) break
+        if (id === runId) continue
+        this.#records.delete(id)
+        bytes -= r.bytes
+        dropped.push(id)
+      }
+      this.ports.note({ kind: 'records-held', opened: runId, runIds: [...this.#records.keys()], bytes, dropped })
+      return open
+    } finally {
+      if (ticker.id !== null) clearInterval(ticker.id)
+      // The last event says every byte is read, before the reply lands.
+      if (progress.total > RECORD_PROGRESS_BYTES) {
+        progress = { done: progress.total, total: progress.total }
+        send()
+      }
+    }
+  }
+
+  #view(): readonly Source[] {
+    const sums = this.#index.sourceSummaries()
+    const scanning = this.#scanningIds()
+    return this.#config.sources.map((e) => sourceOf(e, sums.get(e.id), this.#health.get(e.id) ?? HEALTHY, scanning.has(e.id)))
+  }
+
+  #viewOf(id: SourceId): Source {
+    const found = this.#view().find((x) => x.id === id)
+    if (found === undefined) throw new Error(`source ${id} is not saved`)
+    return found
+  }
+
+  /** Answers one call. Never throws: every failure is an `ApiError`. */
+  async handle(id: number, call: CallName, params: unknown): Promise<ReplyMessage> {
+    const start = this.ports.clock()
+    const fail = (error: ApiError): ReplyMessage => ({ id, ok: false, error })
+    try {
+      await this.#ready
+      const answer = await this.#answer(call, params)
+      if (!answer.ok) return fail(answer.error)
+      const meta: ReplyMeta = {
+        indexVersion: this.#version,
+        scanning: this.#scan !== null,
+        elapsed: duration(ms(this.ports.clock() - start)),
+      }
+      return { id, ok: true, result: answer.value, meta }
+    } catch (thrown) {
+      return fail({ kind: 'internal', why: reasonOf(thrown) })
+    }
+  }
+
+  async #answer(call: CallName, params: unknown): Promise<Answer<CallName>> {
+    switch (call) {
+      case 'rescanSources': {
+        const request = checkRescan(params)
+        if (!request.ok) return request
+        const known = new Set(this.#sources.map((s) => s.id))
+        const ids = request.value.sourceIds ?? this.#sources.map((s) => s.id)
+        const missing = ids.find((sid) => !known.has(sid))
+        if (missing !== undefined) return { ok: false, error: { kind: 'not-found', what: 'source', id: missing } }
+        return { ok: true, value: this.#request(ids, request.value.mode) }
+      }
+      case 'cancelScan': {
+        const request = checkCancelScan(params)
+        if (!request.ok) return request
+        const scan = this.#scan
+        if (scan?.id !== request.value.scanId) {
+          return { ok: false, error: { kind: 'not-found', what: 'scan', id: request.value.scanId } }
+        }
+        // A scan that has already read everything ends as it is; the cancel stops nothing.
+        if (!scan.readDone && !scan.controller.signal.aborted) {
+          this.#queued.clear()
+          scan.cancelClock = this.ports.clock()
+          scan.controller.abort()
+        }
+        await scan.stopped
+        return { ok: true, value: { cancelled: scan.outcome === 'cancelled' } }
+      }
+      case 'getScanStatus': {
+        const request = checkNoParams(params)
+        if (!request.ok) return request
+        return { ok: true, value: this.#status() }
+      }
+      case 'getRecordView': {
+        const request = checkRecordViewRequest(params)
+        if (!request.ok) return request
+        const { runId } = request.value
+        const entry = this.#index.entry(runId)
+        if (entry === null) return { ok: false, error: { kind: 'not-found', what: 'run', id: runId } }
+        const opened = await this.#openRecord(runId)
+        if (opened === null) return { ok: false, error: { kind: 'not-found', what: 'run', id: runId } }
+        if ('missing' in opened) return { ok: false, error: { kind: 'log-file-missing', runId, path: opened.missing, row: indexRowOf(entry) } }
+        return { ok: true, value: recordViewOf(opened.record, opened.project, opened.rows, opened.stamp) }
+      }
+      case 'getRecordSteps': {
+        const request = checkRecordStepsRequest(params)
+        if (!request.ok) return request
+        const { runId, window, sessionIds, cursor, limit } = request.value
+        const kept = this.#records.get(runId)
+        if (kept === undefined) return { ok: false, error: { kind: 'not-found', what: 'run', id: runId } }
+        const stamp = this.#stampOf(runId)
+        const filter: RowFilter = { window, sessionIds }
+        const filterKey = filterKeyOf(filter)
+        let offset = 0
+        if (cursor !== null) {
+          const read = readCursor(cursor)
+          if (read === null) return { ok: false, error: { kind: 'invalid-request', field: 'cursor', why: 'Expected a cursor from an earlier page' } }
+          // The file changed since the cursor was made: its rows may have moved.
+          if (read.stampKey !== hashOf(stamp) || kept.stamp !== stamp) return { ok: false, error: { kind: 'stale-cursor', runId } }
+          if (read.filterKey !== filterKey) return { ok: false, error: { kind: 'invalid-request', field: 'cursor', why: 'The cursor pages another window or other sessions' } }
+          offset = read.offset
+        } else if (kept.stamp !== stamp) {
+          // The run kept is older than its files: the UI opens it again.
+          return { ok: false, error: { kind: 'not-found', what: 'run', id: runId } }
+        }
+        let filtered = this.#filtered.get(kept)
+        if (filtered?.key !== filterKey) {
+          filtered = { key: filterKey, rows: rowsIn(kept.rows, filter, kept.record.run.rootSession.id) }
+          this.#filtered.set(kept, filtered)
+        }
+        return { ok: true, value: pageOf(runId, filtered.rows, filter, offset, limit, stamp) }
+      }
+      case 'getStepDetail': {
+        const request = checkStepDetailRequest(params)
+        if (!request.ok) return request
+        const { runId, stepId } = request.value
+        const lookup = this.#lookups.get(runId)
+        if (lookup === undefined) return { ok: false, error: { kind: 'not-found', what: 'run', id: runId } }
+        const step = lookup.steps.get(stepId)
+        const source = lookup.sources.get(stepId)
+        if (step === undefined || source === undefined) return { ok: false, error: { kind: 'not-found', what: 'step', id: stepId } }
+        const files = this.ports.files({ signal: new AbortController().signal, mode: 'incremental' })
+        let detail
+        try {
+          detail = await readStepDetail(files, source)
+        } catch (e) {
+          // Each port reports a missing file its own way; a stat says whether it is gone.
+          const entry = this.#index.entry(runId)
+          const gone = (await files.stat(source.call.path).catch(() => undefined)) === null
+          if (gone && entry !== null) return { ok: false, error: { kind: 'log-file-missing', runId, path: source.call.path, row: indexRowOf(entry) } }
+          throw e
+        }
+        // The line no longer holds the call: the file was written over since the run opened.
+        if (detail === null) return { ok: false, error: { kind: 'not-found', what: 'step', id: stepId } }
+        return { ok: true, value: stepDetailOf(step, detail.output, detail.diff) }
+      }
+      case 'getIndexView': {
+        const request = checkIndexViewRequest(params)
+        if (!request.ok) return request
+        // A reply holds until the index changes; then every cached one goes.
+        if (this.#viewsAt !== this.#version) {
+          this.#views.clear()
+          this.#viewsAt = this.#version
+        }
+        // The reply's source groups show each source's label and status, and those change without
+        // a new index version (adding an empty folder, a scan starting), so they are in the key.
+        const sources = this.#view()
+        const key = `${indexViewKey(request.value)}\n${sources.map((x) => `${x.id}:${x.label}:${x.status}`).join(',')}`
+        const cached = this.#views.get(key)
+        if (cached !== undefined) return { ok: true, value: cached }
+        const view = indexViewOf(request.value, { entries: this.#index.entries(), projects: this.#index.projects(), sources })
+        if (!view.ok) return view
+        if (this.#views.size >= INDEX_VIEWS_KEPT) this.#views.delete(this.#views.keys().next().value ?? key)
+        this.#views.set(key, view.value)
+        return view
+      }
+      case 'search': {
+        const request = checkSearchRequest(params)
+        if (!request.ok) return request
+        if (this.#searchIndex?.version !== this.#version) {
+          this.#searchIndex = {
+            version: this.#version,
+            index: new SearchIndex({ entries: this.#index.entries(), projects: this.#index.projects(), sources: this.#view() }),
+          }
+        }
+        return { ok: true, value: this.#searchIndex.index.search(request.value) }
+      }
+      case 'getSourcesView': {
+        const request = checkNoParams(params)
+        if (!request.ok) return request
+        return { ok: true, value: sourcesViewOf(this.#view()) }
+      }
+      case 'addSource': {
+        const request = checkAddSource(params)
+        if (!request.ok) return request
+        return this.#addSource(request.value.rootPath, request.value.label)
+      }
+      case 'relabelSource': {
+        const request = checkRelabelSource(params)
+        if (!request.ok) return request
+        return this.#relabelSource(request.value.sourceId, request.value.label)
+      }
+      case 'removeSource': {
+        const request = checkRemoveSource(params)
+        if (!request.ok) return request
+        // `deleteStoredCopy` is accepted and has nothing to delete until the app keeps a copy.
+        return this.#removeSource(request.value.sourceId)
+      }
+      default:
+        return { ok: false, error: { kind: 'internal', why: `${call} is not built yet` } }
+    }
+  }
+
+  /** Checks the folder, opens it to the reader, saves it, and starts its scan (api `addSource`). */
+  async #addSource(rootPath: AbsPath, label: string | null): Promise<Answer<'addSource'>> {
+    const before = conflictOf(this.#config, rootPath)
+    if (before !== null) return { ok: false, error: before }
+    const key = normalizedRoot(rootPath)
+    if (this.#opening.has(key)) return { ok: false, error: { kind: 'source-exists', sourceId: sourceIdOf(rootPath) } }
+    const runner = runnerOfRoot(rootPath)
+    const port = this.ports.sources
+    this.#opening.add(key)
+    // The default label and the folder's host come from the probe.
+    await this.#probe()
+    try {
+      let held: readonly SourceFolder[]
+      try {
+        held = await port.openFolder(rootPath, runner)
+      } catch (thrown) {
+        return { ok: false, error: refusalOf(thrown, rootPath) }
+      }
+      // Rust keeps the folder in its own spelling; the source keeps the same one.
+      const kept = absPath(held.find((f) => normalizedRoot(f.path) === key)?.path ?? rootPath)
+      // One listing proves the reader can read what Rust opened.
+      const probe = new AbortController()
+      try {
+        await this.ports.files({ signal: probe.signal, mode: 'incremental' }).list(kept)
+      } catch (thrown) {
+        await port.closeFolder(kept).catch(() => undefined)
+        if (thrown instanceof FileAccessError) return { ok: false, error: { kind: 'source-unreadable', path: rootPath, reason: thrown.reason } }
+        throw thrown
+      } finally {
+        probe.abort()
+      }
+      const next = withSource(
+        this.#config,
+        { rootPath: kept, runner, label: label ?? defaultLabelOf(kept, this.#machineName), host: this.#hostOf(kept) },
+        this.ports.now(),
+      )
+      if (!next.ok) return next
+      const previous = this.#config
+      this.#setConfig(next.value.config)
+      try {
+        await this.#writeConfig()
+      } catch (thrown) {
+        this.#setConfig(previous)
+        await port.closeFolder(kept).catch(() => undefined)
+        return { ok: false, error: { kind: 'internal', why: `The source list was not saved: ${reasonOf(thrown)}` } }
+      }
+      const id = next.value.entry.id
+      const scan = this.#request([id], 'incremental')
+      this.ports.emit({ kind: 'sources-changed' })
+      return { ok: true, value: { source: this.#viewOf(id), scan } }
+    } finally {
+      this.#opening.delete(key)
+    }
+  }
+
+  /** Saves the label and writes it into every run of the source (api `relabelSource`). */
+  async #relabelSource(id: SourceId, label: string): Promise<Answer<'relabelSource'>> {
+    const entry = this.#config.sources.find((e) => e.id === id)
+    if (entry === undefined) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
+    if (entry.label !== label) {
+      this.#setConfig(mapEntries(this.#config, (e) => (e.id === id ? { ...e, label } : e)))
+      await this.#writeConfig()
+      const changed = this.#index.relabelSource(id, label)
+      // Each label is a group on the index screens, so a relabel changes them even with no runs.
+      this.#changed(changed.changedProjectIds, changed.changedRunIds)
+      void this.#serial(() => this.#save())
+      this.ports.emit({ kind: 'sources-changed' })
+    }
+    return { ok: true, value: this.#viewOf(id) }
+  }
+
+  /** Drops the source from the config and its runs from the index; never touches the folder (api `removeSource`). */
+  async #removeSource(id: SourceId): Promise<Answer<'removeSource'>> {
+    const entry: SourceEntry | undefined = this.#config.sources.find((e) => e.id === id)
+    if (entry === undefined) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
+    const scan = this.#scan
+    if (scan !== null && !scan.readDone && scan.sources.some((x) => x.id === id)) {
+      return { ok: false, error: { kind: 'scan-running', scanId: scan.id } }
+    }
+    this.#queued.delete(id)
+    this.#added.delete(id)
+    this.#setConfig(withoutSource(this.#config, id))
+    this.#health.delete(id)
+    await this.#writeConfig()
+    await this.ports.sources.closeFolder(entry.rootPath).catch(() => undefined)
+    const removal = this.#index.removeSource(id)
+    if (removal.removedRunIds.length > 0 || removal.removedFiles > 0) {
+      this.#changed(removal.changedProjectIds, removal.removedRunIds)
+      void this.#serial(() => this.#save())
+    }
+    this.ports.emit({ kind: 'sources-changed' })
+    return { ok: true, value: { removedRunCount: removal.removedRunIds.length, freedBytes: 0 } }
+  }
+
+  #status(): ScanStatus | null {
+    const scan = this.#scan
+    if (scan === null) return null
+    return {
+      scanId: scan.id,
+      mode: scan.mode,
+      startedAt: instant(scan.startedAt),
+      progress: scan.sources.map((s) => scan.progress.get(s.id) ?? blankProgress(s.id)),
+    }
+  }
+
+  /** Starts a scan, or joins the one running and queues what it lacks. */
+  #request(ids: readonly SourceId[], mode: Mode): ScanTicket {
+    const running = this.#scan
+    // A scan that was cancelled or has read everything is ending: a request after that is a new scan.
+    if (running !== null && (running.readDone || running.controller.signal.aborted)) {
+      for (const sid of ids) this.#queued.set(sid, mode === 'full' || this.#queued.get(sid) === 'full' ? 'full' : 'incremental')
+      this.#nextId ??= this.#newId()
+      return { scanId: this.#nextId, sourceIds: [...this.#queued.keys()] }
+    }
+    if (running !== null) {
+      const covered = new Set(running.sources.map((s) => s.id))
+      for (const sid of ids) {
+        if (covered.has(sid) && (mode === 'incremental' || running.mode === 'full')) continue
+        this.#queued.set(sid, mode === 'full' || this.#queued.get(sid) === 'full' ? 'full' : 'incremental')
+      }
+      return { scanId: running.id, sourceIds: running.sources.map((s) => s.id) }
+    }
+    const wanted = new Set(ids)
+    const sources = this.#sources.filter((s) => wanted.has(s.id))
+    // An empty index has nothing to compare against: its first scan is a full one.
+    const first = this.#index.entries().length === 0 && this.#index.snapshot().files.length === 0
+    const scan = this.#start(sources, first ? 'full' : mode, mode)
+    return { scanId: scan.id, sourceIds: scan.sources.map((s) => s.id) }
+  }
+
+  #newId(): ScanId {
+    this.#scanCount += 1
+    return scanId(`scan-${String(Math.round(this.ports.now()))}-${String(this.#scanCount)}`)
+  }
+
+  #start(sources: readonly Source[], mode: Mode, askedMode: Mode = mode): RunningScan {
+    const now = Math.round(this.ports.now())
+    const id = this.#nextId ?? this.#newId()
+    this.#nextId = null
+    let stop: (at: number) => void = () => undefined
+    let finish: () => void = () => undefined
+    const scan: RunningScan = {
+      id,
+      mode,
+      askedMode,
+      sources,
+      startedAt: now,
+      startClock: this.ports.clock(),
+      controller: new AbortController(),
+      progress: new Map(),
+      cancelClock: null,
+      readDone: false,
+      outcome: null,
+      stopped: new Promise((resolve) => (stop = resolve)),
+      done: new Promise((resolve) => (finish = resolve)),
+    }
+    this.#scan = scan
+    void this.#run(scan, stop).finally(() => {
+      this.#scan = null
+      finish()
+      this.#next()
+    })
+    return scan
+  }
+
+  #next(): void {
+    if (this.#queued.size === 0 || this.#scan !== null) return
+    const queued = [...this.#queued]
+    this.#queued.clear()
+    const mode: Mode = queued.some(([, m]) => m === 'full') ? 'full' : 'incremental'
+    const known = new Set(this.#sources.map((s) => s.id))
+    const ids = queued.map(([sid]) => sid).filter((sid) => known.has(sid))
+    if (ids.length > 0) this.#request(ids, mode)
+  }
+
+  async #run(scan: RunningScan, stop: (at: number) => void): Promise<void> {
+    const { emit, clock } = this.ports
+    emit({ kind: 'scan-started', scanId: scan.id, sourceIds: scan.sources.map((s) => s.id), mode: scan.mode })
+
+    const pacer = new Pacer(
+      PROGRESS_GAP_MS,
+      clock,
+      (progress) => {
+        emit({ kind: 'scan-progress', scanId: scan.id, progress })
+      },
+      this.#lastProgress,
+    )
+    const before = stampOf(this.#index)
+    let seen = before
+    // A busy worker can run one tick late and the next on time, so the gap is kept by the clock.
+    const watch = setInterval(() => {
+      if (clock() - this.#lastChange < INDEX_CHANGED_GAP_MS) return
+      const now = stampOf(this.#index)
+      if (now === seen) return
+      seen = now
+      this.#changed('all', 'all')
+    }, INDEX_CHANGED_GAP_MS)
+
+    const files = this.ports.files({ signal: scan.controller.signal, mode: scan.mode })
+    let update: ScanUpdate | null = null
+    let outcome: 'done' | 'cancelled' | 'failed' = 'done'
+    let error: ApiError | undefined
+    const onProgress = (progress: ScanProgress): void => {
+      scan.progress.set(progress.sourceId, progress)
+      pacer.push(progress)
+    }
+    const inApp = (sources: readonly Source[]): Promise<ScanUpdate> =>
+      this.#index.update(files, this.ports.host, sources, {
+        now: instant(scan.startedAt),
+        mode: scan.mode,
+        signal: scan.controller.signal,
+        clock,
+        onProgress,
+      })
+    try {
+      const byDistro = new Map<string, Source[]>()
+      const local: Source[] = []
+      for (const source of scan.sources) {
+        const distro = this.#wslDistroOf(this.#config.sources.find((e) => e.id === source.id))
+        if (distro === null) local.push(source)
+        else byDistro.set(distro, [...(byDistro.get(distro) ?? []), source])
+      }
+      const updates: ScanUpdate[] = []
+      // The WSL readers run while the app reads its own sources.
+      const wsl = [...byDistro].map(([distro, group]) => this.#scanInWsl(scan, distro, group, onProgress, inApp))
+      if (local.length > 0) updates.push(await inApp(local))
+      updates.push(...(await Promise.all(wsl)))
+      update = mergedUpdate(updates)
+      if (scan.controller.signal.aborted) throw new Error('cancelled')
+    } catch (thrown) {
+      if (scan.controller.signal.aborted) outcome = 'cancelled'
+      else {
+        outcome = 'failed'
+        error = { kind: 'internal', why: thrown instanceof FileAccessError ? `${thrown.reason}: ${thrown.message}` : reasonOf(thrown) }
+      }
+    } finally {
+      clearInterval(watch)
+    }
+    // A relabel during the scan reached the runs indexed before it; these runs took the old label.
+    for (const scanned of scan.sources) {
+      const label = this.#config.sources.find((e) => e.id === scanned.id)?.label
+      if (label !== undefined && label !== scanned.label) this.#index.relabelSource(scanned.id, label)
+    }
+    const stoppedAt = clock()
+    scan.readDone = true
+    scan.outcome = outcome
+    stop(stoppedAt)
+
+    await pacer.drain()
+    this.#lastProgress = pacer.last
+    const after = stampOf(this.#index)
+    // The last index-changed of a scan keeps the same gap from the one before it.
+    const wait = this.#lastChange + INDEX_CHANGED_GAP_MS - clock()
+    if (wait > 0 && (after !== seen || (update !== null && hasChanges(update)))) {
+      await new Promise((resolve) => setTimeout(resolve, wait))
+    }
+    if (update !== null) {
+      for (const report of update.problems.slice(0, PROBLEMS_PER_SCAN)) {
+        emit({ kind: 'scan-problem', scanId: scan.id, report })
+      }
+      const runIds = [...update.changedRunIds, ...update.removedRunIds]
+      // A full scan forgets its sources' runs first, so the update cannot name the ones that left.
+      if (scan.mode === 'full' && (runIds.length > 0 || after !== seen)) this.#changed('all', 'all')
+      else if (runIds.length > 0) this.#changed(update.changedProjectIds, runIds)
+      else if (after !== seen) this.#changed('all', 'all')
+    } else if (after !== seen) {
+      this.#changed('all', 'all')
+    }
+
+    if (this.#dirty || after !== before || (update !== null && hasChanges(update))) await this.#serial(() => this.#save())
+    if (outcome === 'done' && update !== null) await this.#scanned(scan, update)
+
+    const elapsed = duration(ms(clock() - scan.startClock))
+    emit(
+      error === undefined
+        ? { kind: 'scan-finished', scanId: scan.id, outcome, elapsed, indexVersion: this.#version }
+        : { kind: 'scan-finished', scanId: scan.id, outcome, elapsed, indexVersion: this.#version, error },
+    )
+    this.ports.note({
+      kind: 'scan-settled',
+      scanId: scan.id,
+      outcome,
+      runs: this.#index.entries().length,
+      files: this.#index.snapshot().files.length,
+      stopMs: scan.cancelClock === null ? null : ms(stoppedAt - scan.cancelClock),
+      changedRuns: update?.changedRunIds.length ?? 0,
+      removedRuns: update?.removedRunIds.length ?? 0,
+      io: countsOf(files.counts),
+    })
+  }
+
+  /**
+   * One distro's sources, scanned by the reader inside it and taken in whole. Never throws
+   * for WSL's sake: a reader that cannot be reached leaves the sources as they were, each
+   * with an `io` problem at its root, which the Sources screen shows.
+   */
+  async #scanInWsl(
+    scan: RunningScan,
+    distro: string,
+    group: readonly Source[],
+    onProgress: (progress: ScanProgress) => void,
+    inApp: (sources: readonly Source[]) => Promise<ScanUpdate>,
+  ): Promise<ScanUpdate> {
+    const port = this.ports.wsl
+    if (port === undefined) return await inApp(group)
+    const t0 = this.ports.clock()
+    const ids = group.map((s) => s.id)
+    const note = (outcome: Extract<ReaderNote, { kind: 'wsl-scanned' }>['outcome'], why: string, done?: Record<string, unknown>): void => {
+      const n = (k: string): number => (typeof done?.[k] === 'number' ? done[k] : 0)
+      this.ports.note({
+        kind: 'wsl-scanned',
+        distro,
+        outcome,
+        ms: ms(this.ports.clock() - t0),
+        scanMs: n('scanMs'),
+        loadMs: n('loadMs'),
+        saveMs: n('saveMs'),
+        runs: n('runs'),
+        filesRead: n('filesRead'),
+        bytesRead: n('bytesRead'),
+        changedRuns: n('changedRuns'),
+        removedRuns: n('removedRuns'),
+        why,
+      })
+    }
+    const unreachable = (why: string): ScanUpdate => {
+      note('unreachable', why)
+      return {
+        changedRunIds: [],
+        removedRunIds: [],
+        changedProjectIds: [],
+        problems: group.map((s) => ({ sourceId: s.id, path: s.rootPath, problem: { kind: 'unreadable' as const, reason: 'io' as const } })),
+      }
+    }
+    // Read the share from here, as the app did before the WSL reader; the launch left these folders closed.
+    const fromHere = async (): Promise<ScanUpdate> => {
+      await Promise.all(group.map((s) => this.ports.sources.openFolder(s.rootPath, s.runner).catch(() => undefined)))
+      return inApp(group)
+    }
+    const stop = (): void => {
+      void port.stop(distro).catch(() => undefined)
+    }
+    scan.controller.signal.addEventListener('abort', stop)
+    let run: WslRun
+    try {
+      run = await port.scan(
+        distro,
+        {
+          mode: scan.askedMode,
+          sources: group.map((s) => ({ id: s.id, label: s.label, runner: s.runner, rootPath: s.rootPath })),
+          // The distro's other saved sources: a scan of some must not drop the rest from its index.
+          keep: this.#config.sources.filter((e) => !ids.includes(e.id) && this.#wslDistroOf(e) === distro).map((e) => e.id),
+        },
+        (text) => {
+          const line = lineOf(text)
+          if (line?.type === 'progress') onProgress(line.progress)
+          // A stop sent while this job waited for the distro's turn reached the reader before it.
+          else if (line?.type === 'started' && scan.controller.signal.aborted) stop()
+        },
+      )
+    } catch (thrown) {
+      if (reasonOf(thrown) === NO_WSL_READER) return await fromHere()
+      return unreachable(reasonOf(thrown))
+    } finally {
+      scan.controller.signal.removeEventListener('abort', stop)
+    }
+    const last = run.last === null ? null : lineOf(run.last)
+    if (last === null && run.code === NO_NODE_EXIT) {
+      // No Node in the distro.
+      note('no-node', run.stderr)
+      return fromHere()
+    }
+    if (last === null || last.type === 'failed' || last.type === 'alive' || last.type === 'started' || last.type === 'progress') {
+      return unreachable(last?.type === 'failed' ? last.why : `the reader exited ${String(run.code)}: ${run.stderr}`)
+    }
+    let snapshot: ScanIndexSnapshot | null
+    try {
+      snapshot = snapshotOf(await port.readIndex(distro))
+    } catch (thrown) {
+      return unreachable(`its index could not be read: ${reasonOf(thrown)}`)
+    }
+    if (snapshot === null) return unreachable('its index is not a snapshot')
+    const adopted = this.#index.adoptSources(snapshot, ids)
+    if (last.type === 'busy') {
+      // Another reader holds the distro's index (an app opened twice): take what it last saved.
+      note('busy', `pid ${String(last.pid)}`)
+      return adopted
+    }
+    note(last.type, '', { ...last })
+    return { ...adopted, problems: last.type === 'done' ? last.problems : [] }
+  }
+
+  /** After a finished scan: when each source was last scanned, and how its files read. */
+  async #scanned(scan: RunningScan, update: ScanUpdate): Promise<void> {
+    const ids = new Set(scan.sources.map((x) => x.id))
+    const at = Math.round(this.ports.now())
+    for (const source of scan.sources) {
+      const root = normalizedRoot(source.rootPath)
+      let unreadableFileCount = 0
+      let rootError: SourceHealth['rootError'] = null
+      for (const report of update.problems) {
+        if (report.sourceId !== source.id || report.problem.kind !== 'unreadable') continue
+        if (normalizedRoot(report.path) === root) rootError = report.problem.reason
+        else unreadableFileCount += 1
+      }
+      this.#health.set(source.id, { unreadableFileCount, rootError })
+    }
+    this.#setConfig(mapEntries(this.#config, (e) => (ids.has(e.id) ? { ...e, lastScannedAt: at } : e)))
+    await this.#writeConfig().catch(() => undefined)
+    this.ports.emit({ kind: 'sources-changed' })
+  }
+
+  #changed(projectIds: Extract<ReaderEvent, { kind: 'index-changed' }>['projectIds'], runIds: Extract<ReaderEvent, { kind: 'index-changed' }>['runIds']): void {
+    this.#version += 1
+    this.#dirty = true
+    this.#lastChange = this.ports.clock()
+    this.ports.emit({ kind: 'index-changed', indexVersion: this.#version, projectIds, runIds })
+  }
+
+  async #load(): Promise<void> {
+    const { clock, store, note } = this.ports
+    const t0 = clock()
+    let bytes: Uint8Array
+    try {
+      bytes = await store.read()
+    } catch (thrown) {
+      note({ kind: 'snapshot-failed', why: `read: ${reasonOf(thrown)}` })
+      return
+    }
+    const t1 = clock()
+    if (bytes.length === 0) {
+      note({ kind: 'snapshot-loaded', state: 'none', bytes: 0, readMs: ms(t1 - t0), parseMs: 0, runs: 0, repriced: 0 })
+      return
+    }
+    const snapshot = snapshotOf(bytes)
+    this.#index = ScanIndex.fromSnapshot(snapshot)
+    this.#dirty = this.#index.repricedOnLoad > 0
+    note({
+      kind: 'snapshot-loaded',
+      state: snapshot === null ? 'unreadable' : 'loaded',
+      bytes: bytes.length,
+      readMs: ms(t1 - t0),
+      parseMs: ms(clock() - t1),
+      runs: this.#index.entries().length,
+      repriced: this.#index.repricedOnLoad,
+    })
+  }
+
+  async #save(): Promise<void> {
+    const { clock, store, note } = this.ports
+    const t0 = clock()
+    try {
+      const snapshot = this.#index.snapshot()
+      const bytes = new TextEncoder().encode(JSON.stringify(snapshot))
+      // The store may hand the buffer over to another thread, which empties `bytes` here.
+      const size = bytes.length
+      await store.write(bytes)
+      this.#dirty = false
+      note({ kind: 'snapshot-saved', bytes: size, ms: ms(clock() - t0), runs: snapshot.entries.length })
+    } catch (thrown) {
+      note({ kind: 'snapshot-failed', why: `write: ${reasonOf(thrown)}` })
+    }
+  }
+}
+
+/** The snapshot in `bytes`, or null when they are not one. */
+function snapshotOf(bytes: Uint8Array): ScanIndexSnapshot | null {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes))
+    return scanIndexSnapshotOf(parsed)
+  } catch {
+    return null
+  }
+}
+
+/** The numeric fields of a file view's counts. */
+function countsOf(counts: object | undefined): Readonly<Record<string, number>> {
+  const out: Record<string, number> = {}
+  for (const [key, value] of Object.entries(counts ?? {})) if (typeof value === 'number') out[key] = value
+  return out
+}
+
+/** Several sources' updates as one. */
+function mergedUpdate(updates: readonly ScanUpdate[]): ScanUpdate {
+  return {
+    changedRunIds: updates.flatMap((u) => u.changedRunIds),
+    removedRunIds: updates.flatMap((u) => u.removedRunIds),
+    changedProjectIds: [...new Set(updates.flatMap((u) => u.changedProjectIds))].sort(),
+    problems: updates.flatMap((u) => u.problems),
+  }
+}
+
+const hasChanges = (u: ScanUpdate): boolean => u.changedRunIds.length > 0 || u.removedRunIds.length > 0
+
+const blankProgress = (sourceId: SourceId): ScanProgress => ({
+  sourceId,
+  filesDone: 0,
+  filesTotal: null,
+  bytesDone: 0,
+  bytesTotal: null,
+  runsIndexed: 0,
+})

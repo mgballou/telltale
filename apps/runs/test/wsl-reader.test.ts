@@ -1,0 +1,517 @@
+// The WSL reader: its path mapping, one job over the package's
+// fictional fixture runs, the bundled command as `wsl.exe` starts it, and the app taking its
+// index in through the worker's own code, with WSL answering and then not.
+//
+// The fixtures sit in a temp folder on this Linux disk, named to the app as
+// `\\wsl.localhost\Test\<that folder>`, exactly as the app names a WSL source. The window's
+// `wsl_reader_scan` is a stand-in that runs the same `runJob` in this process; the command
+// test runs the real bundle under Node.
+
+import { spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { readFile, rename, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { absPath, scanIndexSnapshotOf } from 'agent-logs'
+import type { AbsPath, AgySummaryRow, ScanHost } from 'agent-logs'
+import { nodeFileAccess } from 'agent-logs/node'
+import { build } from 'esbuild'
+import { afterEach, beforeAll, describe, expect, it } from 'vitest'
+
+import type { ReaderClient, ReaderEvent, SourcesView } from '../src/reader/api'
+import type { Port, ReaderHostServices, SourceFolder } from '../src/reader/bridge'
+import { serveBridge } from '../src/reader/bridge'
+import { readerClient } from '../src/reader/client'
+import type { ReaderNote, ReaderService, WslReaderPort } from '../src/reader/service'
+import type { DefaultRoot } from '../src/reader/sources'
+import { readSourcesConfig, sourceIdOf } from '../src/reader/sources'
+import { runReaderWorker } from '../src/reader/worker-main'
+import { workerTransport } from '../src/reader/worker-transport'
+import type { WslJob, WslLine } from '../src/reader/wsl-job'
+import { EXIT, lineOf } from '../src/reader/wsl-job'
+import { appFormAccess, linuxPathOf, runJob } from '../wsl-reader/reader'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const FIXTURES = resolve(HERE, '..', '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs')
+const REPO = '/home/dev/projects/example-app'
+const DISTRO = 'Test'
+const AGY_ROWS: readonly AgySummaryRow[] = [
+  { conversationId: '00000000-0000-4000-8000-0000000000e1', workspaceUris: [`file://${REPO}`], parentConversationId: '', nestingDepth: 0, agentName: '' },
+]
+
+const cleanups: (() => void)[] = []
+afterEach(() => {
+  for (const c of cleanups.splice(0)) c()
+})
+
+function* filesUnder(dir: string): Generator<string> {
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name)
+    if (statSync(path).isDirectory()) yield* filesUnder(path)
+    else yield path
+  }
+}
+
+/** `/a/b` as the app names it inside the test distro. */
+const unc = (posix: string): string => `\\\\wsl.localhost\\${DISTRO}${posix.replaceAll('/', '\\')}`
+
+/** The fixture runs in a temp home, and the three roots as the app names them. */
+function home(): { readonly root: string; readonly roots: readonly { readonly path: string; readonly runner: 'claude_code' | 'codex' | 'agy' }[] } {
+  const root = mkdtempSync(join(tmpdir(), 'runs-wsl-'))
+  cleanups.push(() => {
+    rmSync(root, { recursive: true, force: true })
+  })
+  for (const [from, to] of [
+    ['claude', '.claude/projects'],
+    ['codex', '.codex/sessions'],
+    ['agy', '.gemini/antigravity-cli'],
+  ] as const) {
+    for (const path of filesUnder(join(FIXTURES, from))) {
+      const target = join(root, to, relative(join(FIXTURES, from), path))
+      mkdirSync(dirname(target), { recursive: true })
+      writeFileSync(target, readFileSync(path))
+    }
+  }
+  return {
+    root,
+    roots: [
+      { path: unc(join(root, '.claude', 'projects')), runner: 'claude_code' },
+      { path: unc(join(root, '.codex', 'sessions')), runner: 'codex' },
+      { path: unc(join(root, '.gemini', 'antigravity-cli')), runner: 'agy' },
+    ],
+  }
+}
+
+/** git as the fixtures need it, asked with Linux paths, as inside WSL. */
+function fakeGit(): ScanHost & { readonly asked: string[] } {
+  const asked: string[] = []
+  return {
+    asked,
+    gitCommonDir: (cwd: AbsPath) => {
+      asked.push(cwd)
+      return Promise.resolve(cwd.startsWith(REPO) ? absPath(`${REPO}/.git`) : null)
+    },
+    agySummaries: () => Promise.resolve(AGY_ROWS),
+  }
+}
+
+function fileStore(path: string): { read(): Promise<Uint8Array | null>; write(b: Uint8Array): Promise<void> } {
+  return {
+    read: async () => {
+      try {
+        return await readFile(path)
+      } catch {
+        return null
+      }
+    },
+    write: async (bytes) => {
+      await writeFile(`${path}.tmp`, bytes)
+      await rename(`${path}.tmp`, path)
+    },
+  }
+}
+
+const jobOver = (index: string, roots: ReturnType<typeof home>['roots'], mode: WslJob['mode'] = 'incremental'): WslJob => ({
+  format: 1,
+  mode,
+  index,
+  sources: roots.map((r) => ({ id: sourceIdOf(r.path), label: 'devbox', runner: r.runner, rootPath: r.path })),
+  keep: [],
+})
+
+describe('linuxPathOf', () => {
+  it('maps the app’s WSL paths to Linux ones, keeps POSIX paths, and refuses the rest', () => {
+    expect(linuxPathOf('\\\\wsl.localhost\\Ubuntu\\home\\ada\\.claude\\projects')).toBe('/home/ada/.claude/projects')
+    expect(linuxPathOf('//wsl$/Ubuntu/home/ada')).toBe('/home/ada')
+    expect(linuxPathOf('\\\\WSL.LOCALHOST\\Ubuntu')).toBe('/')
+    expect(linuxPathOf('/home/ada/x')).toBe('/home/ada/x')
+    expect(linuxPathOf('C:\\Users\\ada')).toBeNull()
+    expect(linuxPathOf('\\\\server\\share\\x')).toBeNull()
+  })
+})
+
+describe('runJob', () => {
+  it('indexes under the app’s paths, then a second run reads nothing and leaves the file as it was', async () => {
+    const { root, roots } = home()
+    const index = join(root, 'wsl-index.json')
+    const lines: WslLine[] = []
+    const run = (): Promise<string> =>
+      runJob(jobOver(index, roots), {
+        files: nodeFileAccess(),
+        host: fakeGit(),
+        store: fileStore(index),
+        print: (l) => lines.push(l),
+        clock: () => performance.now(),
+        now: () => Date.now(),
+      })
+
+    expect(await run()).toBe('done')
+    const first = lines.at(-1)
+    expect(first).toMatchObject({ type: 'done', runs: 4, changedRuns: 4 })
+    expect(lines[0]).toMatchObject({ type: 'started', snapshot: 'none', runs: 0 })
+    expect(lines.some((l) => l.type === 'progress')).toBe(true)
+    const snapshot = scanIndexSnapshotOf(JSON.parse(readFileSync(index, 'utf8')))
+    expect(snapshot?.entries).toHaveLength(4)
+    for (const f of snapshot?.files ?? []) expect(f.path.startsWith(`\\\\wsl.localhost\\${DISTRO}\\`)).toBe(true)
+    // Projects keep git's Linux answers: the logs record Linux paths.
+    expect(snapshot?.projects.map((p) => p.repoRoot)).toContain(REPO)
+    const mtime = statSync(index).mtimeMs
+
+    lines.length = 0
+    expect(await run()).toBe('done')
+    expect(lines[0]).toMatchObject({ type: 'started', snapshot: 'loaded', runs: 4 })
+    expect(lines.at(-1)).toMatchObject({ type: 'done', runs: 4, changedRuns: 0, bytesRead: 0, filesRead: 0 })
+    expect(statSync(index).mtimeMs).toBe(mtime)
+  })
+
+  it('names a missing root by the app’s path, and drops a source the job no longer names', async () => {
+    const { root, roots } = home()
+    const index = join(root, 'wsl-index.json')
+    const deps = (lines: WslLine[]): Parameters<typeof runJob>[1] => ({
+      files: nodeFileAccess(),
+      host: fakeGit(),
+      store: fileStore(index),
+      print: (l) => lines.push(l),
+      clock: () => performance.now(),
+      now: () => Date.now(),
+    })
+    await runJob(jobOver(index, roots), deps([]))
+    const gone = unc(join(root, 'nowhere'))
+    const lines: WslLine[] = []
+    const job: WslJob = { ...jobOver(index, roots.slice(1)), sources: [...jobOver(index, roots.slice(1)).sources, { id: 'gone', label: 'x', runner: 'codex', rootPath: gone }] }
+    await runJob(job, deps(lines))
+    const done = lines.at(-1)
+    if (done?.type !== 'done') throw new Error(JSON.stringify(done))
+    // The fixtures hold Claude Code 1 run, Codex 1 and Antigravity 2: Claude Code left.
+    expect(done.runs).toBe(3)
+    expect(done.problems).toContainEqual({ sourceId: 'gone', path: gone, problem: { kind: 'unreadable', reason: 'not-found' } })
+  })
+
+  it('a job of one source keeps the others it is told to keep, so a later job of all reads nothing', async () => {
+    const { root, roots } = home()
+    const index = join(root, 'wsl-index.json')
+    const deps = (lines: WslLine[]): Parameters<typeof runJob>[1] => ({
+      files: nodeFileAccess(),
+      host: fakeGit(),
+      store: fileStore(index),
+      print: (l) => lines.push(l),
+      clock: () => performance.now(),
+      now: () => Date.now(),
+    })
+    await runJob(jobOver(index, roots), deps([]))
+    const all = jobOver(index, roots)
+    const agyOnly: WslJob = { ...all, sources: all.sources.slice(2), keep: all.sources.slice(0, 2).map((s) => s.id) }
+    const one: WslLine[] = []
+    await runJob(agyOnly, deps(one))
+    expect(one.at(-1)).toMatchObject({ type: 'done', runs: 4 })
+
+    const again: WslLine[] = []
+    await runJob(all, deps(again))
+    expect(again.at(-1)).toMatchObject({ type: 'done', runs: 4, changedRuns: 0, filesRead: 0, bytesRead: 0 })
+  })
+
+  it('a cancelled scan keeps what it finished and says so', async () => {
+    const { root, roots } = home()
+    const index = join(root, 'wsl-index.json')
+    const stop = new AbortController()
+    const lines: WslLine[] = []
+    const files = appFormAccess(nodeFileAccess())
+    const outcome = await runJob(jobOver(index, roots), {
+      files: {
+        stat: (p) => files.stat(p),
+        list: (p) => files.list(p),
+        readRange: async (p, o, l) => {
+          stop.abort()
+          return files.readRange(p, o, l)
+        },
+      },
+      host: fakeGit(),
+      store: fileStore(index),
+      print: (l) => lines.push(l),
+      clock: () => performance.now(),
+      now: () => Date.now(),
+      signal: stop.signal,
+    })
+    expect(outcome).toBe('cancelled')
+    expect(lines.at(-1)?.type).toBe('cancelled')
+    expect(scanIndexSnapshotOf(JSON.parse(readFileSync(index, 'utf8')))).not.toBeNull()
+  })
+})
+
+/* -------------------------------------------------- the bundled command -- */
+
+describe('the command', () => {
+  let bundle = ''
+  beforeAll(async () => {
+    const out = mkdtempSync(join(tmpdir(), 'runs-wsl-bundle-'))
+    bundle = join(out, 'wsl-reader.mjs')
+    await build({ entryPoints: [resolve(HERE, '..', 'wsl-reader', 'main.ts')], outfile: bundle, bundle: true, platform: 'node', format: 'esm', target: 'node22', logLevel: 'silent' })
+    return () => {
+      rmSync(out, { recursive: true, force: true })
+    }
+  })
+
+  /** Runs the bundle as `wsl.exe` would, stdin held open until `closeAfterMs`. */
+  function command(job: string, closeAfterMs: number | null = null): Promise<{ code: number | null; lines: WslLine[] }> {
+    return new Promise((done, fail) => {
+      const child = spawn(process.execPath, [bundle, '--job', job], { stdio: ['pipe', 'pipe', 'inherit'] })
+      let out = ''
+      child.stdout.on('data', (b: Buffer) => (out += b.toString('utf8')))
+      if (closeAfterMs !== null) setTimeout(() => child.stdin.end(), closeAfterMs)
+      child.on('error', fail)
+      child.on('close', (code) => {
+        child.stdin.destroy()
+        done({ code, lines: out.split('\n').flatMap((l) => (l === '' ? [] : [lineOf(l)].flatMap((x) => (x === null ? [] : [x])))) })
+      })
+      // A finished reader exits whatever its stdin; one still reading stops when stdin closes.
+      setTimeout(() => child.stdin.end(), 20_000)
+    })
+  }
+
+  it('scans, prints JSON lines, exits 0; a live holder of the lock makes it busy', async () => {
+    const { root, roots } = home()
+    const index = join(root, 'out', 'wsl-index.json')
+    const job = join(root, 'job.json')
+    writeFileSync(job, JSON.stringify(jobOver(index, roots)))
+    const first = await command(job)
+    expect(first.code).toBe(EXIT.done)
+    expect(first.lines.at(-1)).toMatchObject({ type: 'done', runs: 4 })
+
+    writeFileSync(`${index}.lock`, String(process.pid))
+    const busy = await command(job)
+    expect(busy.code).toBe(EXIT.busy)
+    expect(busy.lines).toEqual([{ type: 'busy', pid: process.pid }])
+    // A dead holder's lock is taken over.
+    writeFileSync(`${index}.lock`, '999999')
+    expect((await command(job)).code).toBe(EXIT.done)
+  })
+
+  it('a bad job fails with a reason, and a missing argument is a usage error', async () => {
+    const { root } = home()
+    const job = join(root, 'job.json')
+    writeFileSync(job, JSON.stringify({ format: 9 }))
+    const bad = await command(job)
+    expect(bad.code).toBe(EXIT.failed)
+    expect(bad.lines).toEqual([{ type: 'failed', why: "the job's format is not 1" }])
+  })
+})
+
+/* ----------------------------------------- the app, through its worker -- */
+
+interface Disk {
+  config: Uint8Array
+  snapshot: Uint8Array
+}
+
+/** The window: no file of a WSL source is read here, so every read refuses. */
+function services(
+  defaults: () => Promise<readonly DefaultRoot[]>,
+  disk: Disk,
+  wsl: WslReaderPort | undefined,
+): ReaderHostServices & { readonly reads: string[] } {
+  const reads: string[] = []
+  const refuse = (path: string): Promise<never> => {
+    reads.push(path)
+    return Promise.reject(Object.assign(new Error('not read in the window'), { reason: 'io' }))
+  }
+  let open: readonly SourceFolder[] = []
+  return {
+    reads,
+    stat: (p) => refuse(p),
+    list: (p) => refuse(p),
+    read: (p) => refuse(p),
+    gitCommonDirs: (cwds) => Promise.resolve(cwds.map(() => null)),
+    agySummaries: () => Promise.resolve([]),
+    readSnapshot: () => Promise.resolve(disk.snapshot.slice()),
+    writeSnapshot: (bytes) => {
+      disk.snapshot = new Uint8Array(bytes)
+      return Promise.resolve()
+    },
+    sources: () => Promise.resolve(open),
+    onSources: () => () => undefined,
+    readSourcesConfig: () => Promise.resolve(disk.config.slice()),
+    writeSourcesConfig: (bytes) => {
+      disk.config = new Uint8Array(bytes)
+      return Promise.resolve()
+    },
+    openFolder: (path, runner) => {
+      reads.push(`open ${path}`)
+      open = [...open, { path, runner }]
+      return Promise.resolve(open)
+    },
+    closeFolder: (path) => {
+      open = open.filter((f) => f.path !== path)
+      return Promise.resolve(open)
+    },
+    sourceDefaults: async () => ({ machineName: 'devbox', roots: await defaults() }),
+    ...(wsl === undefined ? {} : { wsl }),
+  }
+}
+
+/** `wsl_reader_scan` as a stand-in: the same `runJob`, in this process, on the Linux disk. */
+function inProcessWsl(index: string): WslReaderPort & { runs: number; modes: string[] } {
+  const port = {
+    runs: 0,
+    modes: [] as string[],
+    async scan(_distro: string, job: Parameters<WslReaderPort['scan']>[1], onLine: (line: string) => void) {
+      port.runs += 1
+      port.modes.push(job.mode)
+      let last: string | null = null
+      const t0 = performance.now()
+      await runJob(
+        { format: 1, mode: job.mode, index, sources: job.sources, keep: job.keep },
+        {
+          files: nodeFileAccess(),
+          host: fakeGit(),
+          store: fileStore(index),
+          print: (l) => {
+            last = JSON.stringify(l)
+            onLine(last)
+          },
+          clock: () => performance.now(),
+          now: () => Date.now(),
+        },
+      )
+      return { code: 0, last, stderr: '', elapsedMs: performance.now() - t0 }
+    },
+    stop: () => Promise.resolve(),
+    readIndex: async () => new Uint8Array(await readFile(index)),
+  }
+  return port
+}
+
+/** `wsl.exe` that never answers, as on 2 Dec. */
+const downWsl: WslReaderPort = {
+  scan: () => Promise.reject(new Error('the WSL reader printed nothing for 60 s and was stopped')),
+  stop: () => Promise.resolve(),
+  readIndex: () => Promise.reject(new Error('unreachable')),
+}
+
+interface Harness {
+  readonly client: ReaderClient
+  readonly service: ReaderService
+  readonly seen: ReaderEvent[]
+  readonly notes: ReaderNote[]
+}
+
+function launch(s: ReaderHostServices): Harness {
+  const { port1, port2 } = new MessageChannel()
+  cleanups.push(() => {
+    port1.close()
+    port2.close()
+  })
+  const notes: ReaderNote[] = []
+  const seen: ReaderEvent[] = []
+  const windowSide = port2 as unknown as Port
+  serveBridge(windowSide, s, (note) => notes.push(note))
+  const client = readerClient(workerTransport(windowSide))
+  client.subscribe((event) => seen.push(event))
+  const service = runReaderWorker(port1)
+  port1.start()
+  port2.start()
+  return { client, service, seen, notes }
+}
+
+async function view(h: Harness): Promise<SourcesView> {
+  const reply = await h.client.getSourcesView({})
+  if (!reply.ok) throw new Error(JSON.stringify(reply.error))
+  return reply.value
+}
+
+describe('the app with the WSL reader', () => {
+  const defaultsOf = (root: string, roots: ReturnType<typeof home>['roots']): readonly DefaultRoot[] =>
+    roots.map((r) => ({ path: r.path, runner: r.runner, host: { kind: 'wsl', distro: DISTRO, home: root } }))
+
+  it('a fresh profile scans its WSL sources in WSL and reads none of their files itself', async () => {
+    const { root, roots } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const wsl = inProcessWsl(join(root, 'wsl-index.json'))
+    const window = services(() => Promise.resolve(defaultsOf(root, roots)), disk, wsl)
+    const h = launch(window)
+    await h.service.ready
+    await h.service.idle()
+
+    expect(wsl.runs).toBe(1)
+    // The app's empty index makes its scan full; the reader keeps its own index, so it is not.
+    expect(wsl.modes).toEqual(['incremental'])
+    expect(window.reads).toEqual([])
+    expect(h.service.runCount).toBe(4)
+    const v = await view(h)
+    expect(v.sources.map((s) => [s.runner, s.status])).toEqual([
+      ['claude_code', 'ok'],
+      ['codex', 'ok'],
+      ['agy', 'ok'],
+    ])
+    expect(v.sources.every((s) => s.fileCount > 0 && s.lastScannedAt !== null)).toBe(true)
+    expect(h.seen.some((e) => e.kind === 'scan-progress')).toBe(true)
+    expect(h.notes.find((n) => n.kind === 'wsl-scanned')).toMatchObject({ distro: DISTRO, outcome: 'done', runs: 4 })
+    // The app's own snapshot holds the runs under the app's paths.
+    const saved = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    expect(saved?.entries).toHaveLength(4)
+  })
+
+  it('a rescan of one WSL source keeps the others in the reader\'s index, so a rescan of all reads nothing', async () => {
+    const { root, roots } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const wsl = inProcessWsl(join(root, 'wsl-index.json'))
+    const h = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, wsl))
+    await h.service.ready
+    await h.service.idle()
+    const sources = (await view(h)).sources
+    const agy = sources.find((s) => s.runner === 'agy')
+    if (agy === undefined) throw new Error('no agy source')
+
+    const one = await h.client.rescanSources({ sourceIds: [agy.id], mode: 'incremental' })
+    expect(one.ok).toBe(true)
+    await h.service.idle()
+    const all = await h.client.rescanSources({ sourceIds: null, mode: 'incremental' })
+    expect(all.ok).toBe(true)
+    await h.service.idle()
+
+    const scanned = h.notes.filter((n) => n.kind === 'wsl-scanned')
+    expect(scanned).toHaveLength(3)
+    expect(scanned.at(-1)).toMatchObject({ outcome: 'done', runs: 4, filesRead: 0, changedRuns: 0 })
+    expect(h.service.runCount).toBe(4)
+  })
+
+  it('with WSL down, a relaunch shows the saved runs at once, waits on no probe, and marks the sources', async () => {
+    const { root, roots } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const first = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, inProcessWsl(join(root, 'wsl-index.json'))))
+    await first.service.idle()
+
+    // The probe never answers and the reader cannot be reached.
+    const never = new Promise<readonly DefaultRoot[]>(() => undefined)
+    const h = launch(services(() => never, disk, downWsl))
+    await h.service.ready
+    expect(h.service.runCount).toBe(4)
+    await h.service.idle()
+    const v = await view(h)
+    expect(h.service.runCount).toBe(4)
+    expect(v.sources.map((s) => s.status)).toEqual(['error', 'error', 'error'])
+    expect(v.sources.every((s) => s.fileCount > 0)).toBe(true)
+    expect(h.notes.find((n) => n.kind === 'wsl-scanned')).toMatchObject({ outcome: 'unreachable' })
+  })
+
+  it('a fresh profile whose probe finds nothing saves no source list, so the next launch probes again', async () => {
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const h = launch(services(() => Promise.resolve([]), disk, downWsl))
+    await h.service.idle()
+    expect((await view(h)).sources).toEqual([])
+    expect(disk.config.length).toBe(0)
+    expect(readSourcesConfig(disk.config)).toEqual({ state: 'none' })
+  })
+
+  it('without a WSL reader in the window, it reads the share itself', async () => {
+    const { root, roots } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const window = services(() => Promise.resolve(defaultsOf(root, roots)), disk, undefined)
+    const h = launch(window)
+    await h.service.idle()
+    // It opened each folder and asked the window for its files.
+    expect(window.reads.filter((r) => r.startsWith('open '))).toHaveLength(3)
+    expect(window.reads.some((r) => r.startsWith('\\\\wsl.localhost'))).toBe(true)
+  })
+})

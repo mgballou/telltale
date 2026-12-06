@@ -1,0 +1,299 @@
+//! Worktree folding: `git rev-parse --git-common-dir` for a batch of `cwd`s.
+//!
+//! `projectRootOf` (agent-logs) takes git's answer; the
+//! webview cannot run git, so this does. For a WSL source, one `wsl.exe` call loops over
+//! every `cwd` inside the distro, since each start of `wsl.exe` costs hundreds of
+//! milliseconds and Windows `git` over `\\wsl.localhost` fails on "dubious ownership".
+//! For a source on the Windows disk, `git.exe` runs directly, once per `cwd`.
+
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+
+use super::wsl::{run_in_distro, run_program, split_wsl_unc};
+use super::SourceHost;
+
+/// The question asked of git for each `cwd`.
+pub const GIT_ARGS: [&str; 3] = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+
+/// Reads one `cwd` per line and asks git about 16 of them at a time. Each answer line
+/// starts with the `cwd`'s line number: `<n>\t+<common dir>` or `<n>\t-`. git's stdin is
+/// closed so it can never read the list. Sequential, 638 `cwd`s took 7.0 s inside WSL at a
+/// load average of 19; this took 4.4 s.
+pub const WSL_LOOP: &str = r#"i=0; while IFS= read -r d; do printf '%s\0%s\0' "$i" "$d"; i=$((i+1)); done | xargs -0 -n 2 -P 16 sh -c 'if r=$(git -C "$2" rev-parse --path-format=absolute --git-common-dir </dev/null 2>/dev/null); then printf "%s\t+%s\n" "$1" "$r"; else printf "%s\t-\n" "$1"; fi' sh"#;
+
+/// Longest one batch may take inside WSL.
+const WSL_BATCH_TIMEOUT: Duration = Duration::from_secs(300);
+/// Longest one `git.exe` may take.
+const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// git's answers, in the order the `cwd`s were asked. `None` where git said no.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommonDirs {
+    pub dirs: Vec<Option<String>>,
+    /// Time spent in the host command, without the IPC to and from the webview.
+    pub elapsed_ms: f64,
+}
+
+/// A `cwd` the loop cannot carry on one line, or no path at all, is not sent.
+fn sendable(cwd: &str) -> bool {
+    !cwd.is_empty() && !cwd.contains(['\n', '\r', '\0'])
+}
+
+/// Reads the loop's output, which arrives in any order: exactly one numbered answer for
+/// each of the `expected` lines sent.
+pub fn parse_answers(stdout: &str, expected: usize) -> Result<Vec<Option<String>>, String> {
+    let mut answers: Vec<Option<Option<String>>> = vec![None; expected];
+    for line in stdout.lines().filter(|l| !l.is_empty()) {
+        let (index, answer) = line
+            .split_once('\t')
+            .ok_or_else(|| format!("git's loop printed a line with no number: {line:?}"))?;
+        let slot = index
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| answers.get_mut(i))
+            .ok_or_else(|| format!("git's loop printed an unknown line number {index:?}"))?;
+        if slot.is_some() {
+            return Err(format!("git's loop answered line {index} twice"));
+        }
+        let dir = answer
+            .strip_prefix('+')
+            .map(str::trim_end)
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_owned);
+        *slot = Some(dir);
+    }
+    let answered = answers.iter().filter(|a| a.is_some()).count();
+    if answered != expected {
+        return Err(format!("git answered {answered} of {expected} folders"));
+    }
+    Ok(answers.into_iter().map(Option::flatten).collect())
+}
+
+/// Puts each answer back in the slot of the path it belongs to; unsent slots stay `None`.
+fn place(asked: &[Option<String>], answers: Vec<Option<String>>) -> Vec<Option<String>> {
+    let mut answers = answers.into_iter();
+    asked
+        .iter()
+        .map(|path| path.as_ref().and_then(|_| answers.next().flatten()))
+        .collect()
+}
+
+/// The path git sees inside `distro` for a logged `cwd`: a POSIX path as it is, or a
+/// `\\wsl.localhost\<distro>\...` path mapped back to POSIX. Any other path (a Windows
+/// drive, another distro's share) or one the loop cannot carry gives `None`.
+pub fn path_in_distro(distro: &str, cwd: &str) -> Option<String> {
+    let posix = if cwd.starts_with('/') {
+        cwd.to_owned()
+    } else {
+        let split = split_wsl_unc(cwd)?;
+        if !split.distro.eq_ignore_ascii_case(distro) {
+            return None;
+        }
+        split.posix
+    };
+    sendable(&posix).then_some(posix)
+}
+
+fn wsl_common_dirs(distro: &str, cwds: &[String]) -> Result<Vec<Option<String>>, String> {
+    let asked: Vec<Option<String>> = cwds.iter().map(|c| path_in_distro(distro, c)).collect();
+    let sent: Vec<&str> = asked.iter().flatten().map(String::as_str).collect();
+    if sent.is_empty() {
+        return Ok(vec![None; cwds.len()]);
+    }
+    let mut input = sent.join("\n");
+    input.push('\n');
+    let finished = run_in_distro(
+        distro,
+        &["sh", "-c", WSL_LOOP],
+        input.as_bytes(),
+        WSL_BATCH_TIMEOUT,
+    )?;
+    if finished.code != Some(0) {
+        return Err(format!(
+            "the git loop in {distro} exited {:?}: {}",
+            finished.code,
+            String::from_utf8_lossy(&finished.stderr).trim()
+        ));
+    }
+    let answers = parse_answers(&String::from_utf8_lossy(&finished.stdout), sent.len())?;
+    Ok(place(&asked, answers))
+}
+
+/// Windows git prints `C:/x/.git`; give it back in the form a Windows log records.
+pub fn windows_slashes(dir: &str) -> String {
+    let bytes = dir.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
+        dir.replace('/', "\\")
+    } else {
+        dir.to_owned()
+    }
+}
+
+fn windows_common_dir(cwd: &str) -> Result<Option<String>, String> {
+    if !sendable(cwd) {
+        return Ok(None);
+    }
+    let mut args = vec!["-C", cwd];
+    args.extend_from_slice(&GIT_ARGS);
+    let finished = match run_program("git", &args, &[], GIT_TIMEOUT) {
+        Ok(f) => f,
+        Err(e) if e.starts_with("could not start") => {
+            return Err(format!("git is not installed or not on PATH: {e}"))
+        }
+        Err(_) => return Ok(None),
+    };
+    if finished.code != Some(0) {
+        return Ok(None);
+    }
+    let dir = String::from_utf8_lossy(&finished.stdout).trim().to_owned();
+    Ok((!dir.is_empty()).then(|| windows_slashes(&dir)))
+}
+
+/// git's common dir for each `cwd`, answered in the source's own system.
+pub fn common_dirs(source: &SourceHost, cwds: &[String]) -> Result<GitCommonDirs, String> {
+    let started = Instant::now();
+    let dirs = match source {
+        SourceHost::Wsl { distro, .. } => wsl_common_dirs(distro, cwds)?,
+        SourceHost::Windows => cwds
+            .iter()
+            .map(|cwd| windows_common_dir(cwd))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    Ok(GitCommonDirs {
+        dirs,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// Only so the tests can make a repository; the commands never write.
+#[cfg(test)]
+fn git_init(dir: &std::path::Path) -> bool {
+    std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("runs-git-test-{name}-{nanos}"));
+        fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn reads_numbered_answers_in_any_order() {
+        let out = "2\t+/home/ada/lab/.git\n0\t+/home/ada/orchard/.git\n1\t-\n";
+        assert_eq!(
+            parse_answers(out, 3),
+            Ok(vec![
+                Some("/home/ada/orchard/.git".into()),
+                None,
+                Some("/home/ada/lab/.git".into())
+            ])
+        );
+        assert!(parse_answers(out, 4).is_err(), "one line unanswered");
+        assert!(parse_answers(out, 2).is_err(), "a number out of range");
+        assert!(
+            parse_answers("0\t-\n0\t-\n", 1).is_err(),
+            "a line answered twice"
+        );
+        assert!(parse_answers("+/x/.git\n", 1).is_err(), "no number");
+        assert_eq!(parse_answers("0\t+\n", 1), Ok(vec![None]));
+    }
+
+    #[test]
+    fn a_cwd_that_cannot_be_sent_keeps_its_slot() {
+        let cwds = [
+            "/home/ada/orchard",
+            "",
+            "/home/ada/bad\nname",
+            r"\\wsl.localhost\Ubuntu\home\ada\lab",
+            r"\\wsl.localhost\Debian\home\ada\lab",
+            r"C:\src\orchard",
+        ];
+        let asked: Vec<Option<String>> = cwds.iter().map(|c| path_in_distro("Ubuntu", c)).collect();
+        assert_eq!(
+            asked,
+            vec![
+                Some("/home/ada/orchard".into()),
+                None,
+                None,
+                Some("/home/ada/lab".into()),
+                None,
+                None
+            ]
+        );
+        let placed = place(
+            &asked,
+            vec![
+                Some("/home/ada/orchard/.git".into()),
+                Some("/x/.git".into()),
+            ],
+        );
+        assert_eq!(
+            placed,
+            vec![
+                Some("/home/ada/orchard/.git".into()),
+                None,
+                None,
+                Some("/x/.git".into()),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn gives_windows_git_answers_backslashes() {
+        assert_eq!(
+            windows_slashes("C:/src/orchard/.git"),
+            r"C:\src\orchard\.git"
+        );
+        assert_eq!(windows_slashes("/home/ada/.git"), "/home/ada/.git");
+    }
+
+    #[test]
+    fn a_cwd_that_is_not_a_repository_gets_no_common_dir() {
+        let plain = temp_dir("plain");
+        let missing = plain.join("gone");
+        let cwds = vec![
+            plain.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        ];
+        let answer = common_dirs(&SourceHost::Windows, &cwds).expect("git runs");
+        assert_eq!(answer.dirs, vec![None, None]);
+        let _ = fs::remove_dir_all(&plain);
+    }
+
+    #[test]
+    fn a_repository_and_its_subfolder_share_one_common_dir() {
+        let repo = temp_dir("repo");
+        assert!(git_init(&repo), "git init failed");
+        let sub = repo.join("src");
+        fs::create_dir_all(&sub).expect("subfolder");
+        let cwds = vec![
+            repo.to_string_lossy().into_owned(),
+            sub.to_string_lossy().into_owned(),
+        ];
+        let answer = common_dirs(&SourceHost::Windows, &cwds).expect("git runs");
+        let first = answer.dirs[0].clone().expect("a common dir");
+        assert!(first.ends_with(".git"), "{first}");
+        assert_eq!(answer.dirs[1].as_deref(), Some(first.as_str()));
+        let _ = fs::remove_dir_all(&repo);
+    }
+}
