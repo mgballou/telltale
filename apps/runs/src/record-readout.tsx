@@ -2,7 +2,9 @@
 // the record page sends the call itself.
 //
 // "rows" asks `getIndexView` for every run and marks `runs:record-rows` with what a check needs
-// to pick runs and to compare: id, root file path, and the index row's counts. The path stays
+// to pick runs and to compare: id, root file path, wall time (`app-check record` picks a long
+// run by it), and
+// the index row's counts. The path stays
 // in the page for the check to stat; a check prints numbers only.
 // "open" sends `getRecordView` for the typed run id `times` times and marks each reply as
 // `runs:record-reply` with the reader's own time, the page's time, the reply's size as JSON
@@ -81,7 +83,7 @@ export function RecordReadout({ reader }: { readonly reader: StartedReader | nul
       setSaid(`rows: ${reply.error.kind}`)
       return
     }
-    const list = reply.value.projectGalaxies.flatMap((g) => g.runs.map(({ row }) => ({ runId: row.runId, path: row.rootFilePath, projectId: row.projectId, ...figuresOf(row) })))
+    const list = reply.value.projectGalaxies.flatMap((g) => g.runs.map(({ row }) => ({ runId: row.runId, path: row.rootFilePath, projectId: row.projectId, wallMs: Number(row.wallDuration), ...figuresOf(row) })))
     performance.mark('runs:record-rows', { detail: { rows: list } })
     setSaid(`rows: ${String(list.length)}`)
   }

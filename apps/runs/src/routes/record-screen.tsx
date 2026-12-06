@@ -1,0 +1,342 @@
+// The Record screen's frame: the header, the river band, the stats
+// strip and the lower split. The river and the step table and detail fill
+// their slots later; until then each slot keeps its size.
+//
+// One `getRecordView` per run. While it is out, the header shows its skeleton and every figure
+// reads `—` (Loading). A run whose file Claude Code pruned comes back
+// as `log-file-missing` with its index row: the header and the strip draw from that row, and the
+// river band says the file is gone. An unknown run asks again
+// when the index changes, since the launch scan may not have reached it yet.
+//
+// Each settled state is a `runs:record-page` mark holding the reply as it came: the view's raw
+// `run` and `statsStrip`, or the raw index row of a missing file. It never holds what
+// `figuresOfView` or `figuresOfRow` made of them, so `app-check record` writes its own expected
+// text from the reply, and a wrong field in either function shows on the page as a difference.
+
+import { duration, instant, runId as runIdOf } from 'agent-logs'
+import type { RunId, ToolCategory } from 'agent-logs'
+import { useEffect, useRef, useState } from 'react'
+
+import { RecordHeader, UNTITLED } from '@/components/RecordHeader'
+import type { RecordHeaderProps } from '@/components/RecordHeader'
+import { StatStrip } from '@/components/StatStrip'
+import type { StatCellProps } from '@/components/StatCell'
+import { countText, durationText, waitsText } from '@/lib/time-format'
+import { costText, tokensExact, tokensShort, tokensText } from '@/lib/usage-format'
+
+import type { ApiError, IndexRow, ReaderClient, RecordView } from '../reader/api'
+import { playbackModeFor } from '../reader/record-view'
+import type { RecordNames } from './index'
+
+export type RecordState =
+  | { readonly kind: 'loading' }
+  | { readonly kind: 'view'; readonly view: RecordView }
+  | { readonly kind: 'missing'; readonly row: IndexRow }
+  | { readonly kind: 'error'; readonly error: ApiError }
+
+/** The river band's words for a pruned file: the error's own. */
+export const MISSING_TEXT = 'Log file missing. The header and stats come from the scan index.'
+
+/** The four tool cells of a short run, in order. */
+const TOOL_CELLS: readonly ToolCategory[] = ['Read', 'Command', 'Edit', 'Web']
+
+/** What the header and strip draw: a `RecordView`, or the index row of a run whose file is gone. */
+export interface RecordFigures {
+  readonly header: Omit<RecordHeaderProps, 'loading'>
+  readonly toolCounts: Readonly<Record<ToolCategory, number>>
+  /** Null when the file is gone: the index keeps no tokens per tool. */
+  readonly toolTokens: Readonly<Record<ToolCategory, number>> | null
+  readonly waitCount: number
+  readonly totalWaitDuration: number
+  readonly playbackMode: 'short' | 'long'
+  readonly projectName: string
+}
+
+export function figuresOfView(view: RecordView): RecordFigures {
+  const { run, statsStrip: s } = view
+  return {
+    header: {
+      title: run.title,
+      primaryModel: run.primaryModel,
+      runner: run.runner,
+      sourceLabel: run.sourceLabel,
+      startedAt: run.startedAt,
+      endedAt: run.endedAt,
+      wallDuration: run.wallDuration,
+      activeDuration: s.activeDuration,
+      stepCount: s.stepCount,
+      subAgentCount: s.subAgentCount,
+      turnCount: s.turnCount,
+      tokensTotal: s.tokensTotal,
+      costEstimate: s.costEstimate,
+    },
+    toolCounts: s.toolCounts,
+    toolTokens: s.toolTokens,
+    waitCount: s.waitCount,
+    totalWaitDuration: Number(s.totalWaitDuration),
+    playbackMode: view.playbackMode,
+    projectName: view.project.name,
+  }
+}
+
+export function figuresOfRow(row: IndexRow): RecordFigures {
+  return {
+    header: {
+      title: row.title,
+      primaryModel: row.primaryModel,
+      runner: row.runner,
+      sourceLabel: row.sourceLabel,
+      startedAt: row.startedAt,
+      endedAt: row.endedAt,
+      wallDuration: row.wallDuration,
+      activeDuration: row.activeDuration,
+      stepCount: row.stepCount,
+      subAgentCount: row.subAgentCount,
+      turnCount: row.turnCount,
+      tokensTotal: row.tokensTotal,
+      costEstimate: row.costEstimate,
+    },
+    toolCounts: row.toolCounts,
+    toolTokens: null,
+    waitCount: row.waitCount,
+    totalWaitDuration: Number(row.totalWaitDuration),
+    playbackMode: playbackModeFor(Number(row.wallDuration), row.stepCount),
+    projectName: row.projectName,
+  }
+}
+
+/**
+ * The strip's cells (`spaced`): est. $ first, steps, then the four
+ * tool counts on a short run or active time and tokens on a long one, then sub-agents, turns and
+ * waits. Turns always shows; a narrow window scrolls the strip.
+ */
+export function stripItems(f: RecordFigures): StatCellProps[] {
+  const h = f.header
+  const cost = costText(h.costEstimate)
+  const est: StatCellProps = {
+    label: 'Est. $',
+    value: cost.value,
+    status: cost.kind === 'priced' ? 'ok' : 'unmeasured',
+    secondary: `price table ${h.costEstimate.priceTableVersion}`,
+    emphasize: true,
+    ...(cost.note === null ? {} : { unavailableReason: cost.note }),
+  }
+  const middle: StatCellProps[] =
+    f.playbackMode === 'short'
+      ? TOOL_CELLS.map((c) => ({
+          label: c,
+          value: countText(f.toolCounts[c]),
+          ...(f.toolTokens === null ? { unavailableReason: 'tokens per tool need the log file' } : { secondary: tokensText(f.toolTokens[c]) }),
+        }))
+      : [
+          { label: 'Active', value: durationText(h.activeDuration) },
+          { label: 'Tokens', value: tokensShort(h.tokensTotal), secondary: tokensExact(h.tokensTotal) },
+        ]
+  return [
+    est,
+    { label: 'Steps', value: countText(h.stepCount) },
+    ...middle,
+    { label: 'Sub-agents', value: countText(h.subAgentCount) },
+    { label: 'Turns', value: countText(h.turnCount) },
+    { label: 'Waits', value: waitsText(f.waitCount, f.totalWaitDuration) },
+  ]
+}
+
+
+/** Header props while Loading: never seen, since `loading` blanks every figure. */
+const LOADING_HEADER: Omit<RecordHeaderProps, 'loading'> = {
+  title: '',
+  primaryModel: '',
+  runner: 'claude_code',
+  sourceLabel: '',
+  startedAt: instant(0),
+  endedAt: instant(0),
+  wallDuration: duration(0),
+  activeDuration: duration(0),
+  stepCount: 0,
+  subAgentCount: 0,
+  turnCount: 0,
+  tokensTotal: 0,
+  costEstimate: { kind: 'unmeasured', priceTableVersion: '', why: 'loading' },
+}
+
+/** The strip's cells while Loading: a short run's, each `—`. */
+const LOADING_ITEMS: readonly StatCellProps[] = ['Est. $', 'Steps', ...TOOL_CELLS, 'Sub-agents', 'Turns', 'Waits'].map((label) => ({ label, value: '—' }))
+
+function idOf(text: string): RunId | null {
+  try {
+    return runIdOf(text)
+  } catch {
+    return null
+  }
+}
+
+const LOADING: RecordState = { kind: 'loading' }
+
+/**
+ * `getRecordView` for one run. A newer run aborts the older ask; `not-found` asks again on
+ * `index-changed`. Each answer is held with its run id, so the render that brings a new run id
+ * reads Loading, never the last run's figures under the new id.
+ */
+export function useRecordView(client: ReaderClient | null, runId: string): RecordState {
+  const [held, setHeld] = useState<{ readonly runId: string; readonly state: RecordState }>({ runId, state: LOADING })
+  const [attempt, setAttempt] = useState(0)
+  const lastKind = useRef<string>('loading')
+
+  useEffect(() => {
+    const put = (state: RecordState): void => {
+      lastKind.current = state.kind === 'error' ? state.error.kind : state.kind
+      setHeld({ runId, state })
+    }
+    lastKind.current = 'loading'
+    const id = idOf(runId)
+    if (id === null) {
+      put({ kind: 'error', error: { kind: 'invalid-request', field: 'runId', why: 'Expected a run id' } })
+      return
+    }
+    if (client === null) {
+      put({ kind: 'error', error: { kind: 'internal', why: 'The reader is not running' } })
+      return
+    }
+    const controller = new AbortController()
+    void client.getRecordView({ runId: id }, { signal: controller.signal }).then((reply) => {
+      if (controller.signal.aborted) return
+      put(
+        reply.ok
+          ? { kind: 'view', view: reply.value }
+          : reply.error.kind === 'log-file-missing'
+            ? { kind: 'missing', row: reply.error.row }
+            : { kind: 'error', error: reply.error },
+      )
+    })
+    return () => {
+      controller.abort()
+    }
+  }, [client, runId, attempt])
+
+  useEffect(() => {
+    if (client === null) return
+    return client.subscribe((event) => {
+      if (event.kind === 'index-changed' && lastKind.current === 'not-found') {
+        setAttempt((n) => n + 1)
+      }
+    })
+  }, [client])
+
+  return held.runId === runId ? held.state : LOADING
+}
+
+/** An object's own fields, less the named ones: here, those that hold paths. */
+function without(o: object, keys: readonly string[]): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k)))
+}
+
+/**
+ * The settled state as a mark: the reply as it came, or the error's kind. It leaves out the
+ * fields that hold paths (`rootSession` with its log path and cwd, `filesTouched`,
+ * `rootFilePath`), which the header and strip never show, and never passes through
+ * `figuresOfView` or `figuresOfRow`.
+ */
+function markOf(runId: string, state: RecordState): Record<string, unknown> | null {
+  switch (state.kind) {
+    case 'loading':
+      return null
+    case 'error':
+      return { runId, state: 'error', errorKind: state.error.kind }
+    case 'view':
+      return {
+        runId,
+        state: 'view',
+        playbackMode: state.view.playbackMode,
+        projectName: state.view.project.name,
+        run: without(state.view.run, ['rootSession', 'filesTouched']),
+        statsStrip: state.view.statsStrip,
+      }
+    case 'missing':
+      return { runId, state: 'missing', row: without(state.row, ['rootFilePath']) }
+  }
+}
+
+function errorText(error: ApiError): string {
+  switch (error.kind) {
+    case 'not-found':
+      return 'Run not found. It may not be indexed yet; the page asks again when the index changes.'
+    case 'cancelled':
+      return 'Cancelled.'
+    case 'invalid-request':
+      return `Not a run id (${error.field}).`
+    case 'internal':
+    case 'storage-failed':
+      return `Could not open this run: ${error.why}`
+    default:
+      return `Could not open this run (${error.kind}).`
+  }
+}
+
+export interface RecordScreenProps {
+  readonly client: ReaderClient | null
+  readonly runId: string
+  /** The breadcrumb's project and title, once the call names them; null while it has not. */
+  readonly onCrumbs: (crumbs: RecordNames | null) => void
+}
+
+const PANEL = 'min-h-0 min-w-0 rounded-md border border-rx-border'
+
+export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
+  const state = useRecordView(client, runId)
+  const figures = state.kind === 'view' ? figuresOfView(state.view) : state.kind === 'missing' ? figuresOfRow(state.row) : null
+
+  const crumbProject = figures?.projectName ?? null
+  const crumbTitle = figures?.header.title ?? null
+  useEffect(() => {
+    onCrumbs(crumbProject === null || crumbTitle === null ? null : { runId, project: crumbProject, title: crumbTitle.trim() === '' ? UNTITLED : crumbTitle })
+  }, [onCrumbs, runId, crumbProject, crumbTitle])
+
+  // After the DOM shows the state, so a check that sees the mark can read the page.
+  useEffect(() => {
+    const detail = markOf(runId, state)
+    if (detail !== null) performance.mark('runs:record-page', { detail })
+  }, [runId, state])
+
+  const loading = state.kind === 'loading'
+  return (
+    <div
+      className="grid h-full min-h-[640px] grid-rows-[auto_minmax(240px,1fr)_auto_minmax(240px,1fr)] bg-rx-bar"
+      data-testid="screen-record"
+      data-state={state.kind}
+      data-mode={figures?.playbackMode ?? ''}
+    >
+      {state.kind === 'error' ? (
+        <header className="px-[18px] pt-[12px] pb-[6px]" data-testid="record-header">
+          <h1 className="font-sans text-h1 text-rx-fg">Run</h1>
+          <div className="mt-[4px] font-mono text-data text-bad" role="alert" data-testid="record-error">
+            {errorText(state.error)}
+          </div>
+        </header>
+      ) : (
+        <RecordHeader {...(figures?.header ?? LOADING_HEADER)} loading={loading} />
+      )}
+
+      {/* The river band: the river and its playback controls will go here. */}
+      <section aria-label="River" data-testid="record-river-slot" className={`relative mx-[10px] my-[6px] bg-rx-field ${PANEL}`}>
+        {state.kind === 'missing' ? (
+          <div className="absolute inset-0 flex items-center justify-center p-[var(--rx-space-lg)]">
+            <p className="font-mono text-data text-bad" role="status" data-testid="record-missing">
+              {MISSING_TEXT}
+            </p>
+          </div>
+        ) : null}
+      </section>
+
+      <div className="mx-[10px]">
+        <StatStrip layout="spaced" items={figures !== null ? stripItems(figures) : state.kind === 'error' ? [] : LOADING_ITEMS} loading={loading} error={state.kind === 'error' ? errorText(state.error) : null} />
+      </div>
+
+      {/* The lower split: the step table and the step detail will go here. */}
+      <div className="mx-[10px] mt-[8px] mb-[10px] grid min-h-0 grid-cols-[1.3fr_1fr] gap-[10px]" data-testid="record-lower-slot">
+        <section aria-label="Steps" data-testid="record-steps-slot" className={PANEL} />
+        <section aria-label="Step detail" data-testid="record-detail-slot" className={PANEL} />
+      </div>
+    </div>
+  )
+}

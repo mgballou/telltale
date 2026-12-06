@@ -1,12 +1,13 @@
 import { invoke } from '@tauri-apps/api/core'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 import { APP_NAME } from './app-name'
 import type { StartedReader } from './reader/start-reader'
 import { ComingScreen, useRoute } from './routes'
-import type { Navigate, Route } from './routes'
+import type { Navigate, RecordNames, Route } from './routes'
 import { CanvasBench } from './routes/canvas-bench'
 import { IndexScreen } from './routes/index-screen'
+import { RecordScreen } from './routes/record-screen'
 import { Gallery } from './routes/gallery'
 import { SourcesScreen } from './routes/sources'
 import { TypeSheet } from './routes/type-sheet'
@@ -92,9 +93,10 @@ interface ScreenProps {
   readonly range: TimeRangeKey
   readonly profile: ProfileInfo | null
   readonly reader: StartedReader | null
+  readonly onRecordNames: (names: RecordNames | null) => void
 }
 
-function Screen({ route, navigate, range, profile, reader }: ScreenProps) {
+function Screen({ route, navigate, range, profile, reader, onRecordNames }: ScreenProps) {
   switch (route.screen) {
     case 'gallery':
       return <Gallery />
@@ -116,8 +118,9 @@ function Screen({ route, navigate, range, profile, reader }: ScreenProps) {
           }}
         />
       )
-    case 'project':
     case 'record':
+      return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} />
+    case 'project':
     case 'compare':
       return <ComingScreen screen={route.screen} />
   }
@@ -127,6 +130,11 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const profile = useProfile()
   const [route, navigate] = useRoute()
   const [range, setRange] = useState<TimeRangeKey>('30d')
+  // The Record screen names its project and title for the breadcrumb once getRecordView answers.
+  const [recordNames, setRecordNames] = useState<RecordNames | null>(null)
+  const onRecordNames = useCallback((names: RecordNames | null) => {
+    setRecordNames(names)
+  }, [])
 
   useEffect(() => {
     document.title = APP_NAME
@@ -134,8 +142,8 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   }, [])
 
   return (
-    <AppShell appName={APP_NAME} route={route} navigate={navigate} client={reader?.client ?? null} range={range} onRangeChange={setRange}>
-      <Screen route={route} navigate={navigate} range={range} profile={profile} reader={reader} />
+    <AppShell appName={APP_NAME} route={route} navigate={navigate} client={reader?.client ?? null} range={range} onRangeChange={setRange} recordNames={recordNames}>
+      <Screen route={route} navigate={navigate} range={range} profile={profile} reader={reader} onRecordNames={onRecordNames} />
     </AppShell>
   )
 }
