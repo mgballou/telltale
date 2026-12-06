@@ -1,6 +1,6 @@
 // The Record screen's frame: the header, the river band, the stats
-// strip and the lower split. The river and the step table and detail fill
-// their slots later; until then each slot keeps its size.
+// strip and the lower split. The river fills its band (../river/river.tsx); the step table and
+// detail fill their slots later, and until then each slot keeps its size.
 //
 // One `getRecordView` per run. While it is out, the header shows its skeleton and every figure
 // reads `—` (Loading). A run whose file Claude Code pruned comes back
@@ -26,6 +26,7 @@ import { costText, tokensExact, tokensShort, tokensText } from '@/lib/usage-form
 
 import type { ApiError, IndexRow, ReaderClient, RecordView } from '../reader/api'
 import { playbackModeFor } from '../reader/record-view'
+import { River } from '../river/river'
 import type { RecordNames } from './index'
 
 export type RecordState =
@@ -317,15 +318,19 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
         <RecordHeader {...(figures?.header ?? LOADING_HEADER)} loading={loading} />
       )}
 
-      {/* The river band: the river and its playback controls will go here. */}
-      <section aria-label="River" data-testid="record-river-slot" className={`relative mx-[10px] my-[6px] bg-rx-field ${PANEL}`}>
+      {/* The river band: the river now; its playback controls later. */}
+      <section aria-label="River" data-testid="record-river-slot" className={`relative mx-[10px] my-[6px] overflow-hidden bg-rx-field ${PANEL}`}>
         {state.kind === 'missing' ? (
           <div className="absolute inset-0 flex items-center justify-center p-[var(--rx-space-lg)]">
             <p className="font-mono text-data text-bad" role="status" data-testid="record-missing">
               {MISSING_TEXT}
             </p>
           </div>
-        ) : null}
+        ) : (
+          <div className="absolute inset-0">
+            <River client={client} view={state.kind === 'view' ? state.view : null} error={state.kind === 'error' ? errorText(state.error) : null} />
+          </div>
+        )}
       </section>
 
       <div className="mx-[10px]">

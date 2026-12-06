@@ -1,6 +1,6 @@
 # Primitives
 
-`Button`, `Badge`, `Chip`, `KeyHint`, `Tabs`, `Input`, `Modal`, `Checkbox` and `Tooltip` (the run card over the field): the app's shared controls.
+`Button`, `Badge`, `Chip`, `KeyHint`, `Tabs`, `Input`, `Modal`, `Checkbox`, `ColorLegend` and `Tooltip` (the run card over the field, the step card over the river): the app's shared controls.
 
 ## The gallery check
 
@@ -29,6 +29,7 @@ The three faults it caught:
 | `Checkbox` | `shadcn add checkbox` (Radix) | Restyled flat with tokens: a 14px box and a hairline outline. The rail's SOURCE rows. |
 | `Tooltip` | Bespoke | The run and step cards over a Canvas dot (a dot is no DOM node, so Radix Tooltip does not fit), and through `useHoverTip` a string card for a DOM trigger, named by its `aria-describedby`. Placed before paint, 14 px from the anchor, flipped and clamped 4 px inside the window. |
 | `Chip` | Bespoke | A filter pill, 22px. A removable one ends in an `×` button that also takes Backspace and Delete. |
+| `ColorLegend` | Bespoke | A `<ul>` of 7 px dots, or a dashed line for a mark drawn as dashes, with 11 px labels. One row that wraps when narrow. |
 
 `Modal` has a `bare` form for the search palette: no header row (the title is for screen readers), no padding, no dimming backdrop, and the panel sits high in the window.
 
