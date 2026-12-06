@@ -369,5 +369,6 @@ describe('gallery', () => {
       seen.push(id ?? `(${document.activeElement?.tagName ?? 'none'})`)
     }
     expect(seen).toEqual(expected)
-  })
+    // It tabs through the whole gallery, about 1.9 s alone and over 5 s when the machine is busy.
+  }, 20_000)
 })

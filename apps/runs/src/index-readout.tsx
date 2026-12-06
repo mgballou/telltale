@@ -35,6 +35,9 @@ function countsOf(view: IndexView) {
     stripVisible: view.dailyStrip.reduce((n, d) => n + d.visibleRuns, 0),
     visibleTokens: view.visibleTokens,
     cost: view.visibleCostEstimate.kind,
+    // `app-check rail` matches the rail against these.
+    costEstimate: view.visibleCostEstimate,
+    families: view.modelBuckets.map((b) => ({ family: b.family, runCount: b.runCount })),
     groups: view.sourceGroups.map((g) => ({ label: g.label, runCount: g.runCount, enabled: g.enabled })),
     fadedByLabel,
   }

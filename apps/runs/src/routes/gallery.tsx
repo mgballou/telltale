@@ -1,6 +1,6 @@
 // The primitives gallery: every state of Button, Badge, KeyHint, Tabs, Input and Modal on
-// one route, for `node scripts/app-check.mjs gallery`; and Table's (gallery-table.tsx), for
-// `node scripts/app-check.mjs table`. It is for checks, not users: nothing in the top bar links here. Hover and focus cells look like their state only once the check forces it
+// one route, for `node scripts/app-check.mjs gallery`; Table's (gallery-table.tsx), for
+// `node scripts/app-check.mjs table`; and Checkbox, Tooltip and LegendRail (gallery-rail.tsx). It is for checks, not users: nothing in the top bar links here. Hover and focus cells look like their state only once the check forces it
 // over CDP; the plan of cells lives in gallery-ids.ts so the check can read it. The bottom padding
 // lets the check scroll each section to the top for its screenshot.
 // Sample text is fictional.
@@ -14,6 +14,7 @@ import { KeyHint } from '@/components/primitives/key-hint'
 import { Modal, ModalErrorBanner } from '@/components/primitives/modal'
 import { Tabs, type TabItem } from '@/components/primitives/tabs'
 
+import { CheckboxGallery, RailGallery } from './gallery-rail'
 import { TableGallery } from './gallery-table'
 import { BUTTON_ROWS, BUTTON_STATES, INPUT_CELLS, buttonId, type GalleryState } from './gallery-ids'
 
@@ -369,6 +370,12 @@ export function Gallery() {
       </Section>
       <Section id="gallery-table" title="Table">
         <TableGallery />
+      </Section>
+      <Section id="gallery-checkbox" title="Checkbox">
+        <CheckboxGallery />
+      </Section>
+      <Section id="gallery-rail" title="Tooltip · LegendRail">
+        <RailGallery />
       </Section>
     </div>
   )

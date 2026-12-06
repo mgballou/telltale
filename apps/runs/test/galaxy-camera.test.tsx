@@ -10,6 +10,7 @@ import { GalaxyField } from '../src/galaxy/galaxy-field'
 import { GalaxyScene, readPalette } from '../src/galaxy/galaxy-scene'
 import type { SnapHudView } from '../src/galaxy/galaxy-scene'
 import { HULL_PAD } from '../src/galaxy/layout'
+import { useRunTooltip } from '../src/galaxy/run-tooltip'
 import type { IndexView } from '../src/reader/api'
 import { galaxy, project, runsOf, viewOf } from './galaxy-fixtures'
 
@@ -372,6 +373,88 @@ describe('snap HUD', () => {
     // KeyHint keeps the name and `· F to snap` together with a no-break space.
     expect(screen.getByTestId('snap-badge').textContent.replace(/\u00a0/g, ' ')).toBe('big · F to snap')
     expect(screen.getByTestId('snap-zoom').textContent).toMatch(/^zoom \d+\.\d×$/)
+  })
+})
+
+describe('the run tooltip through the camera', () => {
+  const noSnap = (): undefined => undefined
+  const VIEW = bigAndTiny()
+  function Field() {
+    const { onHoverRun, tooltip } = useRunTooltip()
+    return (
+      <>
+        <GalaxyField mode="index" view={VIEW} meta={META} fitKey="30d" ariaLabel="field" onHoverRun={onHoverRun} onSnapProject={noSnap} />
+        {tooltip}
+      </>
+    )
+  }
+  interface Seen {
+    readonly hovered: string | null
+    readonly zoom: number
+    readonly camera: { readonly x: number; readonly y: number; readonly s: number }
+  }
+  const fieldState = (): Seen => JSON.parse(screen.getByTestId('galaxy-field').dataset['state'] ?? '{}') as Seen
+  const tip = (): HTMLElement | null => screen.queryByRole('tooltip', { hidden: true })
+  const frames = (limit?: number): Promise<void> =>
+    act(async () => {
+      runFrames(limit)
+      await flush()
+      await flush()
+    })
+
+  it('hides on Esc, F and a double-click, stays hidden through the ease, and comes back on the next move', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(W)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(H)
+    render(<Field />)
+    await frames()
+    const canvas = screen.getByTestId('galaxy-canvas')
+    if (!(canvas instanceof HTMLCanvasElement)) throw new Error('no canvas')
+    const full = fieldState().camera
+    const at = (x: number, y: number, c = full): { x: number; y: number } => ({ x: W / 2 + (x - c.x) * c.s, y: H / 2 + (y - c.y) * c.s })
+
+    // Hover the one-run galaxy's dot at the full view: the card opens.
+    const tiny = at(400, 0)
+    pointer(canvas, 'pointermove', tiny.x, tiny.y)
+    await frames()
+    expect(fieldState().hovered).toBe('run-1000')
+    expect(tip()).not.toBeNull()
+
+    // A double-click on it snaps there; the card goes at once and stays gone through the ease.
+    pointer(canvas, 'dblclick', tiny.x, tiny.y)
+    await frames(0)
+    expect(tip()).toBeNull()
+    await frames(5)
+    expect(tip()).toBeNull()
+    await frames()
+    expect(fieldState().camera.x).toBe(400)
+    // The dot now sits at the center; the pointer goes to it, and the card is back.
+    pointer(canvas, 'pointermove', W / 2, H / 2)
+    await frames()
+    expect(fieldState().hovered).toBe('run-1000')
+    expect(tip()).not.toBeNull()
+
+    // Esc flies out to the full view. The card hides, and stays hidden while dots slide under the pointer.
+    expect(key('Escape')).toBe(true)
+    await frames(0)
+    expect(tip()).toBeNull()
+    await frames(5)
+    expect(tip()).toBeNull()
+    await frames()
+    expect(fieldState().camera).toEqual(full)
+    expect(tip()).toBeNull()
+    // The next move over a dot shows the card again, at the pointer.
+    pointer(canvas, 'pointermove', tiny.x, tiny.y)
+    await frames()
+    expect(fieldState().hovered).toBe('run-1000')
+    expect(tip()).not.toBeNull()
+
+    // F hides it too, until the pointer moves.
+    expect(key('f')).toBe(true)
+    await frames(0)
+    expect(tip()).toBeNull()
+    await frames()
+    expect(fieldState().zoom).toBeGreaterThan(1)
+    expect(tip()).toBeNull()
   })
 })
 

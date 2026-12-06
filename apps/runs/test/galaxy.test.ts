@@ -73,6 +73,29 @@ describe('the model swatch', () => {
     ]
     for (const [family, swatch] of cases) expect([family, modelSwatchOf(family)]).toEqual([family, swatch])
   })
+
+  // Amber is only for `gpt-5*`, `o3*` and `gpt-codex*`, not every `gpt-*`.
+  it('gives amber only to its own families, and gray to other GPT models', () => {
+    const cases: [string, string][] = [
+      ['gpt-5', 'luna'],
+      ['gpt-5.1-codex-max', 'luna'],
+      ['gpt-codex-2', 'luna'],
+      ['o3-pro', 'luna'],
+      ['gpt-4o', 'other'],
+      ['gpt-4.1', 'other'],
+      ['gpt-4-turbo', 'other'],
+      ['gpt-3.5-turbo', 'other'],
+      ['gpt-6', 'other'],
+      ['o1', 'other'],
+      ['codex-latest', 'other'],
+      ['gpt-4o-mini', 'sol'],
+      ['o4-mini-high', 'sol'],
+      ['codex-mini-latest', 'sol'],
+      ['gpt-6-lunar', 'other'],
+      ['gemini-3.8-flash-mini', 'other'],
+    ]
+    for (const [family, swatch] of cases) expect([family, modelSwatchOf(family)]).toEqual([family, swatch])
+  })
 })
 
 describe('layoutGalaxies', () => {

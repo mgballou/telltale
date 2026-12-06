@@ -3,29 +3,35 @@
 // first scan fills the field in as it goes.
 //
 //   IndexScreen
-//   ├─ LegendRail slot (left 220 px; empty for now)
+//   ├─ LegendRail (left 220 px): est. $, tokens, models, size key, sources
 //   ├─ GalaxyField mode='index'
 //   │  ├─ "Scanning logs…" while a scan runs (centered until a dot lands, then in the corner)
 //   │  ├─ the empty prompts: no sources, or no runs match
 //   │  ├─ the error banner
-//   │  └─ KeyHint, bottom right
+//   │  ├─ KeyHint, bottom right
+//   │  └─ the run tooltip on hover, est. $ first
 //   └─ TimeStrip slot (bottom 72 px; empty for now)
 
 import { instant } from 'agent-logs'
+import type { CostEstimate } from 'agent-logs'
 import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { KeyHint } from '@/components/primitives/key-hint'
+import { LegendRail, railItemsOf, rangeLabelOf } from '@/components/legend-rail'
 
 import { GalaxyField } from '../galaxy/galaxy-field'
 import type { ViewMeta } from '../galaxy/galaxy-scene'
+import { useRunTooltip } from '../galaxy/run-tooltip'
 import type { ApiError, IndexView, ReaderClient, TimeRangeKey } from '../reader/api'
 
 export const INDEX_HINT = 'scroll to zoom · F snap · ⌘K search'
 export const SCANNING_TEXT = 'Scanning logs…'
 export const NO_SOURCES_TEXT = 'No sources configured — open Sources to add log folders'
 export const NO_RUNS_TEXT = 'No runs match active filters'
+/** The rail's cost before the first reply; it shows the Loading `—`, never this. */
+const NO_COST: CostEstimate = { kind: 'unmeasured', priceTableVersion: '', why: 'loading' }
 /** F and double-click only move the camera until the Project screen is built and opens here. */
 const SNAP_STAYS_ON_INDEX = (): void => undefined
 
@@ -142,6 +148,9 @@ export interface IndexScreenProps {
 export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) {
   const state = useIndexView(client, range)
   const prompt = promptOf(state)
+  const { onHoverRun, tooltip } = useRunTooltip()
+  // The rail draws the SOURCE boxes and keeps what is unchecked here; nothing sends it to getIndexView yet.
+  const [unchecked, setUnchecked] = useState<ReadonlySet<string>>(() => new Set())
 
   // Each prompt change is a mark, so a check sees "Scanning logs…" even when it came and went
   // before the check looked.
@@ -149,6 +158,7 @@ export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) 
     performance.mark('runs:index-prompt', { detail: { prompt, scanning: state.scanning } })
   }, [prompt, state.scanning])
   const view = state.shown?.view ?? null
+  const rail = useMemo(() => (view === null ? null : railItemsOf(view, unchecked)), [view, unchecked])
   const meta = useMemo<ViewMeta>(() => state.shown?.meta ?? { range, indexVersion: 0, scanning: state.scanning }, [state.shown, range, state.scanning])
 
   let runs = 0
@@ -163,10 +173,34 @@ export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) 
       data-prompt={prompt ?? ''}
       data-scanning={state.scanning ? 'true' : 'false'}
     >
-      {/* The rail is not built yet. */}
-      <aside className="border-r border-rx-border bg-rx-bar" data-testid="index-rail" aria-label="Legend" />
+      <aside className="min-h-0 overflow-y-auto border-r border-rx-border bg-rx-bar p-[14px]" data-testid="index-rail" aria-label="Run filters and legend">
+        <LegendRail
+          rangeLabel={rangeLabelOf(range)}
+          visibleCost={view?.visibleCostEstimate ?? NO_COST}
+          visibleTokens={view?.visibleTokens ?? 0}
+          modelBuckets={rail?.models ?? []}
+          sourceGroups={rail?.sources ?? []}
+          loading={view === null}
+          onToggleSource={(label, enabled) => {
+            setUnchecked((was) => {
+              const next = new Set(was)
+              if (enabled) next.delete(label)
+              else next.add(label)
+              return next
+            })
+          }}
+        />
+      </aside>
       <div className="relative min-h-0 min-w-0">
-        <GalaxyField mode="index" view={view} meta={meta} fitKey={meta.range} ariaLabel={ariaLabel} onSnapProject={SNAP_STAYS_ON_INDEX}>
+        <GalaxyField
+          mode="index"
+          view={view}
+          meta={meta}
+          fitKey={meta.range}
+          ariaLabel={ariaLabel}
+          onHoverRun={onHoverRun}
+          onSnapProject={SNAP_STAYS_ON_INDEX}
+        >
           {state.error !== null ? (
             <div
               className="absolute inset-x-0 top-0 border-b border-[var(--rx-bad)] bg-rx-panel px-[var(--rx-space-md)] py-1 font-mono text-micro text-[var(--rx-bad)]"
@@ -208,6 +242,7 @@ export function IndexScreen({ client, range, onOpenSources }: IndexScreenProps) 
       </div>
       {/* The day strip is not built yet. */}
       <div className="col-span-2 border-t border-rx-border bg-rx-bar" data-testid="index-strip" aria-label="Runs per day" />
+      {tooltip}
     </div>
   )
 }

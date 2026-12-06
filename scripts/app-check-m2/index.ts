@@ -202,8 +202,11 @@ function findDots(slot: string): { readonly lone: { x: number; y: number } | nul
   return { lone, densest, colored: count }
 }
 
-/** The pixels that differ between two shots: how many, how many got brighter, and their box in CSS px. */
-function diffShots([a, b]: readonly [string, string]): { readonly changed: number; readonly brighter: number; readonly box: { x0: number; y0: number; x1: number; y1: number } | null } {
+/** A box in CSS px inside the canvas, such as the run tooltip, that a diff leaves out. */
+type Skip = { readonly x0: number; readonly y0: number; readonly x1: number; readonly y1: number } | null
+
+/** The pixels that differ between two shots, outside `skip`: how many, how many got brighter, and their box in CSS px. */
+function diffShots([a, b, skip = null]: readonly [string, string, Skip?]): { readonly changed: number; readonly brighter: number; readonly box: { x0: number; y0: number; x1: number; y1: number } | null } {
   const shots = (window as unknown as { __indexShots?: Record<string, { w: number; h: number; scale: number; data: Uint8ClampedArray }> }).__indexShots
   const before = shots?.[a]
   const after = shots?.[b]
@@ -217,6 +220,10 @@ function diffShots([a, b]: readonly [string, string]): { readonly changed: numbe
   for (let i = 0, p = 0; i < after.data.length; i += 4, p += 1) {
     const d = Math.abs((after.data[i] ?? 0) - (before.data[i] ?? 0)) + Math.abs((after.data[i + 1] ?? 0) - (before.data[i + 1] ?? 0)) + Math.abs((after.data[i + 2] ?? 0) - (before.data[i + 2] ?? 0))
     if (d < 24) continue
+    const k0 = after.scale
+    const px = (p % after.w) / k0
+    const py = Math.floor(p / after.w) / k0
+    if (skip !== null && px >= skip.x0 && px < skip.x1 && py >= skip.y0 && py < skip.y1) continue
     changed += 1
     const lum = (x: Uint8ClampedArray): number => (x[i] ?? 0) + (x[i + 1] ?? 0) + (x[i + 2] ?? 0)
     if (lum(after.data) > lum(before.data)) brighter += 1
@@ -398,7 +405,7 @@ async function run(ctx: CheckContext): Promise<void> {
   const dots = await ctx.page.evaluate(findDots, 'full')
   ctx.info('pixels', `${String(dots.colored)} colored pixels in the field`)
 
-  await ctx.step('hovering a dot draws one white ring and nothing else', async () => {
+  await ctx.step('hovering a dot draws one white ring, and the run tooltip opens', async () => {
     if (dots.lone === null) throw new Error('No lone colored dot on the canvas')
     // The pointer is parked on the field's blank left edge.
     const parked = await screenNow(ctx)
@@ -409,13 +416,18 @@ async function run(ctx: CheckContext): Promise<void> {
     const still = await ctx.page.evaluate(diffShots, ['parked', 'still'] as const)
     if (still.changed !== 0) throw new Error(`With nothing moving, ${String(still.changed)} pixels changed`)
     await ctx.page.mouse.move(box.left + dots.lone.x, box.top + dots.lone.y)
-    const s = await until(ctx, 'hovered dot', 5, async () => {
+    await until(ctx, 'hovered dot', 5, async () => {
       const now = await screenNow(ctx)
       return now.state !== null && now.state.hovered !== null && now.state.hoverRings === 1 ? now : undefined
     })
     await sleep(100)
     await shoot(ctx, box, 'hover')
-    const diff = await ctx.page.evaluate(diffShots, ['parked', 'hover'] as const)
+    // The run tooltip floats over the canvas; its own check is `rail`. The ring is judged outside it.
+    const tip = await ctx.page.evaluate((b) => {
+      const r = document.querySelector('[role="tooltip"]')?.getBoundingClientRect()
+      return r === undefined ? null : { x0: r.left - b.left - 1, y0: r.top - b.top - 1, x1: r.right - b.left + 1, y1: r.bottom - b.top + 1 }
+    }, box)
+    const diff = await ctx.page.evaluate(diffShots, ['parked', 'hover', tip] as const)
     if (diff.box === null) throw new Error('Hovering changed no pixel')
     const w = diff.box.x1 - diff.box.x0
     const h = diff.box.y1 - diff.box.y0
@@ -424,8 +436,9 @@ async function run(ctx: CheckContext): Promise<void> {
     const contains = diff.box.x0 - near <= dots.lone.x && dots.lone.x <= diff.box.x1 + near && diff.box.y0 - near <= dots.lone.y && dots.lone.y <= diff.box.y1 + near
     if (w > 40 || h > 40 || !contains) throw new Error(`Hovering changed ${String(diff.changed)} pixels (${String(diff.brighter)} brighter) in a ${w.toFixed(0)}×${h.toFixed(0)} px box${contains ? '' : ' away from the pointer'}`)
     if (diff.brighter < diff.changed * 0.9) throw new Error(`Of ${String(diff.changed)} changed pixels only ${String(diff.brighter)} got brighter`)
-    if (s.tooltips !== 0) throw new Error(`${String(s.tooltips)} tooltips showed`)
-    ctx.info('hover', `1 ring; ${String(diff.changed)} pixels changed, all in a ${w.toFixed(0)}×${h.toFixed(0)} px box around the pointer, ${String(diff.brighter)} brighter; no tooltip`)
+    const tips = (await screenNow(ctx)).tooltips
+    if (tips !== 1) throw new Error(`${String(tips)} tooltips showed`)
+    ctx.info('hover', `1 ring; ${String(diff.changed)} pixels changed outside the tooltip, all in a ${w.toFixed(0)}×${h.toFixed(0)} px box around the pointer, ${String(diff.brighter)} brighter; 1 tooltip`)
     await ctx.screenshot(spec ? 'index-spec-hover' : corpus ? 'index-corpus-hover' : 'index-hover')
   })
 
@@ -519,3 +532,8 @@ export default defineCheck({
   prepare,
   run,
 })
+
+// The rail check drives the same field. `until`, `canvasBox`, `settled` and `pickRange`
+// are exported where they are declared, as the camera check exports them.
+export { findDots, prepare, screenNow, shoot }
+export type { FieldState, Screen }

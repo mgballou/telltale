@@ -1,0 +1,207 @@
+// `Tooltip`: the graphite card that floats over a Canvas dot.
+// Bespoke virtual-anchor mode: a dot is not a DOM node, so Radix Tooltip, which wants a DOM
+// trigger, does not fit. The card is a `position: fixed` box in a
+// portal on `document.body`, placed before paint by `placeTooltip`: 14 px right of and below the
+// anchor, flipped to the other side where it would leave the window, then clamped inside it.
+// `pointer-events: none`, so it never takes the pointer from the canvas under it.
+//
+// The `run` card leads with est. $: line 1 is `costLine` then `tokensText`, both
+// from lib/usage-format.ts; line 2 is title · project · model · date · wall · sub-agents · source.
+// A `step` card does the same for a River dot; a string is plain text. No plan
+// reading appears.
+
+import type { CostEstimate, Duration, Instant, ToolCategory } from 'agent-logs'
+import { useLayoutEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
+
+import { costText, tokensText } from '@/lib/usage-format'
+import { cn } from '@/lib/utils'
+
+export interface RunTooltipData {
+  readonly kind: 'run';
+  readonly costEstimate: CostEstimate;
+  readonly tokensTotal: number;
+  readonly title: string;
+  readonly projectName: string;
+  readonly primaryModel: string;
+  readonly startedAt: Instant;
+  readonly wallDuration: Duration;
+  readonly subAgentCount: number;
+  readonly sourceLabel: string;
+}
+
+export interface StepTooltipData {
+  readonly kind: 'step';
+  readonly sequenceIndex: number;
+  readonly category: ToolCategory;
+  readonly startedAt: Instant;
+  readonly tokenShareTotal: number;
+  readonly costShare: CostEstimate;
+  readonly summary: string;
+}
+
+export interface TooltipProps {
+  readonly open: boolean;
+  readonly anchor: { readonly x: number; readonly y: number } | null; // viewport coords for Canvas virtual mode
+  readonly content: RunTooltipData | StepTooltipData | string | null;
+  readonly maxWidthPx?: number; // default 360
+}
+
+/** The card's offset from the anchor (`+14px`). */
+export const TOOLTIP_OFFSET_PX = 14
+/** The least gap the card keeps from the window's edge. */
+export const TOOLTIP_EDGE_PX = 4
+
+export interface Placement {
+  readonly x: number
+  readonly y: number
+}
+
+/**
+ * Where the card's top-left corner goes: 14 px right of and below the anchor; to the left of or
+ * above it where that side would leave the window; then clamped, so the card stays inside the
+ * window at every edge, even one too small to hold it beside the anchor.
+ */
+export function placeTooltip(
+  anchor: { readonly x: number; readonly y: number },
+  size: { readonly width: number; readonly height: number },
+  view: { readonly width: number; readonly height: number },
+  offset: number = TOOLTIP_OFFSET_PX,
+  edge: number = TOOLTIP_EDGE_PX,
+): Placement {
+  const along = (at: number, length: number, room: number): number => {
+    let p = at + offset
+    if (p + length > room - edge) p = at - offset - length
+    return Math.max(edge, Math.min(p, room - edge - length))
+  }
+  return { x: along(anchor.x, size.width, view.width), y: along(anchor.y, size.height, view.height) }
+}
+
+const MONTH_DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' })
+
+/** `Nov 20`, in the local time zone. */
+export const dayText = (at: Instant): string => MONTH_DAY.format(new Date(at))
+
+/** `1h 12m`, `14m`, `42s`: a run's wall time. */
+export function wallText(ms: Duration): string {
+  const seconds = Math.max(0, Math.round(ms / 1000))
+  const h = Math.floor(seconds / 3600)
+  const m = Math.floor((seconds % 3600) / 60)
+  if (h > 0) return `${String(h)}h ${String(m).padStart(2, '0')}m`
+  if (m > 0) return `${String(m)}m`
+  return `${String(seconds)}s`
+}
+
+export const subAgentsText = (n: number): string => `${String(n)} sub-agent${n === 1 ? '' : 's'}`
+
+/** Line 2 of a run card, part by part; the card joins them with ` · `. */
+export function runParts(run: RunTooltipData): readonly { readonly part: string; readonly text: string }[] {
+  return [
+    { part: 'title', text: run.title },
+    { part: 'project', text: run.projectName },
+    { part: 'model', text: run.primaryModel },
+    { part: 'date', text: dayText(run.startedAt) },
+    { part: 'wall', text: wallText(run.wallDuration) },
+    { part: 'sub-agents', text: subAgentsText(run.subAgentCount) },
+    { part: 'source', text: run.sourceLabel },
+  ]
+}
+
+/** Line 1: est. $ in 14px medium, its note muted, then tokens. Reads as `costLine` + `tokensText`. */
+function CostLead({ cost, tokens }: { readonly cost: CostEstimate; readonly tokens: number }) {
+  const t = costText(cost)
+  return (
+    <div data-slot="tooltip-line-1" className="whitespace-nowrap">
+      <span data-slot="tooltip-cost" className="text-[14px] font-medium text-rx-fg">
+        {t.lead}
+        {t.note !== null ? <span className="text-data font-normal text-rx-dim">{` (${t.note})`}</span> : null}
+      </span>{' '}
+      <span data-slot="tooltip-tokens" className="text-rx-dim">
+        {tokensText(tokens)}
+      </span>
+    </div>
+  )
+}
+
+/** The parts that are your words wrap; the short ones (`3 sub-agents`, `Nov 20`) never break inside. */
+const WRAPS = new Set(['title', 'project', 'summary', 'source'])
+
+function Parts({ parts }: { readonly parts: readonly { readonly part: string; readonly text: string }[] }) {
+  return (
+    <div data-slot="tooltip-line-2" className="break-words text-rx-fg">
+      {parts.map((p, i) => (
+        <span key={p.part}>
+          {/* A no-break space before the dot, so a wrapped line ends with ` ·` and never starts with one. */}
+          {i > 0 ? <span className="text-rx-dim">{'\u00a0· '}</span> : null}
+          <span data-part={p.part} className={WRAPS.has(p.part) ? undefined : 'whitespace-nowrap'}>
+            {p.text}
+          </span>
+        </span>
+      ))}
+    </div>
+  )
+}
+
+/** The card's body without placement: the Tooltip floats it; the gallery shows it in place. */
+export function TooltipCard({ content, maxWidthPx = 360, className }: { readonly content: RunTooltipData | StepTooltipData | string; readonly maxWidthPx?: number; readonly className?: string }) {
+  const kind = typeof content === 'string' ? 'string' : content.kind
+  return (
+    <div
+      data-slot="tooltip"
+      data-kind={kind}
+      style={{ maxWidth: maxWidthPx }}
+      className={cn('w-max rounded-md border border-rx-border bg-rx-panel px-2.5 py-1.5 font-mono text-data leading-[1.45] text-rx-fg', className)}
+    >
+      {typeof content === 'string' ? (
+        <span>{content}</span>
+      ) : content.kind === 'run' ? (
+        <>
+          <CostLead cost={content.costEstimate} tokens={content.tokensTotal} />
+          <Parts parts={runParts(content)} />
+        </>
+      ) : (
+        <>
+          <CostLead cost={content.costShare} tokens={content.tokenShareTotal} />
+          <Parts
+            parts={[
+              { part: 'step', text: `#${String(content.sequenceIndex)}` },
+              { part: 'category', text: content.category },
+              { part: 'date', text: dayText(content.startedAt) },
+              { part: 'summary', text: content.summary },
+            ]}
+          />
+        </>
+      )}
+    </div>
+  )
+}
+
+export function Tooltip({ open, anchor, content, maxWidthPx = 360 }: TooltipProps) {
+  const boxRef = useRef<HTMLDivElement>(null)
+  const shown = open && anchor !== null && content !== null
+
+  // Placed after layout and before paint, so the card never shows a frame in the wrong place.
+  useLayoutEffect(() => {
+    const box = boxRef.current
+    if (!shown || box === null) return
+    const at = placeTooltip(anchor, { width: box.offsetWidth, height: box.offsetHeight }, { width: window.innerWidth, height: window.innerHeight })
+    box.style.left = `${String(Math.round(at.x))}px`
+    box.style.top = `${String(Math.round(at.y))}px`
+    box.style.visibility = 'visible'
+  })
+
+  if (!shown || typeof document === 'undefined') return null
+  return createPortal(
+    <div
+      ref={boxRef}
+      role="tooltip"
+      aria-hidden="true"
+      data-testid="tooltip"
+      className="pointer-events-none fixed z-50"
+      style={{ left: 0, top: 0, visibility: 'hidden' }}
+    >
+      <TooltipCard content={content} maxWidthPx={maxWidthPx} />
+    </div>,
+    document.body,
+  )
+}
