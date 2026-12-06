@@ -17,6 +17,20 @@ const BUTTON = 'rounded-[var(--rx-radius-md)] border border-[var(--rx-border)] p
 const FIELD = 'rounded-[var(--rx-radius-md)] border border-[var(--rx-border)] bg-transparent px-1 text-[var(--rx-fg)]'
 const RANGES: readonly TimeRangeKey[] = ['24h', '7d', '30d', 'all']
 
+/**
+ * The est. $ sum's kind, whether it holds any dollars, and its run counts. The figure
+ * itself stays out: a check prints only whether it is there.
+ */
+function costCountsOf(cost: IndexView['visibleCostEstimate']) {
+  const partial = cost.kind === 'unpriced' && cost.partialDollars !== undefined
+  return {
+    cost: cost.kind,
+    costDollars: cost.kind === 'priced' || partial,
+    costPricedRuns: cost.kind === 'unpriced' ? (cost.pricedRunCount ?? null) : null,
+    costTotalRuns: cost.kind === 'unpriced' ? (cost.totalRunCount ?? null) : null,
+  }
+}
+
 /** The counts a check compares, and the faded runs by label for the hidden-label check. */
 function countsOf(view: IndexView) {
   let runs = 0
@@ -39,7 +53,7 @@ function countsOf(view: IndexView) {
     dailyVisible: view.dailyStrip.map((d) => d.visibleRuns),
     brushRange: view.brushRange,
     visibleTokens: view.visibleTokens,
-    cost: view.visibleCostEstimate.kind,
+    ...costCountsOf(view.visibleCostEstimate),
     // `app-check rail` matches the rail against these.
     costEstimate: view.visibleCostEstimate,
     families: view.modelBuckets.map((b) => ({ family: b.family, runCount: b.runCount })),

@@ -28,7 +28,7 @@ import { NO_USAGE, PRICES_VERSION, plusUsage, priceUsageAt } from '../pricing.js
 import type { AbsPath, Duration, Instant, RunId, SessionId, StepId } from '../primitives.js'
 import { dollars, duration, instant, runId, stepId } from '../primitives.js'
 import type { ModelCostPart } from '../rollups.js'
-import { costEstimateOf } from '../rollups.js'
+import { costEstimateOf, sumCostEstimates } from '../rollups.js'
 import type { RunnerKind } from '../runner.js'
 import { idleThreshold, shareCallTokens } from '../step-rules.js'
 import type { AssistantRecord } from '../transcript.js'
@@ -305,6 +305,15 @@ const modelCountsOf = (t: SessionTotals | undefined): readonly ModelCount[] =>
         .map(([model, calls]) => ({ model, calls, tokens: t.modelTokens.get(model) ?? 0 }))
         .sort((a, b) => b.calls - a.calls || b.tokens - a.tokens || a.model.localeCompare(b.model))
         .map(({ model, calls }) => ({ model, calls }))
+
+/** A session's tokens by model, largest first; `[]` for a session with no token usage. */
+const modelTokensOf = (t: SessionTotals | undefined): readonly ModelTokens[] => {
+  const byModel = new Map<string, TokenSums>()
+  for (const part of t?.parts ?? []) byModel.set(part.model, plusUsage(byModel.get(part.model) ?? NO_USAGE, part.tokens))
+  return [...byModel.entries()]
+    .map(([model, tokens]) => ({ model, tokens }))
+    .sort((a, b) => totalOf(b.tokens) - totalOf(a.tokens) || a.model.localeCompare(b.model))
+}
 
 const emptyTotals = (): SessionTotals => ({
   tokens: NO_USAGE,
@@ -731,6 +740,7 @@ export class RunAssembler implements RunSink {
       toolCounts: run.toolCounts,
       tokens: run.tokens,
       tokensByModel: settled.tokensByModel,
+      tokensBySession: [...this.#sessions.values()].map((s) => modelTokensOf(settled.totals.get(s))),
       tokensTotal: run.tokensTotal,
       costEstimate: run.costEstimate,
       filesTouched: run.filesTouched,
@@ -984,7 +994,8 @@ export class RunAssembler implements RunSink {
       totalWaitDuration: duration(totalWait),
       tokens: measured(settled.runTotals.tokens, settled.runTotals.calls),
       tokensTotal: totalOf(settled.runTotals.tokens),
-      costEstimate: this.#costOf(settled.runTotals),
+      /* Sum of every session's own cost, so N in `$X+ (N unpriced)` counts sessions. */
+      costEstimate: sumCostEstimates([...this.#sessions.values()].map((s) => this.#costOf(settled.totals.get(s)))),
       toolCounts: { ...this.#toolCounts },
       filesTouched: [...this.#files].sort(),
     }
