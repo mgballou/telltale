@@ -142,12 +142,21 @@ export function rangeTabsActive(route: Route): boolean {
   return route.screen === 'index' || route.screen === 'project'
 }
 
+/** The project name and run title the Record screen's `getRecordView` gave. */
+export interface RecordNames {
+  readonly runId: string
+  readonly project: string
+  readonly title: string
+}
+
 /**
  * The breadcrumb for each screen. The Project name and the Run title
- * come from the screen's own call; until those calls exist, the leaf names the screen.
- * No segment carries a leading `>` or `<`.
+ * come from the screen's own call: Record's from `record` once its `getRecordView` answers,
+ * and Project's once that screen has its call. Until then the segment names the screen.
+ * Record's project segment leads to the Index until the Project screen is built. No segment
+ * carries a leading `>` or `<`.
  */
-export function breadcrumbsFor(route: Route, navigate: Navigate): readonly BreadcrumbSegment[] {
+export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordNames | null = null): readonly BreadcrumbSegment[] {
   const toIndex = (): void => {
     navigate({ screen: 'index' })
   }
@@ -158,8 +167,9 @@ export function breadcrumbsFor(route: Route, navigate: Navigate): readonly Bread
     case 'project':
       return [allProjects, { label: 'Project' }]
     case 'record':
-      // The project segment will link to the run's project once getRecordView names it.
-      return [allProjects, { label: 'Project' }, { label: 'Run' }]
+      return record !== null && record.runId === route.runId
+        ? [allProjects, { label: record.project, onClick: toIndex }, { label: record.title }]
+        : [allProjects, { label: 'Project' }, { label: 'Run' }]
     case 'compare':
       return [allProjects, { label: 'Compare periods' }]
     case 'sources':

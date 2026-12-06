@@ -1,10 +1,10 @@
-// `record`: the app on the generated corpus, for a short video. A scan with
+// `m1-demo`: the app on the generated corpus, for a short video. A scan with
 // progress, the Sources screen, a relabel, and "Rescan all".
 //
 //   node scripts/app-check-m1/record.mjs [--exe <runs.exe>]   the whole job, from WSL
-//   node scripts/app-check.mjs record --record 90               the check alone
+//   node scripts/app-check.mjs m1-demo --record 90              the check alone
 //
-// The check (default export, registered by `scripts/app-check/checks/record.ts`) runs under
+// The check (default export, registered by `scripts/app-check/checks/m1-demo.ts`) runs under
 // Windows Node next to the app. A fresh profile starts on your real WSL folders, so before the
 // demo the check closes them in Rust, leaves the page for `about:blank` (the reader stops
 // with it), writes the corpus and a sources config that names only the corpus folders, and
@@ -193,7 +193,7 @@ function ffmpeg(args: readonly string[]): void {
 /** Runs the check, echoing its lines, and returns them. */
 function runCheck(extra: readonly string[]): Promise<{ readonly code: number; readonly lines: readonly string[] }> {
   return new Promise((resolve) => {
-    const args = [join(REPO, 'scripts', 'app-check.mjs'), 'record', '--record', String(RECORD_SECONDS), '--timeout', '300', '--lock-timeout', '2700', ...extra]
+    const args = [join(REPO, 'scripts', 'app-check.mjs'), 'm1-demo', '--record', String(RECORD_SECONDS), '--timeout', '300', '--lock-timeout', '2700', ...extra]
     const child = spawn(process.execPath, args, { stdio: ['ignore', 'pipe', 'inherit'] })
     const lines: string[] = []
     let rest = ''
