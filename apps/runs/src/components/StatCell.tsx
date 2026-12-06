@@ -11,7 +11,7 @@
 
 import { cn } from '@/lib/utils'
 
-import { useHoverTip } from './Tooltip'
+import { useHoverTip } from './primitives/tooltip'
 
 export type StatCellStatus = 'ok' | 'loading' | 'unmeasured' | 'unavailable';
 
