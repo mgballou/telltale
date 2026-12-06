@@ -1,0 +1,363 @@
+// @vitest-environment jsdom
+// `River` in jsdom over a scripted reader client, with a recording 2D context and a hand-run
+// requestAnimationFrame. The real check is `node scripts/app-check.mjs river` against the built
+// Windows app. Every run here is made up.
+
+import { dollars, duration, instant, PRICES_VERSION, runId, sessionId, stepId } from 'agent-logs'
+import type { Run, Session, SubAgent, ToolCategory } from 'agent-logs'
+import { act, cleanup, render, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+import type { ReaderClient, RecordRow, RecordStepsRequest, RecordView, Reply, StepPage, StepRow } from '../src/reader/api'
+import { WHOLE_RUN_PAGES, PAGE_ROWS } from '../src/river/river-data'
+import { River, RIVER_EMPTY_TEXT, RIVER_LOADING_TEXT } from '../src/river/river'
+import type { RiverState } from '../src/river/river-scene'
+
+const W = 1200
+const H = 260
+const SEC = 1000
+const MIN = 60 * SEC
+const T0 = Date.UTC(2026, 10, 20, 21, 39)
+const ROOT = 'root-1'
+
+let rafQueue = new Map<number, FrameRequestCallback>()
+let nextRaf = 1
+let clock = 1000
+const strokes: { dash: number[]; color: string }[] = []
+
+function runFrames(limit = 20): void {
+  for (let i = 0; i < limit && rafQueue.size > 0; i += 1) {
+    const due = [...rafQueue.values()]
+    rafQueue = new Map()
+    clock += 16
+    for (const callback of due) callback(clock)
+  }
+}
+
+const noDraw = (): undefined => undefined
+
+function fakeContext(): CanvasRenderingContext2D {
+  let dash: number[] = []
+  const ctx = {
+    strokeStyle: '',
+    fillStyle: '',
+    lineWidth: 1,
+    globalAlpha: 1,
+    font: '',
+    setTransform: noDraw,
+    clearRect: noDraw,
+    beginPath: noDraw,
+    moveTo: noDraw,
+    lineTo: noDraw,
+    arc: noDraw,
+    fill: noDraw,
+    stroke() {
+      strokes.push({ dash: [...dash], color: ctx.strokeStyle })
+    },
+    setLineDash(d: number[]) {
+      dash = d
+    },
+    fillText: noDraw,
+    measureText: (text: string) => ({ width: text.length * 7 }),
+  }
+  return ctx as unknown as CanvasRenderingContext2D
+}
+
+const flush = async (): Promise<void> => {
+  await act(async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+}
+
+/** Lets microtasks run, then frames, then microtasks again, so the scene's state lands. */
+async function settle(): Promise<void> {
+  await flush()
+  act(() => {
+    runFrames()
+  })
+  await flush()
+}
+
+beforeEach(() => {
+  rafQueue = new Map()
+  nextRaf = 1
+  clock = 1000
+  strokes.length = 0
+  vi.spyOn(performance, 'now').mockImplementation(() => clock)
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+    const id = nextRaf++
+    rafQueue.set(id, callback)
+    return id
+  })
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+    rafQueue.delete(id)
+  })
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe(): void {
+        // Sizes are fixed in these tests.
+      }
+      disconnect(): void {
+        // Nothing to let go of.
+      }
+    },
+  )
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => fakeContext())
+  vi.spyOn(HTMLCanvasElement.prototype, 'clientWidth', 'get').mockReturnValue(W)
+  vi.spyOn(HTMLCanvasElement.prototype, 'clientHeight', 'get').mockReturnValue(H)
+  vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, right: W, bottom: H, width: W, height: H, x: 0, y: 0, toJSON: () => ({}) })
+  HTMLCanvasElement.prototype.setPointerCapture = noDraw
+  HTMLCanvasElement.prototype.hasPointerCapture = () => false
+  HTMLCanvasElement.prototype.releasePointerCapture = noDraw
+})
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  performance.clearMarks()
+})
+
+const PRICED = { kind: 'priced', dollars: dollars(0.012), priceTableVersion: PRICES_VERSION } as const
+let seq = 0
+
+function stepRow(t: number, category: ToolCategory = 'Read', session = ROOT, measured = true): RecordRow {
+  seq += 1
+  const step = {
+    id: stepId(`s-${String(seq)}`),
+    callId: `c-${String(seq)}`,
+    apiCallId: `a-${String(seq)}`,
+    sessionId: sessionId(session),
+    sequenceIndex: seq,
+    rawToolName: category,
+    startedAt: instant(t),
+    endedAt: null,
+    duration: null,
+    isError: false,
+    filesTouched: [],
+    summary: `read src/invoices/file-${String(seq)}.ts`,
+    tokenShare: measured ? { kind: 'measured', tokens: { input: 1, output: 1, cacheRead: 25_000, cacheWrite5m: 0, cacheWrite1h: 0 } } : { kind: 'unmeasured', why: 'the API call carried no usage' },
+    tokenShareTotal: measured ? 25_002 : 0,
+    costShare: measured ? PRICED : { kind: 'unmeasured', priceTableVersion: PRICES_VERSION, why: 'no usage' },
+    category,
+  }
+  return { kind: 'step', step: step as unknown as StepRow }
+}
+
+const waitRow = (id: string, a: number, b: number): RecordRow => ({ kind: 'wait', wait: { id, runId: runId('claude_code:run-1'), turnId: 't', startedAt: instant(a), endedAt: instant(b), duration: duration(b - a) } })
+
+interface ViewOptions {
+  readonly rows?: readonly RecordRow[]
+  readonly stepCount?: number
+  readonly nextCursor?: string | null
+  readonly totalInWindow?: number
+  readonly subAgents?: readonly SubAgent[]
+}
+
+/** A 72-minute run: steps every 2 minutes, one wait at 21:59 for 1m 12s, idle 22:20 to 22:38. */
+function viewOf(o: ViewOptions = {}): RecordView {
+  seq = 0
+  const rows =
+    o.rows ??
+    [
+      ...[0, 2, 4, 6, 8, 10, 12, 14, 16, 18].map((m) => stepRow(T0 + (m + 1) * MIN, (['Read', 'Command', 'Edit', 'Web'] as const)[(m / 2) % 4])),
+      waitRow('w-1', T0 + 20 * MIN, T0 + 21 * MIN + 12 * SEC),
+      ...[22, 24, 26, 28, 30, 32, 34, 36, 38, 40].map((m) => stepRow(T0 + m * MIN, 'Edit')),
+      stepRow(T0 + 41 * MIN, 'Read', 'sub-1'),
+      ...[60, 62, 64, 66, 68, 70].map((m) => stepRow(T0 + m * MIN, 'Command')),
+    ]
+  const stepCount = o.stepCount ?? rows.filter((r) => r.kind === 'step').length
+  const run = {
+    id: runId('claude_code:run-1'),
+    rootSession: { id: sessionId(ROOT) } as unknown as Session,
+    startedAt: instant(T0),
+    endedAt: instant(T0 + 72 * MIN),
+    stepCount,
+    waitCount: rows.filter((r) => r.kind === 'wait').length,
+  } as unknown as Run
+  return {
+    run,
+    playbackMode: 'short',
+    subAgents: o.subAgents ?? [],
+    waits: rows.flatMap((r) => (r.kind === 'wait' ? [r.wait] : [])),
+    idleGaps: o.rows === undefined ? [{ id: 'g-1', runId: run.id, startedAt: instant(T0 + 42 * MIN), endedAt: instant(T0 + 60 * MIN), duration: duration(18 * MIN), includesWait: false }] : [],
+    firstPage: { runId: run.id, window: null, rows, totalInWindow: o.totalInWindow ?? rows.length, nextCursor: o.nextCursor ?? null },
+  } as unknown as RecordView
+}
+
+function scripted(pages: (req: RecordStepsRequest) => Reply<StepPage>): { client: ReaderClient; asked: RecordStepsRequest[] } {
+  const asked: RecordStepsRequest[] = []
+  const client = {
+    getRecordSteps: (req: RecordStepsRequest) => {
+      asked.push(req)
+      return Promise.resolve(pages(req))
+    },
+    subscribe: () => noDraw,
+  } as unknown as ReaderClient
+  return { client, asked }
+}
+
+const stateOf = (): RiverState => JSON.parse(screen.getByTestId('river').dataset['state'] ?? '{}') as RiverState
+const frameMarks = (): Record<string, unknown>[] => (performance.getEntriesByName('runs:river-frame') as PerformanceMark[]).map((m) => m.detail as Record<string, unknown>)
+
+function pointer(canvas: HTMLElement, type: string, x: number, y: number, more: Record<string, number> = {}): void {
+  const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y })
+  for (const [k, v] of Object.entries(more)) Object.defineProperty(event, k, { value: v })
+  canvas.dispatchEvent(event)
+}
+
+describe('River', () => {
+  it('reads Loading until the reply comes', async () => {
+    render(<River client={null} view={null} />)
+    await settle()
+    expect(screen.getByTestId('river-loading').textContent).toBe(RIVER_LOADING_TEXT)
+    expect(screen.getByTestId('river').dataset['status']).toBe('loading')
+  })
+
+  it('draws the main stream only, each wait as a dashed gap and each idle gap as a break, under the tool legend', async () => {
+    render(<River client={null} view={viewOf()} />)
+    await settle()
+    const s = stateOf()
+    expect(s.steps).toBe(26)
+    expect(s.dots).toBe(26)
+    expect(s.waitGaps).toBe(1)
+    expect(s.breaks).toBe(1)
+    expect(s.idleGaps).toBe(1)
+    expect(screen.getByTestId('river').dataset['status']).toBe('ready')
+    expect(screen.getByRole('application', { name: 'Run timeline' })).toBeTruthy()
+    const legend = screen.getByRole('list', { name: 'River legend' })
+    expect(within(legend).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['Read', 'Command', 'Edit', 'Web', 'Sub-agent start', 'Wait'])
+    // The wait's dashes are [5, 4] in the wait color.
+    expect(strokes.some((st) => st.dash.join(',') === '5,4' && st.color.toUpperCase() === '#F87171')).toBe(true)
+    const [mark] = frameMarks()
+    expect(mark?.['dots']).toBe(26)
+    expect(mark?.['stepCount']).toBe(27)
+    const breaks = mark?.['breaks'] as { stream: { x0: number; x1: number }; axis: { x0: number; x1: number } }[]
+    expect(breaks[0]?.stream).toEqual(breaks[0]?.axis)
+    expect((breaks[0]?.stream.x1 ?? 0) - (breaks[0]?.stream.x0 ?? 0)).toBeCloseTo(26, 1)
+  })
+
+  it('shows the straight baseline and says so for a run with no tool calls', async () => {
+    render(<River client={null} view={viewOf({ rows: [] })} />)
+    await settle()
+    expect(screen.getByTestId('river-empty').textContent).toBe(RIVER_EMPTY_TEXT)
+    expect(stateOf().dots).toBe(0)
+    expect(screen.getByTestId('river').dataset['status']).toBe('empty')
+  })
+
+  it('draws a step with unmeasured tokens at 2.5 px', async () => {
+    seq = 0
+    render(<River client={null} view={viewOf({ rows: [stepRow(T0 + MIN), stepRow(T0 + 2 * MIN, 'Edit', ROOT, false)] })} />)
+    await settle()
+    const [mark] = frameMarks()
+    expect(mark?.['dotR']).toContain(2.5)
+    expect(mark?.['unmeasured']).toBe(1)
+  })
+
+  it('shows a run’s failure as a quiet strip: the header holds the alert', async () => {
+    render(<River client={null} view={null} error="Could not open this run: gone" />)
+    await settle()
+    expect(screen.getByTestId('river-error').textContent).toBe('Could not open this run: gone')
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.queryByTestId('river-loading')).toBeNull()
+  })
+
+  it('pages the rest of a run of three pages or fewer, through every session, from the first page’s cursor', async () => {
+    const first = viewOf({ nextCursor: 'c-1', totalInWindow: 2_500 })
+    seq = 100
+    const more = [stepRow(T0 + 71 * MIN, 'Web')]
+    const { client, asked } = scripted(() => ({ ok: true, value: { runId: first.run.id, window: null, rows: more, totalInWindow: 2_500, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }))
+    render(<River client={client} view={first} />)
+    await settle()
+    await settle()
+    expect(asked).toHaveLength(1)
+    expect(asked[0]).toMatchObject({ window: null, sessionIds: null, cursor: 'c-1', limit: PAGE_ROWS })
+    expect(stateOf().steps).toBe(27)
+    expect(stateOf().complete).toBe(true)
+  })
+
+  it('pages a larger run’s main stream alone, and keeps what it drew when a page fails', async () => {
+    const first = viewOf({ nextCursor: 'c-1', totalInWindow: PAGE_ROWS * WHOLE_RUN_PAGES + 1 })
+    const { client, asked } = scripted(() => ({ ok: false, error: { kind: 'not-found', what: 'run', id: 'x' } as never }))
+    render(<River client={client} view={first} />)
+    await settle()
+    await settle()
+    expect(asked[0]).toMatchObject({ sessionIds: [ROOT], cursor: null })
+    expect(screen.getByRole('alert').textContent).toContain('not-found')
+    expect(stateOf().dots).toBe(26)
+  })
+
+  it('moves the selection one step with Left and Right', async () => {
+    render(<River client={null} view={viewOf()} />)
+    await settle()
+    const canvas = screen.getByTestId('river-canvas')
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    await settle()
+    expect(stateOf().selectedSequence).toBe(1)
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }))
+    })
+    await settle()
+    expect(stateOf().selectedSequence).toBe(2)
+  })
+
+  it('rings the hovered dot and shows its step card, est. $ first', async () => {
+    render(<River client={null} view={viewOf()} />)
+    await settle()
+    const [mark] = frameMarks()
+    const xs = mark?.['dotX'] as number[]
+    const s = stateOf()
+    const x = xs[3] ?? 0
+    act(() => {
+      pointer(screen.getByTestId('river-canvas'), 'pointermove', x, s.plot.y0, { buttons: 0 })
+    })
+    await settle()
+    expect(stateOf().hovered).toBe('s-4')
+    expect(stateOf().hoverRings).toBe(1)
+    const tip = screen.getByTestId('tooltip')
+    expect(tip.querySelector('[data-slot="tooltip-cost"]')?.textContent).toBe('est. $0.012')
+    expect(tip.querySelector('[data-slot="tooltip-tokens"]')?.textContent).toBe('25K tok')
+    expect(tip.querySelector('[data-part="step"]')?.textContent).toBe('#4')
+    expect(tip.querySelector('[data-part="category"]')?.textContent).toBe('Web')
+    expect(tip.querySelector('[data-part="time"]')?.textContent).toMatch(/^Nov 2\d \d\d:\d\d:\d\d$/)
+    expect(tip.querySelector('[data-part="summary"]')?.textContent).toBe('read src/invoices/file-4.ts')
+    act(() => {
+      pointer(screen.getByTestId('river-canvas'), 'pointerleave', 0, 0)
+    })
+    await settle()
+    expect(stateOf().hoverRings).toBe(0)
+    expect(screen.queryByTestId('tooltip')).toBeNull()
+  })
+
+  it('zooms about the pointer and pans with a drag', async () => {
+    render(<River client={null} view={viewOf()} />)
+    await settle()
+    const canvas = screen.getByTestId('river-canvas')
+    const before = stateOf()
+    const px = before.plot.left + before.plot.width * 0.3
+    const uAt = (st: RiverState): number => st.view.startU + ((px - st.plot.left) / st.plot.width) * (st.view.endU - st.view.startU)
+    act(() => {
+      const wheel = new WheelEvent('wheel', { deltaY: -400, clientX: px, clientY: before.plot.y0, bubbles: true, cancelable: true })
+      canvas.dispatchEvent(wheel)
+    })
+    await settle()
+    const zoomedIn = stateOf()
+    expect(zoomedIn.view.endU - zoomedIn.view.startU).toBeLessThan(1)
+    expect(uAt(zoomedIn)).toBeCloseTo(uAt(before), 9)
+    act(() => {
+      pointer(canvas, 'pointerdown', 600, 100, { button: 0, pointerId: 1 })
+      pointer(canvas, 'pointermove', 500, 100, { buttons: 1 })
+      pointer(canvas, 'pointerup', 500, 100, { button: 0, pointerId: 1 })
+    })
+    await settle()
+    const pannedState = stateOf()
+    const span = zoomedIn.view.endU - zoomedIn.view.startU
+    expect(pannedState.view.startU - zoomedIn.view.startU).toBeCloseTo((100 / zoomedIn.plot.width) * span, 9)
+  })
+})

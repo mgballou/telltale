@@ -1,6 +1,6 @@
 # Primitives
 
-`Button`, `Badge`, `KeyHint`, `Tabs`, `Input`, `Modal`, `Checkbox` and `Tooltip` (the run card over the field): the app's shared controls.
+`Button`, `Badge`, `KeyHint`, `Tabs`, `Input`, `Modal`, `Checkbox`, `ColorLegend` and `Tooltip` (the run card over the field, the step card over the river): the app's shared controls.
 
 ## The gallery check
 
@@ -26,6 +26,7 @@ The three faults it caught:
 | `Tabs` | `shadcn add tabs` (Radix) | A switcher with no panels. Selection follows focus. Arrow keys, Home and End, and disabled tabs are skipped. |
 | `Input` | `shadcn add input` | `onChange` hands back the string. |
 | `Modal` | `shadcn add dialog` (Radix) | Focus trap, Esc, and focus back to the opener. Centered by layout, not `translate`, so its hairlines stay crisp. |
+| `ColorLegend` | Bespoke | A `<ul>` of 7 px dots, or a dashed line for a mark drawn as dashes, with 11 px labels. One row that wraps when narrow. |
 
 The shadcn CLI imported `cn` from an unrelated npm package named `cn`, because the app had no `lib/utils`. `src/lib/utils.ts` now supplies `cn` (`clsx` and `tailwind-merge`), and tailwind-merge knows the type-scale sizes, so `text-data` is not dropped beside `text-rx-fg`.
 

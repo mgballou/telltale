@@ -1,0 +1,454 @@
+// The river's drawing model: what one frame draws and where, with no canvas.
+//
+// Left to right is clock time on the squeezed axis (./axis.ts). The main stream runs straight at
+// `y0`. Each idle gap is a 26 px break, at the same x on the stream and on the axis, with nothing
+// drawn inside it. Each wait on a person cuts the stream with a dashed gap and has no dot. A wait
+// that lies mostly inside an idle gap is squeezed with it: the break carries the wait's label in
+// the wait color, and no dashed gap is drawn.
+//
+// Each step is a dot colored by its tool and sized by its tokens (`dotRadius`); a step whose
+// tokens the log does not give draws at 2.5 px. Labels sit above the stream, and one that would
+// overlap the label before it is left out. Clock times sit under the axis; the times either side
+// of a break read outward from it.
+//
+// `riverLayout` does the work that depends on the data and the width; `riverFrame` the work that
+// depends on the view. Both are pure, so tests read what is drawn without a canvas.
+
+import type { SessionId, ToolCategory } from 'agent-logs'
+
+import { durationText } from '@/lib/time-format'
+
+import type { RecordRow, StepRow } from '../reader/api'
+import { dotRadius, squeezedAxis, uOf } from './axis'
+import type { SqueezedAxis, ViewSpan } from './axis'
+
+/** The plot's margin, left and right. */
+export const PLOT_INSET_PX = 30
+/** The band at the top that holds the legend. */
+export const LEGEND_BAND_PX = 34
+/** The axis line's distance from the bottom edge; its times sit under it. */
+export const AXIS_FROM_BOTTOM_PX = 30
+/** A label's baseline sits this far above the stream. */
+export const LABEL_RISE_PX = 12
+/** The least room between two labels, or two times on the axis. */
+export const LABEL_GAP_PX = 10
+/** A dot this far past either edge is not drawn. */
+const DOT_OVERDRAW_PX = 8
+/** Times on the axis stand at least this far apart. */
+const TICK_MIN_PX = 80
+
+/** A step as the river draws it. `tokens` is null when the log does not give them. */
+export interface RiverStep {
+  readonly id: string
+  readonly sequenceIndex: number
+  readonly category: ToolCategory
+  readonly startedAt: number
+  readonly tokens: number | null
+}
+
+/** A step from the reader, with the row the tooltip reads. */
+export interface ReaderStep extends RiverStep {
+  readonly row: StepRow
+}
+
+export interface RiverSpan {
+  readonly id: string
+  readonly startedAt: number
+  readonly endedAt: number
+}
+
+export interface RiverGap extends RiverSpan {
+  readonly includesWait: boolean
+}
+
+export interface RiverData {
+  readonly start: number
+  readonly end: number
+  readonly mode: 'short' | 'long'
+  /** The main stream's steps, in time order. */
+  readonly steps: readonly RiverStep[]
+  readonly waits: readonly RiverSpan[]
+  readonly idleGaps: readonly RiverGap[]
+}
+
+/** The main stream's steps from the reader's rows, in time order; sub-agents' steps and waits are left out. */
+export function riverStepsOf(rows: readonly RecordRow[], root: SessionId): ReaderStep[] {
+  const out: ReaderStep[] = []
+  for (const r of rows) {
+    if (r.kind !== 'step' || r.step.sessionId !== root) continue
+    const s = r.step
+    out.push({
+      id: s.id,
+      sequenceIndex: s.sequenceIndex,
+      category: s.category,
+      startedAt: s.startedAt,
+      tokens: s.tokenShare.kind === 'measured' ? s.tokenShareTotal : null,
+      row: s,
+    })
+  }
+  return out.sort(byTime)
+}
+
+const byTime = (a: RiverStep, b: RiverStep): number => a.startedAt - b.startedAt || a.sequenceIndex - b.sequenceIndex
+
+export interface RiverLayout {
+  readonly data: RiverData
+  readonly axis: SqueezedAxis
+  readonly width: number
+  readonly plotWidth: number
+  /** Each step's place on the axis, in the order of `data.steps`. */
+  readonly stepU: Float64Array
+  /** Waits drawn as dashed gaps, with their place on the axis. */
+  readonly waitSpans: readonly { readonly id: string; readonly u0: number; readonly u1: number; readonly label: string }[]
+  /** Breaks, with the label each carries and whether it holds a wait. */
+  readonly breakSpans: readonly { readonly id: string; readonly u0: number; readonly u1: number; readonly label: string; readonly wait: boolean }[]
+  /** Waits squeezed inside a break. */
+  readonly waitsInBreaks: readonly string[]
+}
+
+const overlap = (a0: number, a1: number, b0: number, b1: number): number => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0))
+
+export function riverLayout(data: RiverData, width: number): RiverLayout {
+  const plotWidth = Math.max(1, width - 2 * PLOT_INSET_PX)
+  const axis = squeezedAxis(data.start, data.end, data.idleGaps, plotWidth)
+  const stepU = new Float64Array(data.steps.length)
+  for (const [i, s] of data.steps.entries()) stepU[i] = uOf(axis, s.startedAt)
+
+  // A wait goes inside the break that holds most of it, when that is more than half of it.
+  const waitsOf = new Map<number, RiverSpan[]>()
+  const waitSpans: RiverLayout['waitSpans'][number][] = []
+  const waitsInBreaks: string[] = []
+  for (const w of data.waits) {
+    const length = Math.max(0, w.endedAt - w.startedAt)
+    let best = -1
+    let most = 0
+    for (const [i, b] of axis.breaks.entries()) {
+      const o = overlap(w.startedAt, w.endedAt, b.t0, b.t1)
+      if (o > most) {
+        most = o
+        best = i
+      }
+    }
+    if (best >= 0 && most * 2 > length) {
+      waitsOf.set(best, [...(waitsOf.get(best) ?? []), w])
+      waitsInBreaks.push(w.id)
+      continue
+    }
+    waitSpans.push({ id: w.id, u0: uOf(axis, w.startedAt), u1: uOf(axis, w.endedAt), label: `waited on you ${durationText(length)}` })
+  }
+  const gapIds = [...data.idleGaps].sort((a, b) => a.startedAt - b.startedAt)
+  const breakSpans = axis.breaks.map((b, i) => {
+    const held = waitsOf.get(i)
+    const id = gapIds.find((g) => overlap(g.startedAt, g.endedAt, b.t0, b.t1) > 0)?.id ?? `break-${String(i)}`
+    return held === undefined
+      ? { id, u0: b.u0, u1: b.u1, label: `idle ${durationText(b.t1 - b.t0)}`, wait: false }
+      : { id, u0: b.u0, u1: b.u1, label: `waited on you ${durationText(held.reduce((n, w) => n + (w.endedAt - w.startedAt), 0))}`, wait: true }
+  })
+  return { data, axis, width, plotWidth, stepU, waitSpans, breakSpans, waitsInBreaks }
+}
+
+export interface DotMark {
+  /** The step's place in `data.steps`. */
+  readonly index: number
+  readonly x: number
+  readonly y: number
+  readonly r: number
+}
+
+export interface LineSegment {
+  readonly x0: number
+  readonly x1: number
+  /** `wait`: a dashed gap in the stream, in the wait color. */
+  readonly kind: 'stream' | 'wait'
+}
+
+export interface WaitMark {
+  readonly id: string
+  readonly x0: number
+  readonly x1: number
+}
+
+export interface BreakMark {
+  readonly id: string
+  /** Where the stream stops and starts again either side of the break. */
+  readonly stream: { readonly x0: number; readonly x1: number }
+  /** The same on the axis. */
+  readonly axis: { readonly x0: number; readonly x1: number }
+  readonly wait: boolean
+}
+
+export interface LabelMark {
+  readonly kind: 'wait' | 'idle'
+  readonly text: string
+  /** The left edge of the text, and its baseline. */
+  readonly x: number
+  readonly y: number
+}
+
+export interface Tick {
+  /** The tick mark on the axis. */
+  readonly x: number
+  readonly label: string
+  /** The left edge of the time's text. */
+  readonly labelX: number
+}
+
+export interface RiverFrame {
+  readonly width: number
+  readonly height: number
+  readonly left: number
+  readonly plotWidth: number
+  readonly y0: number
+  readonly axisY: number
+  readonly segments: readonly LineSegment[]
+  readonly axisSegments: readonly LineSegment[]
+  readonly dots: readonly DotMark[]
+  readonly waits: readonly WaitMark[]
+  readonly breaks: readonly BreakMark[]
+  /** Waits squeezed inside a break that is in view. */
+  readonly waitsInBreaks: readonly string[]
+  readonly labels: readonly LabelMark[]
+  readonly ticks: readonly Tick[]
+}
+
+export interface FrameOptions {
+  /** A label's width in px, as the canvas measures it. */
+  readonly measure: (text: string) => number
+  /** The zone clock times are written in; the system's when not given. */
+  readonly timeZone?: string
+}
+
+const spanOf = (view: ViewSpan): number => Math.max(1e-9, view.endU - view.startU)
+
+/** The stream's place: midway between the legend band and the axis. */
+export function streamY(height: number): number {
+  return Math.round((LEGEND_BAND_PX + (height - AXIS_FROM_BOTTOM_PX)) / 2)
+}
+
+/**
+ * Pieces of [0, 1] in u, less the breaks; each piece is `wait` where a drawn wait covers it.
+ * Adjacent pieces of one kind join.
+ */
+function pieces(breaks: RiverLayout['breakSpans'], waits: RiverLayout['waitSpans'] | null): { u0: number; u1: number; kind: LineSegment['kind'] }[] {
+  const edges = new Set<number>([0, 1])
+  for (const b of breaks) edges.add(b.u0).add(b.u1)
+  for (const w of waits ?? []) edges.add(Math.max(0, Math.min(1, w.u0))).add(Math.max(0, Math.min(1, w.u1)))
+  const sorted = [...edges].sort((a, b) => a - b)
+  const out: { u0: number; u1: number; kind: LineSegment['kind'] }[] = []
+  for (let i = 1; i < sorted.length; i += 1) {
+    const a = sorted[i - 1] ?? 0
+    const b = sorted[i] ?? 0
+    if (b <= a) continue
+    const m = (a + b) / 2
+    if (breaks.some((k) => m > k.u0 && m < k.u1)) continue
+    const kind = waits?.some((w) => m > w.u0 && m < w.u1) === true ? 'wait' : 'stream'
+    const last = out.at(-1)
+    if (last?.kind === kind && Math.abs(last.u1 - a) < 1e-12) last.u1 = b
+    else out.push({ u0: a, u1: b, kind })
+  }
+  // A run of one instant still draws its line.
+  if (out.length === 0) out.push({ u0: 0, u1: 1, kind: 'stream' })
+  return out
+}
+
+const NICE_STEPS_MS = [10, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400].map((s) => s * 1000)
+
+function clockFormat(timeZone: string | undefined): { readonly time: Intl.DateTimeFormat; readonly day: Intl.DateTimeFormat } {
+  const zone = timeZone === undefined ? {} : { timeZone }
+  return {
+    time: new Intl.DateTimeFormat('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...zone }),
+    day: new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', ...zone }),
+  }
+}
+
+/**
+ * The clock times under the axis. Each stretch's two ends come first, reading outward from any
+ * break beside them; then round times fill the room left, never closer than `TICK_MIN_PX`. On a
+ * run over more than one day, the first time of each day carries its date.
+ */
+function ticksOf(layout: RiverLayout, view: ViewSpan, left: number, measure: (text: string) => number, timeZone: string | undefined): Tick[] {
+  const { axis, plotWidth } = layout
+  const span = spanOf(view)
+  const x = (u: number): number => left + ((u - view.startU) / span) * plotWidth
+  const fmt = clockFormat(timeZone)
+  const days = fmt.day.format(axis.start) !== fmt.day.format(axis.end)
+  // Px per ms: every stretch shares one rate.
+  const rated = axis.stretches.find((s) => s.t1 > s.t0)
+  const rate = rated === undefined ? 0 : ((rated.u1 - rated.u0) / (rated.t1 - rated.t0)) * (plotWidth / span)
+  const stepMs = NICE_STEPS_MS.find((ms) => ms * rate >= TICK_MIN_PX) ?? NICE_STEPS_MS.at(-1) ?? 86_400_000
+
+  interface Candidate {
+    readonly t: number
+    readonly x: number
+    readonly align: 'start' | 'center' | 'end'
+  }
+  const edges: Candidate[] = []
+  const fills: Candidate[] = []
+  for (const s of axis.stretches) {
+    if (s.u1 < view.startU || s.u0 > view.endU) continue
+    edges.push({ t: s.t0, x: x(s.u0), align: 'start' })
+    if (s.t1 > s.t0) edges.push({ t: s.t1, x: x(s.u1), align: 'end' })
+    if (rate <= 0) continue
+    for (let t = Math.ceil(s.t0 / stepMs) * stepMs; t < s.t1; t += stepMs) {
+      if (t <= s.t0) continue
+      fills.push({ t, x: x(s.u0 + ((t - s.t0) / (s.t1 - s.t0)) * (s.u1 - s.u0)), align: 'center' })
+    }
+  }
+  const lo = left - 0.5
+  const hi = left + plotWidth + 0.5
+  const placed: { c: Candidate; x0: number; x1: number }[] = []
+  const fits = (x0: number, x1: number): boolean => placed.every((p) => x1 + LABEL_GAP_PX <= p.x0 || x0 >= p.x1 + LABEL_GAP_PX)
+  // The label's text is written once its neighbors are known (a date on a day's first time);
+  // the room is judged with the longer text, so a time never grows into its neighbor.
+  const room = (c: Candidate): { x0: number; x1: number } => {
+    const w = measure(days ? 'Nov 30 00:00' : '00:00')
+    const x0 = c.align === 'start' ? c.x : c.align === 'end' ? c.x - w : c.x - w / 2
+    return { x0, x1: x0 + w }
+  }
+  for (const c of [...edges, ...fills]) {
+    if (c.x < lo || c.x > hi) continue
+    const r = room(c)
+    if (fits(r.x0, r.x1)) placed.push({ c, ...r })
+  }
+  placed.sort((a, b) => a.c.x - b.c.x)
+  let lastDay = ''
+  return placed.map(({ c, x0, x1 }) => {
+    const day = fmt.day.format(c.t)
+    const label = days && day !== lastDay ? `${day} ${fmt.time.format(c.t)}` : fmt.time.format(c.t)
+    lastDay = day
+    const w = measure(label)
+    const labelX = c.align === 'start' ? x0 : c.align === 'end' ? x1 - w : c.x - w / 2
+    return { x: c.x, label, labelX }
+  })
+}
+
+export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly width: number; readonly height: number }, options: FrameOptions): RiverFrame {
+  const { plotWidth } = layout
+  const left = PLOT_INSET_PX
+  const span = spanOf(view)
+  const x = (u: number): number => left + ((u - view.startU) / span) * plotWidth
+  const y0 = streamY(size.height)
+  const axisY = size.height - AXIS_FROM_BOTTOM_PX
+  const inView = (x0: number, x1: number): boolean => x1 >= 0 && x0 <= size.width
+
+  const toSegments = (list: ReturnType<typeof pieces>): LineSegment[] =>
+    list
+      .map((p) => ({ x0: x(p.u0), x1: x(p.u1), kind: p.kind }))
+      .filter((s) => inView(s.x0, s.x1))
+      .map((s) => ({ x0: Math.max(-2, s.x0), x1: Math.min(size.width + 2, s.x1), kind: s.kind }))
+  const segments = toSegments(pieces(layout.breakSpans, layout.waitSpans))
+  const axisSegments = toSegments(pieces(layout.breakSpans, null))
+
+  const breaks: BreakMark[] = []
+  const waitsInBreaks: string[] = []
+  const labels: { kind: LabelMark['kind']; text: string; center: number }[] = []
+  for (const [i, b] of layout.breakSpans.entries()) {
+    const x0 = x(b.u0)
+    const x1 = x(b.u1)
+    if (!inView(x0, x1)) continue
+    // Where the drawn lines stop and start again, read back from the segments themselves.
+    const cut = (list: readonly LineSegment[]): { x0: number; x1: number } => ({
+      x0: list.find((s) => Math.abs(s.x1 - x0) < 1e-6)?.x1 ?? x0,
+      x1: list.find((s) => Math.abs(s.x0 - x1) < 1e-6)?.x0 ?? x1,
+    })
+    breaks.push({ id: b.id, stream: cut(segments), axis: cut(axisSegments), wait: b.wait })
+    if (b.wait) {
+      const ax = layout.axis.breaks[i]
+      for (const w of layout.data.waits) if (ax !== undefined && layout.waitsInBreaks.includes(w.id) && overlap(w.startedAt, w.endedAt, ax.t0, ax.t1) > 0) waitsInBreaks.push(w.id)
+    }
+    labels.push({ kind: b.wait ? 'wait' : 'idle', text: b.label, center: (x0 + x1) / 2 })
+  }
+  const waits: WaitMark[] = []
+  for (const w of layout.waitSpans) {
+    const x0 = x(w.u0)
+    const x1 = x(w.u1)
+    if (!inView(x0, x1)) continue
+    waits.push({ id: w.id, x0, x1 })
+    labels.push({ kind: 'wait', text: w.label, center: (x0 + x1) / 2 })
+  }
+
+  // Labels left to right, each centered over its gap. One that would sit on the label before it
+  // moves right while it still spans its gap's middle; past that it is left out.
+  labels.sort((a, b) => a.center - b.center)
+  const kept: LabelMark[] = []
+  let rightEdge = Number.NEGATIVE_INFINITY
+  for (const l of labels) {
+    const w = options.measure(l.text)
+    const lx = Math.max(2, Math.min(size.width - w - 2, l.center - w / 2), rightEdge + LABEL_GAP_PX)
+    if (lx > l.center || lx + w > size.width - 2) continue
+    kept.push({ kind: l.kind, text: l.text, x: lx, y: y0 - LABEL_RISE_PX })
+    rightEdge = lx + w
+  }
+
+  const dots: DotMark[] = []
+  const steps = layout.data.steps
+  for (let i = 0; i < steps.length; i += 1) {
+    const dx = x(layout.stepU[i] ?? 0)
+    if (dx < -DOT_OVERDRAW_PX || dx > size.width + DOT_OVERDRAW_PX) continue
+    dots.push({ index: i, x: dx, y: y0, r: dotRadius(steps[i]?.tokens ?? null, layout.data.mode, view) })
+  }
+
+  return {
+    width: size.width,
+    height: size.height,
+    left,
+    plotWidth,
+    y0,
+    axisY,
+    segments,
+    axisSegments,
+    dots,
+    waits,
+    breaks,
+    waitsInBreaks,
+    labels: kept,
+    ticks: ticksOf(layout, view, left, options.measure, options.timeZone),
+  }
+}
+
+/** The pointer reaches a dot within its radius plus this, and never less than `HIT_MIN_PX`. */
+const HIT_PAD_PX = 3
+const HIT_MIN_PX = 6
+const HIT_MAX_PX = 7 * 1.6 + HIT_PAD_PX
+
+/** The dot under (x, y): the nearest within its reach, or null. Dots come sorted by x. */
+export function dotAt(frame: RiverFrame, px: number, py: number): DotMark | null {
+  const dots = frame.dots
+  let lo = 0
+  let hi = dots.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if ((dots[mid]?.x ?? 0) < px - HIT_MAX_PX) lo = mid + 1
+    else hi = mid
+  }
+  let best: DotMark | null = null
+  let bestD = Number.POSITIVE_INFINITY
+  for (let i = lo; i < dots.length; i += 1) {
+    const d = dots[i]
+    if (d === undefined || d.x > px + HIT_MAX_PX) break
+    const dist = Math.hypot(d.x - px, d.y - py)
+    // At equal distance the later dot wins: it is drawn on top.
+    if (dist < Math.max(HIT_MIN_PX, d.r + HIT_PAD_PX) && dist <= bestD) {
+      best = d
+      bestD = dist
+    }
+  }
+  return best
+}
+
+/** Left (-1) or Right (1) from the selected step; from none, Right picks the first and Left the last. */
+export function nextStep(count: number, selected: number | null, dir: -1 | 1): number | null {
+  if (count === 0) return null
+  if (selected === null) return dir > 0 ? 0 : count - 1
+  return Math.max(0, Math.min(count - 1, selected + dir))
+}
+
+/** The view, panned the least that puts `u` inside it with `margin` of the span to spare; the same view when it already is. */
+export function viewShowing(view: ViewSpan, u: number, margin = 0.05): ViewSpan {
+  const span = view.endU - view.startU
+  const pad = span * margin
+  if (u >= view.startU + pad && u <= view.endU - pad) return view
+  const startU = u < view.startU + pad ? u - pad : u + pad - span
+  const s = Math.max(0, Math.min(1 - span, startU))
+  return { startU: s, endU: s + span }
+}

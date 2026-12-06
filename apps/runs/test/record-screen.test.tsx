@@ -6,7 +6,7 @@
 import { absPath, dollars, duration, instant, projectId, runId, sourceId } from 'agent-logs'
 import type { CostEstimate, Project, Run, Session, ToolCategory } from 'agent-logs'
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { headerFacts } from '../src/components/RecordHeader'
 import type { ApiError, IndexRow, ReaderClient, ReaderEvent, RecordView, Reply, ReplyMeta } from '../src/reader/api'
@@ -15,8 +15,14 @@ import { figuresOfRow, figuresOfView, MISSING_TEXT, RecordScreen, stripItems } f
 import type { RecordNames } from '../src/routes'
 import { dateSpanText, durationText, waitsText } from '../src/lib/time-format'
 
+beforeEach(() => {
+  // jsdom has no Canvas 2D context: the river band draws nothing here (test/river.test.tsx draws it).
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+})
+
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
 })
 
 describe('durations and dates', () => {
@@ -108,6 +114,7 @@ function runOf(over: Partial<Run> = {}): Run {
     costEstimate: PRICED,
     toolCounts: TOOLS,
     filesTouched: [],
+    rootSession: { id: 'root-1' } as unknown as Session,
     ...over,
   } as Run
 }
@@ -379,7 +386,7 @@ describe('the record page', () => {
   })
 
   it('marks the reply as it came, not the page’s reading of it, and leaves out every path', async () => {
-    const rootSession = { logFilePath: absPath('/logs/run-06.jsonl'), cwd: absPath('/work/billing') } as unknown as Session
+    const rootSession = { id: 'root-1', logFilePath: absPath('/logs/run-06.jsonl'), cwd: absPath('/work/billing') } as unknown as Session
     const run = runOf({ rootSession, filesTouched: [absPath('/work/billing/retry.ts')] })
     const view = viewOf(run)
     const s = scripted(() => ({ ok: true, value: view, meta: META }))
