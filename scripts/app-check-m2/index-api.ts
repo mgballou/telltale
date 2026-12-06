@@ -15,7 +15,7 @@
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
-import { isRecord, marksFrom, num, openReadouts, seedWarmProfile, sleep, str, Stream } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, noUnreachableWsl, num, openReadouts, seedWarmProfile, sleep, str, Stream } from '../app-check-m1/scan.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
 
 const TIMES = 20
@@ -49,6 +49,28 @@ async function ask(ctx: CheckContext, fields: Readonly<Record<string, string>>, 
   }
 }
 
+/** Why a WSL reader was unreachable, as a kind; its text can hold paths, so it is never printed. */
+const WHY_KINDS: readonly (readonly [RegExp, string])[] = [
+  [/printed nothing for/, 'idle'],
+  [/^the reader exited/, 'exited'],
+  [/its index could not be read/, 'index-unread'],
+  [/its index is not a snapshot/, 'not-a-snapshot'],
+  [/could not start|never started/, 'not-started'],
+  [/task stopped/, 'task-stopped'],
+]
+
+/** Error names and codes in a `why`: WSL's own (`Wsl/Service/E_UNEXPECTED`, `0x8000ffff`) and Node's (`EACCES`). */
+const CODES = /\b(?:Wsl\/[\w/]+|E_[A-Z_]+|0x[0-9a-fA-F]{8}|E[A-Z]{3,}|UtilAcceptVsock|exited -?\d+|exited null)\b/g
+
+/** A `wsl-scanned` note as its outcome, counts, times and the kind of its `why`. */
+function wslNoteLine(d: Readonly<Record<string, unknown>>): string {
+  const why = str(d['why'])
+  const exited = /^the reader exited (-?\d+|null): ([\s\S]*)$/.exec(why)
+  const codes = [...new Set(why.match(CODES) ?? []), ...(exited === null ? [] : [`stderr ${String(exited[2]?.trim().length ?? 0)} chars`])].join(' ')
+  const kind = why === '' ? '' : `; why: ${WHY_KINDS.find(([re]) => re.test(why))?.[1] ?? `other (${String(why.length)} chars)`}${codes === '' ? '' : ` [${codes}]`}`
+  return `${str(d['outcome'])}: ${String(num(d['runs']))} runs, ${String(num(d['filesRead']))} files read, ${String(num(d['ms']))} ms in all, ${String(num(d['scanMs']))} ms scanning${kind}`
+}
+
 interface Group { readonly label: string; readonly runCount: number; readonly enabled: boolean }
 const groupsOf = (m: Mark): Group[] =>
   Array.isArray(m.detail['groups'])
@@ -67,6 +89,15 @@ async function run(ctx: CheckContext): Promise<void> {
     const done = await stream.until('scan-finished', () => stream.of('scan-finished')[0])
     if (done.detail['outcome'] !== 'done') throw new Error(`The launch scan ended ${str(done.detail['outcome'])}`)
     ctx.info('launch scan', `${(num(done.detail['elapsed']) / 1000).toFixed(1)} s`)
+    for (const n of stream.notes) if (n.detail['kind'] === 'wsl-scanned') ctx.info('WSL reader', wslNoteLine(n.detail))
+    const kinds = new Map<string, number>()
+    for (const p of stream.of('scan-problem')) {
+      const problem = isRecord(p.detail['report']) && isRecord(p.detail['report']['problem']) ? p.detail['report']['problem'] : {}
+      const kind = `${str(problem['kind'])}${typeof problem['reason'] === 'string' ? ` ${problem['reason']}` : ''}`
+      kinds.set(kind, (kinds.get(kind) ?? 0) + 1)
+    }
+    if (kinds.size > 0) ctx.info('launch scan problems', [...kinds].map(([k, n]) => `${k}: ${String(n)}`).join(', '))
+    await noUnreachableWsl(ctx)
   })
 
   const byRange = new Map<string, Mark>()

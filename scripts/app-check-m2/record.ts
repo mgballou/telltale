@@ -38,7 +38,7 @@ import { countText, dateSpanText, durationText, waitsText } from '../../apps/run
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
-import { isRecord, marksFrom, num, openReadouts, seedWarmProfile, sleep, SOURCES_CONFIG, str, Stream } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, noUnreachableWsl, num, openReadouts, seedWarmProfile, sleep, SOURCES_CONFIG, str, Stream } from '../app-check-m1/scan.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
 import type { Manifest } from './corpus.ts'
 import { MANIFEST, ROOT_OF, runFiles, templateOf } from './corpus.ts'
@@ -363,6 +363,7 @@ async function run(ctx: CheckContext): Promise<void> {
     await ctx.page.getByTestId('scan-readout').waitFor({ timeout: 30_000 })
     const done = await stream.until('scan-finished', () => stream.of('scan-finished')[0])
     if (done.detail['outcome'] !== 'done') throw new Error(`The launch scan ended ${str(done.detail['outcome'])}`)
+    await noUnreachableWsl(ctx)
     ctx.info('launch scan', `${(num(done.detail['elapsed']) / 1000).toFixed(1)} s`)
   })
 

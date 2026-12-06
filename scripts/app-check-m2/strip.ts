@@ -23,7 +23,7 @@ import { join } from 'node:path'
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
-import { isRecord, marksFrom, num, openReadouts, seedWarmProfile, sleep } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, noUnreachableWsl, num, openReadouts, seedWarmProfile, sleep } from '../app-check-m1/scan.ts'
 import { costText, tokensText } from '../../apps/runs/src/lib/usage-format.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
 
@@ -174,6 +174,7 @@ async function settled(ctx: CheckContext, range: string, seconds: number, test: 
     if (s.scanning || st === null || s.field === null || st.range !== range) return undefined
     if (s.field.expected !== sum(st.columns.map((c) => c.total))) return undefined
     if (Date.now() - quietSince < 1000 || !test(s)) return undefined
+    await noUnreachableWsl(ctx)
     return s
   })
 }

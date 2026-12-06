@@ -1175,14 +1175,18 @@ export class ReaderService {
         why,
       })
     }
-    const unreachable = (why: string): ScanUpdate => {
+    const unreachable = async (why: string): Promise<ScanUpdate> => {
       note('unreachable', why)
-      return {
-        changedRunIds: [],
-        removedRunIds: [],
-        changedProjectIds: [],
-        problems: group.map((s) => ({ sourceId: s.id, path: s.rootPath, problem: { kind: 'unreadable' as const, reason: 'io' as const } })),
+      const problems = group.map((s) => ({ sourceId: s.id, path: s.rootPath, problem: { kind: 'unreadable' as const, reason: 'io' as const } }))
+      // With no runs of these sources here (a fresh profile, or a snapshot of an older format),
+      // take what the reader last saved: a reader left running by a window reloaded mid-scan
+      // may have finished it. Runs this index holds are kept, since that file can be older.
+      const wanted = new Set<SourceId>(ids)
+      if (!this.#index.entries().some((e) => wanted.has(e.sourceId))) {
+        const saved = await port.readIndex(distro).then(snapshotOf, () => null)
+        if (saved !== null) return { ...this.#index.adoptSources(saved, ids), problems }
       }
+      return { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems }
     }
     // Read the share from here, as the app did before the WSL reader; the launch left these folders closed.
     const fromHere = async (): Promise<ScanUpdate> => {
@@ -1212,7 +1216,7 @@ export class ReaderService {
       )
     } catch (thrown) {
       if (reasonOf(thrown) === NO_WSL_READER) return await fromHere()
-      return unreachable(reasonOf(thrown))
+      return await unreachable(reasonOf(thrown))
     } finally {
       scan.controller.signal.removeEventListener('abort', stop)
     }
@@ -1229,7 +1233,7 @@ export class ReaderService {
     try {
       snapshot = snapshotOf(await port.readIndex(distro))
     } catch (thrown) {
-      return unreachable(`its index could not be read: ${reasonOf(thrown)}`)
+      return await unreachable(`its index could not be read: ${reasonOf(thrown)}`)
     }
     if (snapshot === null) return unreachable('its index is not a snapshot')
     const adopted = this.#index.adoptSources(snapshot, ids)
