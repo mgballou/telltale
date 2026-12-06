@@ -179,12 +179,12 @@ describe('sumCostEstimates', () => {
     })
   })
 
-  it('keeps unmeasured as unmeasured when mixed with priced or unpriced parts, never $0', () => {
-    const priced: CostEstimate = {
+  describe('an unmeasured part counts as unpriced', () => {
+    const priced = (amount: number): CostEstimate => ({
       kind: 'priced',
-      dollars: dollars(5),
+      dollars: dollars(amount),
       priceTableVersion: PRICES_VERSION,
-    }
+    })
     const unpriced: CostEstimate = {
       kind: 'unpriced',
       priceTableVersion: PRICES_VERSION,
@@ -196,9 +196,88 @@ describe('sumCostEstimates', () => {
       priceTableVersion: PRICES_VERSION,
       why: 'token usage missing in log',
     }
+    const otherUnmeasured: CostEstimate = { ...unmeasured, why: 'no token usage to price' }
 
-    expect(sumCostEstimates([priced, unmeasured])).toEqual(unmeasured)
-    expect(sumCostEstimates([unpriced, unmeasured])).toEqual(unmeasured)
+    it('all priced: priced, the dollars summed', () => {
+      expect(sumCostEstimates([priced(5), priced(2.5)])).toEqual(priced(7.5))
+    })
+
+    it('priced plus unmeasured: the known dollars show as $X+ (1 unpriced)', () => {
+      expect(sumCostEstimates([priced(5), unmeasured, priced(1)])).toEqual({
+        kind: 'unpriced',
+        priceTableVersion: PRICES_VERSION,
+        unpricedModels: [],
+        why: 'token usage missing in log',
+        partialDollars: dollars(6),
+        pricedRunCount: 2,
+        totalRunCount: 3,
+      })
+    })
+
+    it('priced plus unpriced plus unmeasured: one partial sum, N counting both kinds, both reasons in why', () => {
+      expect(sumCostEstimates([unmeasured, priced(5), unpriced])).toEqual({
+        kind: 'unpriced',
+        priceTableVersion: PRICES_VERSION,
+        unpricedModels: ['unknown-x'],
+        why: 'no published rate for unknown-x; token usage missing in log',
+        partialDollars: dollars(5),
+        pricedRunCount: 1,
+        totalRunCount: 3,
+      })
+    })
+
+    it('all unmeasured: stays unmeasured, every reason kept', () => {
+      expect(sumCostEstimates([unmeasured])).toEqual(unmeasured)
+      expect(sumCostEstimates([unmeasured, otherUnmeasured, unmeasured])).toEqual({
+        kind: 'unmeasured',
+        priceTableVersion: PRICES_VERSION,
+        why: 'token usage missing in log; no token usage to price',
+      })
+    })
+
+    it('unpriced with no dollars anywhere: unpriced with no partial sum, as before, now naming the unmeasured part too', () => {
+      expect(sumCostEstimates([unpriced, unpriced])).toEqual(unpriced)
+      expect(sumCostEstimates([unpriced, unmeasured])).toEqual({
+        kind: 'unpriced',
+        priceTableVersion: PRICES_VERSION,
+        unpricedModels: ['unknown-x'],
+        why: 'no published rate for unknown-x; token usage missing in log',
+      })
+    })
+
+    it('empty input: unmeasured, never $0', () => {
+      expect(sumCostEstimates([])).toMatchObject({ kind: 'unmeasured' })
+    })
+
+    it('a run sums its sessions and N counts sessions; an Index sums runs and N counts runs', () => {
+      // One run: a priced root, a sub-agent with no usage, and a sub-agent with a mixed-model sum.
+      const mixedSession: CostEstimate = {
+        ...unpriced,
+        partialDollars: dollars(1),
+        pricedRunCount: 0,
+        totalRunCount: 1,
+      }
+      const run = sumCostEstimates([priced(2), otherUnmeasured, mixedSession])
+      expect(run).toMatchObject({ kind: 'unpriced', partialDollars: 3, pricedRunCount: 1, totalRunCount: 3 })
+
+      // The Index: that run and two priced runs. The part-priced run counts as one run not
+      // priced, never as its three sessions: N is 1 of 3 runs, not 2 of 5.
+      const index = sumCostEstimates([run, priced(4), priced(5)])
+      expect(index).toEqual({
+        kind: 'unpriced',
+        priceTableVersion: PRICES_VERSION,
+        unpricedModels: ['unknown-x'],
+        why: 'no published rate for unknown-x; no token usage to price',
+        partialDollars: dollars(12),
+        pricedRunCount: 2,
+        totalRunCount: 3,
+      })
+
+      // A run whose every session is unmeasured stays unmeasured, and counts as one run at the Index.
+      const empty = sumCostEstimates([unmeasured, otherUnmeasured])
+      expect(empty.kind).toBe('unmeasured')
+      expect(sumCostEstimates([empty, priced(4)])).toMatchObject({ kind: 'unpriced', partialDollars: 4, pricedRunCount: 1, totalRunCount: 2 })
+    })
   })
 
   it('property: priced cost rollups add regardless of ordering', () => {
@@ -248,7 +327,7 @@ describe('sumCostEstimates', () => {
     )
   })
 
-  it('property: unmeasured stays unmeasured across any combination and never becomes $0', () => {
+  it('property: an unmeasured part never blanks known dollars and never reads $0', () => {
     fc.assert(
       fc.property(
         fc.array(fc.oneof(anyPricedEstimate, anyUnpricedEstimate, anyUnmeasuredEstimate), {
@@ -256,12 +335,34 @@ describe('sumCostEstimates', () => {
         }),
         anyUnmeasuredEstimate,
         (otherParts, unmeasured) => {
-          const total = sumCostEstimates([...otherParts, unmeasured])
-          expect(total.kind).toBe('unmeasured')
+          const parts = [...otherParts, unmeasured]
+          const total = sumCostEstimates(parts)
+          const priced = otherParts.filter((p) => p.kind === 'priced')
           expect('dollars' in total).toBe(false)
-          expect('partialDollars' in total).toBe(false)
+          if (priced.length === 0) {
+            expect('partialDollars' in total).toBe(false)
+            expect(total.kind).toBe(otherParts.every((p) => p.kind === 'unmeasured') ? 'unmeasured' : 'unpriced')
+            return
+          }
+          expect(total.kind).toBe('unpriced')
+          if (total.kind === 'unpriced') {
+            const known = priced.reduce((sum, p) => sum + p.dollars, 0)
+            expect(total.partialDollars).toBeCloseTo(known, 8)
+            expect(total.pricedRunCount).toBe(priced.length)
+            expect(total.totalRunCount).toBe(parts.length)
+          }
         },
       ),
+    )
+  })
+
+  it('property: a sum of unmeasured parts only stays unmeasured', () => {
+    fc.assert(
+      fc.property(fc.array(anyUnmeasuredEstimate, { minLength: 1, maxLength: 10 }), (parts) => {
+        const total = sumCostEstimates(parts)
+        expect(total.kind).toBe('unmeasured')
+        expect('partialDollars' in total).toBe(false)
+      }),
     )
   })
 })

@@ -524,6 +524,7 @@ describe('data-model record structures', () => {
       toolCounts,
       tokens: MEASURED_USAGE,
       tokensByModel: [modelTokens],
+      tokensBySession: [[modelTokens]],
       tokensTotal: 1_350,
       costEstimate: PRICED_ESTIMATE,
       filesTouched: [ROOT_PATH],

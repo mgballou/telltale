@@ -37,7 +37,7 @@
  * the rule. A snapshot without a `layout` (an older one) has its projects placed on load.
  *
  * **Repricing.** A snapshot written under another `PRICES_VERSION` is
- * repriced on load from each entry's `tokensByModel`, without a file read.
+ * repriced on load from each entry's `tokensBySession`, without a file read.
  * Each model's tokens are priced at the run's `startedAt`, so a run that
  * spans a dated rate change (`pricing.ts`, `changes`) is priced at the rate
  * in force when it started.
@@ -74,7 +74,7 @@ import { readLineRanges } from './line-ranges.js'
 import { PRICES_VERSION } from './pricing.js'
 import type { AbsPath, Instant, ProjectId, RunId, SessionId, SourceId, StepId } from './primitives.js'
 import { joinPath, projectId, runId } from './primitives.js'
-import { costEstimateOf } from './rollups.js'
+import { costEstimateOf, sumCostEstimates } from './rollups.js'
 import type { RunnerKind } from './runner.js'
 import { projectRootOf } from './step-rules.js'
 import type { FileFingerprint, ScanIndexEntry } from './types/scan-index.js'
@@ -82,8 +82,14 @@ import type { LogFile, Project, Source } from './types/source.js'
 
 /* ----------------------------------------------------------------- types -- */
 
-/** Bumped whenever the snapshot's shape changes; a snapshot of another format starts a full scan. */
-export const SCAN_INDEX_FORMAT = 1
+/**
+ * Bumped whenever the snapshot's shape changes; a snapshot of another format starts a full scan.
+ *
+ * - 2: entries gain `tokensBySession`, and a run's `costEstimate` sums its sessions, so
+ *   an unmeasured session counts as unpriced. A format-1 entry holds the old cost, which a
+ *   reprice cannot mend without the sessions, so the run is read again.
+ */
+export const SCAN_INDEX_FORMAT = 2
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500
@@ -171,7 +177,7 @@ const isEntry = (v: unknown): v is ScanIndexEntry =>
   isObject(v) &&
   strings(v, 'runId', 'sourceId', 'projectId', 'runner', 'rootFilePath') &&
   numbers(v, 'startedAt', 'endedAt') &&
-  arrays(v, 'fileFingerprints', 'tokensByModel') &&
+  arrays(v, 'fileFingerprints', 'tokensByModel', 'tokensBySession') &&
   isObject(v['costEstimate'])
 const isWaiting = (v: unknown): v is WaitingFile => isObject(v) && strings(v, 'path')
 
@@ -548,10 +554,17 @@ export class ScanIndex {
     /* built by `fromSnapshot` */
   }
 
-  /** A snapshot with another format starts empty, which forces a full scan. */
+  /**
+   * A snapshot with another format starts empty, which forces a full scan. It keeps the
+   * snapshot's galaxy centers, which are given out for good, so no galaxy moves.
+   */
   static fromSnapshot(snapshot: ScanIndexSnapshot | null): ScanIndex {
     const index = new ScanIndex()
-    if (snapshot?.format !== SCAN_INDEX_FORMAT) return index
+    if (snapshot === null) return index
+    if (snapshot.format !== SCAN_INDEX_FORMAT) {
+      for (const row of snapshot.layout ?? []) index.#layout.set(row.projectId, { x: row.x, y: row.y })
+      return index
+    }
     index.#load(snapshot)
     index.#place()
     return index
@@ -1025,10 +1038,15 @@ export class ScanIndex {
   }
 }
 
-/** Every model's tokens priced again at the run's start. */
+/**
+ * Every model's tokens priced again at the run's start, session by session and then
+ * summed, as the assembler sums a run.
+ */
 function repriced(entry: ScanIndexEntry): ScanIndexEntry {
-  const parts = entry.tokensByModel.map((t) => ({ model: t.model, tokens: t.tokens, at: entry.startedAt }))
-  return { ...entry, costEstimate: costEstimateOf(parts) }
+  const sessions = entry.tokensBySession.map((models) =>
+    costEstimateOf(models.map((t) => ({ model: t.model, tokens: t.tokens, at: entry.startedAt }))),
+  )
+  return { ...entry, costEstimate: sumCostEstimates(sessions) }
 }
 
 /** A `LogFile` rebuilt from an entry's fingerprint when the snapshot's `files` lacks it. */

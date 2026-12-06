@@ -22,7 +22,7 @@ import { join } from 'node:path'
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
-import { marksFrom, num, seedWarmProfile, sleep, SOURCES_CONFIG } from '../app-check-m1/scan.ts'
+import { marksFrom, noUnreachableWsl, num, seedWarmProfile, sleep, SOURCES_CONFIG } from '../app-check-m1/scan.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
 
 const RING_ZOOM_MIN = 1.4
@@ -258,6 +258,7 @@ export async function settled(ctx: CheckContext, seconds: number): Promise<Scree
     }
     if (s.scanning || s.state === null || count === 0) return undefined
     if (Date.now() - quietSince < 1500) return undefined
+    await noUnreachableWsl(ctx)
     return s
   })
 }

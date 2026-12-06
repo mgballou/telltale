@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { absPath, scanIndexSnapshotOf } from 'agent-logs'
+import { absPath, SCAN_INDEX_FORMAT, scanIndexSnapshotOf } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, ScanHost } from 'agent-logs'
 import { nodeFileAccess } from 'agent-logs/node'
 import { build } from 'esbuild'
@@ -493,6 +493,39 @@ describe('the app with the WSL reader', () => {
     expect(v.sources.map((s) => s.status)).toEqual(['error', 'error', 'error'])
     expect(v.sources.every((s) => s.fileCount > 0)).toBe(true)
     expect(h.notes.find((n) => n.kind === 'wsl-scanned')).toMatchObject({ outcome: 'unreachable' })
+  })
+
+  it('a reader that cannot start after a format change leaves the runs the last reader saved, not an empty Index', async () => {
+    const { root, roots } = home()
+    const index = join(root, 'wsl-index.json')
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const first = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, inProcessWsl(index)))
+    await first.service.idle()
+    // The app's own snapshot is of the format before, so it loads empty; the reader's file is
+    // current, as a reader left running by a window reloaded mid-scan leaves it.
+    const old: unknown = JSON.parse(new TextDecoder().decode(disk.snapshot))
+    if (typeof old !== 'object' || old === null) throw new Error('no saved snapshot')
+    disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: SCAN_INDEX_FORMAT - 1 }))
+
+    // `wsl.exe` failed to start node on every try (exit -1, no line), as on 4 Dec.
+    const failedStart: WslReaderPort = {
+      scan: () => Promise.resolve({ code: -1, last: null, stderr: '', elapsedMs: 30_000 }),
+      stop: () => Promise.resolve(),
+      readIndex: async () => new Uint8Array(await readFile(index)),
+    }
+    const h = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, failedStart))
+    await h.service.ready
+    expect(h.service.runCount).toBe(0)
+    await h.service.idle()
+
+    expect(h.notes.find((n) => n.kind === 'wsl-scanned')).toMatchObject({ outcome: 'unreachable' })
+    expect(h.service.runCount).toBe(4)
+    const v = await view(h)
+    expect(v.sources.map((s) => s.status)).toEqual(['error', 'error', 'error'])
+    expect(v.sources.every((s) => s.fileCount > 0)).toBe(true)
+    const saved = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    expect(saved?.format).toBe(SCAN_INDEX_FORMAT)
+    expect(saved?.entries).toHaveLength(4)
   })
 
   it('a fresh profile whose probe finds nothing saves no source list, so the next launch probes again', async () => {

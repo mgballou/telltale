@@ -436,7 +436,7 @@ describe('scanIndexSnapshotOf', () => {
 })
 
 describe('ScanIndex: repricing', () => {
-  it('reprices every entry from tokensByModel when PRICES_VERSION changed, reading no file', async () => {
+  it('reprices every entry from tokensBySession when PRICES_VERSION changed, reading no file', async () => {
     const files = tree()
     const first = ScanIndex.fromSnapshot(null)
     await update(first, files, host())
@@ -463,6 +463,97 @@ describe('ScanIndex: repricing', () => {
     await update(second, files, host())
     expect(files.reads.length - mark).toBe(0)
     expect(ScanIndex.fromSnapshot(saved).repricedOnLoad).toBe(0)
+  })
+})
+
+describe('ScanIndex: a session with no usage counts as unpriced', () => {
+  const SUBAGENTS = `${CLAUDE_ROOT}/${SLUG}/00000000-0000-4000-8000-000000000101/subagents`
+
+  /** The main Claude Code run gains a sub-agent whose log holds its prompt and no usage. */
+  function withEmptySubAgent(): MemoryFileAccess {
+    const files = tree()
+    const first = readFileSync(join(FIXTURES, 'claude', SLUG, '00000000-0000-4000-8000-000000000101', 'subagents', 'agent-a0000000000000102.jsonl'), 'utf8').split('\n')[0] ?? ''
+    files.put(absPath(`${SUBAGENTS}/agent-a0000000000000104.jsonl`), `${first.replaceAll('000000000102', '000000000104')}\n`)
+    return files
+  }
+
+  it("a run's est. $ sums its sessions: the known dollars stay, and N counts sessions", async () => {
+    const plain = ScanIndex.fromSnapshot(null)
+    await update(plain, tree(), host())
+    const was = plain.entry(CLAUDE_MAIN)
+    expect(was?.costEstimate.kind).toBe('priced')
+
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, withEmptySubAgent(), host())
+    const entry = index.entry(CLAUDE_MAIN)
+    const sessions = entry?.tokensBySession ?? []
+    expect(sessions.length).toBe((was?.tokensBySession.length ?? 0) + 1)
+    expect(sessions.filter((s) => s.length === 0)).toHaveLength(1)
+    expect(entry?.costEstimate).toMatchObject({
+      kind: 'unpriced',
+      unpricedModels: [],
+      why: 'no token usage to price',
+      pricedRunCount: sessions.length - 1,
+      totalRunCount: sessions.length,
+    })
+    const known = was?.costEstimate.kind === 'priced' ? was.costEstimate.dollars : NaN
+    expect(entry?.costEstimate.kind === 'unpriced' ? entry.costEstimate.partialDollars : NaN).toBeCloseTo(known, 9)
+
+    // The record page reads the same cost from the run itself.
+    const opened = await index.openRun(withEmptySubAgent(), host(), CLAUDE_MAIN, SOURCES, { now: T0 })
+    expect(opened.kind === 'open' ? opened.record.run.costEstimate : null).toEqual(entry?.costEstimate)
+
+    // Every run's tokens by session add up to its tokens by model.
+    for (const e of index.entries()) {
+      const bySession = e.tokensBySession.flat().reduce((n, t) => n + t.tokens.inputTokens + t.tokens.outputTokens + t.tokens.cacheReadTokens, 0)
+      const byModel = e.tokensByModel.reduce((n, t) => n + t.tokens.inputTokens + t.tokens.outputTokens + t.tokens.cacheReadTokens, 0)
+      expect(bySession).toBe(byModel)
+    }
+  })
+
+  it('a reprice prices each session and sums them, so N still counts sessions', async () => {
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, withEmptySubAgent(), host())
+    const saved = roundTrip(index.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((e) => ({ ...e, costEstimate: { kind: 'unmeasured', priceTableVersion: '2026-01-01', why: 'old table' } })),
+    }
+    const again = ScanIndex.fromSnapshot(stale)
+    expect(again.repricedOnLoad).toBe(saved.entries.length)
+    const now = again.entry(CLAUDE_MAIN)?.costEstimate
+    const sessions = index.entry(CLAUDE_MAIN)?.tokensBySession.length ?? 0
+    expect(now).toMatchObject({ kind: 'unpriced', pricedRunCount: sessions - 1, totalRunCount: sessions, priceTableVersion: PRICES_VERSION })
+  })
+
+  it('a snapshot of format 1, whose entries lack tokensBySession, is read again in full and keeps its galaxy centers', async () => {
+    const files = withEmptySubAgent()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const saved = roundTrip(index.snapshot())
+    // As the app saved it before unmeasured runs counted as unpriced: format 1, no per-session
+    // tokens, the run's old priced cost, and galaxy centers this test moves so a fresh placement
+    // could not match them by chance.
+    const old = {
+      ...saved,
+      format: 1,
+      entries: saved.entries.map((e) => ({
+        ...Object.fromEntries(Object.entries(e).filter(([key]) => key !== 'tokensBySession')),
+        ...(e.runId === CLAUDE_MAIN ? { costEstimate: { kind: 'priced', dollars: 1, priceTableVersion: PRICES_VERSION } } : {}),
+      })),
+      layout: (saved.layout ?? []).map((row) => ({ ...row, x: row.x + 100 })),
+    }
+    const parsed = scanIndexSnapshotOf(JSON.parse(JSON.stringify(old)))
+    expect(parsed?.entries).toEqual([])
+
+    const loaded = ScanIndex.fromSnapshot(parsed)
+    expect(loaded.entries()).toEqual([])
+    const mark = files.reads.length
+    await update(loaded, files, host())
+    expect(readSince(files, mark)).toContain(claudeRootFile)
+    expect(loaded.entry(CLAUDE_MAIN)?.costEstimate).toEqual(index.entry(CLAUDE_MAIN)?.costEstimate)
+    expect(loaded.snapshot().layout).toEqual(old.layout)
   })
 })
 

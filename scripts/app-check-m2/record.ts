@@ -18,9 +18,10 @@
 // 2. checks that est. $ is the strip's first cell, and that a short run shows Read, Command, Edit
 //    and Web, each showing its tokens on hover, or that a long run shows Active and Tokens, with
 //    every token on hover;
-// 3. opens a run with no price and a run with a partial price, if the data has them: the spec
-//    dataset gets one of each from two runs this check adds (a model with no price, and the same
-//    run with priced sub-agents);
+// 3. opens a run with no price, a run with a partial price, and a run with a partial price
+//    because a session has no token usage, if the data has them: the spec dataset gets one
+//    of each from three runs this check adds (a model with no price; the same run with priced
+//    sub-agents; and a priced run with one sub-agent cut to its prompt);
 // 4. reads the breadcrumb, and clicks `All projects` back to the Index;
 // 5. with `--spec-dataset`, moves a corpus run's file aside: the page opens from the index row and
 //    the river band says the file is gone (the corpus is the check's own scratch copy; it never
@@ -38,7 +39,7 @@ import { countText, dateSpanText, durationText, waitsText } from '../../apps/run
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
-import { isRecord, marksFrom, num, openReadouts, seedWarmProfile, sleep, SOURCES_CONFIG, str, Stream } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, noUnreachableWsl, num, openReadouts, seedWarmProfile, sleep, SOURCES_CONFIG, str, Stream } from '../app-check-m1/scan.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
 import type { Manifest } from './corpus.ts'
 import { MANIFEST, ROOT_OF, runFiles, templateOf } from './corpus.ts'
@@ -51,22 +52,35 @@ const RUNNER_TEXT: Readonly<Record<string, string>> = { claude_code: 'Claude Cod
 const SHORT_WALL_MS = 4 * 3_600_000
 const SHORT_STEPS = 300
 
-/** The two runs the check adds to the spec dataset, by their run number in the corpus's id scheme. */
-const PRICE_RUNS = { none: 0x3ffe, partial: 0x3ffd } as const
+/** The three runs the check adds to the spec dataset, by their run number in the corpus's id scheme. */
+const PRICE_RUNS = { none: 0x3ffe, partial: 0x3ffd, unmeasured: 0x3ffc } as const
 const PRICE_SOURCE = 'price-check'
 const NO_PRICE_MODEL = 'fictional-model-9'
+/** The template's main model, which has a price. */
+const PRICED_MODEL = 'claude-opus-5'
+/** The template's sub-agent whose log the partly unmeasured run cuts to its prompt. */
+const EMPTY_SUB_AGENT = 'agent-a0000000000000102.jsonl'
 const hex4 = (n: number): string => n.toString(16).padStart(4, '0')
 const priceRunId = (n: number): string => `claude_code:00000000-0000-${hex4(n)}-8000-000000000101`
 
+/** True when a cost's reasons name something other than a model with no rate: a session with no token usage. */
+const hasUnmeasuredPart = (cost: Record<string, unknown>): boolean =>
+  typeof cost['why'] === 'string' && cost['why'].split('; ').some((reason) => !reason.startsWith('no published rate for '))
+
 /**
- * Two Claude Code runs in their own source: one whose every call uses a model with no price, and
- * one whose main session does while its sub-agents use a priced model, so its sum is partial.
+ * Three Claude Code runs in their own source: one whose every call uses a model with no price;
+ * one whose main session does while its sub-agents use a priced model, so its sum is partial;
+ * and one priced throughout but for a sub-agent whose log holds only its prompt, so that session
+ * is unmeasured and the run reads `$X+ (1 unpriced)`.
  */
 function addPriceRuns(profile: string): void {
   const root = join(profile, 'corpus', PRICE_SOURCE, ROOT_OF.claude_code)
   const template = templateOf('claude_code')
   const base = { runner: 'claude_code', source: PRICE_SOURCE, project: 'docs-site', model: NO_PRICE_MODEL, startedAt: Date.UTC(2026, 10, 19, 10), tokenScale: 1 } as const
-  const files = [...runFiles({ ...base, subAgents: false }, PRICE_RUNS.none, template), ...runFiles({ ...base, subAgents: true }, PRICE_RUNS.partial, template)]
+  const unmeasured = runFiles({ ...base, model: PRICED_MODEL, subAgents: true }, PRICE_RUNS.unmeasured, template).map((f) =>
+    f.path.endsWith(EMPTY_SUB_AGENT) ? { ...f, text: `${f.text.split('\n')[0] ?? ''}\n` } : f,
+  )
+  const files = [...runFiles({ ...base, subAgents: false }, PRICE_RUNS.none, template), ...runFiles({ ...base, subAgents: true }, PRICE_RUNS.partial, template), ...unmeasured]
   for (const f of files) {
     const target = join(root, f.path)
     mkdirSync(dirname(target), { recursive: true })
@@ -348,7 +362,7 @@ async function checkStrip(ctx: CheckContext, label: string, page: PageText, mark
 
 async function run(ctx: CheckContext): Promise<void> {
   const spec = ctx.args.includes('--spec-dataset')
-  ctx.info('data', spec ? 'the spec dataset corpus, with two price-check runs, written into the profile' : 'your logs, from the profile the last scan --cold left')
+  ctx.info('data', spec ? 'the spec dataset corpus, with three price-check runs, written into the profile' : 'your logs, from the profile the last scan --cold left')
   ctx.info('how a run opens', 'by setting #/run/<id>: ⌘K and Enter are not built yet')
   const stream = new Stream(ctx)
 
@@ -358,6 +372,7 @@ async function run(ctx: CheckContext): Promise<void> {
     await ctx.page.getByTestId('scan-readout').waitFor({ timeout: 30_000 })
     const done = await stream.until('scan-finished', () => stream.of('scan-finished')[0])
     if (done.detail['outcome'] !== 'done') throw new Error(`The launch scan ended ${str(done.detail['outcome'])}`)
+    await noUnreachableWsl(ctx)
     ctx.info('launch scan', `${(num(done.detail['elapsed']) / 1000).toFixed(1)} s`)
   })
 
@@ -438,14 +453,33 @@ async function run(ctx: CheckContext): Promise<void> {
     await checkStrip(ctx, 'long run', page, mark)
   })
 
-  await ctx.step('a run with no price reads est. —, and a partial one $X+ (N unpriced), in the header and the strip', async () => {
-    const none = spec ? rowOf.get(priceRunId(PRICE_RUNS.none)) : rows.find((r) => costOf(r)['kind'] !== 'priced' && costOf(r)['partialDollars'] === undefined)
-    const partial = spec ? rowOf.get(priceRunId(PRICE_RUNS.partial)) : rows.find((r) => costOf(r)['partialDollars'] !== undefined)
-    ctx.info('runs by price', `${String(rows.filter((r) => costOf(r)['kind'] === 'priced').length)} priced, ${String(rows.filter((r) => costOf(r)['kind'] !== 'priced' && costOf(r)['partialDollars'] === undefined).length)} with no price, ${String(rows.filter((r) => costOf(r)['partialDollars'] !== undefined).length)} partial`)
-    if (spec && (none === undefined || partial === undefined)) throw new Error('The index lacks the two price-check runs')
+  await ctx.step('a run with no price reads est. —, and a partial one or one with an unmeasured session $X+ (N unpriced), in the header and the strip', async () => {
+    const isPartial = (r: Row): boolean => costOf(r)['partialDollars'] !== undefined
+    const none = spec ? rowOf.get(priceRunId(PRICE_RUNS.none)) : rows.find((r) => costOf(r)['kind'] !== 'priced' && !isPartial(r))
+    const partial = spec ? rowOf.get(priceRunId(PRICE_RUNS.partial)) : rows.find((r) => isPartial(r) && !hasUnmeasuredPart(costOf(r)))
+    // On your logs, a run whose only gap is a session with no usage, if there is one.
+    const unpricedModelCount = (r: Row): number => {
+      const models = costOf(r)['unpricedModels']
+      return Array.isArray(models) ? models.length : 0
+    }
+    const unmeasuredOnly = (r: Row): boolean => isPartial(r) && hasUnmeasuredPart(costOf(r)) && unpricedModelCount(r) === 0
+    const unmeasured = spec ? rowOf.get(priceRunId(PRICE_RUNS.unmeasured)) : (rows.find(unmeasuredOnly) ?? rows.find((r) => isPartial(r) && hasUnmeasuredPart(costOf(r))))
+    const kinds = (want: string): number => rows.filter((r) => costOf(r)['kind'] === want).length
+    ctx.info(
+      'runs by price',
+      `${String(kinds('priced'))} priced, ${String(rows.filter((r) => costOf(r)['kind'] !== 'priced' && !isPartial(r)).length)} with no price (${String(kinds('unmeasured'))} unmeasured), ${String(rows.filter(isPartial).length)} partial, of which ${String(rows.filter((r) => isPartial(r) && hasUnmeasuredPart(costOf(r))).length)} have a session with no token usage (${String(rows.filter(unmeasuredOnly).length)} with no model unpriced)`,
+    )
+    if (spec && (none === undefined || partial === undefined || unmeasured === undefined)) throw new Error('The index lacks the three price-check runs')
+    if (unmeasured !== undefined) {
+      const c = costOf(unmeasured)
+      const n = num(c['totalRunCount']) - num(c['pricedRunCount'])
+      ctx.info('partly unmeasured run', `${unmeasured.runId}: index row kind ${str(c['kind'])}, dollars ${c['partialDollars'] === undefined ? 'absent' : 'present'}, N ${String(n)} of ${String(num(c['totalRunCount']))} sessions, ${String(Array.isArray(c['unpricedModels']) ? c['unpricedModels'].length : 0)} models with no price`)
+      if (spec && (n !== 1 || !Array.isArray(c['unpricedModels']) || c['unpricedModels'].length !== 0)) throw new Error('The partly unmeasured run should leave out one session, and no model')
+    }
     for (const [label, row] of [
       ['no price', none],
       ['partial price', partial],
+      ['partly unmeasured', unmeasured],
     ] as const) {
       if (row === undefined) {
         ctx.info(label, 'none in this data')

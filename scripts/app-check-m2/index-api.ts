@@ -6,7 +6,9 @@
 //   node scripts/app-check.mjs index-api --corpus --timeout 300   the 10,000-run corpus
 //
 // Per range: the reader's reply time at p50 and p95 over 20 requests that each miss the cache,
-// one that hits it, the reply's size as JSON, runs, visible runs, projects and strip days.
+// one that hits it, the reply's size as JSON, runs, visible runs, projects and strip days, and
+// the est. $ sum's kind, N and whether it holds dollars (never the figure). A range with tokens
+// must not sum to unmeasured, and a partial sum must count its visible runs.
 // Then the label with the most runs is hidden and the totals must drop by exactly its runs;
 // then a brush outside the range and an unknown time zone must each be `invalid-request`.
 //
@@ -15,7 +17,7 @@
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
-import { isRecord, marksFrom, num, openReadouts, seedWarmProfile, sleep, str, Stream } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, noUnreachableWsl, num, openReadouts, seedWarmProfile, sleep, str, Stream } from '../app-check-m1/scan.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
 
 const TIMES = 20
@@ -49,6 +51,36 @@ async function ask(ctx: CheckContext, fields: Readonly<Record<string, string>>, 
   }
 }
 
+/** The est. $ sum as kind, N and whether dollars are there; never the dollar figure. */
+function costLineOf(d: Readonly<Record<string, unknown>>): string {
+  const priced = d['costPricedRuns']
+  const total = d['costTotalRuns']
+  const counts = typeof priced === 'number' && typeof total === 'number' ? `; N ${String(total - priced)} unpriced of ${String(total)} runs` : ''
+  return `kind ${str(d['cost'])}${counts}; dollars ${d['costDollars'] === true ? 'present' : 'absent'}`
+}
+
+/** Why a WSL reader was unreachable, as a kind; its text can hold paths, so it is never printed. */
+const WHY_KINDS: readonly (readonly [RegExp, string])[] = [
+  [/printed nothing for/, 'idle'],
+  [/^the reader exited/, 'exited'],
+  [/its index could not be read/, 'index-unread'],
+  [/its index is not a snapshot/, 'not-a-snapshot'],
+  [/could not start|never started/, 'not-started'],
+  [/task stopped/, 'task-stopped'],
+]
+
+/** Error names and codes in a `why`: WSL's own (`Wsl/Service/E_UNEXPECTED`, `0x8000ffff`) and Node's (`EACCES`). */
+const CODES = /\b(?:Wsl\/[\w/]+|E_[A-Z_]+|0x[0-9a-fA-F]{8}|E[A-Z]{3,}|UtilAcceptVsock|exited -?\d+|exited null)\b/g
+
+/** A `wsl-scanned` note as its outcome, counts, times and the kind of its `why`. */
+function wslNoteLine(d: Readonly<Record<string, unknown>>): string {
+  const why = str(d['why'])
+  const exited = /^the reader exited (-?\d+|null): ([\s\S]*)$/.exec(why)
+  const codes = [...new Set(why.match(CODES) ?? []), ...(exited === null ? [] : [`stderr ${String(exited[2]?.trim().length ?? 0)} chars`])].join(' ')
+  const kind = why === '' ? '' : `; why: ${WHY_KINDS.find(([re]) => re.test(why))?.[1] ?? `other (${String(why.length)} chars)`}${codes === '' ? '' : ` [${codes}]`}`
+  return `${str(d['outcome'])}: ${String(num(d['runs']))} runs, ${String(num(d['filesRead']))} files read, ${String(num(d['ms']))} ms in all, ${String(num(d['scanMs']))} ms scanning${kind}`
+}
+
 interface Group { readonly label: string; readonly runCount: number; readonly enabled: boolean }
 const groupsOf = (m: Mark): Group[] =>
   Array.isArray(m.detail['groups'])
@@ -67,6 +99,15 @@ async function run(ctx: CheckContext): Promise<void> {
     const done = await stream.until('scan-finished', () => stream.of('scan-finished')[0])
     if (done.detail['outcome'] !== 'done') throw new Error(`The launch scan ended ${str(done.detail['outcome'])}`)
     ctx.info('launch scan', `${(num(done.detail['elapsed']) / 1000).toFixed(1)} s`)
+    for (const n of stream.notes) if (n.detail['kind'] === 'wsl-scanned') ctx.info('WSL reader', wslNoteLine(n.detail))
+    const kinds = new Map<string, number>()
+    for (const p of stream.of('scan-problem')) {
+      const problem = isRecord(p.detail['report']) && isRecord(p.detail['report']['problem']) ? p.detail['report']['problem'] : {}
+      const kind = `${str(problem['kind'])}${typeof problem['reason'] === 'string' ? ` ${problem['reason']}` : ''}`
+      kinds.set(kind, (kinds.get(kind) ?? 0) + 1)
+    }
+    if (kinds.size > 0) ctx.info('launch scan problems', [...kinds].map(([k, n]) => `${k}: ${String(n)}`).join(', '))
+    await noUnreachableWsl(ctx)
   })
 
   const byRange = new Map<string, Mark>()
@@ -91,6 +132,7 @@ async function run(ctx: CheckContext): Promise<void> {
         `${range} figures`,
         `${(num(d['bytes']) / 1000).toFixed(0)} KB, ${String(num(d['runs']))} runs, ${String(num(d['visibleRuns']))} visible, ${String(num(d['projects']))} projects, ${String(num(d['days']))} days`,
       )
+      ctx.info(`${range} est. $`, costLineOf(d))
     })
   }
 
@@ -130,6 +172,20 @@ async function run(ctx: CheckContext): Promise<void> {
       }
     }
     ctx.info('refused', 'brush: invalid-request (brush); time zone: invalid-request (timeZone)')
+  })
+
+  await ctx.step('no range with tokens sums to unmeasured, and N in (N unpriced) counts runs', async () => {
+    const off: string[] = []
+    for (const range of RANGES) {
+      const d = byRange.get(range)?.detail
+      if (d === undefined) continue
+      if (d['cost'] === 'unmeasured' && num(d['visibleTokens']) > 0) off.push(`${range} reads unmeasured over ${String(num(d['visibleTokens']))} tokens`)
+      if (d['costTotalRuns'] !== null && d['costTotalRuns'] !== undefined && num(d['costTotalRuns']) !== num(d['visibleRuns'])) {
+        off.push(`${range} counts ${String(num(d['costTotalRuns']))} in its total, not its ${String(num(d['visibleRuns']))} visible runs`)
+      }
+    }
+    if (off.length > 0) throw new Error(off.join('; '))
+    ctx.info('est. $ sums', `${String(RANGES.length)} ranges: none unmeasured over tokens; every partial total counts its visible runs`)
   })
 
   await ctx.step('screenshot', async () => {
