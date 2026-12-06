@@ -14,7 +14,7 @@ import type { ToolCategory } from 'agent-logs'
 
 import { ArcBuckets, CanvasSurface } from '../canvas'
 import { ALL_TOKENS } from '../tokens/tokens'
-import { panned, uOfX, WHOLE, zoomed } from './axis'
+import { BREAK_PX, panned, uOfX, WHOLE, zoomed } from './axis'
 import type { ViewSpan } from './axis'
 import { dotAt, nextStep, riverFrame, riverLayout, viewShowing } from './model'
 import type { DotMark, RiverData, RiverFrame, RiverLayout, RiverStep } from './model'
@@ -93,6 +93,8 @@ export interface RiverState {
   readonly waitsInBreaks: number
   readonly idleGaps: number
   readonly breaks: number
+  /** Each break in view: where the stream and the axis stop and start again. */
+  readonly breakXs: readonly { readonly stream: readonly [number, number]; readonly axis: readonly [number, number] }[]
   readonly labels: number
   readonly ticks: number
   readonly view: ViewSpan
@@ -205,6 +207,7 @@ export class RiverScene {
       waitsInBreaks: f?.waitsInBreaks.length ?? 0,
       idleGaps: d?.idleGaps.length ?? 0,
       breaks: f?.breaks.length ?? 0,
+      breakXs: (f?.breaks ?? []).map((b) => ({ stream: [round(b.stream.x0, 2), round(b.stream.x1, 2)], axis: [round(b.axis.x0, 2), round(b.axis.x1, 2)] })),
       labels: f?.labels.length ?? 0,
       ticks: f?.ticks.length ?? 0,
       view: { startU: this.view.startU, endU: this.view.endU },
@@ -272,6 +275,9 @@ export class RiverScene {
       dotU: Array.from(layout.stepU, (u) => round(u, 7)),
       dotSeq: layout.data.steps.map((s) => s.sequenceIndex),
       unmeasured: layout.data.steps.filter((s) => s.tokens === null).length,
+      unmeasuredR: f.dots.filter((d) => layout.data.steps[d.index]?.tokens === null).map((d) => round(d.r, 2)),
+      segments: f.segments.length,
+      axisSegments: f.axisSegments.length,
       waits: layout.data.waits.length,
       waitGaps: f.waits.map((w) => ({ id: w.id, x0: round(w.x0, 2), x1: round(w.x1, 2) })),
       dashedSegments: f.segments.filter((s) => s.kind === 'wait').length,
@@ -325,13 +331,22 @@ export class RiverScene {
 
     // Each break: a zigzag across the gap on the stream and on the axis, nothing else inside.
     ctx.lineWidth = 1
-    for (const b of f.breaks) {
+    // A break that holds a wait is in the wait color on the stream; the axis stays gray.
+    // A break whose middle is off the plot draws no mark.
+    const marked = f.breaks.filter((b) => {
+      const mid = (b.stream.x0 + b.stream.x1) / 2
+      return mid >= f.left && mid <= f.left + f.plotWidth
+    })
+    for (const b of marked) {
       ctx.strokeStyle = b.wait ? p.wait : p.dim
       ctx.beginPath()
       zigzag(ctx, b.stream.x0, b.stream.x1, f.y0)
-      zigzag(ctx, b.axis.x0, b.axis.x1, f.axisY + 0.5)
       ctx.stroke()
     }
+    ctx.strokeStyle = p.dim
+    ctx.beginPath()
+    for (const b of marked) zigzag(ctx, b.axis.x0, b.axis.x1, f.axisY + 0.5)
+    ctx.stroke()
 
     // Dots, one path and one fill per color.
     const steps = this.data?.steps ?? []
@@ -497,8 +512,14 @@ export class RiverScene {
   }
 }
 
-/** The break's mark from x0 to x1 on the line at y: flat for 3 px at each end, a zigzag between. */
-function zigzag(ctx: CanvasRenderingContext2D, x0: number, x1: number, y: number): void {
+/**
+ * The break's mark in the middle of x0 to x1 on the line at y: 26 px at most, flat for 3 px at
+ * each end and a zigzag between. A break zoomed wider than that stays empty either side of it.
+ */
+function zigzag(ctx: CanvasRenderingContext2D, from: number, to: number, y: number): void {
+  const half = Math.min(to - from, BREAK_PX) / 2
+  const x0 = (from + to) / 2 - half
+  const x1 = (from + to) / 2 + half
   const a = x0 + ZIG_INSET_PX
   const b = x1 - ZIG_INSET_PX
   ctx.moveTo(x0, y)

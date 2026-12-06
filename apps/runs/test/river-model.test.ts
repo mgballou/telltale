@@ -154,7 +154,12 @@ describe('zoom and pan', () => {
     expect((zb?.stream.x1 ?? 0) - (zb?.stream.x0 ?? 0)).toBeCloseTo(BREAK_PX * 4)
     expect(zb?.stream.x0).toBeCloseTo(b.stream.x0)
     expect(near.dots.length).toBeLessThan(whole.dots.length)
-    for (const d of near.dots) expect(d.x).toBeGreaterThanOrEqual(-8)
+    for (const d of near.dots) expect(d.x).toBeGreaterThanOrEqual(near.left - 8)
+    // Lines stop at the plot's edges.
+    for (const s of [...near.segments, ...near.axisSegments]) {
+      expect(s.x0).toBeGreaterThanOrEqual(near.left)
+      expect(s.x1).toBeLessThanOrEqual(near.left + near.plotWidth)
+    }
   })
 
   it('leaves out a break and a wait out of view', () => {
@@ -197,20 +202,36 @@ describe('a wait longer than the idle threshold', () => {
 })
 
 describe('labels that would overlap', () => {
-  it('drop, left to right, so none sits on another', () => {
+  it('take a second row, then drop, so none sits on another', () => {
     seq = 0
     const start = Date.UTC(2026, 10, 20, 9)
     const waits = [0, 1, 2, 3].map((i) => ({ id: `w-${String(i)}`, startedAt: start + (10 + i * 2) * MIN, endedAt: start + (11 + i * 2) * MIN }))
     const data: RiverData = { start, end: start + 3 * HOUR, mode: 'short', steps: [step(start), step(start + 3 * HOUR)], waits, idleGaps: [] }
     const f = frameOf(data)
     expect(f.waits).toHaveLength(4)
-    expect(f.labels.length).toBeLessThan(4)
-    for (let i = 1; i < f.labels.length; i += 1) {
-      const a = f.labels[i - 1]
-      const b = f.labels[i]
-      if (a === undefined || b === undefined) continue
-      expect(b.x).toBeGreaterThan(a.x + measure(a.text))
+    expect(f.labels).toHaveLength(2)
+    expect(new Set(f.labels.map((l) => l.y)).size).toBe(2)
+    for (const row of new Set(f.labels.map((l) => l.y))) {
+      const on = f.labels.filter((l) => l.y === row)
+      for (let i = 1; i < on.length; i += 1) expect(on[i]?.x).toBeGreaterThan((on[i - 1]?.x ?? 0) + measure(on[i - 1]?.text ?? ''))
     }
+  })
+})
+
+describe('a long run’s labels', () => {
+  it('show once a working day or less is in view', () => {
+    seq = 0
+    const start = Date.UTC(2026, 10, 6, 9)
+    const DAY = 24 * HOUR
+    const steps = [0, 1, 2].flatMap((d) => [step(start + d * DAY), step(start + d * DAY + 8 * HOUR)])
+    const waits = [0, 1].map((d) => ({ id: `w-${String(d)}`, startedAt: start + d * DAY + 8 * HOUR, endedAt: start + (d + 1) * DAY }))
+    const idleGaps = waits.map((w) => ({ ...w, id: `n-${w.id}`, includesWait: true }))
+    const data: RiverData = { start, end: start + 2 * DAY + 8 * HOUR, mode: 'long', steps, waits, idleGaps }
+    const layout = riverLayout(data, SIZE.width)
+    expect(riverFrame(layout, WHOLE, SIZE, OPTS).labels).toHaveLength(0)
+    // 24 h of active time in all: a third of the axis holds 8 h.
+    const near = riverFrame(layout, { startU: 0.2, endU: 0.53 }, SIZE, OPTS)
+    expect(near.labels.map((l) => l.text)).toEqual(['waited on you 16h'])
   })
 })
 
@@ -225,6 +246,16 @@ describe('a run over several days', () => {
     expect(f.ticks[0]?.label).toBe('Nov 6 09:00')
     expect(f.ticks.some((t) => t.label === 'Nov 7 09:00')).toBe(true)
     expect(f.ticks.filter((t) => t.label.startsWith('Nov')).length).toBeLessThanOrEqual(3)
+  })
+})
+
+describe('a run of seconds', () => {
+  it('writes seconds on the axis, and never the same time twice', () => {
+    seq = 0
+    const f = frameOf({ start: T0, end: T0 + 20 * SEC, mode: 'short', steps: [], waits: [], idleGaps: [] })
+    expect(f.ticks.map((t) => t.label)).toEqual(['21:39:00', '21:39:10', '21:39:20'])
+    const instant = frameOf({ start: T0, end: T0, mode: 'short', steps: [], waits: [], idleGaps: [] })
+    expect(new Set(instant.ticks.map((t) => t.label)).size).toBe(instant.ticks.length)
   })
 })
 
