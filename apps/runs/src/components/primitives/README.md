@@ -1,6 +1,6 @@
 # Primitives
 
-`Button`, `Badge`, `Chip`, `KeyHint`, `Tabs`, `Input` and `Modal`: the app's shared controls.
+`Button`, `Badge`, `Chip`, `KeyHint`, `Tabs`, `Input`, `Modal`, `Checkbox` and `Tooltip` (the run card over the field): the app's shared controls.
 
 ## The gallery check
 

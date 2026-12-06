@@ -1,6 +1,6 @@
-// `Tooltip`, its `string` kind only, for DOM triggers (the
-// record header's est. $ and the stats strip's cells). The `step` kind comes with the River
-// and the `run` kind with the Index's dots; each adds its own content type here.
+// `Tooltip`, its `string` kind, for DOM triggers (the record header's est. $ and the stats
+// strip's cells). The run card over the galaxy field is `primitives/tooltip.tsx`; the two
+// should become one.
 //
 // The card is graphite, hairline-bordered, 12px mono, never takes the pointer, and sits 14px below
 // and right of its anchor, held inside the window. A trigger opens it on hover and on keyboard
