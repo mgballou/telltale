@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReaderClient, RecordRow, RecordStepsRequest, RecordView, Reply, StepPage, StepRow } from '../src/reader/api'
 import { WHOLE_RUN_PAGES, PAGE_ROWS } from '../src/river/river-data'
 import { River, RIVER_EMPTY_TEXT, RIVER_LOADING_TEXT } from '../src/river/river'
+import { RiverScene, readRiverPalette } from '../src/river/river-scene'
 import type { RiverState } from '../src/river/river-scene'
 
 const W = 1200
@@ -154,6 +155,7 @@ interface ViewOptions {
   readonly nextCursor?: string | null
   readonly totalInWindow?: number
   readonly subAgents?: readonly SubAgent[]
+  readonly id?: string
 }
 
 /** A 72-minute run: steps every 2 minutes, one wait at 21:59 for 1m 12s, idle 22:20 to 22:38. */
@@ -170,7 +172,7 @@ function viewOf(o: ViewOptions = {}): RecordView {
     ]
   const stepCount = o.stepCount ?? rows.filter((r) => r.kind === 'step').length
   const run = {
-    id: runId('claude_code:run-1'),
+    id: runId(o.id ?? 'claude_code:run-1'),
     rootSession: { id: sessionId(ROOT) } as unknown as Session,
     startedAt: instant(T0),
     endedAt: instant(T0 + 72 * MIN),
@@ -359,5 +361,107 @@ describe('River', () => {
     const pannedState = stateOf()
     const span = zoomedIn.view.endU - zoomedIn.view.startU
     expect(pannedState.view.startU - zoomedIn.view.startU).toBeCloseTo((100 / zoomedIn.plot.width) * span, 9)
+  })
+})
+
+describe('River, across runs and pages', () => {
+  const META = { indexVersion: 1, scanning: false, elapsed: duration(1) }
+
+  it('keeps a new run’s steps when the old run’s page comes back cancelled', async () => {
+    const a = viewOf({ id: 'claude_code:run-a', nextCursor: 'c-1', totalInWindow: 2_500 })
+    const b = viewOf({ id: 'claude_code:run-b' })
+    // The client settles an aborted call as cancelled, as readerClient does.
+    const client = {
+      getRecordSteps: (_req: RecordStepsRequest, options?: { readonly signal?: AbortSignal }) =>
+        new Promise<Reply<StepPage>>((done) => {
+          options?.signal?.addEventListener('abort', () => {
+            done({ ok: false, error: { kind: 'cancelled' } })
+          })
+        }),
+      subscribe: () => noDraw,
+    } as unknown as ReaderClient
+    const { rerender } = render(<River client={client} view={a} />)
+    await settle()
+    rerender(<River client={client} view={b} />)
+    await settle()
+    await settle()
+    expect(screen.getByTestId('river').dataset['status']).toBe('ready')
+    expect(stateOf().runId).toBe('claude_code:run-b')
+    expect(stateOf().dots).toBe(26)
+  })
+
+  it('draws each step once when the main stream is paged again from the top', async () => {
+    const first = viewOf({ nextCursor: 'c-1', totalInWindow: PAGE_ROWS * WHOLE_RUN_PAGES + 1 })
+    const root = first.firstPage.rows.filter((r) => r.kind === 'step' && r.step.sessionId === sessionId(ROOT))
+    seq = 200
+    const rows = [...root, stepRow(T0 + 71 * MIN, 'Web')]
+    const { client } = scripted(() => ({ ok: true, value: { runId: first.run.id, window: null, rows, totalInWindow: rows.length, nextCursor: null }, meta: META }))
+    render(<River client={client} view={first} />)
+    await settle()
+    await settle()
+    expect(stateOf().complete).toBe(true)
+    expect(stateOf().steps).toBe(27)
+    expect(stateOf().dots).toBe(27)
+  })
+
+  it('says a run with steps only in sub-agents has no tool calls on its main stream', async () => {
+    seq = 0
+    render(<River client={null} view={viewOf({ rows: [stepRow(T0 + MIN, 'Read', 'sub-1'), stepRow(T0 + 2 * MIN, 'Edit', 'sub-1')] })} />)
+    await settle()
+    expect(stateOf().dots).toBe(0)
+    expect(screen.getByTestId('river').dataset['status']).toBe('empty')
+    expect(screen.getByTestId('river-empty').textContent).toBe(RIVER_EMPTY_TEXT)
+  })
+
+  it('goes back to the whole view on a new run, and keeps the view as more of the same run arrives', async () => {
+    const { rerender } = render(<River client={null} view={viewOf()} />)
+    await settle()
+    const canvas = screen.getByTestId('river-canvas')
+    act(() => {
+      canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -400, clientX: 600, clientY: 100, bubbles: true, cancelable: true }))
+    })
+    await settle()
+    const zoomedIn = stateOf().view
+    expect(zoomedIn.endU - zoomedIn.startU).toBeLessThan(1)
+    rerender(<River client={null} view={{ ...viewOf(), waits: [] }} />)
+    await settle()
+    expect(stateOf().view).toEqual(zoomedIn)
+    rerender(<River client={null} view={viewOf({ id: 'claude_code:run-2' })} />)
+    await settle()
+    expect(stateOf().view).toEqual({ startU: 0, endU: 1 })
+  })
+
+  it('brings the step Left or Right selects into view', async () => {
+    render(<River client={null} view={viewOf()} />)
+    await settle()
+    const canvas = screen.getByTestId('river-canvas')
+    // Zoom in at the right end, so the first step is out of view.
+    act(() => {
+      canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -1200, clientX: W - 40, clientY: 100, bubbles: true, cancelable: true }))
+    })
+    await settle()
+    const before = stateOf()
+    const [mark] = frameMarks()
+    const firstU = (mark?.['dotU'] as number[])[0] ?? 0
+    expect(firstU).toBeLessThan(before.view.startU)
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    await settle()
+    const after = stateOf()
+    expect(after.selectedSequence).toBe(1)
+    expect(firstU).toBeGreaterThanOrEqual(after.view.startU)
+    expect(firstU).toBeLessThanOrEqual(after.view.endU)
+    expect(after.view.endU - after.view.startU).toBeCloseTo(before.view.endU - before.view.startU, 12)
+  })
+})
+
+describe('RiverScene with no 2D context', () => {
+  it('throws before it listens to the canvas, so nothing is left attached', () => {
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+    const canvas = document.createElement('canvas')
+    const listen = vi.spyOn(canvas, 'addEventListener')
+    expect(() => new RiverScene(canvas, { palette: readRiverPalette(null) })).toThrow()
+    expect(listen).not.toHaveBeenCalled()
   })
 })

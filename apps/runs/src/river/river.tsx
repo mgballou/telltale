@@ -6,7 +6,7 @@
 // `data-state` on its box as JSON counts, not through React state.
 //
 // States: Loading (`Loading run timeline…`) until the reply and the main stream's steps are in;
-// Empty, a run with no tool calls, keeps the straight baseline under `No tool calls recorded in
+// Empty, a run with no tool call on its main stream, keeps the straight baseline under `No tool calls recorded in
 // this run`; Error is a red strip along the top, over whatever steps were read.
 
 import { useEffect, useRef } from 'react'
@@ -108,7 +108,8 @@ export function River({ client, view, error = null, onSelectStep }: RiverProps) 
   }, [view, load.data, complete])
 
   const loading = error === null && (view === null || load.status === 'idle')
-  const empty = !loading && view !== null && view.run.stepCount === 0 && load.status === 'ready'
+  // Empty when the main stream has no step to draw, whatever the sub-agents did.
+  const empty = !loading && view !== null && load.status === 'ready' && load.steps.length === 0
   const strip = error ?? load.error
   const status = strip !== null ? 'error' : loading ? 'loading' : empty ? 'empty' : load.status
 

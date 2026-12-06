@@ -24,8 +24,8 @@ function step(t: number, category: RiverStep['category'] = 'Read', tokens: numbe
 }
 
 /**
- * A short run shaped like the record screen's example: 21:39 to 22:51, a wait at 22:16:08 for
- * 1m 12s, idle from 22:20 to 22:38, a wait at 22:48 for 24 s.
+ * A 72-minute run, 21:39 to 22:51: steps of every tool and one spawn, a wait at 22:16:08 for
+ * 1m 12s, idle from 22:20 to 22:38, and a wait at 22:48 for 24 s.
  */
 function shortRun(): RiverData {
   seq = 0

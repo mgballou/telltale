@@ -205,7 +205,11 @@ async function openRiver(ctx: CheckContext, runId: string): Promise<{ readonly m
   }
 }
 
-/** Acceptance 1 to 3 on one run's first full frame. Returns the frame's detail. */
+/**
+ * One run's first full frame against its reply: dots, wait gaps and breaks counted, each break
+ * at one x on the stream and the axis, each wait labeled with no dot inside it. Returns the
+ * frame's detail.
+ */
 function checkFrame(ctx: CheckContext, label: string, mark: Mark, ms: number): Record<string, unknown> {
   const d = mark.detail
   const stepCount = num(d['stepCount'])
@@ -259,7 +263,7 @@ function checkFrame(ctx: CheckContext, label: string, mark: Mark, ms: number): R
   return d
 }
 
-/** Acceptance 4 on one open run: zoom, pan, keys and hover. */
+/** Hover, wheel zoom, drag and Left/Right on one open run. */
 async function checkMotion(ctx: CheckContext, label: string, d: Record<string, unknown>, shotName: string | null): Promise<void> {
   const seqs = numbers(d['dotSeq'])
   const us = numbers(d['dotU'])

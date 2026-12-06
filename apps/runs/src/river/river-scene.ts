@@ -156,14 +156,15 @@ export class RiverScene {
   constructor(canvas: HTMLCanvasElement, options: RiverSceneOptions) {
     this.canvas = canvas
     this.options = options
-    this.listen()
-    // Last: the surface measures and may draw inside its constructor.
+    // The surface first: it throws when the webview has no 2D context, and then no listener
+    // has been added to leak. It may measure and draw inside its constructor.
     this.surface = new CanvasSurface(canvas, {
       onResize: (width) => {
         this.relayout(width)
       },
       onFrame: (ctx, _nowMs, width, height) => this.frame(ctx, width, height),
     })
+    this.listen()
   }
 
   destroy(): void {
