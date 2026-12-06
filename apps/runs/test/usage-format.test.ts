@@ -2,7 +2,7 @@ import { dollars } from 'agent-logs'
 import type { CostEstimate } from 'agent-logs'
 import { describe, expect, it } from 'vitest'
 
-import { costLine, costText, dollarsText, tokensShort, tokensText } from '../src/lib/usage-format'
+import { costLine, costText, dollarsText, tokensExact, tokensShort, tokensText } from '../src/lib/usage-format'
 
 const V = 'test-prices'
 const priced = (d: number): CostEstimate => ({ kind: 'priced', dollars: dollars(d), priceTableVersion: V })
@@ -57,6 +57,12 @@ describe('the est. $ and token formatter', () => {
       [999_999_999, '1.0B'],
     ]
     for (const [n, want] of cases) expect(tokensShort(n), String(n)).toBe(want)
+  })
+
+  it('writes every token for a tooltip: 540,128,903 tok', () => {
+    expect(tokensExact(540_128_903)).toBe('540,128,903 tok')
+    expect(tokensExact(Number.NaN)).toBe('—')
+    expect(tokensExact(0)).toBe('0 tok')
   })
 
   it('writes dollars as $0.00, three decimals under a dime, cents above', () => {
