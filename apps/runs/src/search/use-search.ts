@@ -61,7 +61,8 @@ export function useSearch(client: ReaderClient | null, open: boolean, query: str
       setState(IDLE)
       return
     }
-    setState((s) => (s.loading ? s : { ...s, loading: true }))
+    // Searching now: an error from the last call no longer stands.
+    setState((s) => (s.loading && s.error === null ? s : { ...s, loading: true, error: null }))
     const { filters, hiddenSourceLabels } = scopeRef.current
     const controller = new AbortController()
     const timer = setTimeout(() => {
@@ -74,7 +75,8 @@ export function useSearch(client: ReaderClient | null, open: boolean, query: str
         const wallMs = performance.now() - t0
         if (!reply.ok) {
           performance.mark('runs:palette-reply', { detail: { seq, ok: false, error: reply.error.kind, wallMs } })
-          if (reply.error.kind === 'cancelled') return
+          // A newer key, scope or index replaced this call: its reply, however late, shows nothing.
+          if (reply.error.kind === 'cancelled' || controller.signal.aborted) return
           setState((s) => ({ ...s, loading: false, error: reply.error }))
           return
         }
@@ -93,6 +95,7 @@ export function useSearch(client: ReaderClient | null, open: boolean, query: str
             suggestions: r.filterSuggestions.length,
           },
         })
+        if (controller.signal.aborted) return
         setState({ result: r, seq, loading: false, error: null })
       })
     }, SEARCH_DEBOUNCE_MS)
