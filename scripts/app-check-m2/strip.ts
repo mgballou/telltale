@@ -659,7 +659,7 @@ async function run(ctx: CheckContext): Promise<void> {
   })
 
   if (spec) {
-    await ctx.step('screenshot of the strip on All for the eye, beside 01', async () => {
+    await ctx.step('screenshot of the strip on All, to look at', async () => {
       await pickRange(ctx, 'All')
       await settled(ctx, 'all', 60)
       await ctx.page.mouse.move(4, 4)

@@ -6,7 +6,9 @@
  */
 
 const PLACEHOLDER_HOME = '/home/dev'
-const PLACEHOLDER_USERS: ReadonlySet<string> = new Set(['dev', 'example'])
+// `runner` is the account on GitHub's hosted machines, and a word this code uses for Claude, Codex
+// and Antigravity; as a name it says nothing. Its home path is still caught below.
+const PLACEHOLDER_USERS: ReadonlySet<string> = new Set(['dev', 'example', 'runner'])
 
 /** Names from the daemon that wrote the source logs. A fixture names none of them. */
 const REAL_NAMES: readonly string[] = [

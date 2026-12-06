@@ -45,7 +45,7 @@ const agyWindow: RunnerUsageReading = {
   unavailableReason: 'no_rate_limits_in_logs',
 }
 
-describe('the v1 runners and units', () => {
+describe('the runners and units', () => {
   it('names Claude, Codex and Antigravity', () => {
     expect(RUNNER_KINDS).toEqual(['claude_code', 'codex', 'agy'])
   })
@@ -115,7 +115,7 @@ describe('usage readings', () => {
     expect(r.used).toBe(0)
   })
 
-  it('refuses a runner outside v1', () => {
+  it('refuses a runner Runs does not read', () => {
     // @ts-expect-error Copilot stayed behind with its AIC unit.
     const r: RunnerUsageReading = { ...codexWindow, runner: 'copilot' }
     expect(r.runner).toBe('copilot')

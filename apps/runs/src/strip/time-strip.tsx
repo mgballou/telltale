@@ -16,7 +16,7 @@ import type { IndexView } from '../reader/api'
 import { captionOf, dayText, nudge, pickOfSpan, spanOfBrush } from './strip-layout'
 import type { DayPick, DaySpan } from './strip-layout'
 import { StripScene, readStripPalette } from './strip-scene'
-import type { StripMeta, TimeStripState } from './strip-scene'
+import type { StripMeta, StripSearch, TimeStripState } from './strip-scene'
 
 export const STRIP_TITLE = 'Runs per day'
 
@@ -24,8 +24,12 @@ export interface TimeStripProps {
   readonly view: IndexView | null
   readonly meta: StripMeta | null
   readonly timeZone: string
+  /** The search palette's matches per day while it shows some. */
+  readonly search?: StripSearch | null
   /** The person picked days (null: the whole range). The Index asks `getIndexView` with them. */
   readonly onPick: (pick: DayPick | null) => void
+  /** The Index's last ask failed, so a brush sent with it was never applied. Each failure is a new object. */
+  readonly failure?: object | null
 }
 
 const HANDLE = cn(
@@ -38,7 +42,7 @@ function writeState(el: HTMLElement | null, state: TimeStripState): void {
   el.dataset['state'] = JSON.stringify(state)
 }
 
-export function TimeStrip({ view, meta, timeZone, onPick }: TimeStripProps) {
+export function TimeStrip({ view, meta, timeZone, search = null, onPick, failure = null }: TimeStripProps) {
   const rootRef = useRef<HTMLDivElement>(null)
   const boxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -88,6 +92,15 @@ export function TimeStrip({ view, meta, timeZone, onPick }: TimeStripProps) {
   useEffect(() => {
     sceneRef.current?.setView(view, meta)
   }, [view, meta])
+
+  // After the zone effect, so a rebuilt scene gets the matches too.
+  useEffect(() => {
+    sceneRef.current?.setSearch(search)
+  }, [search, timeZone])
+
+  useEffect(() => {
+    if (failure !== null) sceneRef.current?.cancelPending()
+  }, [failure])
 
   const days = view?.dailyStrip ?? []
   const committed = spanOfBrush(days, view?.brushRange ?? null)

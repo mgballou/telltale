@@ -218,7 +218,7 @@ export default defineCheck({
       await page.locator('body').press('Escape')
       await page.locator('[data-testid="app-shell"][data-screen="index"]').waitFor({ timeout: wait })
       const title = (await page.evaluate(readBar)).searchTitle
-      if (title === '') throw new Error('The search trigger has no tooltip saying it opens nothing yet')
+      if (title === '') throw new Error('The search trigger has no tooltip naming what it searches')
       ctx.info('search trigger', title)
     })
 

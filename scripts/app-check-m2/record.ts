@@ -340,7 +340,12 @@ async function checkStrip(ctx: CheckContext, label: string, page: PageText, mark
   const tipOf = async (cellLabel: string): Promise<string> => {
     const cellEl = ctx.page.locator(`[data-testid="stat-cell"][data-label="${cellLabel}"]`)
     await cellEl.hover()
-    const tip = cellEl.getByRole('tooltip')
+    // The card sits in a portal on <body>; the cell names it by aria-describedby once React has
+    // drawn the card, so wait for the attribute rather than read it at once.
+    await ctx.page.locator(`[data-testid="stat-cell"][data-label="${cellLabel}"][aria-describedby]`).waitFor({ timeout: 5000 })
+    const tipId = await cellEl.getAttribute('aria-describedby')
+    if (tipId === null) throw new Error(`${label}: hovering ${cellLabel} names no tooltip`)
+    const tip = ctx.page.locator(`[role="tooltip"][id="${tipId}"]`)
     await tip.waitFor({ timeout: 5000 })
     return (await tip.textContent())?.trim() ?? ''
   }

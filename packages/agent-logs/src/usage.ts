@@ -8,7 +8,7 @@
  * Lifted from `orrery/packages/deciding/src/usage.ts` (3490109)
  * and trimmed:
  *
- * - The runners are the three v1 runners: Claude, Codex and Antigravity
+ * - The runners are the three Runs reads: Claude, Codex and Antigravity
  *   (`'agy'`). Orrery dropped `'agy'`; helm-core's copy still has it.
  *   pi, Cursor and Copilot stay behind, and Copilot's `'aic'` unit with them.
  * - `InstallIdentity`, `UsageLedger`, `sameInstall`, `emptyUsageLedger` and
