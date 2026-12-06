@@ -31,8 +31,15 @@ export interface SearchState {
 
 const IDLE: SearchState = { result: null, seq: 0, loading: false, error: null }
 
+/** The state, and the trimmed query its result or error answers. */
+interface Held extends SearchState {
+  readonly answers: string
+}
+
+const IDLE_HELD: Held = { ...IDLE, answers: '' }
+
 export function useSearch(client: ReaderClient | null, open: boolean, query: string, scope: SearchScope, timeZone: string): SearchState {
-  const [state, setState] = useState<SearchState>(IDLE)
+  const [state, setState] = useState<Held>(IDLE_HELD)
   // Bumped by `index-changed`, so matches follow a scan that lands while the palette is open.
   const [indexVersion, setIndexVersion] = useState(0)
   const calls = useRef(0)
@@ -58,7 +65,7 @@ export function useSearch(client: ReaderClient | null, open: boolean, query: str
   useEffect(() => {
     if (!active) {
       // The next query starts from nothing, not from the matches of the last one.
-      setState(IDLE)
+      setState(IDLE_HELD)
       return
     }
     // Searching now: an error from the last call no longer stands.
@@ -77,7 +84,8 @@ export function useSearch(client: ReaderClient | null, open: boolean, query: str
           performance.mark('runs:palette-reply', { detail: { seq, ok: false, error: reply.error.kind, wallMs } })
           // A newer key, scope or index replaced this call: its reply, however late, shows nothing.
           if (reply.error.kind === 'cancelled' || controller.signal.aborted) return
-          setState((s) => ({ ...s, loading: false, error: reply.error }))
+          // The list belonged to the query before; the error stands alone.
+          setState({ result: null, seq, loading: false, error: reply.error, answers: q })
           return
         }
         const r = reply.value
@@ -96,7 +104,7 @@ export function useSearch(client: ReaderClient | null, open: boolean, query: str
           },
         })
         if (controller.signal.aborted) return
-        setState({ result: r, seq, loading: false, error: null })
+        setState({ result: r, seq, loading: false, error: null, answers: q })
       })
     }, SEARCH_DEBOUNCE_MS)
     return () => {
@@ -105,6 +113,10 @@ export function useSearch(client: ReaderClient | null, open: boolean, query: str
     }
   }, [active, client, q, range, filtersKey, hiddenKey, timeZone, indexVersion])
 
-  // A closed palette or an empty query shows no matches, whatever the last reply was.
-  return active ? state : IDLE
+  // A closed palette or an empty query shows no matches, whatever the last reply was. A reply to
+  // another query reads as loading from the first render after the key, before the effect runs,
+  // so Enter never opens a row the field no longer asks for.
+  if (!active) return IDLE
+  const { answers, ...shown } = state
+  return answers === q ? shown : { ...shown, loading: true }
 }
