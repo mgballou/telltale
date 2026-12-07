@@ -555,6 +555,22 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     expect(loaded.entry(CLAUDE_MAIN)?.costEstimate).toEqual(index.entry(CLAUDE_MAIN)?.costEstimate)
     expect(loaded.snapshot().layout).toEqual(old.layout)
   })
+
+  it('keeps format-2 entries without rescanning them', async () => {
+    const files = tree()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const saved = roundTrip(index.snapshot())
+    expect(saved.format).toBe(SCAN_INDEX_FORMAT)
+    expect(SCAN_INDEX_FORMAT).toBe(2)
+
+    const loaded = ScanIndex.fromSnapshot(saved)
+    expect(loaded.entries()).toEqual(index.entries())
+    const mark = files.reads.length
+    await update(loaded, files, host())
+    expect(readSince(files, mark)).toEqual([])
+    expect(loaded.entries()).toEqual(index.entries())
+  })
 })
 
 describe('ScanIndex: a full update of some sources', () => {

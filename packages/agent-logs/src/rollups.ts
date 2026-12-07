@@ -181,7 +181,7 @@ export function sumCostEstimates(parts: readonly CostEstimate[]): CostEstimate {
     return {
       kind: 'unmeasured',
       priceTableVersion,
-      why: [...unmeasuredWhys].join('; '),
+      why: [...new Set([...unmeasuredWhys].flatMap((why) => why.split('; ').filter((reason) => reason !== '')))].join('; '),
     }
   }
 

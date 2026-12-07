@@ -233,6 +233,15 @@ describe('sumCostEstimates', () => {
         priceTableVersion: PRICES_VERSION,
         why: 'token usage missing in log; no token usage to price',
       })
+      const overlap = sumCostEstimates([
+        { ...unmeasured, why: 'token usage missing in log; no usage field' },
+        { ...unmeasured, why: 'no usage field; no token usage to price' },
+      ])
+      expect(overlap).toEqual({
+        kind: 'unmeasured',
+        priceTableVersion: PRICES_VERSION,
+        why: 'token usage missing in log; no usage field; no token usage to price',
+      })
     })
 
     it('unpriced with no dollars anywhere: unpriced with no partial sum, as before, now naming the unmeasured part too', () => {
