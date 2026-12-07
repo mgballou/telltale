@@ -1,89 +1,80 @@
-# Set up Run Explorer
+# Set up a Telltale contributor workspace
 
-This file is for an agent. Hand it over with "set this up for me". Each step is a command
-to run and the output that proves it worked. Stop at the first step that fails, and tell
-the person which step and what it printed.
+This guide is for an agent or contributor preparing the source tree to build and check
+Telltale. Run the commands in WSL2 on Windows unless a step says otherwise. Each step has a
+check; stop at the first failure and report the step and its output.
 
-Run every block in a bash shell inside WSL2 on Windows. Shell state does not carry between
-separate tool calls, so `cd` into the clone at the start of each block that needs it.
-
-## 1. Check what the machine has
+## 1. Check the tools
 
 ```sh
-uname -r                                   # contains "microsoft" (WSL2)
-node --version                             # v22, v24 or v26
-corepack --version                         # prints a version
-python3 --version                          # 3.10 or newer
-git --version                              # prints a version
-ls /mnt/c/Users/*/.cargo/bin/cargo.exe     # prints one path
+uname -r
+node --version
+corepack --version
+python3 --version
+git --version
 ```
 
-If a check fails, stop and tell the person what to install:
+Use WSL2 on Windows. Telltale's desktop shell is a Windows app; the source build starts in
+WSL2. Use Node.js 22, 24 or 26, pnpm 11, and Python 3.10 or newer. The Windows build also
+needs Rust and the MSVC build tools installed on Windows. Confirm that `uname -r` contains
+`microsoft`, and that each version command prints a version.
 
-- Not in WSL2: the app builds only from WSL2 on Windows. On macOS or Linux, skip to step 5,
-  the report, which runs anywhere Node does.
-- Node 22, 24 or 26 inside WSL, from nodejs.org or their version manager. Corepack ships with
-  Node; `corepack enable` turns it on (step 3).
-- Rust on Windows: the person runs the installer from <https://rustup.rs> in Windows, and
-  accepts the Visual Studio C++ build tools it offers. An agent in WSL cannot click through it.
+## 2. Get the source and install dependencies
 
-## 2. Find the logs
-
-```sh
-ls -d ~/.claude/projects ~/.codex/sessions ~/.gemini/antigravity-cli 2>/dev/null
-```
-
-Go on if it prints at least one folder. These are where Claude Code, Codex and Antigravity
-keep their logs. If it prints nothing, ask the person where their logs are; they can add
-any folder in the app's Sources screen later.
-
-## 3. Clone and install
+Clone the repository using the URL supplied by the project maintainer. From the checkout
+root, run:
 
 ```sh
-cd ~
-git clone https://github.com/mgballou/run-explorer.git
-cd run-explorer
 corepack enable
 pnpm install --frozen-lockfile
 ```
 
-The last line ends with `Done in`.
+The install should finish with `Done in ...`. Keep the checkout path for the next steps.
 
-## 4. Build and open the app
+## 3. Run the workspace checks
 
 ```sh
-cd ~/run-explorer
+pnpm check
+```
+
+This runs lint, type checks and the package tests. It should exit with status 0.
+
+For one package while iterating, use its test script, for example:
+
+```sh
+pnpm --filter runs test
+```
+
+## 4. Build and open the desktop app
+
+```sh
 pnpm --filter runs run:win --detach
 ```
 
-The first build takes several minutes while Rust fetches and builds its crates. The command
-returns once the app has started, and the Runs window opens on Windows. Ask the person to
-confirm that they see it.
-
-In the window, the Index fills in as the first scan reads the logs. About 14 GB of logs took
-80 seconds. `Sources` in the top bar lists the folders it found, with the files and size of
-each.
-
-To open it again later without a rebuild:
+This builds the app and starts it on Windows. The command should report that the app started.
+To open the last build again without rebuilding, add `--no-build`:
 
 ```sh
-cd ~/run-explorer && pnpm --filter runs run:win --detach --no-build
+pnpm --filter runs run:win --detach --no-build
 ```
 
-## 5. The report, without the app
+The app window should be titled **Telltale**. This workspace builds the desktop app and
+its local reader. Server behavior is not documented here.
 
-This runs on any machine with Node 22 or newer, and reads the same logs:
+## 5. Run Rust checks when changing the host app
 
 ```sh
-cd ~/run-explorer
-pnpm --filter scratch-report start --html
+pnpm --filter runs check:rust
 ```
 
-It prints, per tool and period, the runs, sub-agents, steps, tokens and est. $, and writes
-an offline page to `~/.cache/runs-scratch/report.html`. A second run reads only what
-changed, so it finishes in a few seconds.
+This runs formatting, Clippy and Rust tests through the Windows build helper. Do not call
+Cargo directly before building the WSL reader bundle:
 
-## Done
+```sh
+pnpm --filter runs build:wsl-reader
+```
 
-Tell the person: the app is built, how to open it again (step 4's last command), and that
-it only reads their logs and sends nothing anywhere.
+## Finished
+
+The contributor workspace is ready when `pnpm check` passes and the desktop app opens with a
+Telltale window title. For app checks and recordings, see `scripts/app-check/README.md`.

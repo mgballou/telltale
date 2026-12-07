@@ -150,7 +150,7 @@ function scriptedClient(): Scripted {
 
 function Harness({ route, client, onNavigate }: { readonly route: Route; readonly client: ReaderClient | null; readonly onNavigate?: (r: Route) => void }) {
   return (
-    <AppShell appName="Runs" route={route} navigate={onNavigate ?? (() => undefined)} client={client}>
+    <AppShell appName="Telltale" route={route} navigate={onNavigate ?? (() => undefined)} client={client}>
       <div data-testid="screen-body" />
     </AppShell>
   )
@@ -173,7 +173,7 @@ describe('the shell', () => {
 
     const banner = screen.getByRole('banner')
     expect(screen.getAllByRole('banner')).toHaveLength(1)
-    expect(within(banner).getByTestId('app-name').textContent).toBe('Runs')
+    expect(within(banner).getByTestId('app-name').textContent).toBe('Telltale')
     expect(within(banner).getByRole('navigation', { name: 'Breadcrumb' }).textContent).toBe('All projects')
     expect(within(banner).getByTestId('topbar-search').textContent).toBe('⌘KSearch runs, files, tools')
     expect(within(banner).getAllByRole('tab').map((t) => t.textContent)).toEqual(['24h', '7d', '30d', 'All'])

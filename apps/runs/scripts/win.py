@@ -238,7 +238,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     rust_s, exe_win = build_rust(args.release)
     exe_wsl = to_wsl_path(str(exe_win))
     print(
-        f"Built Runs in {fe_s + rust_s:.2f}s "
+        f"Built Telltale in {fe_s + rust_s:.2f}s "
         f"(frontend {fe_s:.2f}s, rust {rust_s:.2f}s)"
     )
     print(f"Windows exe: {exe_win}")
@@ -271,7 +271,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         fe_s = build_frontend()
         rust_s, exe_win = build_rust(args.release)
         print(
-            f"Built Runs in {fe_s + rust_s:.2f}s "
+            f"Built Telltale in {fe_s + rust_s:.2f}s "
             f"(frontend {fe_s:.2f}s, rust {rust_s:.2f}s)"
         )
     else:
@@ -400,7 +400,7 @@ def smoke(args: argparse.Namespace) -> int:
         fe_s = build_frontend()
         rust_s, exe_win = build_rust(args.release)
         print(
-            f"Built Runs in {fe_s + rust_s:.2f}s "
+            f"Built Telltale in {fe_s + rust_s:.2f}s "
             f"(frontend {fe_s:.2f}s, rust {rust_s:.2f}s)"
         )
     else:
@@ -476,7 +476,7 @@ def cmd_clean(_args: argparse.Namespace) -> int:
 def main() -> int:
     # Flush each line so a log keeps progress even if the run is killed.
     sys.stdout.reconfigure(line_buffering=True)  # type: ignore[union-attr]
-    parser = argparse.ArgumentParser(description="Windows build and run loop for Runs")
+    parser = argparse.ArgumentParser(description="Windows build and run loop for Telltale")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_build = sub.add_parser("build", help="Build frontend and Windows Tauri exe")

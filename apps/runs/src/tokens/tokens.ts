@@ -145,7 +145,7 @@ export const TYPE_SCALE: readonly TypeRole[] = Object.freeze(
         usage: 'Stat cell primary value',
         note: 'Range 18–20px; 18px keeps it one step under the hero.',
       },
-      { id: 'text-brand', size: 15, lineHeight: 1.2, weight: 600, family: 'sans', usage: 'Runs wordmark' },
+      { id: 'text-brand', size: 15, lineHeight: 1.2, weight: 600, family: 'sans', usage: 'Telltale wordmark' },
       {
         id: 'text-body',
         size: 13,
