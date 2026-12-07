@@ -199,6 +199,26 @@ describe('a wait longer than the idle threshold', () => {
     expect(f.waitsInBreaks).toEqual(['w-long'])
     expect(f.labels.map((l) => `${l.kind}:${l.text}`)).toEqual(['wait:waited on you 3h 29m'])
   })
+
+  it('counts a wait that crosses two breaks only in its best-overlap break', () => {
+    seq = 0
+    const start = Date.UTC(2026, 10, 20, 9)
+    const data: RiverData = {
+      start,
+      end: start + 6 * HOUR,
+      mode: 'short',
+      steps: [step(start), step(start + 6 * HOUR)],
+      waits: [{ id: 'w-crossing', startedAt: start + 54 * MIN, endedAt: start + 3 * HOUR + 12 * MIN }],
+      idleGaps: [
+        { id: 'g-first', startedAt: start + HOUR, endedAt: start + 2 * HOUR + 12 * MIN, includesWait: true },
+        { id: 'g-second', startedAt: start + 3 * HOUR, endedAt: start + 4 * HOUR, includesWait: true },
+      ],
+    }
+
+    const f = frameOf(data)
+    expect(f.breaks.map((b) => b.wait)).toEqual([true, false])
+    expect(f.waitsInBreaks).toEqual(['w-crossing'])
+  })
 })
 
 describe('labels that would overlap', () => {
@@ -285,6 +305,15 @@ describe('hover and selection', () => {
     expect(dotAt(f, d.x + 1, d.y - 1)?.index).toBe(d.index)
     expect(dotAt(f, d.x, d.y + 40)).toBeNull()
     expect(dotAt(f, 2, f.y0)).toBeNull()
+  })
+
+  it('keeps the hit area at the six pixel minimum for a small dot', () => {
+    const small = frameOf({ start: T0, end: T0 + MIN, mode: 'short', steps: [step(T0, 'Read', null)], waits: [], idleGaps: [] })
+    const dot = small.dots[0]
+    if (dot === undefined) throw new Error('no dot')
+    expect(dot.r).toBe(2.5)
+    expect(dotAt(small, dot.x + 5.9, dot.y)?.index).toBe(dot.index)
+    expect(dotAt(small, dot.x + 6.1, dot.y)).toBeNull()
   })
 
   it('moves the selection one step with Left and Right, and stops at the ends', () => {
