@@ -1,5 +1,4 @@
 /**
- * Placeholder name for the desktop app.
- * Keep the name here and in `src-tauri/tauri.conf.json` (`productName`) so a rename touches one pair of lines.
+ * Product name shown in the desktop app and window title.
  */
-export const APP_NAME = 'Runs'
+export const APP_NAME = 'Telltale'
