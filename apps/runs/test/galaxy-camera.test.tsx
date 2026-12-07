@@ -456,6 +456,32 @@ describe('the run tooltip through the camera', () => {
     expect(fieldState().zoom).toBeGreaterThan(1)
     expect(tip()).toBeNull()
   })
+
+  it('stays open when f is typed in an input or Escape is pressed in a dialog', async () => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(W)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(H)
+    render(<Field />)
+    await frames()
+    const canvas = screen.getByTestId('galaxy-canvas')
+    if (!(canvas instanceof HTMLCanvasElement)) throw new Error('no canvas')
+    const full = fieldState().camera
+    const tiny = { x: W / 2 + (400 - full.x) * full.s, y: H / 2 + (0 - full.y) * full.s }
+    pointer(canvas, 'pointermove', tiny.x, tiny.y)
+    await frames()
+    expect(tip()).not.toBeNull()
+
+    const dialog = document.createElement('div')
+    dialog.setAttribute('role', 'dialog')
+    const input = document.createElement('input')
+    dialog.append(input)
+    document.body.append(dialog)
+    key('f', input)
+    await frames(0)
+    expect(tip()).not.toBeNull()
+    key('Escape', dialog)
+    await frames(0)
+    expect(tip()).not.toBeNull()
+  })
 })
 
 describe('hull geometry rides on the frame mark', () => {

@@ -25,10 +25,10 @@ any run to show its steps, its waits and its estimated cost.</p>
 The Index. Each project is a galaxy, each dot one run. Color is the model, size is tokens.
 The logs here are made up.
 
-<img src="docs/assets/record.png" alt="The Record page for one run: its title, estimated cost and tokens; the river, a time line with one dot per step colored by tool, two waits on the user marked in red and a 17-minute idle gap folded out; and a strip of counts for steps, reads, commands, edits, web calls, sub-agents, turns and waits. The step table's panels are still empty." />
+<img src="docs/assets/record.png" alt="The Record page for one run: its title, estimated cost and tokens; the river, a timeline with one dot per step colored by tool, two waits on the user marked in red and a 17m 57s idle gap folded out; and a strip of counts for steps, reads, commands, edits, web calls, sub-agents, turns and waits. The step table's panels are still empty." />
 
-The Record page for one run, estimated dollars first. The river draws each step on a time
-line, marks where the run waited on you, and folds long idle gaps away. The empty panels
+The Record page for one run, estimated dollars first. The river draws each step on a
+timeline, marks where the run waited on you, and folds long idle gaps away. The empty panels
 are where the step table goes next.
 
 ---

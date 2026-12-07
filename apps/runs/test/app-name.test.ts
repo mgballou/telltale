@@ -28,4 +28,12 @@ describe('APP_NAME', () => {
     expect(parsedConf.app?.windows?.[0]?.title).toBe(APP_NAME)
     expect(titleMatch?.[1]).toBe(APP_NAME)
   })
+
+  it('README describes the Record timeline and 17m 57s idle gap accurately', () => {
+    const readme = readFileSync(resolve(APP_ROOT, '../..', 'README.md'), 'utf8')
+    expect(readme).not.toMatch(/time\s+line/i)
+    expect(readme).not.toMatch(/17-minute/i)
+    expect(readme).toMatch(/timeline/i)
+    expect(readme).toContain('17m 57s')
+  })
 })
