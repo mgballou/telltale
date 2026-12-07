@@ -108,6 +108,8 @@ export interface RiverLayout {
   readonly breakSpans: readonly { readonly id: string; readonly u0: number; readonly u1: number; readonly label: string; readonly wait: boolean }[]
   /** Waits squeezed inside a break. */
   readonly waitsInBreaks: readonly string[]
+  /** The break index each squeezed wait was assigned to, in `data.waits` order. */
+  readonly waitBreaks: readonly number[]
 }
 
 const overlap = (a0: number, a1: number, b0: number, b1: number): number => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0))
@@ -122,6 +124,7 @@ export function riverLayout(data: RiverData, width: number): RiverLayout {
   const waitsOf = new Map<number, RiverSpan[]>()
   const waitSpans: RiverLayout['waitSpans'][number][] = []
   const waitsInBreaks: string[] = []
+  const waitBreaks: number[] = []
   for (const w of data.waits) {
     const length = Math.max(0, w.endedAt - w.startedAt)
     let best = -1
@@ -136,8 +139,10 @@ export function riverLayout(data: RiverData, width: number): RiverLayout {
     if (best >= 0 && most * 2 > length) {
       waitsOf.set(best, [...(waitsOf.get(best) ?? []), w])
       waitsInBreaks.push(w.id)
+      waitBreaks.push(best)
       continue
     }
+    waitBreaks.push(-1)
     waitSpans.push({ id: w.id, u0: uOf(axis, w.startedAt), u1: uOf(axis, w.endedAt), label: `waited on you ${durationText(length)}` })
   }
   const gapIds = [...data.idleGaps].sort((a, b) => a.startedAt - b.startedAt)
@@ -148,7 +153,7 @@ export function riverLayout(data: RiverData, width: number): RiverLayout {
       ? { id, u0: b.u0, u1: b.u1, label: `idle ${durationText(b.t1 - b.t0)}`, wait: false }
       : { id, u0: b.u0, u1: b.u1, label: `waited on you ${durationText(held.reduce((n, w) => n + (w.endedAt - w.startedAt), 0))}`, wait: true }
   })
-  return { data, axis, width, plotWidth, stepU, waitSpans, breakSpans, waitsInBreaks }
+  return { data, axis, width, plotWidth, stepU, waitSpans, breakSpans, waitsInBreaks, waitBreaks }
 }
 
 export interface DotMark {
@@ -367,8 +372,7 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
     })
     breaks.push({ id: b.id, stream: cut(segments), axis: cut(axisSegments), wait: b.wait })
     if (b.wait) {
-      const ax = layout.axis.breaks[i]
-      for (const w of layout.data.waits) if (ax !== undefined && layout.waitsInBreaks.includes(w.id) && overlap(w.startedAt, w.endedAt, ax.t0, ax.t1) > 0) waitsInBreaks.push(w.id)
+      for (const [waitIndex, w] of layout.data.waits.entries()) if (layout.waitBreaks[waitIndex] === i) waitsInBreaks.push(w.id)
     }
     labels.push({ kind: b.wait ? 'wait' : 'idle', text: b.label, center: (x0 + x1) / 2 })
   }

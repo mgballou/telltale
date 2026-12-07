@@ -81,6 +81,7 @@ async function settle(): Promise<void> {
 }
 
 beforeEach(() => {
+  performance.clearMarks('runs:river-frame')
   rafQueue = new Map()
   nextRaf = 1
   clock = 1000
@@ -202,7 +203,11 @@ function scripted(pages: (req: RecordStepsRequest) => Reply<StepPage>): { client
 }
 
 const stateOf = (): RiverState => JSON.parse(screen.getByTestId('river').dataset['state'] ?? '{}') as RiverState
-const frameMarks = (): Record<string, unknown>[] => (performance.getEntriesByName('runs:river-frame') as PerformanceMark[]).map((m) => m.detail as Record<string, unknown>)
+const frameMarks = (): Record<string, unknown>[] => {
+  const marks = (performance.getEntriesByName('runs:river-frame') as PerformanceMark[]).map((m) => m.detail as Record<string, unknown>)
+  performance.clearMarks('runs:river-frame')
+  return marks
+}
 
 function pointer(canvas: HTMLElement, type: string, x: number, y: number, more: Record<string, number> = {}): void {
   const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y })
@@ -291,6 +296,24 @@ describe('River', () => {
     expect(stateOf().dots).toBe(26)
   })
 
+  it('keeps the selected step when the next page is appended', async () => {
+    const first = viewOf({ nextCursor: 'c-1', totalInWindow: 2_500 })
+    seq = 100
+    const more = [stepRow(T0 + 71 * MIN, 'Web')]
+    const { client } = scripted(() => ({ ok: true, value: { runId: first.run.id, window: null, rows: more, totalInWindow: 2_500, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }))
+    render(<River client={client} view={first} />)
+    const canvas = screen.getByTestId('river-canvas')
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }))
+    })
+    await settle()
+    expect(stateOf().complete).toBe(true)
+    expect(stateOf().steps).toBe(27)
+    expect(stateOf().selectedSequence).toBe(3)
+  })
+
   it('moves the selection one step with Left and Right', async () => {
     render(<River client={null} view={viewOf()} />)
     await settle()
@@ -361,6 +384,52 @@ describe('River', () => {
     const pannedState = stateOf()
     const span = zoomedIn.view.endU - zoomedIn.view.startU
     expect(pannedState.view.startU - zoomedIn.view.startU).toBeCloseTo((100 / zoomedIn.plot.width) * span, 9)
+  })
+
+  it('normalizes wheel pixels, lines, and pages', async () => {
+    const { rerender } = render(<River client={null} view={viewOf({ id: 'wheel-pixels' })} />)
+    await settle()
+    const canvas = screen.getByTestId('river-canvas')
+    const zoom = (deltaY: number, deltaMode: number) => {
+      act(() => {
+        canvas.dispatchEvent(new WheelEvent('wheel', { deltaY, deltaMode, clientX: W / 2, clientY: H / 2, bubbles: true, cancelable: true }))
+      })
+    }
+    zoom(-16, WheelEvent.DOM_DELTA_PIXEL)
+    await settle()
+    const pixelSpan = stateOf().view.endU - stateOf().view.startU
+    rerender(<River client={null} view={viewOf({ id: 'wheel-lines' })} />)
+    await settle()
+    zoom(-1, WheelEvent.DOM_DELTA_LINE)
+    await settle()
+    const lineSpan = stateOf().view.endU - stateOf().view.startU
+    expect(lineSpan).toBeCloseTo(pixelSpan, 10)
+    rerender(<River client={null} view={viewOf({ id: 'wheel-pages' })} />)
+    await settle()
+    zoom(-1, WheelEvent.DOM_DELTA_PAGE)
+    await settle()
+    const pageSpan = stateOf().view.endU - stateOf().view.startU
+    rerender(<River client={null} view={viewOf({ id: 'wheel-page-pixels' })} />)
+    await settle()
+    zoom(-H, WheelEvent.DOM_DELTA_PIXEL)
+    await settle()
+    expect(pageSpan).toBeCloseTo(stateOf().view.endU - stateOf().view.startU, 10)
+  })
+
+  it('releases a per-dot frame mark on read or after ten redraws', async () => {
+    render(<River client={null} view={viewOf()} />)
+    await settle()
+    const mark = (performance.getEntriesByName('runs:river-frame') as PerformanceMark[])[0]
+    expect((mark?.detail as Record<string, unknown> | undefined)?.['dotX']).toHaveLength(26)
+    const canvas = screen.getByTestId('river-canvas')
+    act(() => {
+      for (let i = 0; i < 10; i += 1) {
+        canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -1, clientX: W / 2, clientY: H / 2, bubbles: true, cancelable: true }))
+      }
+    })
+    await settle()
+    expect(performance.getEntriesByName('runs:river-frame')).toHaveLength(0)
+    expect(stateOf().frames).toBeGreaterThan(1)
   })
 })
 
@@ -434,6 +503,7 @@ describe('River, across runs and pages', () => {
   it('brings the step Left or Right selects into view', async () => {
     render(<River client={null} view={viewOf()} />)
     await settle()
+    const [mark] = frameMarks()
     const canvas = screen.getByTestId('river-canvas')
     // Zoom in at the right end, so the first step is out of view.
     act(() => {
@@ -441,7 +511,6 @@ describe('River, across runs and pages', () => {
     })
     await settle()
     const before = stateOf()
-    const [mark] = frameMarks()
     const firstU = (mark?.['dotU'] as number[])[0] ?? 0
     expect(firstU).toBeLessThan(before.view.startU)
     act(() => {
