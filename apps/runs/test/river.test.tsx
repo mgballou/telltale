@@ -9,7 +9,7 @@ import { act, cleanup, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { RecordController } from '../src/record/controller'
-import type { ReaderClient, RecordRow, RecordStepsRequest, RecordView, Reply, StepPage, StepRow } from '../src/reader/api'
+import type { ReaderClient, ReaderEvent, RecordRow, RecordStepsRequest, RecordView, Reply, StepPage, StepRow } from '../src/reader/api'
 import { WHOLE_RUN_PAGES, PAGE_ROWS } from '../src/river/river-data'
 import { River, RIVER_EMPTY_TEXT, RIVER_LOADING_TEXT } from '../src/river/river'
 import { RiverScene, readRiverPalette } from '../src/river/river-scene'
@@ -370,6 +370,26 @@ describe('River', () => {
     expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
     expect(stateOf().glyphs).toEqual([])
     expect(stateOf().lanesAbove).toBe(1)
+  })
+
+  it('says how much of a large run is read while it opens, and only this run’s', () => {
+    let tell: (event: ReaderEvent) => void = () => undefined
+    const client = {
+      subscribe: (handler: (event: ReaderEvent) => void) => {
+        tell = handler
+        return () => undefined
+      },
+    } as unknown as ReaderClient
+    render(<River client={client} view={null} runId="claude_code:run-1" />)
+    const loading = (): string => screen.getByTestId('river-loading').textContent
+    act(() => {
+      tell({ kind: 'record-progress', runId: runId('claude_code:run-2'), bytesDone: 1, bytesTotal: 2 })
+    })
+    expect(loading()).toBe(RIVER_LOADING_TEXT)
+    act(() => {
+      tell({ kind: 'record-progress', runId: runId('claude_code:run-1'), bytesDone: 41_200_000, bytesTotal: 96_000_000 })
+    })
+    expect(loading()).toBe(`${RIVER_LOADING_TEXT} 41.2 of 96.0 MB read`)
   })
 
   it('keeps the selected step when the next page is appended', async () => {

@@ -6,7 +6,8 @@
 // hover outside React, and the view span, selection and playhead on the page's controller. What the river drew goes straight to
 // `data-state` on its box as JSON counts, not through React state.
 //
-// States: Loading (`Loading run timeline…`) until the reply and the main stream's steps are in;
+// States: Loading (`Loading run timeline…`, with the bytes read for a large run) until the reply
+// and the main stream's steps are in;
 // Empty, a run with no tool call on its main stream, keeps the straight baseline under `No tool calls recorded in
 // this run`; Error is a red strip along the top, over whatever steps were read.
 
@@ -43,6 +44,8 @@ export interface RiverProps {
   readonly client: ReaderClient | null
   /** The run's `getRecordView` reply; null while it is out or when it failed. */
   readonly view: RecordView | null
+  /** The run being opened, so the loading line can say how much of it is read. */
+  readonly runId?: string
   /** Set when `getRecordView` failed: the strip's words. */
   readonly error?: string | null
   /** The page's selection, playhead and view; the river keeps its own when none is given. */
@@ -53,12 +56,27 @@ export interface RiverProps {
   readonly legend?: boolean
 }
 
+const megabytes = (bytes: number): string => (bytes / 1e6).toFixed(1)
+
+/** `41.2 of 96.0 MB read`, from the reader's `record-progress` for this run; null until one comes. */
+function useReadSoFar(client: ReaderClient | null, runId: string | undefined): string | null {
+  const [held, setHeld] = useState<{ readonly runId: string; readonly text: string } | null>(null)
+  useEffect(() => {
+    if (client === null || runId === undefined) return
+    return client.subscribe((event) => {
+      if (event.kind === 'record-progress' && event.runId === runId) setHeld({ runId, text: `${megabytes(event.bytesDone)} of ${megabytes(event.bytesTotal)} MB read` })
+    })
+  }, [client, runId])
+  return held !== null && held.runId === runId ? held.text : null
+}
+
 function writeState(el: HTMLElement | null, state: RiverState): void {
   if (el === null) return
   el.dataset['state'] = JSON.stringify(state)
 }
 
-export function River({ client, view, error = null, controller, footer, legend = true }: RiverProps) {
+export function River({ client, view, runId, error = null, controller, footer, legend = true }: RiverProps) {
+  const readSoFar = useReadSoFar(client, runId)
   const [own] = useState(() => new RecordController())
   const shared = controller ?? own
   const boxRef = useRef<HTMLDivElement>(null)
@@ -157,7 +175,7 @@ export function River({ client, view, error = null, controller, footer, legend =
       {loading ? (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
           <p role="status" data-testid="river-loading" className="font-mono text-data text-rx-dim">
-            {RIVER_LOADING_TEXT}
+            {readSoFar === null ? RIVER_LOADING_TEXT : `${RIVER_LOADING_TEXT} ${readSoFar}`}
           </p>
         </div>
       ) : null}

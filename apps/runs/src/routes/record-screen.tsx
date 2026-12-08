@@ -338,6 +338,7 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
             <River
               client={client}
               view={view}
+              runId={runId}
               error={state.kind === 'error' ? errorText(state.error) : null}
               controller={controller}
               legend={view?.playbackMode !== 'long'}
