@@ -61,6 +61,7 @@ import { checkIndexViewRequest, indexRowOf, indexViewKey, indexViewOf } from './
 import { checkRecordStepsRequest, checkStepDetailRequest, filterKeyOf, hashOf, pageOf, readCursor, rowsIn, stepDetailOf } from './record-steps'
 import type { RowFilter } from './record-steps'
 import { checkRecordViewRequest, recordViewOf, rowsOf } from './record-view'
+import { watchIndexChanges } from './index-change-pacer'
 import { checkSearchRequest, SearchIndex } from './search'
 import { checkCancelScan, checkNoParams, checkRescan, scanId } from './wire'
 import type { WslJobSource } from './wsl-job'
@@ -1039,14 +1040,18 @@ export class ReaderService {
     )
     const before = stampOf(this.#index)
     let seen = before
-    // A busy worker can run one tick late and the next on time, so the gap is kept by the clock.
-    const watch = setInterval(() => {
-      if (clock() - this.#lastChange < INDEX_CHANGED_GAP_MS) return
-      const now = stampOf(this.#index)
-      if (now === seen) return
-      seen = now
-      this.#changed('all', 'all')
-    }, INDEX_CHANGED_GAP_MS)
+    const cancelWatch = watchIndexChanges(
+      clock,
+      () => this.#lastChange,
+      () => stampOf(this.#index),
+      () => {
+        this.#changed('all', 'all')
+      },
+      INDEX_CHANGED_GAP_MS,
+      (current) => {
+        seen = current
+      },
+    )
 
     const files = this.ports.files({ signal: scan.controller.signal, mode: scan.mode })
     let update: ScanUpdate | null = null
@@ -1086,7 +1091,7 @@ export class ReaderService {
         error = { kind: 'internal', why: thrown instanceof FileAccessError ? `${thrown.reason}: ${thrown.message}` : reasonOf(thrown) }
       }
     } finally {
-      clearInterval(watch)
+      cancelWatch()
     }
     // A relabel during the scan reached the runs indexed before it; these runs took the old label.
     for (const scanned of scan.sources) {

@@ -21,7 +21,7 @@ const RANGES: readonly TimeRangeKey[] = ['24h', '7d', '30d', 'all']
  * The est. $ sum's kind, whether it holds any dollars, and its run counts. The figure
  * itself stays out: a check prints only whether it is there.
  */
-function costCountsOf(cost: IndexView['visibleCostEstimate']) {
+export function costCountsOf(cost: IndexView['visibleCostEstimate']) {
   const partial = cost.kind === 'unpriced' && cost.partialDollars !== undefined
   return {
     cost: cost.kind,
