@@ -1,0 +1,218 @@
+/// <reference lib="dom" />
+// `record-perf`: the record page measured in the built app.
+//
+//   node scripts/app-check.mjs record-perf --timeout 300                  your logs
+//   node scripts/app-check.mjs record-perf --spec-dataset --timeout 300   the fictional corpus
+//
+// Opens the largest transcript and a median run from Ctrl+K, times the reply and the first full
+// frame and counts progress reports; on the run with the most steps times zoom, pan, play at 8×
+// and a hover sweep; times paging and step detail; then opens the four largest runs in a row and
+// reads the memory held. Every number prints first; the check then fails naming each budget missed.
+
+import { execFileSync } from 'node:child_process'
+import { statSync } from 'node:fs'
+
+import type { CheckContext } from '../app-check/check-api.ts'
+import { defineCheck } from '../app-check/check-api.ts'
+import { marksFrom, num, sleep, Stream } from '../app-check-m1/scan.ts'
+import { gpuInfo } from './canvas-bench.ts'
+import type { IndexedRun } from './record-ui.ts'
+import { calls, indexRows, lastCall, medianBySteps, most, openRiver, page, percentile, prepareRecord, quiet, riverFrameOf, stateWhen, timed, timingText } from './record-ui.ts'
+
+const BUDGET = { largestReplyMs: 2000, medianReplyMs: 100, frameP95Ms: 17, stepsP95Ms: 100, detailP95Ms: 100, memoryBytes: 1e9 } as const
+
+const mb = (bytes: number): string => `${(bytes / 1e6).toFixed(1)} MB`
+const sizeOf = (run: IndexedRun): number => {
+  try {
+    return statSync(run.path).size
+  } catch {
+    return 0
+  }
+}
+
+/** Opens a run through the palette, as a person does; false when its title does not list it. */
+async function fromPalette(ctx: CheckContext, run: IndexedRun): Promise<number | null> {
+  await ctx.page.evaluate("window.location.hash = '#/'")
+  await ctx.page.getByTestId('app-shell').waitFor()
+  await sleep(300)
+  await ctx.page.keyboard.press('Control+k')
+  const input = ctx.page.getByTestId('search-palette-input')
+  await input.waitFor({ timeout: 10_000 })
+  await input.fill(run.title.slice(0, 60))
+  const item = ctx.page.locator(`[data-testid="search-palette-item"][data-run-id="${run.runId}"]`)
+  try {
+    await item.waitFor({ timeout: 5000 })
+  } catch {
+    await ctx.page.keyboard.press('Escape')
+    return null
+  }
+  await item.hover()
+  const t0 = num(await ctx.page.evaluate('performance.now()'))
+  await ctx.page.keyboard.press('Enter')
+  return t0
+}
+
+async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: number, misses: string[]): Promise<void> {
+  const frameFrom = (await marksFrom(ctx, 'runs:river-frame', 0)).length
+  const progressFrom = (await marksFrom(ctx, 'runs:record-progress', 0)).length
+  const since = await lastCall(ctx)
+  let t0 = await fromPalette(ctx, run)
+  const how = t0 === null ? 'by its address (its title did not list it in Ctrl+K)' : 'from Ctrl+K'
+  if (t0 === null) {
+    t0 = num(await ctx.page.evaluate(`(() => { const t = performance.now(); window.location.hash = ${JSON.stringify(`#/run/${encodeURIComponent(run.runId)}`)}; return t })()`))
+  }
+  const frame = await riverFrameOf(ctx, run.runId, frameFrom)
+  const view = (await calls(ctx, since)).find((c) => c['call'] === 'getRecordView' && c['runId'] === run.runId)
+  const marks = await marksFrom(ctx, 'runs:record-call', 0)
+  const reply = marks.find((m) => m.detail['n'] === view?.['n'])
+  const progress = (await marksFrom(ctx, 'runs:record-progress', progressFrom)).filter((m) => m.detail['runId'] === run.runId)
+  const replyMs = (reply?.at ?? Number.NaN) - t0
+  const last = progress.at(-1)
+  ctx.info(`${label} open`, `${how}: ${mb(sizeOf(run))} root file, ${String(run.steps)} steps, ${String(run.subAgents)} sub-agents; reply ${replyMs.toFixed(0)} ms after Enter (reader ${num(view?.['readerMs']).toFixed(0)} ms); first full frame ${(frame.at - t0).toFixed(0)} ms`)
+  ctx.info(
+    `${label} progress`,
+    progress.length === 0 ? 'no record-progress (a small run)' : `${String(progress.length)} reports shown, first at ${((progress[0]?.at ?? 0) - t0).toFixed(0)} ms, last at ${((last?.at ?? 0) - t0).toFixed(0)} ms with ${mb(num(last?.detail['bytesDone']))} of ${mb(num(last?.detail['bytesTotal']))} read`,
+  )
+  ctx.timing(`${label}: Enter to reply`, Math.round(replyMs))
+  if (!(replyMs <= budget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(budget)})`)
+}
+
+/** The largest working set the app's processes hold, and the reader worker's heap when it says. */
+async function memory(ctx: CheckContext): Promise<{ readonly processes: number; readonly heap: number | null }> {
+  const script = `$all = Get-CimInstance Win32_Process; $ids = @(${String(ctx.pid)}); do { $n = $ids.Count; $ids += $all | Where-Object { $ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId } | ForEach-Object { $_.ProcessId } } while ($ids.Count -gt $n); ($all | Where-Object { $ids -contains $_.ProcessId } | Measure-Object -Property PrivatePageCount -Maximum).Maximum`
+  const processes = Number(execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' }).trim())
+  let heap: number | null = null
+  for (const worker of ctx.page.workers()) {
+    const used: unknown = await worker.evaluate('performance.memory?.usedJSHeapSize ?? null')
+    if (typeof used === 'number') heap = Math.max(heap ?? 0, used)
+  }
+  return { processes, heap }
+}
+
+async function run(ctx: CheckContext): Promise<void> {
+  const rows = await indexRows(ctx)
+  const stream = new Stream(ctx)
+  const misses: string[] = []
+  const screen = (await ctx.page.evaluate('({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio })')) as { w: number; h: number; dpr: number }
+  const gpu = await gpuInfo(ctx)
+  ctx.info('window', `${String(screen.w)} × ${String(screen.h)} CSS px at DPR ${String(screen.dpr)}`)
+  ctx.info('gpu', gpu.onGpu ? 'Canvas 2D drew on the GPU' : 'Canvas 2D drew in software: these frame rates are a floor')
+
+  const bySize = [...rows].sort((a, b) => sizeOf(b) - sizeOf(a))
+  const largest = bySize[0]
+  if (largest === undefined) throw new Error('No runs')
+
+  await ctx.step('the largest transcript opens', async () => {
+    await open(ctx, 'largest', largest, BUDGET.largestReplyMs, misses)
+  })
+  await ctx.step('a median run opens', async () => {
+    await open(ctx, 'median', medianBySteps(rows.filter((r) => r.steps > 0)), BUDGET.medianReplyMs, misses)
+  })
+
+  const busiest = most(rows, (r) => r.steps)
+  await ctx.step('frames while zooming, panning, playing and hovering on the run with the most steps', async () => {
+    await openRiver(ctx, busiest.runId)
+    await sleep(1000)
+    const s = await stateWhen(ctx, 'no state', (q) => q.complete, ctx.timeoutSeconds * 1000)
+    const p = await page(ctx)
+    const mid = { x: p.rect.left + s.plot.left + s.plot.width / 2, y: p.rect.top + s.plot.y0 + 40 }
+    ctx.info('frames run', `${busiest.runId}: ${String(busiest.steps)} steps, ${String(s.steps)} on the river`)
+    const phases: readonly (readonly [string, () => Promise<void>])[] = [
+      ['zoom in', async () => {
+        await ctx.page.mouse.move(mid.x, mid.y)
+        for (let i = 0; i < 60; i += 1) {
+          await ctx.page.mouse.wheel(0, -60)
+          await sleep(16)
+        }
+      }],
+      ['pan', async () => {
+        await ctx.page.mouse.move(mid.x, mid.y)
+        await ctx.page.mouse.down()
+        for (let i = 0; i < 90; i += 1) {
+          await ctx.page.mouse.move(mid.x + Math.sin(i / 12) * s.plot.width * 0.4, mid.y)
+          await sleep(16)
+        }
+        await ctx.page.mouse.up()
+      }],
+      ['zoom out', async () => {
+        await ctx.page.mouse.move(mid.x, mid.y)
+        for (let i = 0; i < 60; i += 1) {
+          await ctx.page.mouse.wheel(0, 60)
+          await sleep(16)
+        }
+      }],
+      ['play at 8×', async () => {
+        const speed = ctx.page.getByRole('button', { name: /^Speed / })
+        while ((await speed.textContent()) !== '8×') await speed.click()
+        await ctx.page.getByRole('button', { name: 'Play' }).click()
+        await sleep(2500)
+        await ctx.page.getByTestId('river-canvas').focus()
+        const pause = ctx.page.getByRole('button', { name: 'Pause' })
+        if ((await pause.count()) > 0) await pause.click()
+      }],
+      ['hover sweep', async () => {
+        for (let i = 0; i <= 90; i += 1) {
+          await ctx.page.mouse.move(p.rect.left + s.plot.left + (s.plot.width * i) / 90, p.rect.top + s.plot.y0)
+          await sleep(16)
+        }
+      }],
+    ]
+    for (const [name, act] of phases) {
+      const t = await timed(ctx, act)
+      ctx.info(name, timingText(t))
+      if (!(t.p95 <= BUDGET.frameP95Ms)) misses.push(`${name} frame p95 ${t.p95.toFixed(1)} ms (budget ${String(BUDGET.frameP95Ms)})`)
+    }
+  })
+
+  await ctx.step('paging and step detail reply times', async () => {
+    await quiet(ctx)
+    const since = await lastCall(ctx)
+    const viewport = ctx.page.locator('[data-testid="step-table"] [data-slot="table-viewport"]')
+    for (let i = 1; i <= 20; i += 1) {
+      await viewport.evaluate((v, share) => {
+        v.scrollTop = (v.scrollHeight * share) / 20
+      }, i)
+      await sleep(120)
+    }
+    await viewport.evaluate((v) => {
+      v.scrollTop = 0
+    })
+    await sleep(200)
+    await ctx.page.locator('[data-testid="step-table"] tr[data-row-id] td').first().click()
+    for (let i = 0; i < 40; i += 1) {
+      await ctx.page.keyboard.press('ArrowDown')
+      await sleep(120)
+    }
+    const got = await calls(ctx, since)
+    for (const [call, budget] of [['getRecordSteps', BUDGET.stepsP95Ms], ['getStepDetail', BUDGET.detailP95Ms]] as const) {
+      const times = got.filter((c) => c['call'] === call && c['ok'] === true).map((c) => num(c['ms']))
+      if (times.length === 0) {
+        ctx.info(call, 'no call: the first page held every row')
+        continue
+      }
+      const p95 = percentile(times, 0.95)
+      ctx.info(call, `${String(times.length)} calls, p95 ${p95.toFixed(1)} ms, slowest ${Math.max(...times).toFixed(1)} ms (budget ${String(budget)} ms)`)
+      if (p95 > budget) misses.push(`${call} p95 ${p95.toFixed(0)} ms (budget ${String(budget)})`)
+    }
+  })
+
+  await ctx.step('memory after the four largest runs in a row', async () => {
+    for (const r of bySize.slice(0, 4)) await openRiver(ctx, r.runId)
+    await sleep(1000)
+    const note = await stream.until('records-held', () => stream.notes.filter((n) => n.detail['kind'] === 'records-held').at(-1))
+    const held = Array.isArray(note.detail['runIds']) ? note.detail['runIds'].length : 0
+    const m = await memory(ctx)
+    ctx.info('held', `${String(held)} runs held, ${mb(num(note.detail['bytes']))} of files; ${m.heap === null ? 'the worker reports no heap' : `reader worker heap ${mb(m.heap)}`}; largest app process ${mb(m.processes)} private`)
+    const judged = m.heap ?? m.processes
+    if (judged > BUDGET.memoryBytes) misses.push(`${m.heap === null ? 'largest process' : 'reader heap'} ${mb(judged)} (budget 1,000 MB)`)
+  })
+
+  if (misses.length > 0) throw new Error(`Over budget: ${misses.join('; ')}`)
+}
+
+export default defineCheck({
+  description: 'The record page measured: open times with progress, frame times in five phases, reply times and memory after the four largest runs.',
+  flags: ['--spec-dataset'],
+  prepare: prepareRecord,
+  run,
+})

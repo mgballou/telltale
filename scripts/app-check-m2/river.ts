@@ -38,6 +38,8 @@ import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
 import { isRecord, marksFrom, num, openReadouts, seedWarmProfile, sleep, SOURCES_CONFIG, str, Stream } from '../app-check-m1/scan.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
+import type { RiverState } from './record-ui.ts'
+import { numbers, openRiver, page, records, until } from './record-ui.ts'
 import type { Manifest } from './corpus.ts'
 import { MANIFEST, ROOT_OF } from './corpus.ts'
 import type { Row } from './record.ts'
@@ -115,95 +117,7 @@ function prepare(profile: string, args: readonly string[]): void {
   } else seedWarmProfile(profile, ['--warm'])
 }
 
-/** The river's `data-state`, as the scene writes it. */
-interface RiverState {
-  readonly runId: string | null
-  readonly steps: number
-  readonly complete: boolean
-  readonly dots: number
-  readonly view: { readonly startU: number; readonly endU: number }
-  readonly plot: { readonly left: number; readonly width: number; readonly y0: number; readonly axisY: number }
-  readonly breakXs: readonly { readonly stream: readonly [number, number]; readonly axis: readonly [number, number] }[]
-  readonly labels: number
-  readonly hovered: string | null
-  readonly hoverRings: number
-  readonly selected: string | null
-  readonly selectedSequence: number | null
-}
-
-interface Page {
-  readonly status: string
-  readonly state: RiverState | null
-  readonly empty: string
-  readonly rect: { readonly left: number; readonly top: number; readonly width: number; readonly height: number }
-  readonly tooltip: Record<string, string> | null
-  readonly legend: readonly string[]
-}
-
-function readRiver(): Page {
-  const box = document.querySelector<HTMLElement>('[data-testid="river"]')
-  const canvas = document.querySelector<HTMLElement>('[data-testid="river-canvas"]')
-  const r = canvas?.getBoundingClientRect()
-  const raw = box?.dataset['state']
-  const tip = document.querySelector('[data-testid="tooltip"]')
-  const parts: Record<string, string> = {}
-  if (tip !== null) {
-    for (const el of tip.querySelectorAll<HTMLElement>('[data-part]')) parts[el.dataset['part'] ?? ''] = el.textContent.trim()
-    parts['cost'] = tip.querySelector('[data-slot="tooltip-cost"]')?.textContent.trim() ?? ''
-    parts['tokens'] = tip.querySelector('[data-slot="tooltip-tokens"]')?.textContent.trim() ?? ''
-    parts['kind'] = tip.querySelector<HTMLElement>('[data-slot="tooltip"]')?.dataset['kind'] ?? ''
-  }
-  return {
-    status: box?.dataset['status'] ?? '',
-    state: raw === undefined ? null : (JSON.parse(raw) as RiverState),
-    empty: document.querySelector('[data-testid="river-empty"]')?.textContent.trim() ?? '',
-    rect: { left: r?.left ?? 0, top: r?.top ?? 0, width: r?.width ?? 0, height: r?.height ?? 0 },
-    tooltip: tip === null ? null : parts,
-    legend: [...document.querySelectorAll('[aria-label="River legend"] li')].map((li) => li.textContent.trim()),
-  }
-}
-
-const page = (ctx: CheckContext): Promise<Page> => ctx.page.evaluate(readRiver)
-const frames = (ctx: CheckContext): Promise<void> => ctx.page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))))
-
-/** Polls the page until `test` holds, or fails naming `what`. */
-async function until(ctx: CheckContext, what: string, test: (p: Page) => boolean, ms = 5000): Promise<Page> {
-  const deadline = Date.now() + ms
-  for (;;) {
-    const p = await page(ctx)
-    if (test(p)) return p
-    if (Date.now() > deadline) throw new Error(`${what} (river status ${p.status})`)
-    await sleep(50)
-  }
-}
-
-const numbers = (v: unknown): number[] => (Array.isArray(v) ? v.map(num) : [])
-const records = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? v.filter(isRecord) : [])
 const pair = (v: unknown): { x0: number; x1: number } => (isRecord(v) ? { x0: num(v['x0']), x1: num(v['x1']) } : { x0: Number.NaN, x1: Number.NaN })
-
-/**
- * Sets `#/run/<id>` and waits for the river's first full frame of that run. The time runs from
- * the hash change to the frame's mark, both on the page's clock.
- */
-async function openRiver(ctx: CheckContext, runId: string): Promise<{ readonly mark: Mark; readonly ms: number }> {
-  const hash = `#/run/${encodeURIComponent(runId)}`
-  if ((await ctx.page.evaluate(() => window.location.hash)) === hash) {
-    await ctx.page.evaluate("window.location.hash = '#/'")
-    await ctx.page.waitForFunction(() => document.querySelector<HTMLElement>('[data-testid="app-shell"]')?.dataset['screen'] === 'index', undefined, { timeout: 10_000 })
-  }
-  const from = (await marksFrom(ctx, 'runs:river-frame', 0)).length
-  const t0: unknown = await ctx.page.evaluate(`(() => { const t = performance.now(); window.location.hash = ${JSON.stringify(hash)}; return t })()`)
-  const deadline = Date.now() + ctx.timeoutSeconds * 1000
-  for (;;) {
-    const mark = (await marksFrom(ctx, 'runs:river-frame', from)).find((m) => m.detail['runId'] === runId)
-    if (mark !== undefined) {
-      await frames(ctx)
-      return { mark, ms: mark.at - num(t0) }
-    }
-    if (Date.now() > deadline) throw new Error(`The river never drew ${runId} whole`)
-    await sleep(100)
-  }
-}
 
 /**
  * One run's first full frame against its reply: dots, wait gaps and breaks counted, each break
@@ -214,7 +128,8 @@ function checkFrame(ctx: CheckContext, label: string, mark: Mark, ms: number): R
   const d = mark.detail
   const stepCount = num(d['stepCount'])
   const mainSteps = stepCount - num(d['subAgentSteps'])
-  const dots = num(d['dots'])
+  const dots = num(d['streamDots'])
+  const onStream = num(d['streamSteps'])
   const waitGaps = records(d['waitGaps'])
   const inBreaks = Array.isArray(d['waitsInBreaks']) ? d['waitsInBreaks'].length : 0
   const breaks = records(d['breaks'])
@@ -222,13 +137,13 @@ function checkFrame(ctx: CheckContext, label: string, mark: Mark, ms: number): R
   const plotWidth = num(plot['width'])
   const idle = num(d['replyIdleGaps'])
   const waits = num(d['replyWaits'])
-  ctx.info(`${label} dots`, `${String(dots)} step dots drawn; main stream holds ${String(mainSteps)} (${String(stepCount)} steps less ${String(num(d['subAgentSteps']))} in sub-agents); the river holds ${String(num(d['steps']))}`)
+  ctx.info(`${label} dots`, `${String(dots)} step dots on the main stream, which holds ${String(mainSteps)} (${String(stepCount)} steps less ${String(num(d['subAgentSteps']))} in sub-agents); ${String(num(d['dots']) - dots)} dots on lanes`)
   ctx.info(`${label} waits`, `${String(waitGaps.length)} dashed wait gaps and ${String(inBreaks)} waits squeezed in a break, against ${String(waits)} waits in the reply (run says ${String(num(d['waitCount']))})`)
   const streamCuts = breaks.filter((b) => isRecord(b['stream'])).length
   const axisCuts = breaks.filter((b) => isRecord(b['axis'])).length
   ctx.info(`${label} breaks`, `${String(streamCuts)} on the stream and ${String(axisCuts)} on the axis, against ${String(idle)} idle gaps`)
   ctx.timing(`${label}: hash change to first full frame`, Math.round(ms))
-  if (dots !== mainSteps || num(d['steps']) !== mainSteps) throw new Error(`${label}: ${String(dots)} dots for ${String(mainSteps)} main-stream steps`)
+  if (dots !== mainSteps || onStream !== mainSteps) throw new Error(`${label}: ${String(dots)} dots for ${String(mainSteps)} main-stream steps`)
   if (waitGaps.length + inBreaks !== waits || waits !== num(d['waitCount'])) throw new Error(`${label}: ${String(waitGaps.length)} + ${String(inBreaks)} waits drawn for ${String(waits)}`)
   if (streamCuts !== idle || axisCuts !== idle) throw new Error(`${label}: ${String(streamCuts)} stream and ${String(axisCuts)} axis breaks for ${String(idle)} idle gaps`)
 
@@ -250,7 +165,7 @@ function checkFrame(ctx: CheckContext, label: string, mark: Mark, ms: number): R
   const labels = records(d['labels'])
   const waitLabels = labels.filter((l) => l['kind'] === 'wait').map((l) => str(l['text']))
   const badLabels = waitLabels.filter((t) => !/^waited on you \d+(d|h|m|s)( \d+(h|m|s))?$/.test(t))
-  const dotX = numbers(d['dotX'])
+  const dotX = numbers(d['streamX'])
   const inside = waitGaps.flatMap((g) => dotX.filter((x) => x > num(g['x0']) + SAME_PX && x < num(g['x1']) - SAME_PX))
   ctx.info(
     `${label} wait gaps`,
@@ -268,6 +183,7 @@ async function checkMotion(ctx: CheckContext, label: string, d: Record<string, u
   const seqs = numbers(d['dotSeq'])
   const us = numbers(d['dotU'])
   const dotX = numbers(d['dotX'])
+  const dotY = numbers(d['dotY'])
   let p = await page(ctx)
   const st0 = p.state
   if (st0 === null) throw new Error(`${label}: the river wrote no state`)
@@ -279,7 +195,7 @@ async function checkMotion(ctx: CheckContext, label: string, d: Record<string, u
   // Hover: a dot with room either side, so the pointer can only mean it.
   const lonely = dotX.findIndex((x, i) => i > 0 && x - (dotX[i - 1] ?? -1e9) > 16 && (dotX[i + 1] ?? 1e9) - x > 16)
   if (lonely < 0) throw new Error(`${label}: no dot stands apart enough to hover`)
-  const at = toPage(dotX[lonely] ?? 0, plot.y0)
+  const at = toPage(dotX[lonely] ?? 0, dotY[lonely] ?? plot.y0)
   await ctx.page.mouse.move(at.x, at.y)
   p = await until(ctx, `${label}: hovering a dot showed no card`, (q) => q.tooltip !== null && q.state?.hovered !== null)
   const tip = p.tooltip ?? {}

@@ -83,7 +83,7 @@ export function RecordReadout({ reader }: { readonly reader: StartedReader | nul
       setSaid(`rows: ${reply.error.kind}`)
       return
     }
-    const list = reply.value.projectGalaxies.flatMap((g) => g.runs.map(({ row }) => ({ runId: row.runId, path: row.rootFilePath, projectId: row.projectId, wallMs: Number(row.wallDuration), ...figuresOf(row) })))
+    const list = reply.value.projectGalaxies.flatMap((g) => g.runs.map(({ row }) => ({ runId: row.runId, title: row.title, path: row.rootFilePath, projectId: row.projectId, wallMs: Number(row.wallDuration), ...figuresOf(row) })))
     performance.mark('runs:record-rows', { detail: { rows: list } })
     setSaid(`rows: ${String(list.length)}`)
   }

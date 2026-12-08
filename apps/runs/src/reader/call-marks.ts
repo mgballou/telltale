@@ -1,0 +1,56 @@
+// Marks the record page's reader calls on the performance timeline, so a check on the built app
+// reads what was asked and how long it took: `runs:record-call` per reply and
+// `runs:record-progress` per progress report. A mark holds ids, counts and times only.
+
+import type { CallMessage, Transport } from './api'
+
+export const CALL_MARK = 'runs:record-call'
+export const PROGRESS_MARK = 'runs:record-progress'
+const MARKED = new Set(['getRecordView', 'getRecordSteps', 'getStepDetail'])
+/** Marks held before the oldest are dropped. */
+const KEPT = 2000
+
+const field = (value: unknown, key: string): unknown => (typeof value === 'object' && value !== null ? Reflect.get(value, key) : undefined)
+
+function mark(name: string, detail: unknown): void {
+  if (performance.getEntriesByName(name, 'mark').length >= KEPT) performance.clearMarks(name)
+  performance.mark(name, { detail })
+}
+
+export function markedTransport(transport: Transport): Transport {
+  const asked = new Map<number, { readonly message: CallMessage; readonly at: number }>()
+  let n = 0
+  return {
+    send(message) {
+      if ('call' in message && MARKED.has(message.call)) asked.set(message.id, { message, at: performance.now() })
+      if ('cancel' in message) asked.delete(message.id)
+      transport.send(message)
+    },
+    onMessage: (handler) =>
+      transport.onMessage((message) => {
+        if ('event' in message) {
+          const e = message.event
+          if (e.kind === 'record-progress') mark(PROGRESS_MARK, { runId: e.runId, bytesDone: e.bytesDone, bytesTotal: e.bytesTotal })
+        } else {
+          const held = asked.get(message.id)
+          if (held !== undefined) {
+            asked.delete(message.id)
+            n += 1
+            const { params, call } = held.message
+            const rows = message.ok ? field(message.result, 'rows') : undefined
+            mark(CALL_MARK, {
+              n,
+              call,
+              runId: field(params, 'runId') ?? null,
+              sessionIds: field(params, 'sessionIds') ?? null,
+              ok: message.ok,
+              ms: performance.now() - held.at,
+              readerMs: message.ok ? message.meta.elapsed : null,
+              rows: Array.isArray(rows) ? rows.length : null,
+            })
+          }
+        }
+        handler(message)
+      }),
+  }
+}

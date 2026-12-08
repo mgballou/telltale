@@ -139,6 +139,8 @@ export interface RiverState {
   /** The hours drawn as one mark each, with each mark's place and count. */
   readonly glyphs: readonly { readonly x: number; readonly y: number; readonly count: number }[]
   readonly pxPerSubAgent: number | null
+  /** What the last frame's script took to lay out and paint, in ms. */
+  readonly drawMs: number
   readonly frames: number
 }
 
@@ -188,6 +190,7 @@ export class RiverScene {
   private press: { readonly x: number; readonly view: ViewSpan; moved: boolean; readonly id: number } | null = null
   private markPending = false
   private lanesTold = ''
+  private drawMs = 0
   private frames = 0
   private readonly cleanups: (() => void)[] = []
 
@@ -273,6 +276,7 @@ export class RiverScene {
       playing: this.options.controller.playing,
       glyphs: (f?.glyphs ?? []).map((g) => ({ x: round(g.x, 2), y: round(g.y, 2), count: g.count })),
       pxPerSubAgent: f?.pxPerSubAgent == null ? null : round(f.pxPerSubAgent, 3),
+      drawMs: round(this.drawMs, 2),
       frames: this.frames,
     }
   }
@@ -351,9 +355,11 @@ export class RiverScene {
       queueMicrotask(this.publish)
       return false
     }
+    const from = performance.now()
     const frame = riverFrame(layout, this.view, { width, height }, { measure: this.measure, fold: this.options.controller.fold, ...(this.options.timeZone === undefined ? {} : { timeZone: this.options.timeZone }) })
     this.frameModel = frame
     this.paint(ctx, frame)
+    this.drawMs = performance.now() - from
     if (this.markPending && this.meta !== null) {
       this.markPending = false
       performance.mark(RIVER_FRAME_MARK, { detail: this.markDetail(layout, frame) })
@@ -386,6 +392,8 @@ export class RiverScene {
       steps: layout.data.steps.length,
       dots: f.dots.length,
       dotX: f.dots.map((d) => round(d.x, 2)),
+      dotY: f.dots.map((d) => round(d.y, 2)),
+      streamX: f.dots.filter((d) => d.y === f.y0).map((d) => round(d.x, 2)),
       dotR: f.dots.map((d) => round(d.r, 2)),
       dotU: Array.from(layout.stepU, (u) => round(u, 7)),
       dotSeq: layout.data.steps.map((s) => s.sequenceIndex),
