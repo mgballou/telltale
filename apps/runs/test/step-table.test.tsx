@@ -171,6 +171,12 @@ describe('StepDetail', () => {
     expect(s.details).toEqual([])
   })
 
+  it('says there is nothing to inspect for a run with no steps', () => {
+    const s = scripted({})
+    render(<StepDetail client={s.client} view={viewOf({ rows: [] })} controller={new RecordController()} />)
+    expect(panel().textContent).toBe('This run has no steps to inspect.')
+  })
+
   it('shows a command and its output, the failing lines in red', async () => {
     const { details } = await shown('s-2', detailOf(80, { command: 'make check', isError: true, outputPreview: 'ran 7\nFAIL made-up.test\ndone', costShare: { kind: 'priced', dollars: dollars(0.2), priceTableVersion: PRICES_VERSION } }))
     expect(details).toEqual(['s-2'])

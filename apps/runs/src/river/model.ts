@@ -64,6 +64,8 @@ export const GROUP_PX = 4
 /** A group's mark stands this far off the stream. */
 const GLYPH_RISE_PX = 20
 const GLYPH_REACH_PX = 8
+/** Two counts closer than this read as one number. */
+const GLYPH_COUNT_GAP_PX = 14
 
 /** Which hours of a grouped run are open: those in `hours`, or every one. */
 export interface Fold {
@@ -598,7 +600,7 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
     const y = y0 + (side === 0 ? -1 : 1) * GLYPH_RISE_PX
     const width = options.measure(String(g.subAgentCount))
     const from = gx - width / 2
-    const clear = from >= (labelEnds[side] ?? 0) + 3
+    const clear = from >= (labelEnds[side] ?? 0) + GLYPH_COUNT_GAP_PX
     if (clear) labelEnds[side] = from + width
     glyphs.push({ bucket: g.bucketStart, count: g.subAgentCount, x: gx, y, label: clear ? { x: from, y: side === 0 ? y - 8 : y + 16 } : null })
   }
@@ -606,6 +608,16 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
   const lanes: LaneMark[] = []
   const spawns: { id: string; x: number; y: number }[] = []
   const laneLabels: { id: string; text: string; x: number; y: number }[] = []
+  // Where the next lane on a row starts, so a name past a short lane stops before it.
+  const nextStart = new Map<string, number>()
+  const later = new Map<number, number>()
+  for (let i = layout.laneSpans.length - 1; i >= 0; i -= 1) {
+    const l = layout.laneSpans[i]
+    if (l === undefined || hidden.has(l.agent.id)) continue
+    nextStart.set(l.agent.id, later.get(l.agent.lane) ?? Number.POSITIVE_INFINITY)
+    later.set(l.agent.lane, x(l.u0))
+  }
+  const namedTo = new Map<number, number>()
   for (const l of layout.laneSpans) {
     const x0 = x(l.u0)
     const x1 = x(l.u1)
@@ -616,9 +628,13 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
     lanes.push({ id: agent.id, x0, x1, y, fromY: (agent.parentId === null ? undefined : yOfAgent.get(agent.parentId)) ?? y0, faint })
     if (l.ownMark && x0 >= left && x0 <= right) spawns.push({ id: agent.id, x: x0, y: y0 })
     if (!labelled || faint || spacing < LANE_LABEL_MIN_SPACING_PX) continue
-    const text = `${l.name} · ${String(agent.stepCount)} ${agent.stepCount === 1 ? 'step' : 'steps'}`
-    const from = Math.max(left, x0) + 4
-    if (from + options.measure(text) + 4 > Math.min(right, x1)) continue
+    const steps = `${String(agent.stepCount)} ${agent.stepCount === 1 ? 'step' : 'steps'}`
+    // The name may run past its lane, as far as the next lane on the row or the plot's edge.
+    const from = Math.max(left, x0, namedTo.get(agent.lane) ?? left) + 4
+    const room = Math.min(right, nextStart.get(agent.id) ?? right)
+    const text = [`${l.name} · ${steps}`, steps].find((t) => from + options.measure(t) + 4 <= room)
+    if (text === undefined) continue
+    namedTo.set(agent.lane, from + options.measure(text))
     laneLabels.push({ id: agent.id, text, x: from, y: agent.lane < 0 ? y - 7 : y + 15 })
   }
   const laneNote = layout.lanesAtPeak > LANES_SHOWN ? `${String(layout.lanesAtPeak)} lanes on one side at peak; lanes past ${String(LANES_SHOWN)} are drawn faint on the outer lane` : null

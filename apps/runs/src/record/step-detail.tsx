@@ -18,6 +18,7 @@ import { diffLines } from './diff-lines'
 import { useSelection } from './use-selection'
 
 export const DETAIL_EMPTY_TEXT = 'Click a dot or select a row to inspect a step.'
+export const DETAIL_NO_STEPS_TEXT = 'This run has no steps to inspect.'
 export const DETAIL_LOADING_TEXT = 'Loading step payload…'
 
 /** While playing, the detail reads a step at most this often. */
@@ -174,7 +175,7 @@ export function StepDetail({ client, view, controller }: StepDetailProps) {
     kind = 'Wait'
     body = <WaitBody wait={wait} prompt={view.turns.find((t) => t.id === wait.turnId)?.previewText ?? null} />
   } else if (stepSelected === null) {
-    body = <p className="text-rx-dim">{DETAIL_EMPTY_TEXT}</p>
+    body = <p className="text-rx-dim">{view.run.stepCount === 0 ? DETAIL_NO_STEPS_TEXT : DETAIL_EMPTY_TEXT}</p>
   } else if (read === null) {
     kind = 'loading'
     body = <p className="text-rx-dim">{DETAIL_LOADING_TEXT}</p>

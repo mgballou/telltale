@@ -105,7 +105,18 @@ describe('sub-agent lanes', () => {
     expect(g.laneLabels.map((l) => l.text)).toContain('sub-agent A · 2 steps')
     expect(g.laneLabels.map((l) => l.text)).toContain('Explore · 7 steps')
     // Squeezed into a narrow window, no lane holds its name.
-    expect(frameOf(typed, WHOLE, { width: 300, height: 300 }).laneLabels).toEqual([])
+    expect(frameOf(typed, WHOLE, { width: 90, height: 300 }).laneLabels).toEqual([])
+  })
+
+  it('lets a name run past a short lane into the clear, and shortens it where another lane starts', () => {
+    const size = { width: 700, height: 300 }
+    const alone = frameOf(run(), WHOLE, size)
+    const [a] = alone.lanes
+    const name = alone.laneLabels.find((l) => l.id === 'a')
+    expect(name?.text).toBe('sub-agent A · 2 steps')
+    expect((name?.x ?? 0) + OPTS.measure(name?.text ?? '')).toBeGreaterThan(a?.x1 ?? 0)
+    const crowded = frameOf(run({ subAgents: [sub('c', m(22), m(23), -1)] }), WHOLE, size)
+    expect(crowded.laneLabels.find((l) => l.id === 'a')?.text).toBe('2 steps')
   })
 
   it('hangs a sub-agent’s own sub-agent from its parent’s lane, and leaves the stream solid under it', () => {

@@ -8,6 +8,7 @@ import { RecordController } from '../src/record/controller'
 import { PlaybackControls } from '../src/record/playback-controls'
 import type { PlaybackControlsProps } from '../src/record/playback-controls'
 import { squeezedAxis, uOf } from '../src/river/axis'
+import { PLOT_INSET_PX } from '../src/river/model'
 
 const MIN = 60_000
 const T0 = Date.UTC(2026, 10, 20, 9, 0)
@@ -136,6 +137,15 @@ describe('the long run’s controls', () => {
     expect(within(screen.getByRole('list', { name: 'River legend' })).getAllByRole('listitem')).toHaveLength(6)
     expect(screen.getByTestId('minimap')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Play' })).toBeTruthy()
+  })
+
+  it('puts the turn ticks, the map and its dates on the river’s own x range', () => {
+    shown({ mode: 'long' })
+    const inset = `${String(PLOT_INSET_PX)}px`
+    for (const id of ['playback-slider', 'minimap', 'minimap-dates']) expect(screen.getByTestId(id).style.marginInline).toBe(inset)
+    // The words sit above the track, so they take none of its width.
+    expect(screen.getByText('your turns').parentElement).toBe(screen.getByTestId('playback-slider').parentElement)
+    expect(screen.getByTestId('playback-slider').parentElement?.className).toContain('flex-col')
   })
 
   it('shows the river’s view as the brush, and dragging the brush moves the view', () => {

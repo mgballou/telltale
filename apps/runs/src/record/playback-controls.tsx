@@ -9,7 +9,7 @@
 // the controller's changes; React renders only when play, speed or the axis changes.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
+import type { CSSProperties, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { Chip } from '@/components/primitives/chip'
@@ -17,6 +17,7 @@ import { ColorLegend } from '@/components/primitives/color-legend'
 
 import { CanvasSurface } from '../canvas'
 import { tOf, uOf } from '../river/axis'
+import { PLOT_INSET_PX } from '../river/model'
 import type { RiverData } from '../river/model'
 import { readRiverPalette } from '../river/river-scene'
 import { RIVER_LEGEND } from '../river/river'
@@ -41,6 +42,8 @@ export interface PlaybackControlsProps {
 /** A press this close to the brush's edge, in px, resizes it; a brush narrower than twice that only moves. */
 const EDGE_PX = 6
 const MIN_VIEW = 0.002
+/** The long run's tracks share the river's x range, so one place is the same on all of them. */
+const ON_RIVER = { marginInline: PLOT_INSET_PX } as const
 const TIP_CHARS = 200
 
 const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(hi, v))
@@ -155,7 +158,7 @@ function Minimap({ controller, data }: { readonly controller: RecordController; 
   }
 
   return (
-    <div className="relative h-[30px] w-full touch-none overflow-hidden rounded-sm border border-rx-border" data-testid="minimap" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
+    <div className="relative h-[30px] touch-none overflow-hidden rounded-sm bg-rx-bar" style={ON_RIVER} data-testid="minimap" onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={up}>
       <canvas ref={canvasRef} className="block h-full w-full" aria-hidden="true" />
       <div ref={brushRef} className="pointer-events-none absolute inset-y-0 border border-rx-dim bg-[rgba(255,255,255,0.10)]" data-testid="minimap-brush" />
     </div>
@@ -233,7 +236,7 @@ export function PlaybackControls({ controller, mode, startedAt, wallDuration, st
     </>
   )
 
-  const slider = (children: ReactNode, className: string) => (
+  const slider = (children: ReactNode, className: string, style?: CSSProperties) => (
     <div
       ref={trackRef}
       role="slider"
@@ -242,7 +245,8 @@ export function PlaybackControls({ controller, mode, startedAt, wallDuration, st
       aria-valuemin={0}
       aria-valuemax={wallDuration}
       aria-disabled={off || undefined}
-      className={`relative min-w-0 flex-1 touch-none outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-rx-focus ${className}`}
+      style={style}
+      className={`relative min-w-0 touch-none outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-rx-focus ${className}`}
       data-testid="playback-slider"
       onKeyDown={onKeyDown}
       onPointerDown={(event) => {
@@ -278,7 +282,7 @@ export function PlaybackControls({ controller, mode, startedAt, wallDuration, st
             <div ref={fillRef} className="absolute left-0 top-1/2 h-[6px] -translate-y-1/2 rounded-full bg-rx-dim" />
             <div ref={thumbRef} className="absolute top-1/2 size-[12px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-rx-fg" data-testid="playback-thumb" />
           </>,
-          'h-[20px]',
+          'h-[20px] flex-1',
         )}
         {readout}
       </div>
@@ -286,15 +290,15 @@ export function PlaybackControls({ controller, mode, startedAt, wallDuration, st
   }
 
   return (
-    <div className={`flex shrink-0 flex-col gap-[4px] px-[10px] pt-[4px] pb-[4px] ${off ? 'opacity-45' : ''}`} data-testid="playback" data-mode="long">
-      <div className="flex items-center gap-[10px]">
+    <div className={`flex shrink-0 flex-col gap-[4px] pt-[4px] pb-[4px] ${off ? 'opacity-45' : ''}`} data-testid="playback" data-mode="long">
+      <div className="flex items-center gap-[10px] px-[10px]">
         {buttons}
         {grouping ? <GroupChip controller={controller} /> : null}
         <ColorLegend items={RIVER_LEGEND} ariaLabel="River legend" className="min-w-0 flex-1" />
         {readout}
       </div>
-      <div className="flex items-center gap-[8px]">
-        <span className="shrink-0 font-mono text-micro text-rx-dim">your turns</span>
+      <div className="flex flex-col">
+        <span className="font-mono text-micro text-rx-dim" style={ON_RIVER}>your turns</span>
         {slider(
           <>
             {axis === null
@@ -305,10 +309,11 @@ export function PlaybackControls({ controller, mode, startedAt, wallDuration, st
             <div ref={thumbRef} className="absolute inset-y-0 w-[2px] -translate-x-1/2 bg-rx-focus" data-testid="playback-thumb" />
           </>,
           'h-[16px]',
+          ON_RIVER,
         )}
       </div>
       <Minimap controller={controller} data={data} />
-      <div className="flex justify-between font-mono text-micro text-rx-dim" aria-hidden="true">
+      <div className="flex justify-between font-mono text-micro text-rx-dim" style={ON_RIVER} aria-hidden="true" data-testid="minimap-dates">
         {axis === null ? <span>&nbsp;</span> : [0, 0.25, 0.5, 0.75, 1].map((u) => <span key={u}>{dayText.format(tOf(axis, u))}</span>)}
       </div>
     </div>

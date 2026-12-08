@@ -67,6 +67,17 @@ describe('hour groups', () => {
     expect(f.lanes).toHaveLength(AGENTS.length)
   })
 
+  it('leaves out a count that would run into its neighbor’s', () => {
+    // Two hours a few px apart on the same side: the second keeps its mark and drops its number.
+    const near = [1, 2, 3].map((h) => ({ bucketStart: T0 + h * HOUR, startedAt: T0 + h * HOUR, subAgentIds: [`a-1-${String(h - 1)}`], subAgentCount: h }))
+    const f = frame({ ...DATA, groups: near })
+    expect(f.glyphs).toHaveLength(3)
+    const [first, , third] = f.glyphs
+    expect(first?.label).not.toBeNull()
+    expect((third?.x ?? 0) - (first?.x ?? 0)).toBeLessThan(20)
+    expect(third?.label).toBeNull()
+  })
+
   it('finds the glyph under the pointer', () => {
     const f = frame()
     const g = f.glyphs[1]

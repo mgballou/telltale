@@ -33,6 +33,8 @@ export const STEM_COLOR = '#4B5260'
 const STACKED_ALPHA = 0.35
 const SPAWN_RADIUS_PX = 4
 const STREAM_WIDTH_PX = 1.2
+/** A wait's dashes are heavier than the stream, so a short one still shows. */
+const WAIT_WIDTH_PX = 2
 /** A wait's dashes. */
 export const WAIT_DASH: readonly [number, number] = [5, 4]
 /** The ring on a hovered or selected dot: 1.5 px, 3 px out from the dot. */
@@ -466,6 +468,7 @@ export class RiverScene {
     }
     ctx.stroke()
     ctx.strokeStyle = p.wait
+    ctx.lineWidth = WAIT_WIDTH_PX
     ctx.setLineDash(WAIT_DASH)
     ctx.beginPath()
     for (const s of f.segments) {
@@ -563,14 +566,15 @@ export class RiverScene {
     ctx.strokeStyle = this.options.palette.ring
     ctx.lineWidth = 1
     ctx.beginPath()
-    ctx.moveTo(Math.round(x) + 0.5, LEGEND_BAND_PX - 18)
+    ctx.moveTo(Math.round(x) + 0.5, LEGEND_BAND_PX - 4)
     ctx.lineTo(Math.round(x) + 0.5, f.axisY)
     ctx.stroke()
     const wall = this.data.end - this.data.start
     const text = `${clockText(at.time - this.data.start, wall)} / ${clockText(wall, wall)}`
     const width = ctx.measureText(text).width
     ctx.fillStyle = this.options.palette.ring
-    ctx.fillText(text, x + 5 + width > f.width - 2 ? x - 5 - width : x + 5, LEGEND_BAND_PX - 8)
+    // Under the legend's row, so the two never meet.
+    ctx.fillText(text, x + 5 + width > f.width - 2 ? x - 5 - width : x + 5, LEGEND_BAND_PX + 6)
   }
 
   /** Each lane: up from the stream (or its parent's lane), along, and back down. */
