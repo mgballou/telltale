@@ -143,7 +143,10 @@ async function run(ctx: CheckContext): Promise<void> {
   })
 
   const busiest = most(rows, (r) => r.steps)
+  // Every page asked for from here on counts: playing pages the table as it goes.
+  let pagesSince = 0
   await ctx.step('frames while zooming, panning, playing and hovering on the run with the most steps', async () => {
+    pagesSince = await lastCall(ctx)
     await openRiver(ctx, busiest.runId)
     await sleep(1000)
     const s = await stateWhen(ctx, 'no state', (q) => q.complete, ctx.timeoutSeconds * 1000)
@@ -226,7 +229,7 @@ async function run(ctx: CheckContext): Promise<void> {
       await ctx.page.keyboard.press('ArrowDown')
       await sleep(120)
     }
-    const got = await calls(ctx, since)
+    const got = [...(await calls(ctx, pagesSince)).filter((c) => c['call'] === 'getRecordSteps'), ...(await calls(ctx, since)).filter((c) => c['call'] === 'getStepDetail')]
     for (const [call, budget] of [['getRecordSteps', BUDGET.stepsP95Ms], ['getStepDetail', BUDGET.detailP95Ms]] as const) {
       const times = got.filter((c) => c['call'] === call && c['ok'] === true).map((c) => num(c['ms']))
       if (times.length === 0) {
