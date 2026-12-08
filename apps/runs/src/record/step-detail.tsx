@@ -5,7 +5,7 @@
 
 import type { Step, StepId, Wait } from 'agent-logs'
 import { stepId as stepIdOf } from 'agent-logs'
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 
 import { durationText } from '@/lib/time-format'
@@ -25,6 +25,8 @@ export const DETAIL_LOADING_TEXT = 'Loading step payload…'
 const PLAY_EVERY_MS = 250
 /** The most lines of output or diff drawn; the reader sends up to 256 KB. */
 const MAX_LINES = 2000
+/** While playing, more than the panel can show: laying out thousands of lines drops frames. */
+const PLAYING_LINES = 60
 
 interface Read {
   readonly id: StepId
@@ -52,17 +54,17 @@ function useStepDetail(client: ReaderClient | null, view: RecordView, id: string
 
 const BOX = 'rounded-sm border border-rx-border bg-rx-bar px-[10px] py-[6px]'
 
-function more(count: number): ReactNode {
-  return count <= MAX_LINES ? null : <div className="text-rx-dim">{`${(count - MAX_LINES).toLocaleString('en-US')} more lines not shown`}</div>
+function more(count: number, drawn: number): ReactNode {
+  return count <= drawn ? null : <div className="text-rx-dim">{`${(count - drawn).toLocaleString('en-US')} more lines not shown`}</div>
 }
 
-function Output({ step }: { readonly step: Step }) {
+function Output({ step, max }: { readonly step: Step; readonly max: number }) {
   const text = step.outputPreview ?? ''
   if (text === '') return null
   const lines = text.replace(/\n$/, '').split('\n')
   return (
     <div className={`${BOX} overflow-x-auto`} data-testid="detail-output" data-lines={lines.length}>
-      {lines.slice(0, MAX_LINES).map((line, i) => {
+      {lines.slice(0, max).map((line, i) => {
         const fail = /\bFAIL(ED)?\b/.test(line) || (step.isError && /error|fail/i.test(line))
         return (
           <div key={i} data-line="" data-fail={fail || undefined} className={`min-h-[1.4em] whitespace-pre ${fail ? 'text-bad' : ''}`}>
@@ -70,22 +72,22 @@ function Output({ step }: { readonly step: Step }) {
           </div>
         )
       })}
-      {more(lines.length)}
+      {more(lines.length, max)}
     </div>
   )
 }
 
-function Diff({ text }: { readonly text: string }) {
+function Diff({ text, max }: { readonly text: string; readonly max: number }) {
   const lines = diffLines(text)
   return (
     <div className="overflow-x-auto rounded-sm border border-rx-border" data-testid="detail-diff" data-lines={lines.length}>
-      {lines.slice(0, MAX_LINES).map((l, i) => (
+      {lines.slice(0, max).map((l, i) => (
         <div key={i} data-line={l.kind} className={`flex whitespace-pre ${l.kind === 'add' ? 'bg-[var(--rx-diff-add-bg)] text-good' : l.kind === 'del' ? 'bg-[var(--rx-diff-del-bg)] text-bad' : l.kind === 'meta' ? 'text-rx-dim' : ''}`}>
           <span className="w-[44px] shrink-0 pr-[8px] text-right text-rx-dim select-none">{l.no ?? ''}</span>
           <span>{`${l.kind === 'add' ? '+' : l.kind === 'del' ? '-' : l.kind === 'context' ? ' ' : ''}${l.text}`}</span>
         </div>
       ))}
-      {more(lines.length)}
+      {more(lines.length, max)}
     </div>
   )
 }
@@ -106,7 +108,7 @@ function Files({ step }: { readonly step: Step }) {
 
 const seconds = (ms: number): string => (ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : durationText(ms))
 
-function StepBody({ step, lane }: { readonly step: Step; readonly lane: string | null }) {
+function StepBody({ step, lane, max }: { readonly step: Step; readonly lane: string | null; readonly max: number }) {
   const parts = [`Step ${step.sequenceIndex.toLocaleString('en-US')}`, step.category === 'Agent' ? 'Sub-agent' : step.category]
   if (step.duration !== null) parts.push(seconds(step.duration))
   parts.push(costText(step.costShare).lead, step.tokenShare.kind === 'measured' ? `${step.tokenShareTotal.toLocaleString('en-US')} tok` : 'tokens unmeasured')
@@ -135,7 +137,7 @@ function StepBody({ step, lane }: { readonly step: Step; readonly lane: string |
       ) : null}
       {step.category === 'Agent' || step.category === 'Other' ? <div className="text-rx-dim">{`${step.rawToolName} · ${step.summary}`}</div> : null}
       <Files step={step} />
-      {step.category === 'Edit' && step.diffPreview !== null && step.diffPreview !== undefined ? <Diff text={step.diffPreview} /> : <Output step={step} />}
+      {step.category === 'Edit' && step.diffPreview !== null && step.diffPreview !== undefined ? <Diff text={step.diffPreview} max={max} /> : <Output step={step} max={max} />}
     </>
   )
 }
@@ -163,6 +165,10 @@ export interface StepDetailProps {
 
 export function StepDetail({ client, view, controller }: StepDetailProps) {
   const selection = useSelection(controller, PLAY_EVERY_MS)
+  const playing = useSyncExternalStore(
+    (changed) => controller.subscribe(changed),
+    () => controller.playing,
+  )
   const stepSelected = selection?.kind === 'step' ? selection.id : null
   const read = useStepDetail(client, view, stepSelected)
   const wait = selection?.kind === 'wait' ? view.waits.find((w) => w.id === selection.id) : undefined
@@ -188,7 +194,7 @@ export function StepDetail({ client, view, controller }: StepDetailProps) {
     )
   } else {
     kind = step.category
-    body = <StepBody step={step} lane={lane} />
+    body = <StepBody step={step} lane={lane} max={playing ? PLAYING_LINES : MAX_LINES} />
   }
 
   return (
