@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { absPath, instant } from 'agent-logs'
+import { absPath, instant, projectId } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, FileStat, SourceId } from 'agent-logs'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -470,6 +470,14 @@ describe('the wire', () => {
     await h.client.getScanStatus({})
     if (ticket.ok) await h.client.cancelScan({ scanId: ticket.value.scanId })
     await h.client.getIndexView({ range: '7d', brush: null, asOf: instant(0), timeZone: 'UTC', hiddenSourceLabels: [], filters: [] })
+    // The fixtures' runs all start in 2026.
+    const periodB = { start: instant(Date.parse('2026-01-01T00:00:00Z')), end: instant(Date.parse('2027-01-01T00:00:00Z')) }
+    const compare = { scope: 'all', periodA: null, periodB, asOf: instant(0), timeZone: 'UTC', hiddenSourceLabels: [], filters: [] } as const
+    const compared = await h.client.getCompareView(compare)
+    expect(compared.ok ? compared.value.summaryB.runCount : compared.error).toBe(3 + EXTRA_RUNS)
+    expect(JSON.stringify(compared)).not.toContain('.jsonl')
+    const nowhere = await h.client.getCompareView({ ...compare, scope: projectId('/home/dev/projects/nowhere') })
+    expect(nowhere).toMatchObject({ ok: false, error: { kind: 'not-found', what: 'project' } })
 
     const answers = h.wire.filter((m) => typeof m === 'object' && m !== null && ('event' in m || 'ok' in m) && !('bridgeReply' in m))
     expect(answers.length).toBeGreaterThan(10)
