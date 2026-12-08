@@ -16,8 +16,9 @@ import { clickRow, corpusRun, detail, detailOf, findRow, indexRows, isSpec, medi
 const panel = (d: Detail): string =>
   `${d.kind}: command ${d.command ? 'shown' : '—'}, ${String(d.outputLines)} output lines (${String(d.failLines)} red), file ${d.file ? 'shown' : '—'}, query ${d.query ? 'shown' : '—'}, diff +${String(d.diffAdds)} -${String(d.diffDels)}${d.lane ? ', sub-agent badge' : ''}${d.errorBadge ? ', ERROR badge' : ''}`
 
-async function agree(ctx: CheckContext, label: string, from: number): Promise<void> {
-  const s = await stateWhen(ctx, `${label}: the river selected nothing`, (q) => q.selected !== null)
+/** The river writes its state on the next frame, so wait for the selection to leave `before`. */
+async function agree(ctx: CheckContext, label: string, from: number, before: string | null): Promise<void> {
+  const s = await stateWhen(ctx, `${label}: the river's selection did not change`, (q) => q.selected !== null && q.selected !== before)
   const id = s.selected ?? ''
   const d = await detailOf(ctx, id)
   const ms = Date.now() - from
@@ -37,19 +38,23 @@ async function run(ctx: CheckContext): Promise<void> {
     const xs = (mark.detail['dotX'] as number[]) ?? []
     const ys = (mark.detail['dotY'] as number[]) ?? []
     const i = xs.findIndex((x, k) => k > 0 && x - (xs[k - 1] ?? -99) > 14 && (xs[k + 1] ?? 1e9) - x > 14)
+    const selected = async (): Promise<string | null> => (await page(ctx)).state?.selected ?? null
+    let before = await selected()
     let from = Date.now()
     await ctx.page.mouse.click(Math.round(p.rect.left + (xs[Math.max(0, i)] ?? 0)), Math.round(p.rect.top + (ys[Math.max(0, i)] ?? 0)))
-    await agree(ctx, 'river dot', from)
+    await agree(ctx, 'river dot', from, before)
     const other = (await tableRows(ctx)).filter((r) => r.tone !== 'wait' && !r.selected)[1]
     if (other === undefined) throw new Error('No other row in view')
+    before = await selected()
     from = Date.now()
     await clickRow(ctx, other.id)
-    await agree(ctx, 'table row', from)
+    await agree(ctx, 'table row', from, before)
     const box = await ctx.page.getByTestId('playback-slider').boundingBox()
     if (box === null) throw new Error('No slider')
+    before = await selected()
     from = Date.now()
     await ctx.page.mouse.click(box.x + box.width * 0.7, box.y + box.height / 2)
-    await agree(ctx, 'scrubber point', from)
+    await agree(ctx, 'scrubber point', from, before)
   })
 
   await ctx.step('each kind of step shows what it did', async () => {
