@@ -163,6 +163,8 @@ interface ViewOptions {
   readonly nextCursor?: string | null
   readonly totalInWindow?: number
   readonly subAgents?: readonly SubAgent[]
+  readonly mode?: 'short' | 'long'
+  readonly groups?: RecordView['subAgentGroups']
   readonly id?: string
 }
 
@@ -189,8 +191,9 @@ function viewOf(o: ViewOptions = {}): RecordView {
   } as unknown as Run
   return {
     run,
-    playbackMode: 'short',
+    playbackMode: o.mode ?? 'short',
     subAgents: o.subAgents ?? [],
+    subAgentGroups: o.groups ?? [],
     waits: rows.flatMap((r) => (r.kind === 'wait' ? [r.wait] : [])),
     idleGaps: o.rows === undefined ? [{ id: 'g-1', runId: run.id, startedAt: instant(T0 + 42 * MIN), endedAt: instant(T0 + 60 * MIN), duration: duration(18 * MIN), includesWait: false }] : [],
     firstPage: { runId: run.id, window: null, rows, totalInWindow: o.totalInWindow ?? rows.length, nextCursor: o.nextCursor ?? null },
@@ -328,6 +331,44 @@ describe('River', () => {
     expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
     expect(stateOf().complete).toBe(true)
     expect(stateOf().dots).toBe(27)
+    expect(stateOf().lanesAbove).toBe(1)
+  })
+
+  it('asks a grouped run for its main stream alone, and for a lane’s steps once its hour is opened', async () => {
+    // A two-second sub-agent in a 72-minute run is far under 4 px wide.
+    const small = { ...agent('sub-2', 40, 44), endedAt: instant(T0 + 40 * MIN + 2 * SEC) }
+    const groups = [{ bucketStart: instant(T0), startedAt: small.startedAt, endedAt: small.endedAt, subAgentCount: 1, stepCount: 1, subAgentIds: [small.id] }]
+    const first = viewOf({ mode: 'long', nextCursor: 'c-1', totalInWindow: 1500, subAgents: [small], groups })
+    const root = first.firstPage.rows.filter((r) => r.kind === 'step' && r.step.sessionId === sessionId(ROOT))
+    seq = 200
+    const lane = [stepRow(T0 + 40 * MIN + SEC, 'Edit', 'sub-2')]
+    const { client, asked } = scripted((req) => {
+      const rows = req.sessionIds?.[0] === sessionId(ROOT) ? root : lane
+      return { ok: true, value: { runId: first.run.id, window: null, rows, totalInWindow: rows.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }
+    })
+    const controller = new RecordController()
+    render(<River client={client} view={first} controller={controller} />)
+    // A frame first, which reports the lanes drawn; then past the wait for them to settle.
+    const wait = async (): Promise<void> => {
+      await settle()
+      await act(async () => {
+        await new Promise((done) => setTimeout(done, 200))
+      })
+      await settle()
+    }
+    await wait()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT]])
+    expect(stateOf().glyphs.map((g) => g.count)).toEqual([1])
+    expect(stateOf().lanesAbove).toBe(0)
+    const [glyph] = stateOf().glyphs
+    const canvas = screen.getByTestId('river-canvas')
+    act(() => {
+      pointer(canvas, 'pointerdown', glyph?.x ?? 0, glyph?.y ?? 0, { button: 0, pointerId: 1 })
+      pointer(canvas, 'pointerup', glyph?.x ?? 0, glyph?.y ?? 0, { button: 0, pointerId: 1 })
+    })
+    await wait()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
+    expect(stateOf().glyphs).toEqual([])
     expect(stateOf().lanesAbove).toBe(1)
   })
 

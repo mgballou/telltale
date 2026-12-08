@@ -120,12 +120,19 @@ describe('the short run’s controls', () => {
 
 describe('the long run’s controls', () => {
   it('draws one tick per turn on the slider, the legend beside the chip, and the map', () => {
-    shown({ mode: 'long', chip: <span>chip here</span> })
+    const c = shown({ mode: 'long', grouping: true })
+    expect(screen.queryByRole('button', { name: /sub-agents/ })).toBeNull()
+    act(() => {
+      c.setGrouped(true)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'sub-agents grouped by hour · click to expand' }))
+    expect(c.fold.all).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'sub-agents expanded · click to group by hour' }))
+    expect(c.fold.all).toBe(false)
     expect(screen.getAllByTestId('turn-tick')).toHaveLength(TURNS.length)
     expect(screen.getAllByTestId('turn-tick')[2]?.style.left).toBe(`${String(uOf(AXIS, at(41)) * 100)}%`)
     expect(screen.getAllByTestId('turn-tick')[2]?.getAttribute('title')).toBe('made-up ask 2')
     expect(screen.getByText('your turns')).toBeTruthy()
-    expect(screen.getByText('chip here')).toBeTruthy()
     expect(within(screen.getByRole('list', { name: 'River legend' })).getAllByRole('listitem')).toHaveLength(6)
     expect(screen.getByTestId('minimap')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Play' })).toBeTruthy()

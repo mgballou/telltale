@@ -13,6 +13,7 @@ import { costText } from '@/lib/usage-format'
 
 import type { ReaderClient, RecordRow, RecordView } from '../reader/api'
 import { agentNames } from '../river/model'
+import { momentOf } from './controller'
 import type { RecordController } from './controller'
 import { rowIndexOf, RowPager } from './row-pager'
 import { useSelection } from './use-selection'
@@ -117,7 +118,7 @@ export function StepTable({ client, view, controller }: StepTableProps) {
   }, [pager, selection, index])
 
   const select = (item: Item): void => {
-    if (item.kind === 'step') controller.select({ kind: 'step', id: item.step.id, at: item.step.startedAt, sequenceIndex: item.step.sequenceIndex }, 'table')
+    if (item.kind === 'step') controller.select(momentOf({ ...item.step, agent: item.step.sessionId === view.run.rootSession.id ? null : item.step.sessionId }), 'table')
     else if (item.kind === 'wait') controller.select({ kind: 'wait', id: item.wait.id, at: item.wait.startedAt }, 'table')
   }
 

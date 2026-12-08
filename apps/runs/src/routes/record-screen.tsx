@@ -351,6 +351,7 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
                     stepCount={view.run.stepCount}
                     turns={view.turns}
                     data={data}
+                    grouping={view.subAgentGroups.length > 0}
                   />
                 )
               }

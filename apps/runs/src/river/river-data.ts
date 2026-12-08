@@ -5,6 +5,9 @@
 // every session, from the first page's cursor. A larger one pages its main stream first, then
 // the steps of the sub-agents whose lanes are wanted, each session once. The river draws each
 // page as it lands. A page the reader refuses leaves the steps already drawn and says why.
+//
+// A long run that groups its sub-agents by hour pages its main stream alone, whatever its size,
+// and asks for a sub-agent's steps once its lane is drawn.
 
 import type { SessionId } from 'agent-logs'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -46,6 +49,9 @@ export function riverDataOf(view: RecordView, steps: readonly ReaderStep[]): Riv
     steps,
     waits: view.waits.map((w) => ({ id: w.id, startedAt: w.startedAt, endedAt: w.endedAt })),
     idleGaps: view.idleGaps.map((g) => ({ id: g.id, startedAt: g.startedAt, endedAt: g.endedAt, includesWait: g.includesWait })),
+    ...(view.subAgentGroups.length === 0
+      ? {}
+      : { groups: view.subAgentGroups.map((g) => ({ bucketStart: g.bucketStart, startedAt: g.startedAt, subAgentIds: g.subAgentIds, subAgentCount: g.subAgentCount })) }),
     subAgents: view.subAgents.map((a) => ({
       id: a.id,
       parentId: a.parentSessionId === root ? null : a.parentSessionId,
@@ -70,7 +76,10 @@ interface Pages {
 const NO_PAGES: Pages = { runId: null, status: 'idle', rows: [], error: null }
 
 /** True when the whole run, every session, is paged: three pages or fewer. */
-export const pagesWhole = (view: RecordView): boolean => view.firstPage.totalInWindow <= PAGE_ROWS * WHOLE_RUN_PAGES
+export const pagesWhole = (view: RecordView): boolean => !grouping(view) && view.firstPage.totalInWindow <= PAGE_ROWS * WHOLE_RUN_PAGES
+
+/** A long run with sub-agents may group them, and then wants only the lanes it draws. */
+export const grouping = (view: RecordView): boolean => view.playbackMode === 'long' && view.subAgentGroups.length > 0
 
 /** Pages `sessionIds` from `cursor` into `rows`, each step once, telling `put` after each page. */
 async function pageInto(
@@ -155,7 +164,8 @@ function useLanePages(client: ReaderClient | null, view: RecordView | null, want
     const put = (status: Pages['status'], error: string | null = null): void => {
       setPages({ runId, status, rows: [...store.rows], error })
     }
-    const missing = pagesWhole(view) ? [] : wanted.filter((id) => !store.loaded.has(id))
+    // A first page with no cursor holds every session already.
+    const missing = pagesWhole(view) || view.firstPage.nextCursor === null ? [] : wanted.filter((id) => !store.loaded.has(id))
     if (missing.length === 0 || client === null) {
       put('ready')
       return

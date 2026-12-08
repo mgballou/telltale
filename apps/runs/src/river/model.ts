@@ -17,6 +17,10 @@
 // The stream is faint while the main agent waits on a sub-agent (`blocking`). Past eight lanes a
 // side, outer lanes stack faint on the eighth.
 //
+// A long run's sub-agents are grouped by hour while the median one in view would draw narrower
+// than `GROUP_PX`: each hour is one mark off the stream with its count, until the view is zoomed in
+// enough or the hour is opened (`Fold`). The whole view decides at once.
+//
 // `riverLayout` does the work that depends on the data and the width; `riverFrame` the work that
 // depends on the view. Both are pure, so tests read what is drawn without a canvas.
 
@@ -53,6 +57,37 @@ const LANE_SPACING = { short: 34, long: 30 } as const
 const LANE_MARGIN_PX = 8
 /** Lanes closer than this carry no name. */
 const LANE_LABEL_MIN_SPACING_PX = 13
+
+/** Sub-agents narrower than this, in px, are grouped by hour. */
+export const GROUP_PX = 4
+/** A group's mark stands this far off the stream. */
+const GLYPH_RISE_PX = 20
+const GLYPH_REACH_PX = 8
+
+/** Which hours of a grouped run are open: those in `hours`, or every one. */
+export interface Fold {
+  readonly all: boolean
+  readonly hours: ReadonlySet<number>
+}
+
+export const FOLDED: Fold = { all: false, hours: new Set() }
+
+/** One hour of sub-agents, as the reply gives it. */
+export interface RiverGroup {
+  readonly bucketStart: number
+  readonly startedAt: number
+  readonly subAgentIds: readonly string[]
+  readonly subAgentCount: number
+}
+
+export interface GlyphMark {
+  readonly bucket: number
+  readonly count: number
+  readonly x: number
+  readonly y: number
+  /** The count's place, or null where it would sit on its neighbor's. */
+  readonly label: { readonly x: number; readonly y: number } | null
+}
 
 /** A step as the river draws it. `tokens` is null when the log does not give them. */
 export interface RiverStep {
@@ -100,6 +135,8 @@ export interface RiverData {
   /** The steps drawn, the main stream's and the sub-agents', in time order. */
   readonly steps: readonly RiverStep[]
   readonly subAgents?: readonly RiverSubAgent[]
+  /** The sub-agents by the hour each started in. */
+  readonly groups?: readonly RiverGroup[]
   readonly waits: readonly RiverSpan[]
   readonly idleGaps: readonly RiverGap[]
 }
@@ -314,6 +351,10 @@ export interface RiverFrame {
   readonly laneLabels: readonly { readonly id: string; readonly text: string; readonly x: number; readonly y: number }[]
   /** Set when lanes past eight a side are stacked. */
   readonly laneNote: string | null
+  /** The hours drawn as one mark each. */
+  readonly glyphs: readonly GlyphMark[]
+  /** The median on-screen width of the sub-agents in view; null with none in view. */
+  readonly pxPerSubAgent: number | null
 }
 
 export interface FrameOptions {
@@ -321,6 +362,8 @@ export interface FrameOptions {
   readonly measure: (text: string) => number
   /** The zone clock times are written in; the system's when not given. */
   readonly timeZone?: string
+  /** Which hours are open; none when not given. */
+  readonly fold?: Fold
 }
 
 const spanOf = (view: ViewSpan): number => Math.max(1e-9, view.endU - view.startU)
@@ -439,6 +482,14 @@ function ticksOf(layout: RiverLayout, view: ViewSpan, left: number, measure: (te
   return out
 }
 
+/** The median width in px of the sub-agents that reach into the view. */
+export function subAgentPx(layout: RiverLayout, view: ViewSpan): number | null {
+  const span = spanOf(view)
+  const widths = layout.laneSpans.filter((l) => l.u1 >= view.startU && l.u0 <= view.endU).map((l) => ((l.u1 - l.u0) / span) * layout.plotWidth)
+  widths.sort((a, b) => a - b)
+  return widths[Math.floor(widths.length / 2)] ?? null
+}
+
 export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly width: number; readonly height: number }, options: FrameOptions): RiverFrame {
   const { plotWidth } = layout
   const left = PLOT_INSET_PX
@@ -514,7 +565,31 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
   const shown = Math.max(1, Math.min(LANES_SHOWN, layout.lanesAtPeak))
   const spacing = Math.max(0, Math.min(LANE_SPACING[mode], (Math.min(y0 - LEGEND_BAND_PX, axisY - y0) - LANE_MARGIN_PX) / shown))
   const laneY = (lane: number): number => y0 + Math.sign(lane) * Math.min(Math.abs(lane), LANES_SHOWN) * spacing
-  const yOfAgent = new Map(layout.laneSpans.map((l) => [l.agent.id, laneY(l.agent.lane)]))
+  // Grouped: the hours not opened draw one mark each, and their lanes and dots are left out.
+  const pxPerSubAgent = subAgentPx(layout, view)
+  const fold = options.fold ?? FOLDED
+  const groups = layout.data.groups ?? []
+  const grouped = mode === 'long' && !fold.all && pxPerSubAgent !== null && pxPerSubAgent < GROUP_PX
+  const folded = grouped ? groups.filter((g) => !fold.hours.has(g.bucketStart)) : []
+  const hidden = new Set(folded.flatMap((g) => g.subAgentIds))
+  const yOfAgent = new Map(layout.laneSpans.filter((l) => !hidden.has(l.agent.id)).map((l) => [l.agent.id, laneY(l.agent.lane)]))
+
+  const glyphs: GlyphMark[] = []
+  const labelEnds = [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY]
+  const shut = new Set(folded.map((g) => g.bucketStart))
+  for (const [i, g] of [...groups].sort((a, b) => a.startedAt - b.startedAt).entries()) {
+    if (!shut.has(g.bucketStart)) continue
+    // Sides alternate by the hour's place in the run, so a mark keeps its side as the view moves.
+    const side = i % 2
+    const gx = x(uOf(layout.axis, g.startedAt))
+    if (gx < left || gx > right) continue
+    const y = y0 + (side === 0 ? -1 : 1) * GLYPH_RISE_PX
+    const width = options.measure(String(g.subAgentCount))
+    const from = gx - width / 2
+    const clear = from >= (labelEnds[side] ?? 0) + 3
+    if (clear) labelEnds[side] = from + width
+    glyphs.push({ bucket: g.bucketStart, count: g.subAgentCount, x: gx, y, label: clear ? { x: from, y: side === 0 ? y - 8 : y + 16 } : null })
+  }
 
   const lanes: LaneMark[] = []
   const spawns: { id: string; x: number; y: number }[] = []
@@ -522,7 +597,7 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
   for (const l of layout.laneSpans) {
     const x0 = x(l.u0)
     const x1 = x(l.u1)
-    if (!inView(x0, x1)) continue
+    if (!inView(x0, x1) || hidden.has(l.agent.id)) continue
     const { agent } = l
     const y = laneY(agent.lane)
     const faint = Math.abs(agent.lane) > LANES_SHOWN
@@ -566,7 +641,15 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
     spawns,
     laneLabels,
     laneNote,
+    glyphs,
+    pxPerSubAgent,
   }
+}
+
+/** The hour whose mark is under (x, y), by its start. */
+export function glyphAt(frame: RiverFrame, x: number, y: number): number | null {
+  const hit = frame.glyphs.find((g) => Math.abs(g.x - x) <= GLYPH_REACH_PX && Math.abs(g.y - y) <= GLYPH_REACH_PX)
+  return hit?.bucket ?? null
 }
 
 /** The pointer reaches a dot within its radius plus this, and never less than `HIT_MIN_PX`. */

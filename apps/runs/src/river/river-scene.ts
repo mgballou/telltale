@@ -21,7 +21,7 @@ import type { RecordChange, RecordController } from '../record/controller'
 import { ALL_TOKENS } from '../tokens/tokens'
 import { BREAK_PX, panned, uOf, uOfX, zoomed } from './axis'
 import type { ViewSpan } from './axis'
-import { dotAt, LEGEND_BAND_PX, riverFrame, riverLayout, viewShowing, waitAt } from './model'
+import { dotAt, glyphAt, LEGEND_BAND_PX, riverFrame, riverLayout, viewShowing, waitAt } from './model'
 import type { DotMark, RiverData, RiverFrame, RiverLayout, RiverStep } from './model'
 
 /** The main stream's line: solid gray, and faint while the main agent waits on a sub-agent. */
@@ -136,6 +136,9 @@ export interface RiverState {
   readonly playheadU: number | null
   readonly playheadX: number | null
   readonly playing: boolean
+  /** The hours drawn as one mark each, with each mark's place and count. */
+  readonly glyphs: readonly { readonly x: number; readonly y: number; readonly count: number }[]
+  readonly pxPerSubAgent: number | null
   readonly frames: number
 }
 
@@ -155,6 +158,8 @@ export interface RiverSceneOptions {
   /** The hovered step changed; `anchor` is the dot's center in window coordinates. */
   readonly onHoverStep?: (step: RiverStep | null, anchor: Anchor) => void
   readonly onState?: (state: RiverState) => void
+  /** A grouped run: the sub-agents whose lanes are drawn changed. */
+  readonly onLanes?: (ids: readonly string[]) => void
   /** The zone the axis's clock times are written in; the system's when not given. */
   readonly timeZone?: string
 }
@@ -182,6 +187,7 @@ export class RiverScene {
   private pointer: { readonly x: number; readonly y: number } | null = null
   private press: { readonly x: number; readonly view: ViewSpan; moved: boolean; readonly id: number } | null = null
   private markPending = false
+  private lanesTold = ''
   private frames = 0
   private readonly cleanups: (() => void)[] = []
 
@@ -215,6 +221,7 @@ export class RiverScene {
     this.data = data
     this.meta = meta
     if (newRun) {
+      this.lanesTold = ''
       this.options.controller.reset()
       this.widths.clear()
       performance.clearMarks(RIVER_FRAME_MARK)
@@ -264,6 +271,8 @@ export class RiverScene {
       playheadU: this.options.controller.playhead?.u ?? null,
       playheadX: f === null ? null : this.playheadX(f),
       playing: this.options.controller.playing,
+      glyphs: (f?.glyphs ?? []).map((g) => ({ x: round(g.x, 2), y: round(g.y, 2), count: g.count })),
+      pxPerSubAgent: f?.pxPerSubAgent == null ? null : round(f.pxPerSubAgent, 3),
       frames: this.frames,
     }
   }
@@ -286,7 +295,10 @@ export class RiverScene {
   /** Something else, or this scene, moved the selection, the playhead or the view. */
   private onChange(change: RecordChange): void {
     const { controller } = this.options
-    if (change.what === 'selection') this.findSelected()
+    if (change.what === 'selection') {
+      this.findSelected()
+      this.openHourOfSelected()
+    }
     if (change.what === 'view') {
       performance.clearMarks(RIVER_FRAME_MARK)
       if (change.source !== 'river') this.setHover(null)
@@ -300,6 +312,16 @@ export class RiverScene {
           : null
     if (reveal !== null && this.layout !== null) this.setView(viewShowing(this.view, uOf(this.layout.axis, reveal)), change.source)
     this.surface.wake()
+  }
+
+  /** A selected sub-agent step inside a grouped hour opens that hour, so it can be seen. */
+  private openHourOfSelected(): void {
+    const { controller } = this.options
+    const selection = controller.selection
+    if (!controller.grouped || selection?.kind !== 'step' || selection.agent === undefined) return
+    const agent = selection.agent
+    const group = this.data?.groups?.find((g) => g.subAgentIds.includes(agent))
+    if (group !== undefined) controller.openHour(group.bucketStart)
   }
 
   private playheadX(f: RiverFrame): number | null {
@@ -329,7 +351,7 @@ export class RiverScene {
       queueMicrotask(this.publish)
       return false
     }
-    const frame = riverFrame(layout, this.view, { width, height }, { measure: this.measure, ...(this.options.timeZone === undefined ? {} : { timeZone: this.options.timeZone }) })
+    const frame = riverFrame(layout, this.view, { width, height }, { measure: this.measure, fold: this.options.controller.fold, ...(this.options.timeZone === undefined ? {} : { timeZone: this.options.timeZone }) })
     this.frameModel = frame
     this.paint(ctx, frame)
     if (this.markPending && this.meta !== null) {
@@ -342,6 +364,14 @@ export class RiverScene {
 
   private readonly publish = (): void => {
     this.options.onState?.(this.state())
+    const f = this.frameModel
+    if (f === null || this.data?.groups === undefined) return
+    this.options.controller.setGrouped(f.glyphs.length > 0)
+    const ids = f.lanes.map((l) => l.id)
+    const told = ids.join(',')
+    if (told === this.lanesTold) return
+    this.lanesTold = told
+    this.options.onLanes?.(ids)
   }
 
   /** What the frame drew, for the check: every dot's place, every gap and break, and the reply's own counts. */
@@ -384,6 +414,9 @@ export class RiverScene {
       segmentKinds: f.segments.map((s) => ({ x0: round(s.x0, 2), x1: round(s.x1, 2), kind: s.kind })),
       laneNote: f.laneNote,
       laneLabels: f.laneLabels.length,
+      groups: layout.data.groups?.length ?? 0,
+      glyphs: f.glyphs.map((g) => ({ bucket: g.bucket, count: g.count, x: round(g.x, 2) })),
+      pxPerSubAgent: f.pxPerSubAgent === null ? null : round(f.pxPerSubAgent, 3),
     }
   }
 
@@ -455,6 +488,7 @@ export class RiverScene {
     ctx.stroke()
 
     this.paintLanes(ctx, f)
+    this.paintGlyphs(ctx, f)
 
     // Dots, one path and one fill per color. A spawn inside a lane is gray: magenta is the stream's.
     const steps = this.data?.steps ?? []
@@ -557,6 +591,25 @@ export class RiverScene {
     ctx.globalAlpha = 1
   }
 
+  /** One mark per grouped hour: a stem off the stream, a spawn dot, and the count. */
+  private paintGlyphs(ctx: CanvasRenderingContext2D, f: RiverFrame): void {
+    if (f.glyphs.length === 0) return
+    const p = this.options.palette
+    ctx.lineWidth = 1
+    ctx.strokeStyle = STEM_COLOR
+    ctx.beginPath()
+    for (const g of f.glyphs) {
+      ctx.moveTo(g.x, f.y0)
+      ctx.lineTo(g.x, g.y)
+    }
+    ctx.stroke()
+    this.buckets.clear()
+    for (const g of f.glyphs) this.buckets.add(p.tools.Agent, 1, g.x, g.y, SPAWN_RADIUS_PX)
+    this.buckets.fill(ctx)
+    ctx.fillStyle = p.fg
+    for (const g of f.glyphs) if (g.label !== null) ctx.fillText(String(g.count), g.label.x, g.label.y)
+  }
+
   private dotOf(f: RiverFrame, index: number): DotMark | null {
     // Dots come in step order, less those off screen: a short search from the index down.
     for (let k = Math.min(index, f.dots.length - 1); k >= 0; k -= 1) {
@@ -599,8 +652,13 @@ export class RiverScene {
     this.setHover(f === null || at === null || this.press?.moved === true ? null : (dotAt(f, at.x, at.y)?.index ?? null))
   }
 
-  /** A click: the dot under the pointer, else the wait whose gap it is on. */
+  /** A click: the hour mark or dot under the pointer, else the wait whose gap it is on. */
   private click(f: RiverFrame, at: { readonly x: number; readonly y: number }): void {
+    const hour = glyphAt(f, at.x, at.y)
+    if (hour !== null) {
+      this.options.controller.openHour(hour)
+      return
+    }
     const hit = dotAt(f, at.x, at.y)
     const step = hit === null ? undefined : this.data?.steps[hit.index]
     if (step !== undefined) {

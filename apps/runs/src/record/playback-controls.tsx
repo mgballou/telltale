@@ -12,6 +12,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExter
 import type { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 
 import { Button } from '@/components/primitives/button'
+import { Chip } from '@/components/primitives/chip'
 import { ColorLegend } from '@/components/primitives/color-legend'
 
 import { CanvasSurface } from '../canvas'
@@ -33,8 +34,8 @@ export interface PlaybackControlsProps {
   readonly turns: readonly { readonly id: string; readonly startedAt: number; readonly previewText: string }[]
   /** The river's data, for the map; null while it loads. */
   readonly data: RiverData | null
-  /** The long run's sub-agent chip. */
-  readonly chip?: ReactNode
+  /** The long run groups its sub-agents by hour: a chip opens and folds them. */
+  readonly grouping?: boolean
 }
 
 /** A press this close to the brush's edge, in px, resizes it; a brush narrower than twice that only moves. */
@@ -49,6 +50,29 @@ const dayText = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric
 function placeOf(el: Element, clientX: number): { u: number; width: number } {
   const rect = el.getBoundingClientRect()
   return { u: clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1), width: rect.width }
+}
+
+export const GROUPED_LABEL = 'sub-agents grouped by hour · click to expand'
+export const EXPANDED_LABEL = 'sub-agents expanded · click to group by hour'
+
+/** Shown while some hour is one mark, or every hour is open; zoomed in past the marks, neither. */
+function GroupChip({ controller }: { readonly controller: RecordController }) {
+  const subscribe = useCallback(
+    (onChange: () => void) =>
+      controller.subscribe((c) => {
+        if (c.what === 'groups') onChange()
+      }),
+    [controller],
+  )
+  const label = useSyncExternalStore(subscribe, () => (controller.fold.all ? EXPANDED_LABEL : controller.grouped ? GROUPED_LABEL : null))
+  return label === null ? null : (
+    <Chip
+      label={label}
+      onClick={() => {
+        controller.toggleAllHours()
+      }}
+    />
+  )
 }
 
 function Minimap({ controller, data }: { readonly controller: RecordController; readonly data: RiverData | null }) {
@@ -138,7 +162,7 @@ function Minimap({ controller, data }: { readonly controller: RecordController; 
   )
 }
 
-export function PlaybackControls({ controller, mode, startedAt, wallDuration, stepCount, turns, data, chip }: PlaybackControlsProps) {
+export function PlaybackControls({ controller, mode, startedAt, wallDuration, stepCount, turns, data, grouping = false }: PlaybackControlsProps) {
   const trackRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
   const fillRef = useRef<HTMLDivElement>(null)
@@ -265,7 +289,7 @@ export function PlaybackControls({ controller, mode, startedAt, wallDuration, st
     <div className={`flex shrink-0 flex-col gap-[4px] px-[10px] pt-[4px] pb-[4px] ${off ? 'opacity-45' : ''}`} data-testid="playback" data-mode="long">
       <div className="flex items-center gap-[10px]">
         {buttons}
-        {chip}
+        {grouping ? <GroupChip controller={controller} /> : null}
         <ColorLegend items={RIVER_LEGEND} ariaLabel="River legend" className="min-w-0 flex-1" />
         {readout}
       </div>

@@ -10,7 +10,7 @@
 // Empty, a run with no tool call on its main stream, keeps the straight baseline under `No tool calls recorded in
 // this run`; Error is a red strip along the top, over whatever steps were read.
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import { ColorLegend } from '@/components/primitives/color-legend'
@@ -18,7 +18,7 @@ import type { ColorLegendItem } from '@/components/primitives/color-legend'
 
 import type { ReaderClient, RecordView } from '../reader/api'
 import { RecordController } from '../record/controller'
-import { useRiverSteps } from './river-data'
+import { grouping, useRiverSteps } from './river-data'
 import { RiverScene, readRiverPalette } from './river-scene'
 import type { RiverState } from './river-scene'
 import type { RiverData } from './model'
@@ -26,6 +26,8 @@ import { useStepTooltip } from './step-tooltip'
 
 export const RIVER_LOADING_TEXT = 'Loading run timeline…'
 export const RIVER_EMPTY_TEXT = 'No tool calls recorded in this run'
+/** A grouped run waits this long for the lanes in view to settle before asking for their steps. */
+const LANES_SETTLE_MS = 150
 
 /** The record page's tool legend. */
 export const RIVER_LEGEND: readonly ColorLegendItem[] = [
@@ -68,7 +70,25 @@ export function River({ client, view, error = null, controller, footer, legend =
     hoverRef.current = onHoverStep
   }, [onHoverStep])
 
-  const wanted = useMemo(() => view?.subAgents.map((a) => a.id) ?? [], [view])
+  // A grouped run wants the lanes it draws, once they stop changing; any other run wants all.
+  const [drawn, setDrawn] = useState<{ readonly runId: string; readonly ids: readonly string[] } | null>(null)
+  const settle = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const viewRef = useRef(view)
+  viewRef.current = view
+  const onLanes = useCallback((ids: readonly string[]) => {
+    if (settle.current !== null) clearTimeout(settle.current)
+    settle.current = setTimeout(() => {
+      const runId = viewRef.current?.run.id
+      if (runId !== undefined) setDrawn({ runId, ids })
+    }, LANES_SETTLE_MS)
+  }, [])
+  const wanted = useMemo(() => {
+    if (view === null) return []
+    const all = view.subAgents.map((a) => a.id)
+    if (!grouping(view)) return all
+    const ids = new Set<string>(drawn?.runId === view.run.id ? drawn.ids : [])
+    return all.filter((id) => ids.has(id))
+  }, [view, drawn])
   const load = useRiverSteps(client, view, wanted)
 
   useEffect(() => {
@@ -85,6 +105,7 @@ export function River({ client, view, error = null, controller, footer, legend =
         onState: (state) => {
           writeState(boxRef.current, state)
         },
+        onLanes,
       })
     } catch {
       // A webview with no Canvas 2D context draws no river; the states above still show.
@@ -95,8 +116,9 @@ export function River({ client, view, error = null, controller, footer, legend =
       sceneRef.current = null
       scene.destroy()
       shared.pause()
+      if (settle.current !== null) clearTimeout(settle.current)
     }
-  }, [shared])
+  }, [shared, onLanes])
 
   const complete = load.status === 'ready'
   useEffect(() => {

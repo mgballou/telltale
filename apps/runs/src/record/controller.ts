@@ -1,4 +1,5 @@
-// The record page's one selection, playhead and view, outside React.
+// The record page's one selection, playhead and view, outside React, and which hours of a grouped
+// run are open.
 //
 // The river, the playback controls, the step table and the step detail all read this object, and
 // none owns it. Selecting a step or a wait anywhere moves the playhead to it. A point on the
@@ -10,16 +11,18 @@
 
 import { tOf, uOf, WHOLE } from '../river/axis'
 import type { SqueezedAxis, ViewSpan } from '../river/axis'
+import { FOLDED } from '../river/model'
+import type { Fold } from '../river/model'
 
 export type Selection =
-  | { readonly kind: 'step'; readonly id: string; readonly at: number; readonly sequenceIndex: number }
+  | { readonly kind: 'step'; readonly id: string; readonly at: number; readonly sequenceIndex: number; /** Set for a sub-agent's step. */ readonly agent?: string }
   | { readonly kind: 'wait'; readonly id: string; readonly at: number }
 
 /** Who moved something: a view that moved it itself need not scroll to it. */
 export type ChangeSource = 'river' | 'keys' | 'table' | 'scrubber' | 'play'
 
 export interface RecordChange {
-  readonly what: 'selection' | 'playhead' | 'playing' | 'view' | 'axis'
+  readonly what: 'selection' | 'playhead' | 'playing' | 'view' | 'axis' | 'groups'
   readonly source: ChangeSource
 }
 
@@ -31,6 +34,7 @@ export interface StepMoment {
   readonly id: string
   readonly sequenceIndex: number
   readonly startedAt: number
+  readonly agent?: string | null
 }
 
 /** At 1×, the time to cross the whole axis. */
@@ -45,6 +49,10 @@ export class RecordController {
   playing = false
   speed: PlaybackSpeed = 1
   view: ViewSpan = WHOLE
+  /** The hours of a grouped run that are open. */
+  fold: Fold = FOLDED
+  /** True while the river draws some hour as one mark. */
+  grouped = false
 
   /** The river's squeezed axis, once it is laid out. */
   axis: SqueezedAxis | null = null
@@ -162,13 +170,33 @@ export class RecordController {
     this.emit('view', source)
   }
 
-  /** A new run: nothing selected, the whole view. */
+  openHour(bucket: number): void {
+    if (this.fold.all || this.fold.hours.has(bucket)) return
+    this.fold = { all: false, hours: new Set([...this.fold.hours, bucket]) }
+    this.emit('groups', 'river')
+  }
+
+  /** Opens every hour; again folds them all. */
+  toggleAllHours(): void {
+    this.fold = this.fold.all ? FOLDED : { all: true, hours: new Set() }
+    this.emit('groups', 'scrubber')
+  }
+
+  setGrouped(grouped: boolean): void {
+    if (grouped === this.grouped) return
+    this.grouped = grouped
+    this.emit('groups', 'river')
+  }
+
+  /** A new run: nothing selected, the whole view, every hour folded. */
   reset(): void {
     this.pause()
     this.u = null
     this.axis = null
     this.steps = []
     this.view = WHOLE
+    this.fold = FOLDED
+    this.setGrouped(false)
     this.put(null, 'river')
     this.emit('playhead', 'river')
   }
@@ -218,4 +246,10 @@ export class RecordController {
   }
 }
 
-export const momentOf = (s: StepMoment): Selection => ({ kind: 'step', id: s.id, at: s.startedAt, sequenceIndex: s.sequenceIndex })
+export const momentOf = (s: StepMoment): Selection => ({
+  kind: 'step',
+  id: s.id,
+  at: s.startedAt,
+  sequenceIndex: s.sequenceIndex,
+  ...(s.agent === null || s.agent === undefined ? {} : { agent: s.agent }),
+})
