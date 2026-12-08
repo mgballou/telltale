@@ -16,8 +16,9 @@ import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import { marksFrom, num, sleep, Stream } from '../app-check-m1/scan.ts'
 import { gpuInfo } from './canvas-bench.ts'
+import { pickRange } from './index.ts'
 import type { IndexedRun } from './record-ui.ts'
-import { calls, indexRows, lastCall, medianBySteps, most, openRiver, page, percentile, prepareRecord, quiet, riverFrameOf, stateWhen, timed, timingText } from './record-ui.ts'
+import { calls, corpusRun, indexRows, isSpec, lastCall, medianBySteps, most, openRiver, page, percentile, prepareRecord, quiet, riverFrameOf, stateWhen, timed, timingText } from './record-ui.ts'
 
 const BUDGET = { largestReplyMs: 2000, medianReplyMs: 100, frameP95Ms: 17, stepsP95Ms: 100, detailP95Ms: 100, memoryBytes: 1e9 } as const
 
@@ -34,6 +35,8 @@ const sizeOf = (run: IndexedRun): number => {
 async function fromPalette(ctx: CheckContext, run: IndexedRun): Promise<number | null> {
   await ctx.page.evaluate("window.location.hash = '#/'")
   await ctx.page.getByTestId('app-shell').waitFor()
+  // The palette searches the range picked, and an old run is outside the last 30 days.
+  await pickRange(ctx, 'All')
   await sleep(300)
   await ctx.page.keyboard.press('Control+k')
   const input = ctx.page.getByTestId('search-palette-input')
@@ -43,6 +46,9 @@ async function fromPalette(ctx: CheckContext, run: IndexedRun): Promise<number |
   try {
     await item.waitFor({ timeout: 5000 })
   } catch {
+    const listed = await ctx.page.locator('[data-testid="search-palette-item"][data-kind="run"]').count()
+    const typed = (await input.inputValue()).length
+    ctx.info('palette', `${String(listed)} runs listed for a ${String(typed)}-character title query, and not this one`)
     await ctx.page.keyboard.press('Escape')
     return null
   }
@@ -53,7 +59,6 @@ async function fromPalette(ctx: CheckContext, run: IndexedRun): Promise<number |
 }
 
 async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: number, misses: string[]): Promise<void> {
-  const frameFrom = (await marksFrom(ctx, 'runs:river-frame', 0)).length
   const progressFrom = (await marksFrom(ctx, 'runs:record-progress', 0)).length
   const since = await lastCall(ctx)
   let t0 = await fromPalette(ctx, run)
@@ -61,7 +66,7 @@ async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: n
   if (t0 === null) {
     t0 = num(await ctx.page.evaluate(`(() => { const t = performance.now(); window.location.hash = ${JSON.stringify(`#/run/${encodeURIComponent(run.runId)}`)}; return t })()`))
   }
-  const frame = await riverFrameOf(ctx, run.runId, frameFrom)
+  const frame = await riverFrameOf(ctx, run.runId, t0)
   const view = (await calls(ctx, since)).find((c) => c['call'] === 'getRecordView' && c['runId'] === run.runId)
   const marks = await marksFrom(ctx, 'runs:record-call', 0)
   const reply = marks.find((m) => m.detail['n'] === view?.['n'])
@@ -101,6 +106,17 @@ async function run(ctx: CheckContext): Promise<void> {
   const bySize = [...rows].sort((a, b) => sizeOf(b) - sizeOf(a))
   const largest = bySize[0]
   if (largest === undefined) throw new Error('No runs')
+
+  if (isSpec(ctx)) {
+    // A run whose title no other run shares, opened the way a person opens one.
+    await ctx.step('a run opens from Ctrl+K and its river draws', async () => {
+      const short = corpusRun(ctx, rows, 'river-short')
+      const t0 = await fromPalette(ctx, short)
+      if (t0 === null) throw new Error('Ctrl+K did not list the run by its title')
+      const frame = await riverFrameOf(ctx, short.runId, t0)
+      ctx.info('from Ctrl+K', `Enter to the first full frame ${(frame.at - t0).toFixed(0)} ms`)
+    })
+  }
 
   await ctx.step('the largest transcript opens', async () => {
     await open(ctx, 'largest', largest, BUDGET.largestReplyMs, misses)
@@ -157,10 +173,14 @@ async function run(ctx: CheckContext): Promise<void> {
         }
       }],
     ]
+    // The display may refresh slower than 60 Hz: two idle seconds say what a frame can be here.
+    const idle = await timed(ctx, () => sleep(2000))
+    const allowed = Math.max(BUDGET.frameP95Ms, idle.p95 + 0.5)
+    ctx.info('idle', `${timingText(idle)}; a phase may take up to ${allowed.toFixed(1)} ms at p95`)
     for (const [name, act] of phases) {
       const t = await timed(ctx, act)
       ctx.info(name, timingText(t))
-      if (!(t.p95 <= BUDGET.frameP95Ms)) misses.push(`${name} frame p95 ${t.p95.toFixed(1)} ms (budget ${String(BUDGET.frameP95Ms)})`)
+      if (!(t.p95 <= allowed)) misses.push(`${name} frame p95 ${t.p95.toFixed(1)} ms (budget ${allowed.toFixed(1)})`)
     }
   })
 

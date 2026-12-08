@@ -170,16 +170,16 @@ export async function openRiver(ctx: CheckContext, runId: string): Promise<{ rea
     await ctx.page.evaluate("window.location.hash = '#/'")
     await ctx.page.waitForFunction(() => document.querySelector<HTMLElement>('[data-testid="app-shell"]')?.dataset['screen'] === 'index', undefined, { timeout: 10_000 })
   }
-  const from = (await marksFrom(ctx, 'runs:river-frame', 0)).length
   const t0: unknown = await ctx.page.evaluate(`(() => { const t = performance.now(); window.location.hash = ${JSON.stringify(hash)}; return t })()`)
-  const mark = await riverFrameOf(ctx, runId, from)
+  const mark = await riverFrameOf(ctx, runId, num(t0))
   return { mark, ms: mark.at - num(t0) }
 }
 
-export async function riverFrameOf(ctx: CheckContext, runId: string, from: number): Promise<Mark> {
+/** The run's first full frame after `since` on the page's clock. The river drops old marks, so a count of them says nothing. */
+export async function riverFrameOf(ctx: CheckContext, runId: string, since: number): Promise<Mark> {
   const deadline = Date.now() + ctx.timeoutSeconds * 1000
   for (;;) {
-    const mark = (await marksFrom(ctx, 'runs:river-frame', from)).find((m) => m.detail['runId'] === runId)
+    const mark = (await marksFrom(ctx, 'runs:river-frame', 0)).find((m) => m.detail['runId'] === runId && m.at >= since)
     if (mark !== undefined) {
       await frames(ctx)
       return mark
