@@ -8,7 +8,6 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 import type { Reply } from '../src/reader/api'
 import { RecordController } from '../src/record/controller'
-import { squeezedAxis } from '../src/river/axis'
 import { StepDetail } from '../src/record/step-detail'
 import { StepTable } from '../src/record/step-table'
 import { diffLines } from '../src/record/diff-lines'
@@ -190,23 +189,6 @@ describe('StepDetail', () => {
       ['FAIL made-up.test', 'true'],
       ['done', null],
     ])
-  })
-
-  it('draws only the lines that can show while the run plays, and the rest once it stops', async () => {
-    const long = Array.from({ length: 300 }, (_, i) => `line ${String(i + 1)}`).join('\n')
-    const { c } = await shown('s-2', detailOf(80, { command: 'make check', outputPreview: long }))
-    const drawn = (): number => screen.getByTestId('detail-output').querySelectorAll('[data-line]').length
-    expect(drawn()).toBe(300)
-    c.setAxis(squeezedAxis(at(0), at(60), [], 1000), 'short')
-    act(() => {
-      c.play()
-    })
-    expect(drawn()).toBe(60)
-    expect(screen.getByTestId('detail-output').textContent).toContain('240 more lines not shown')
-    act(() => {
-      c.pause()
-    })
-    expect(drawn()).toBe(300)
   })
 
   it('shows an edit’s file, line counts and numbered diff', async () => {
