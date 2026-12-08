@@ -42,7 +42,8 @@ describe('RowPager', () => {
     await settle()
     expect(pager.rows).toHaveLength(9)
     expect(asked.map((a) => a.cursor)).toEqual(['3', '6'])
-    expect(asked[0]).toMatchObject({ sessionIds: null, window: null, limit: 1000 })
+    // The most the reader gives at once: each page that lands redoes work over every row.
+    expect(asked[0]).toMatchObject({ sessionIds: null, window: null, limit: 5000 })
     expect(told).toBe(2)
     pager.ensure(100)
     await settle()

@@ -7,7 +7,8 @@ import type { Wait } from 'agent-logs'
 import type { ReaderClient, RecordRow, RecordView, StepCursor } from '../reader/api'
 import type { Selection } from './controller'
 
-const PAGE_ROWS = 1000
+/** The most the reader gives at once: each page that lands redoes work over every row. */
+const PAGE_ROWS = 5000
 
 const startOf = (row: RecordRow): number => (row.kind === 'step' ? row.step.startedAt : row.wait.startedAt)
 
