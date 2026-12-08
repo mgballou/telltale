@@ -88,8 +88,9 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 2: entries gain `tokensBySession`, and a run's `costEstimate` sums its sessions, so
  *   an unmeasured session counts as unpriced. A format-1 entry holds the old cost, which a
  *   reprice cannot mend without the sessions, so the run is read again.
+ * - 3: files gain `cwds` and `metaBytes`, which never-copy and the copy estimate read.
  */
-export const SCAN_INDEX_FORMAT = 2
+export const SCAN_INDEX_FORMAT = 3
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500
@@ -476,6 +477,8 @@ interface FedFile {
   readonly lines: number
   readonly malformed: number
   readonly unknown: number
+  /** The folders the lines read here name. */
+  readonly cwds: readonly AbsPath[]
 }
 
 /** Streams the lines of `path` from `from` into `assembler` as events of `session`. */
@@ -494,6 +497,7 @@ async function feedFile(
   let lines = linesBefore
   let malformed = 0
   let unknown = 0
+  const cwds = new Set<AbsPath>()
   const options = signal === undefined ? { chunkBytes: READ_CHUNK_BYTES } : { chunkBytes: READ_CHUNK_BYTES, signal }
   // A full read keeps each step's line ranges, so its detail can be read again.
   const full = assembler.keep === 'full'
@@ -509,13 +513,20 @@ async function feedFile(
       switch (runner) {
         case 'claude_code': {
           const outcome = parseClaudeLine(line, lines)
-          if (outcome.kind === 'record') assembler.addEvent(session, outcome.event)
+          if (outcome.kind === 'record') {
+            if (outcome.event.cwd !== null) cwds.add(outcome.event.cwd)
+            assembler.addEvent(session, outcome.event)
+          }
           kind = outcome.kind
           break
         }
         case 'codex': {
           const outcome = parseCodexLine(line, lines)
-          if (outcome.kind === 'record') assembler.addCodexEvent(session, outcome.event)
+          if (outcome.kind === 'record') {
+            const { event } = outcome
+            if ((event.kind === 'session_meta' || event.kind === 'turn_context') && event.cwd !== null) cwds.add(event.cwd)
+            assembler.addCodexEvent(session, event)
+          }
           kind = outcome.kind
           break
         }
@@ -534,7 +545,7 @@ async function feedFile(
   }
   assembler.at(null)
   assembler.endFile(session)
-  return { offset, lines, malformed, unknown }
+  return { offset, lines, malformed, unknown, cwds: [...cwds] }
 }
 
 /* ------------------------------------------------------------- the index -- */
@@ -661,7 +672,8 @@ export class ScanIndex {
         done += bytes
         options.onBytes?.(done, total)
       })
-      read.push({ ...head.file, byteOffset: fed.offset, malformedLineCount: fed.malformed, unknownEventCount: fed.unknown })
+      const cwds = [...new Set([...head.file.cwds, ...fed.cwds])]
+      read.push({ ...head.file, cwds, byteOffset: fed.offset, malformedLineCount: fed.malformed, unknownEventCount: fed.unknown })
     }
     return { kind: 'open', record: assembler.finish(), files: read, bytes: total, sources: assembler.stepSources() }
   }
@@ -871,13 +883,19 @@ export class ScanIndex {
    * Rows of other sources in `snapshot` are ignored. A snapshot of another `format`
    * holds nothing usable and changes nothing. Projects merge: a cwd takes the
    * snapshot's answer, and a project keeps the cwds it already knew.
+   *
+   * A run the snapshot lacks stays when `retain` answers true for its root file: the app
+   * holds a copy of it, which the other reader, reading only the originals, cannot see.
    */
-  adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[]): ScanUpdate {
+  adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[], retain?: (rootFilePath: AbsPath) => boolean): ScanUpdate {
     const empty: ScanUpdate = { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems: [] }
     if (snapshot.format !== SCAN_INDEX_FORMAT) return empty
     const wanted = new Set(ids)
     const before = new Map<RunId, ScanIndexEntry>()
     for (const [id, entry] of this.#entries) if (wanted.has(entry.sourceId)) before.set(id, entry)
+    const theirs = new Set(snapshot.entries.map((e) => e.runId))
+    const kept = [...before.values()].filter((e) => !theirs.has(e.runId) && retain?.(e.rootFilePath) === true)
+    const keptFiles = kept.flatMap((e) => e.fileFingerprints).flatMap((f) => this.#files.get(f.path) ?? [])
 
     for (const [path, state] of [...this.#files]) if (wanted.has(state.log.sourceId)) this.#files.delete(path)
     for (const id of before.keys()) {
@@ -912,6 +930,12 @@ export class ScanIndex {
       }
       for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
     }
+
+    for (const entry of kept) {
+      after.set(entry.runId, entry)
+      this.#entries.set(entry.runId, entry)
+    }
+    for (const state of keptFiles) this.#files.set(state.log.path, state)
 
     // The snapshot's own layout is another index's: centers here are this index's to give.
     this.#place()
@@ -1058,6 +1082,8 @@ const logOfFingerprint = (fp: FileFingerprint, entry: ScanIndexEntry): LogFile =
   mtimeMs: fp.mtimeMs,
   byteOffset: fp.byteOffset,
   isSubAgentFile: fp.path !== entry.rootFilePath,
+  cwds: [],
+  metaBytes: 0,
   malformedLineCount: 0,
   unknownEventCount: 0,
   cachedAt: entry.endedAt,
@@ -1435,6 +1461,7 @@ class SourceScan {
       sizeBytes: info?.sizeBytes ?? base.sizeBytes,
       mtimeMs: info?.mtimeMs ?? base.mtimeMs,
       byteOffset: fed.offset,
+      cwds: [...new Set([...base.cwds, ...fed.cwds])],
       malformedLineCount: malformed,
       unknownEventCount: unknown,
       cachedAt: this.options.now,

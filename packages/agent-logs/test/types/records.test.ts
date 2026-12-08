@@ -370,6 +370,8 @@ describe('data-model record structures', () => {
       mtimeMs: END,
       byteOffset: 1024,
       isSubAgentFile: false,
+      cwds: [],
+      metaBytes: 0,
       malformedLineCount: 0,
       unknownEventCount: 0,
       cachedAt: END,
