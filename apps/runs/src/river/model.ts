@@ -105,7 +105,7 @@ export interface RiverData {
 }
 
 /** Each sub-agent's name: its type when the log gives one, else a letter in start order. */
-export function agentNames(subAgents: readonly RiverSubAgent[]): ReadonlyMap<string, string> {
+export function agentNames(subAgents: readonly Pick<RiverSubAgent, 'id' | 'agentType' | 'startedAt'>[]): ReadonlyMap<string, string> {
   const letters = (n: number): string => (n < 26 ? '' : letters(Math.floor(n / 26) - 1)) + String.fromCharCode(65 + (n % 26))
   const ordered = [...subAgents].sort((a, b) => a.startedAt - b.startedAt)
   return new Map(ordered.map((a, i) => [a.id, a.agentType ?? `sub-agent ${letters(i)}`]))

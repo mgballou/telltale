@@ -15,7 +15,7 @@
 
 import { createSortedRowModel, rowSortingFeature, tableFeatures, useTable, type ColumnDef, type RowData, type SortFn, type SortingState } from '@tanstack/react-table'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useCallback, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 
 import { cn } from '@/lib/utils'
 
@@ -48,6 +48,12 @@ export interface TableProps<Row> {
   readonly onSortChange?: (columnId: string, direction: SortDirection) => void;
   readonly onRowClick?: (row: Row) => void;
   readonly onRowHover?: (row: Row | null) => void;
+  /** The keyboard moved the selection to this row. */
+  readonly onRowSelect?: (row: Row) => void;
+  /** Brings a row into view each time `key` changes: a selection made elsewhere. */
+  readonly scrollTo?: { readonly index: number; readonly key: string } | null;
+  /** The last row of a virtual table's window, for a caller that pages rows in. */
+  readonly onLastVisible?: (index: number) => void;
 }
 
 /** The smallest row: 12px type at 1.4 line height, 5px padding above and below, one hairline. */
@@ -284,12 +290,25 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
     if (row === undefined) return
     setActive(row.id)
     scrollToRow(next)
+    props.onRowSelect?.(row.original)
   }
+
+  // ---- a caller's scrolling and paging -------------------------------------------------------
+  const scrollKey = props.scrollTo?.key
+  useEffect(() => {
+    const to = latest.current.props.scrollTo
+    if (to != null) scrollToRow(to.index)
+    // Only a new key scrolls, so a reader who scrolled away is not pulled back.
+  }, [scrollKey])
 
   // ---- render --------------------------------------------------------------------------------
   const items = virtualize ? virtualizer.getVirtualItems() : []
   const first = items[0]
   const last = items[items.length - 1]
+  const lastIndex = last?.index
+  useEffect(() => {
+    if (lastIndex !== undefined) latest.current.props.onLastVisible?.(lastIndex)
+  }, [lastIndex])
   const padTop = first === undefined ? 0 : first.start - TABLE_HEADER_HEIGHT
   const padBottom = last === undefined ? 0 : virtualizer.getTotalSize() - last.end
   const visible = virtualize ? items.map((item) => item.index) : sortedRows.map((_, i) => i)

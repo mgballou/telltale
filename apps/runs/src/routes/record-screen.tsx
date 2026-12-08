@@ -28,6 +28,8 @@ import type { ApiError, IndexRow, ReaderClient, RecordView } from '../reader/api
 import { playbackModeFor } from '../reader/record-view'
 import { RecordController } from '../record/controller'
 import { PlaybackControls } from '../record/playback-controls'
+import { StepDetail } from '../record/step-detail'
+import { StepTable } from '../record/step-table'
 import { River } from '../river/river'
 import type { RecordNames } from './index'
 
@@ -361,10 +363,14 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
         <StatStrip layout="spaced" items={figures !== null ? stripItems(figures) : state.kind === 'error' ? [] : LOADING_ITEMS} loading={loading} />
       </div>
 
-      {/* The lower split: the step table and the step detail will go here. */}
+      {/* The lower split: the step table and the step detail. */}
       <div className="mx-[10px] mt-[8px] mb-[10px] grid min-h-0 grid-cols-[1.3fr_1fr] gap-[10px]" data-testid="record-lower-slot">
-        <section aria-label="Steps" data-testid="record-steps-slot" className={PANEL} />
-        <section aria-label="Step detail" data-testid="record-detail-slot" className={PANEL} />
+        <section aria-label="Steps" data-testid="record-steps-slot" className={`${PANEL} min-h-0 overflow-hidden`}>
+          {view === null ? null : <StepTable client={client} view={view} controller={controller} />}
+        </section>
+        <div data-testid="record-detail-slot" className={`${PANEL} min-h-0 overflow-hidden`}>
+          {view === null ? null : <StepDetail client={client} view={view} controller={controller} />}
+        </div>
       </div>
     </div>
   )
