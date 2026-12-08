@@ -352,7 +352,7 @@ describe('steps from the reader’s rows', () => {
     } as unknown as StepRow,
   })
 
-  it('keeps the main stream’s steps in time order, an unmeasured one with no tokens', () => {
+  it('keeps every session’s steps in time order, each with its lane’s session, an unmeasured one with no tokens', () => {
     const rows: RecordRow[] = [
       row('s3', 'root-1', T0 + 3 * MIN, true),
       row('s1', 'root-1', T0 + MIN, false),
@@ -360,7 +360,8 @@ describe('steps from the reader’s rows', () => {
       row('s2', 'sub-1', T0 + 2 * MIN, true),
     ]
     const steps = riverStepsOf(rows, root)
-    expect(steps.map((s) => s.id)).toEqual(['s1', 's3'])
+    expect(steps.map((s) => s.id)).toEqual(['s1', 's2', 's3'])
+    expect(steps.map((s) => s.agent)).toEqual([null, 'sub-1', null])
     expect(steps[0]?.tokens).toBeNull()
     expect(steps[1]?.tokens).toBe(2)
     expect(steps[1]?.row.summary).toBe('read a file')

@@ -14,13 +14,19 @@ import type { ToolCategory } from 'agent-logs'
 
 import { ArcBuckets, CanvasSurface } from '../canvas'
 import { ALL_TOKENS } from '../tokens/tokens'
-import { BREAK_PX, panned, uOfX, WHOLE, zoomed } from './axis'
+import { BREAK_PX, panned, uOf, uOfX, WHOLE, zoomed } from './axis'
 import type { ViewSpan } from './axis'
 import { dotAt, nextStep, riverFrame, riverLayout, viewShowing } from './model'
 import type { DotMark, RiverData, RiverFrame, RiverLayout, RiverStep } from './model'
 
-/** The main stream's line: solid gray. */
-const STREAM_COLOR = '#6B7280'
+/** The main stream's line: solid gray, and faint while the main agent waits on a sub-agent. */
+export const STREAM_COLOR = '#6B7280'
+export const STREAM_FAINT_COLOR = 'rgba(107, 114, 128, 0.28)'
+/** Every stem and elbow of a lane; magenta marks only the spawn dot. */
+export const STEM_COLOR = '#4B5260'
+/** A lane stacked past the eighth. */
+const STACKED_ALPHA = 0.35
+const SPAWN_RADIUS_PX = 4
 const STREAM_WIDTH_PX = 1.2
 /** A wait's dashes. */
 export const WAIT_DASH: readonly [number, number] = [5, 4]
@@ -45,6 +51,8 @@ export const MIN_SPAN = 1e-4
 const FULL_TURN = Math.PI * 2
 
 export interface RiverPalette {
+  readonly fg: string
+  readonly field: string
   readonly tools: Readonly<Record<ToolCategory, string>>
   readonly wait: string
   readonly dim: string
@@ -65,6 +73,8 @@ export function readRiverPalette(root: Element | null): RiverPalette {
     return value === '' ? fallback(name) : value
   }
   return {
+    fg: read('--rx-fg'),
+    field: read('--rx-bg-field'),
     tools: {
       Read: read('--rx-tool-read'),
       Command: read('--rx-tool-command'),
@@ -100,6 +110,12 @@ export interface RiverState {
   readonly breakXs: readonly { readonly stream: readonly [number, number]; readonly axis: readonly [number, number] }[]
   readonly labels: number
   readonly ticks: number
+  /** Lanes drawn above and below the stream. */
+  readonly lanesAbove: number
+  readonly lanesBelow: number
+  /** Magenta dots on the main stream: spawn steps, and starts with no spawn step. */
+  readonly spawnDots: number
+  readonly faintStretches: number
   readonly view: ViewSpan
   readonly plot: { readonly left: number; readonly width: number; readonly y0: number; readonly axisY: number }
   readonly hovered: string | null
@@ -216,6 +232,10 @@ export class RiverScene {
       breakXs: (f?.breaks ?? []).map((b) => ({ stream: [round(b.stream.x0, 2), round(b.stream.x1, 2)], axis: [round(b.axis.x0, 2), round(b.axis.x1, 2)] })),
       labels: f?.labels.length ?? 0,
       ticks: f?.ticks.length ?? 0,
+      lanesAbove: f?.lanes.filter((l) => l.y < f.y0).length ?? 0,
+      lanesBelow: f?.lanes.filter((l) => l.y > f.y0).length ?? 0,
+      spawnDots: f === null ? 0 : this.spawnDots(f),
+      faintStretches: f?.segments.filter((s) => s.kind === 'faint').length ?? 0,
       view: { startU: this.view.startU, endU: this.view.endU },
       plot: { left: f?.left ?? 0, width: f?.plotWidth ?? 0, y0: f?.y0 ?? 0, axisY: f?.axisY ?? 0 },
       hovered: hovered?.id ?? null,
@@ -224,6 +244,11 @@ export class RiverScene {
       selectedSequence: selected?.sequenceIndex ?? null,
       frames: this.frames,
     }
+  }
+
+  private spawnDots(f: RiverFrame): number {
+    const steps = this.data?.steps ?? []
+    return f.spawns.length + f.dots.filter((d) => d.y === f.y0 && steps[d.index]?.category === 'Agent').length
   }
 
   private relayout(width: number): void {
@@ -292,6 +317,19 @@ export class RiverScene {
       breaks: f.breaks.map((b) => ({ id: b.id, wait: b.wait, stream: { x0: round(b.stream.x0, 2), x1: round(b.stream.x1, 2) }, axis: { x0: round(b.axis.x0, 2), x1: round(b.axis.x1, 2) } })),
       labels: f.labels.map((l) => ({ kind: l.kind, text: l.text, x: round(l.x, 1) })),
       ticks: f.ticks.length,
+      streamDots: f.dots.filter((d) => d.y === f.y0).length,
+      streamSteps: layout.data.steps.filter((s) => (s.agent ?? null) === null).length,
+      subAgents: layout.data.subAgents?.length ?? 0,
+      lanes: f.lanes.map((l) => ({ id: l.id, x0: round(l.x0, 2), x1: round(l.x1, 2), y: round(l.y, 2), faint: l.faint })),
+      spawnDots: this.spawnDots(f),
+      stemColor: STEM_COLOR,
+      faintColor: STREAM_FAINT_COLOR,
+      faint: f.segments.filter((s) => s.kind === 'faint').map((s) => ({ x0: round(s.x0, 2), x1: round(s.x1, 2) })),
+      blocking: (layout.data.subAgents ?? []).filter((a) => a.blocking && a.parentId === null).map((a) => ({ x0: round(f.left + ((uOf(layout.axis, a.startedAt) - this.view.startU) / (this.view.endU - this.view.startU)) * f.plotWidth, 2), x1: round(f.left + ((uOf(layout.axis, a.endedAt) - this.view.startU) / (this.view.endU - this.view.startU)) * f.plotWidth, 2) })),
+      middles: (layout.data.subAgents ?? []).map((a) => ({ id: a.id, blocking: a.blocking && a.parentId === null, x: round(f.left + (((uOf(layout.axis, a.startedAt) + uOf(layout.axis, a.endedAt)) / 2 - this.view.startU) / (this.view.endU - this.view.startU)) * f.plotWidth, 2) })),
+      segmentKinds: f.segments.map((s) => ({ x0: round(s.x0, 2), x1: round(s.x1, 2), kind: s.kind })),
+      laneNote: f.laneNote,
+      laneLabels: f.laneLabels.length,
     }
   }
 
@@ -320,6 +358,14 @@ export class RiverScene {
     ctx.beginPath()
     for (const s of f.segments) {
       if (s.kind !== 'stream') continue
+      ctx.moveTo(s.x0, f.y0)
+      ctx.lineTo(s.x1, f.y0)
+    }
+    ctx.stroke()
+    ctx.strokeStyle = STREAM_FAINT_COLOR
+    ctx.beginPath()
+    for (const s of f.segments) {
+      if (s.kind !== 'faint') continue
       ctx.moveTo(s.x0, f.y0)
       ctx.lineTo(s.x1, f.y0)
     }
@@ -354,13 +400,17 @@ export class RiverScene {
     for (const b of marked) zigzag(ctx, b.axis.x0, b.axis.x1, f.axisY + 0.5)
     ctx.stroke()
 
-    // Dots, one path and one fill per color.
+    this.paintLanes(ctx, f)
+
+    // Dots, one path and one fill per color. A spawn inside a lane is gray: magenta is the stream's.
     const steps = this.data?.steps ?? []
     this.buckets.clear()
     for (const d of f.dots) {
       const s = steps[d.index]
-      if (s !== undefined) this.buckets.add(p.tools[s.category], 1, d.x, d.y, d.r)
+      if (s === undefined) continue
+      this.buckets.add(s.category === 'Agent' && (s.agent ?? null) !== null ? p.tools.Other : p.tools[s.category], 1, d.x, d.y, d.r)
     }
+    for (const s of f.spawns) this.buckets.add(p.tools.Agent, 1, s.x, s.y, SPAWN_RADIUS_PX)
     this.buckets.fill(ctx)
 
     // One white ring on the hovered dot, and one on the selected dot.
@@ -376,9 +426,44 @@ export class RiverScene {
     }
 
     for (const l of f.labels) {
+      // A backing in the field's color keeps a label legible where a lane crosses it.
+      ctx.fillStyle = p.field
+      ctx.fillRect(l.x - 2, l.y - 10, this.measure(l.text) + 4, 13)
       ctx.fillStyle = l.kind === 'wait' ? p.wait : p.dim
       ctx.fillText(l.text, l.x, l.y)
     }
+    ctx.fillStyle = p.fg
+    for (const l of f.laneLabels) ctx.fillText(l.text, l.x, l.y)
+    if (f.laneNote !== null) {
+      ctx.fillStyle = p.dim
+      ctx.fillText(f.laneNote, f.left, f.axisY - 6)
+    }
+  }
+
+  /** Each lane: up from the stream (or its parent's lane), along, and back down. */
+  private paintLanes(ctx: CanvasRenderingContext2D, f: RiverFrame): void {
+    if (f.lanes.length === 0) return
+    const left = f.left
+    const right = f.left + f.plotWidth
+    const inside = (x: number): number => Math.max(left, Math.min(right, x))
+    ctx.lineWidth = 1
+    ctx.strokeStyle = STEM_COLOR
+    for (const faint of [false, true]) {
+      ctx.globalAlpha = faint ? STACKED_ALPHA : 1
+      ctx.beginPath()
+      for (const l of f.lanes) {
+        if (l.faint !== faint) continue
+        if (l.x0 >= left) {
+          ctx.moveTo(l.x0, l.fromY)
+          ctx.lineTo(l.x0, l.y)
+        }
+        ctx.moveTo(inside(l.x0), l.y)
+        ctx.lineTo(inside(l.x1), l.y)
+        if (l.x1 <= right) ctx.lineTo(l.x1, l.fromY)
+      }
+      ctx.stroke()
+    }
+    ctx.globalAlpha = 1
   }
 
   private dotOf(f: RiverFrame, index: number): DotMark | null {

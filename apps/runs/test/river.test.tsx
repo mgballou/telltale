@@ -59,6 +59,7 @@ function fakeContext(): CanvasRenderingContext2D {
       dash = d
     },
     fillText: noDraw,
+    fillRect: noDraw,
     measureText: (text: string) => ({ width: text.length * 7 }),
   }
   return ctx as unknown as CanvasRenderingContext2D
@@ -149,6 +150,10 @@ function stepRow(t: number, category: ToolCategory = 'Read', session = ROOT, mea
 }
 
 const waitRow = (id: string, a: number, b: number): RecordRow => ({ kind: 'wait', wait: { id, runId: runId('claude_code:run-1'), turnId: 't', startedAt: instant(a), endedAt: instant(b), duration: duration(b - a) } })
+
+/** A blocking sub-agent of the root's, in minutes after the start, on the first lane above. */
+const agent = (id: string, from: number, to: number): SubAgent =>
+  ({ id: sessionId(id), parentSessionId: sessionId(ROOT), spawnStepId: null, agentType: null, startedAt: instant(T0 + from * MIN), endedAt: instant(T0 + to * MIN), stepCount: 1, blocking: true, lane: -1 }) as unknown as SubAgent
 
 interface ViewOptions {
   readonly rows?: readonly RecordRow[]
@@ -294,6 +299,34 @@ describe('River', () => {
     expect(asked[0]).toMatchObject({ sessionIds: [ROOT], cursor: null })
     expect(screen.getByRole('alert').textContent).toContain('not-found')
     expect(stateOf().dots).toBe(26)
+  })
+
+  it('draws a sub-agent on its lane, faint under it, from the reply’s sub-agents', async () => {
+    render(<River client={null} view={viewOf({ subAgents: [agent('sub-1', 40, 44)] })} />)
+    await settle()
+    const s = stateOf()
+    expect(s.steps).toBe(27)
+    expect(s.dots).toBe(27)
+    expect([s.lanesAbove, s.lanesBelow]).toEqual([1, 0])
+    expect(s.faintStretches).toBe(1)
+  })
+
+  it('pages a larger run’s main stream, then its lanes’ sessions, once each', async () => {
+    const first = viewOf({ nextCursor: 'c-1', totalInWindow: PAGE_ROWS * WHOLE_RUN_PAGES + 1, subAgents: [agent('sub-2', 40, 44)] })
+    const root = first.firstPage.rows.filter((r) => r.kind === 'step' && r.step.sessionId === sessionId(ROOT))
+    seq = 200
+    const lane = [stepRow(T0 + 41 * MIN, 'Edit', 'sub-2')]
+    const { client, asked } = scripted((req) => {
+      const rows = req.sessionIds?.[0] === sessionId(ROOT) ? root : lane
+      return { ok: true, value: { runId: first.run.id, window: null, rows, totalInWindow: rows.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }
+    })
+    render(<River client={client} view={first} />)
+    await settle()
+    await settle()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
+    expect(stateOf().complete).toBe(true)
+    expect(stateOf().dots).toBe(27)
+    expect(stateOf().lanesAbove).toBe(1)
   })
 
   it('keeps the selected step when the next page is appended', async () => {
@@ -473,7 +506,7 @@ describe('River, across runs and pages', () => {
     expect(stateOf().dots).toBe(27)
   })
 
-  it('says a run with steps only in sub-agents has no tool calls on its main stream', async () => {
+  it('draws nothing for steps of a sub-agent the reply does not name', async () => {
     seq = 0
     render(<River client={null} view={viewOf({ rows: [stepRow(T0 + MIN, 'Read', 'sub-1'), stepRow(T0 + 2 * MIN, 'Edit', 'sub-1')] })} />)
     await settle()

@@ -12,6 +12,11 @@
 // 12 h of active time or less is in view. Clock times sit under the axis; the times either side
 // of a break read outward from it.
 //
+// Each sub-agent has its own lane above or below the stream (`SubAgent.lane`), joined to it by
+// stems from its spawn dot to its end; a sub-agent's own sub-agent hangs from its parent's lane.
+// The stream is faint while the main agent waits on a sub-agent (`blocking`). Past eight lanes a
+// side, outer lanes stack faint on the eighth.
+//
 // `riverLayout` does the work that depends on the data and the width; `riverFrame` the work that
 // depends on the view. Both are pure, so tests read what is drawn without a canvas.
 
@@ -41,6 +46,14 @@ const DOT_OVERDRAW_PX = 8
 /** Times on the axis stand at least this far apart. */
 const TICK_MIN_PX = 80
 
+/** Lanes a side before the outer ones stack. */
+export const LANES_SHOWN = 8
+const LANE_SPACING = { short: 34, long: 30 } as const
+/** Room kept between the outer lane and the legend or the axis. */
+const LANE_MARGIN_PX = 8
+/** Lanes closer than this carry no name. */
+const LANE_LABEL_MIN_SPACING_PX = 13
+
 /** A step as the river draws it. `tokens` is null when the log does not give them. */
 export interface RiverStep {
   readonly id: string
@@ -48,6 +61,21 @@ export interface RiverStep {
   readonly category: ToolCategory
   readonly startedAt: number
   readonly tokens: number | null
+  /** The sub-agent that took the step; null or left out on the main stream. */
+  readonly agent?: string | null
+}
+
+/** One sub-agent, as the reply gives it. `parentId` is null when the main agent spawned it. */
+export interface RiverSubAgent {
+  readonly id: string
+  readonly parentId: string | null
+  readonly spawnStepId: string | null
+  readonly agentType: string | null
+  readonly startedAt: number
+  readonly endedAt: number
+  readonly stepCount: number
+  readonly blocking: boolean
+  readonly lane: number
 }
 
 /** A step from the reader, with the row the tooltip reads. */
@@ -69,19 +97,28 @@ export interface RiverData {
   readonly start: number
   readonly end: number
   readonly mode: 'short' | 'long'
-  /** The main stream's steps, in time order. */
+  /** The steps drawn, the main stream's and the sub-agents', in time order. */
   readonly steps: readonly RiverStep[]
+  readonly subAgents?: readonly RiverSubAgent[]
   readonly waits: readonly RiverSpan[]
   readonly idleGaps: readonly RiverGap[]
 }
 
-/** The main stream's steps from the reader's rows, in time order; sub-agents' steps and waits are left out. */
+/** Each sub-agent's name: its type when the log gives one, else a letter in start order. */
+export function agentNames(subAgents: readonly RiverSubAgent[]): ReadonlyMap<string, string> {
+  const letters = (n: number): string => (n < 26 ? '' : letters(Math.floor(n / 26) - 1)) + String.fromCharCode(65 + (n % 26))
+  const ordered = [...subAgents].sort((a, b) => a.startedAt - b.startedAt)
+  return new Map(ordered.map((a, i) => [a.id, a.agentType ?? `sub-agent ${letters(i)}`]))
+}
+
+/** The steps from the reader's rows, in time order; waits are left out. */
 export function riverStepsOf(rows: readonly RecordRow[], root: SessionId): ReaderStep[] {
   const out: ReaderStep[] = []
   for (const r of rows) {
-    if (r.kind !== 'step' || r.step.sessionId !== root) continue
+    if (r.kind !== 'step') continue
     const s = r.step
     out.push({
+      agent: s.sessionId === root ? null : s.sessionId,
       id: s.id,
       sequenceIndex: s.sequenceIndex,
       category: s.category,
@@ -93,7 +130,7 @@ export function riverStepsOf(rows: readonly RecordRow[], root: SessionId): Reade
   return out.sort(byTime)
 }
 
-const byTime = (a: RiverStep, b: RiverStep): number => a.startedAt - b.startedAt || a.sequenceIndex - b.sequenceIndex
+export const byTime = (a: RiverStep, b: RiverStep): number => a.startedAt - b.startedAt || a.sequenceIndex - b.sequenceIndex
 
 export interface RiverLayout {
   readonly data: RiverData
@@ -110,6 +147,21 @@ export interface RiverLayout {
   readonly waitsInBreaks: readonly string[]
   /** The break index each squeezed wait was assigned to, in `data.waits` order. */
   readonly waitBreaks: readonly number[]
+  readonly laneSpans: readonly LaneSpan[]
+  /** Where the main agent waited on a sub-agent. */
+  readonly faintSpans: readonly { readonly u0: number; readonly u1: number }[]
+  /** The most lanes on one side. */
+  readonly lanesAtPeak: number
+}
+
+export interface LaneSpan {
+  readonly agent: RiverSubAgent
+  readonly name: string
+  /** From the spawn dot (or the start, when the log gives no spawn step) to the end. */
+  readonly u0: number
+  readonly u1: number
+  /** The log gives no spawn step on the main stream, so the start marks itself. */
+  readonly ownMark: boolean
 }
 
 const overlap = (a0: number, a1: number, b0: number, b1: number): number => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0))
@@ -153,7 +205,32 @@ export function riverLayout(data: RiverData, width: number): RiverLayout {
       ? { id, u0: b.u0, u1: b.u1, label: `idle ${durationText(b.t1 - b.t0)}`, wait: false }
       : { id, u0: b.u0, u1: b.u1, label: `waited on you ${durationText(held.reduce((n, w) => n + (w.endedAt - w.startedAt), 0))}`, wait: true }
   })
-  return { data, axis, width, plotWidth, stepU, waitSpans, breakSpans, waitsInBreaks, waitBreaks }
+  const subAgents = data.subAgents ?? []
+  const names = agentNames(subAgents)
+  const spawnedAt = new Map(data.steps.map((s) => [s.id, s.startedAt]))
+  const laneSpans = [...subAgents]
+    .sort((a, b) => a.startedAt - b.startedAt)
+    .map((agent): LaneSpan => {
+      const spawn = agent.spawnStepId === null ? undefined : spawnedAt.get(agent.spawnStepId)
+      return {
+        agent,
+        name: names.get(agent.id) ?? agent.id,
+        u0: uOf(axis, spawn ?? agent.startedAt),
+        u1: uOf(axis, agent.endedAt),
+        ownMark: spawn === undefined && agent.parentId === null,
+      }
+    })
+  // Only the main agent's own sub-agents leave it waiting; overlapping ones join.
+  const faintSpans: { u0: number; u1: number }[] = []
+  for (const a of subAgents.filter((x) => x.blocking && x.parentId === null).sort((a, b) => a.startedAt - b.startedAt)) {
+    const u0 = uOf(axis, a.startedAt)
+    const u1 = uOf(axis, a.endedAt)
+    const last = faintSpans.at(-1)
+    if (last !== undefined && u0 <= last.u1) last.u1 = Math.max(last.u1, u1)
+    else faintSpans.push({ u0, u1 })
+  }
+  const lanesAtPeak = subAgents.reduce((n, a) => Math.max(n, Math.abs(a.lane)), 0)
+  return { data, axis, width, plotWidth, stepU, waitSpans, breakSpans, waitsInBreaks, waitBreaks, laneSpans, faintSpans, lanesAtPeak }
 }
 
 export interface DotMark {
@@ -167,8 +244,19 @@ export interface DotMark {
 export interface LineSegment {
   readonly x0: number
   readonly x1: number
-  /** `wait`: a dashed gap in the stream, in the wait color. */
-  readonly kind: 'stream' | 'wait'
+  /** `wait`: a dashed gap in the stream, in the wait color. `faint`: waiting on a sub-agent. */
+  readonly kind: 'stream' | 'wait' | 'faint'
+}
+
+export interface LaneMark {
+  readonly id: string
+  readonly x0: number
+  readonly x1: number
+  readonly y: number
+  /** The line the stems rise from: the stream, or the parent's lane. */
+  readonly fromY: number
+  /** Past eight lanes a side. */
+  readonly faint: boolean
 }
 
 export interface WaitMark {
@@ -218,6 +306,12 @@ export interface RiverFrame {
   readonly waitsInBreaks: readonly string[]
   readonly labels: readonly LabelMark[]
   readonly ticks: readonly Tick[]
+  readonly lanes: readonly LaneMark[]
+  /** Starts with no spawn step to carry the dot. */
+  readonly spawns: readonly { readonly id: string; readonly x: number; readonly y: number }[]
+  readonly laneLabels: readonly { readonly id: string; readonly text: string; readonly x: number; readonly y: number }[]
+  /** Set when lanes past eight a side are stacked. */
+  readonly laneNote: string | null
 }
 
 export interface FrameOptions {
@@ -238,10 +332,14 @@ export function streamY(height: number): number {
  * Pieces of [0, 1] in u, less the breaks; each piece is `wait` where a drawn wait covers it.
  * Adjacent pieces of one kind join.
  */
-function pieces(breaks: RiverLayout['breakSpans'], waits: RiverLayout['waitSpans'] | null): { u0: number; u1: number; kind: LineSegment['kind'] }[] {
+function pieces(
+  breaks: RiverLayout['breakSpans'],
+  waits: RiverLayout['waitSpans'] | null,
+  faint: RiverLayout['faintSpans'] = [],
+): { u0: number; u1: number; kind: LineSegment['kind'] }[] {
   const edges = new Set<number>([0, 1])
   for (const b of breaks) edges.add(b.u0).add(b.u1)
-  for (const w of waits ?? []) edges.add(Math.max(0, Math.min(1, w.u0))).add(Math.max(0, Math.min(1, w.u1)))
+  for (const w of [...(waits ?? []), ...faint]) edges.add(Math.max(0, Math.min(1, w.u0))).add(Math.max(0, Math.min(1, w.u1)))
   const sorted = [...edges].sort((a, b) => a - b)
   const out: { u0: number; u1: number; kind: LineSegment['kind'] }[] = []
   for (let i = 1; i < sorted.length; i += 1) {
@@ -250,7 +348,7 @@ function pieces(breaks: RiverLayout['breakSpans'], waits: RiverLayout['waitSpans
     if (b <= a) continue
     const m = (a + b) / 2
     if (breaks.some((k) => m > k.u0 && m < k.u1)) continue
-    const kind = waits?.some((w) => m > w.u0 && m < w.u1) === true ? 'wait' : 'stream'
+    const kind = waits?.some((w) => m > w.u0 && m < w.u1) === true ? 'wait' : faint.some((f) => m > f.u0 && m < f.u1) ? 'faint' : 'stream'
     const last = out.at(-1)
     if (last?.kind === kind && Math.abs(last.u1 - a) < 1e-12) last.u1 = b
     else out.push({ u0: a, u1: b, kind })
@@ -355,7 +453,7 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
       .map((p) => ({ x0: x(p.u0), x1: x(p.u1), kind: p.kind }))
       .filter((s) => s.x1 > left && s.x0 < right)
       .map((s) => ({ x0: Math.max(left, s.x0), x1: Math.min(right, s.x1), kind: s.kind }))
-  const segments = toSegments(pieces(layout.breakSpans, layout.waitSpans))
+  const segments = toSegments(pieces(layout.breakSpans, layout.waitSpans, layout.faintSpans))
   const axisSegments = toSegments(pieces(layout.breakSpans, null))
 
   const breaks: BreakMark[] = []
@@ -410,12 +508,42 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
   }
   kept.sort((a, b) => a.x - b.x)
 
+  // Lanes are spaced to fit the eighth between the legend and the axis.
+  const mode = layout.data.mode
+  const shown = Math.max(1, Math.min(LANES_SHOWN, layout.lanesAtPeak))
+  const spacing = Math.max(0, Math.min(LANE_SPACING[mode], (Math.min(y0 - LEGEND_BAND_PX, axisY - y0) - LANE_MARGIN_PX) / shown))
+  const laneY = (lane: number): number => y0 + Math.sign(lane) * Math.min(Math.abs(lane), LANES_SHOWN) * spacing
+  const yOfAgent = new Map(layout.laneSpans.map((l) => [l.agent.id, laneY(l.agent.lane)]))
+
+  const lanes: LaneMark[] = []
+  const spawns: { id: string; x: number; y: number }[] = []
+  const laneLabels: { id: string; text: string; x: number; y: number }[] = []
+  for (const l of layout.laneSpans) {
+    const x0 = x(l.u0)
+    const x1 = x(l.u1)
+    if (!inView(x0, x1)) continue
+    const { agent } = l
+    const y = laneY(agent.lane)
+    const faint = Math.abs(agent.lane) > LANES_SHOWN
+    lanes.push({ id: agent.id, x0, x1, y, fromY: (agent.parentId === null ? undefined : yOfAgent.get(agent.parentId)) ?? y0, faint })
+    if (l.ownMark && x0 >= left && x0 <= right) spawns.push({ id: agent.id, x: x0, y: y0 })
+    if (!labelled || faint || spacing < LANE_LABEL_MIN_SPACING_PX) continue
+    const text = `${l.name} · ${String(agent.stepCount)} ${agent.stepCount === 1 ? 'step' : 'steps'}`
+    const from = Math.max(left, x0) + 4
+    if (from + options.measure(text) + 4 > Math.min(right, x1)) continue
+    laneLabels.push({ id: agent.id, text, x: from, y: agent.lane < 0 ? y - 7 : y + 15 })
+  }
+  const laneNote = layout.lanesAtPeak > LANES_SHOWN ? `${String(layout.lanesAtPeak)} lanes on one side at peak; lanes past ${String(LANES_SHOWN)} are drawn faint on the outer lane` : null
+
   const dots: DotMark[] = []
   const steps = layout.data.steps
   for (let i = 0; i < steps.length; i += 1) {
     const dx = x(layout.stepU[i] ?? 0)
     if (dx < left - DOT_OVERDRAW_PX || dx > right + DOT_OVERDRAW_PX) continue
-    dots.push({ index: i, x: dx, y: y0, r: dotRadius(steps[i]?.tokens ?? null, layout.data.mode, view) })
+    const agent = steps[i]?.agent ?? null
+    const y = agent === null ? y0 : yOfAgent.get(agent)
+    if (y === undefined) continue
+    dots.push({ index: i, x: dx, y, r: dotRadius(steps[i]?.tokens ?? null, mode, view) })
   }
 
   return {
@@ -433,6 +561,10 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
     waitsInBreaks,
     labels: kept,
     ticks: ticksOf(layout, view, left, options.measure, options.timeZone),
+    lanes,
+    spawns,
+    laneLabels,
+    laneNote,
   }
 }
 

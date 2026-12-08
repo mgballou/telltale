@@ -1,5 +1,6 @@
 // `River`: the record page's top band. The main stream of one run on the squeezed time axis,
-// its waits as dashed gaps, its idle stretches as breaks, and the tool legend top right.
+// its sub-agents on their own lanes, its waits as dashed gaps, its idle stretches as breaks, and
+// the tool legend top right.
 //
 // It mounts a RiverScene from an effect and hands it each new set of steps; the scene keeps the
 // view span, hover and selection outside React. What the river drew goes straight to
@@ -9,7 +10,7 @@
 // Empty, a run with no tool call on its main stream, keeps the straight baseline under `No tool calls recorded in
 // this run`; Error is a red strip along the top, over whatever steps were read.
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 
 import { ColorLegend } from '@/components/primitives/color-legend'
 import type { ColorLegendItem } from '@/components/primitives/color-legend'
@@ -60,7 +61,8 @@ export function River({ client, view, error = null, onSelectStep }: RiverProps) 
     hoverRef.current = onHoverStep
   }, [onSelectStep, onHoverStep])
 
-  const load = useRiverSteps(client, view)
+  const wanted = useMemo(() => view?.subAgents.map((a) => a.id) ?? [], [view])
+  const load = useRiverSteps(client, view, wanted)
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -108,7 +110,7 @@ export function River({ client, view, error = null, onSelectStep }: RiverProps) 
   }, [view, load.data, complete])
 
   const loading = error === null && (view === null || load.status === 'idle')
-  // Empty when the main stream has no step to draw, whatever the sub-agents did.
+  // Empty when there is no step to draw, on the stream or on a lane.
   const empty = !loading && view !== null && load.status === 'ready' && load.steps.length === 0
   const strip = error ?? load.error
   const status = strip !== null ? 'error' : loading ? 'loading' : empty ? 'empty' : load.status
