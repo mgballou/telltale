@@ -129,6 +129,7 @@ export function StepTable({ client, view, controller }: StepTableProps) {
         rows={items}
         getRowId={idOf}
         virtualize
+        fixedRows
         rowTone={(i) => (i.kind === 'wait' ? 'wait' : i.kind === 'step' && i.step.isError ? 'error' : 'default')}
         selectedRowId={selection?.id ?? null}
         scrollTo={selection === null || index === null ? null : { index, key: selection.id }}

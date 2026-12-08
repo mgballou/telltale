@@ -216,12 +216,13 @@ export interface FrameTiming {
 /** Times every frame while `act` drives the page. */
 export async function timed(ctx: CheckContext, act: () => Promise<void>): Promise<FrameTiming> {
   await ctx.page.evaluate(`(() => {
-    const s = window.__rxFrames = { t: [], d: [], on: true }
+    const s = window.__rxFrames = { t: [], d: [], n: '', on: true }
     const loop = (now) => {
       if (!s.on) return
       s.t.push(now)
-      const m = /"drawMs":([0-9.]+)/.exec(document.querySelector('[data-testid="river"]')?.dataset.state ?? '')
-      if (m) s.d.push(Number(m[1]))
+      // Each frame the river drew counts once: its state holds the last one until the next.
+      const m = /"drawMs":([0-9.]+),"frames":([0-9]+)/.exec(document.querySelector('[data-testid="river"]')?.dataset.state ?? '')
+      if (m && m[2] !== s.n) { if (s.n !== '') s.d.push(Number(m[1])); s.n = m[2] }
       requestAnimationFrame(loop)
     }
     requestAnimationFrame(loop)

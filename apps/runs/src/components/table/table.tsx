@@ -54,6 +54,8 @@ export interface TableProps<Row> {
   readonly scrollTo?: { readonly index: number; readonly key: string } | null;
   /** The last row of a virtual table's window, for a caller that pages rows in. */
   readonly onLastVisible?: (index: number) => void;
+  /** Every row of a virtual table is `TABLE_ROW_HEIGHT`, so none is measured. */
+  readonly fixedRows?: boolean;
 }
 
 /** The smallest row: 12px type at 1.4 line height, 5px padding above and below, one hairline. */
@@ -328,7 +330,7 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
         tone={rowTone?.(row.original) ?? 'default'}
         selected={row.id === active}
         hovered={props.hoveredRowId != null && row.id === props.hoveredRowId}
-        measure={virtualize ? virtualizer.measureElement : undefined}
+        measure={virtualize && props.fixedRows !== true ? virtualizer.measureElement : undefined}
         onClick={onRowClickId}
         onEnter={onRowEnterId}
       />

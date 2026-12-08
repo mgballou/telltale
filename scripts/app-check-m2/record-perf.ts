@@ -3,6 +3,7 @@
 //
 //   node scripts/app-check.mjs record-perf --timeout 300                  your logs
 //   node scripts/app-check.mjs record-perf --spec-dataset --timeout 300   the fictional corpus
+//   ... --profile                     also lists where the time goes while playing at 8×
 //
 // Opens the largest transcript and a median run from Ctrl+K, times the reply and the first full
 // frame and counts progress reports; on the run with the most steps times zoom, pan, play at 8×
@@ -80,6 +81,22 @@ async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: n
   )
   ctx.timing(`${label}: Enter to reply`, Math.round(replyMs))
   if (!(replyMs <= budget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(budget)})`)
+}
+
+/** Runs `act` under the CPU profiler and prints the functions with the most time of their own. */
+async function profiled(ctx: CheckContext, act: () => Promise<void>): Promise<void> {
+  const cdp = await ctx.page.context().newCDPSession(ctx.page)
+  await cdp.send('Profiler.enable')
+  await cdp.send('Profiler.start')
+  await act()
+  const { profile } = await cdp.send('Profiler.stop')
+  const own = new Map<number, number>()
+  for (const [i, id] of (profile.samples ?? []).entries()) own.set(id, (own.get(id) ?? 0) + (profile.timeDeltas?.[i] ?? 0))
+  const top = profile.nodes
+    .map((n) => ({ name: `${n.callFrame.functionName || '(anonymous)'} ${n.callFrame.url.split('/').pop() ?? ''}:${String(n.callFrame.lineNumber + 1)}:${String(n.callFrame.columnNumber + 1)}`, ms: (own.get(n.id) ?? 0) / 1000 }))
+    .sort((a, b) => b.ms - a.ms)
+    .slice(0, 12)
+  for (const t of top) ctx.info('profile', `${t.ms.toFixed(0)} ms own: ${t.name}`)
 }
 
 /** The largest working set the app's processes hold, and the reader worker's heap when it says. */
@@ -178,8 +195,14 @@ async function run(ctx: CheckContext): Promise<void> {
     const allowed = Math.max(BUDGET.frameP95Ms, idle.p95 + 0.5)
     ctx.info('idle', `${timingText(idle)}; a phase may take up to ${allowed.toFixed(1)} ms at p95`)
     for (const [name, act] of phases) {
-      const t = await timed(ctx, act)
+      let t = await timed(ctx, act)
       ctx.info(name, timingText(t))
+      if (name === 'play at 8×' && ctx.args.includes('--profile')) {
+        await profiled(ctx, async () => {
+          t = await timed(ctx, act)
+        })
+        ctx.info(`${name}, profiled`, timingText(t))
+      }
       if (!(t.p95 <= allowed)) misses.push(`${name} frame p95 ${t.p95.toFixed(1)} ms (budget ${allowed.toFixed(1)})`)
     }
   })
@@ -232,7 +255,7 @@ async function run(ctx: CheckContext): Promise<void> {
 
 export default defineCheck({
   description: 'The record page measured: open times with progress, frame times in five phases, reply times and memory after the four largest runs.',
-  flags: ['--spec-dataset'],
+  flags: ['--spec-dataset', '--profile'],
   prepare: prepareRecord,
   run,
 })

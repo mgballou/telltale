@@ -22,7 +22,8 @@
 // enough or the hour is opened (`Fold`). The whole view decides at once.
 //
 // `riverLayout` does the work that depends on the data and the width; `riverFrame` the work that
-// depends on the view. Both are pure, so tests read what is drawn without a canvas.
+// depends on the view, and runs every frame, so nothing in it grows with the square of a run. Both
+// are pure, so tests read what is drawn without a canvas.
 
 import type { SessionId, ToolCategory } from 'agent-logs'
 
@@ -179,7 +180,10 @@ export interface RiverLayout {
   /** Waits drawn as dashed gaps, with their place on the axis. */
   readonly waitSpans: readonly { readonly id: string; readonly u0: number; readonly u1: number; readonly label: string }[]
   /** Breaks, with the label each carries and whether it holds a wait. */
-  readonly breakSpans: readonly { readonly id: string; readonly u0: number; readonly u1: number; readonly label: string; readonly wait: boolean }[]
+  readonly breakSpans: readonly { readonly id: string; readonly u0: number; readonly u1: number; readonly label: string; readonly wait: boolean; readonly waits: readonly string[] }[]
+  /** The stream's and the axis's pieces, in u, less the breaks. */
+  readonly streamPieces: readonly Piece[]
+  readonly axisPieces: readonly Piece[]
   /** Waits squeezed inside a break. */
   readonly waitsInBreaks: readonly string[]
   /** The break index each squeezed wait was assigned to, in `data.waits` order. */
@@ -189,6 +193,13 @@ export interface RiverLayout {
   readonly faintSpans: readonly { readonly u0: number; readonly u1: number }[]
   /** The most lanes on one side. */
   readonly lanesAtPeak: number
+}
+
+/** A stretch of a line between breaks, all of one kind. */
+export interface Piece {
+  u0: number
+  u1: number
+  readonly kind: 'stream' | 'wait' | 'faint'
 }
 
 export interface LaneSpan {
@@ -239,8 +250,8 @@ export function riverLayout(data: RiverData, width: number): RiverLayout {
     const held = waitsOf.get(i)
     const id = gapIds.find((g) => overlap(g.startedAt, g.endedAt, b.t0, b.t1) > 0)?.id ?? `break-${String(i)}`
     return held === undefined
-      ? { id, u0: b.u0, u1: b.u1, label: `idle ${durationText(b.t1 - b.t0)}`, wait: false }
-      : { id, u0: b.u0, u1: b.u1, label: `waited on you ${durationText(held.reduce((n, w) => n + (w.endedAt - w.startedAt), 0))}`, wait: true }
+      ? { id, u0: b.u0, u1: b.u1, label: `idle ${durationText(b.t1 - b.t0)}`, wait: false, waits: [] }
+      : { id, u0: b.u0, u1: b.u1, label: `waited on you ${durationText(held.reduce((n, w) => n + (w.endedAt - w.startedAt), 0))}`, wait: true, waits: held.map((w) => w.id) }
   })
   const subAgents = data.subAgents ?? []
   const names = agentNames(subAgents)
@@ -267,7 +278,9 @@ export function riverLayout(data: RiverData, width: number): RiverLayout {
     else faintSpans.push({ u0, u1 })
   }
   const lanesAtPeak = subAgents.reduce((n, a) => Math.max(n, Math.abs(a.lane)), 0)
-  return { data, axis, width, plotWidth, stepU, waitSpans, breakSpans, waitsInBreaks, waitBreaks, laneSpans, faintSpans, lanesAtPeak }
+  const streamPieces = pieces(breakSpans, waitSpans, faintSpans)
+  const axisPieces = pieces(breakSpans, null)
+  return { data, axis, width, plotWidth, stepU, waitSpans, breakSpans, streamPieces, axisPieces, waitsInBreaks, waitBreaks, laneSpans, faintSpans, lanesAtPeak }
 }
 
 export interface DotMark {
@@ -381,12 +394,12 @@ function pieces(
   breaks: RiverLayout['breakSpans'],
   waits: RiverLayout['waitSpans'] | null,
   faint: RiverLayout['faintSpans'] = [],
-): { u0: number; u1: number; kind: LineSegment['kind'] }[] {
+): Piece[] {
   const edges = new Set<number>([0, 1])
   for (const b of breaks) edges.add(b.u0).add(b.u1)
   for (const w of [...(waits ?? []), ...faint]) edges.add(Math.max(0, Math.min(1, w.u0))).add(Math.max(0, Math.min(1, w.u1)))
   const sorted = [...edges].sort((a, b) => a - b)
-  const out: { u0: number; u1: number; kind: LineSegment['kind'] }[] = []
+  const out: Piece[] = []
   for (let i = 1; i < sorted.length; i += 1) {
     const a = sorted[i - 1] ?? 0
     const b = sorted[i] ?? 0
@@ -501,18 +514,18 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
   const inView = (x0: number, x1: number): boolean => x1 >= left && x0 <= right
 
   // Lines stop at the plot's edges, as the axis's times do.
-  const toSegments = (list: ReturnType<typeof pieces>): LineSegment[] =>
+  const toSegments = (list: readonly Piece[]): LineSegment[] =>
     list
       .map((p) => ({ x0: x(p.u0), x1: x(p.u1), kind: p.kind }))
       .filter((s) => s.x1 > left && s.x0 < right)
       .map((s) => ({ x0: Math.max(left, s.x0), x1: Math.min(right, s.x1), kind: s.kind }))
-  const segments = toSegments(pieces(layout.breakSpans, layout.waitSpans, layout.faintSpans))
-  const axisSegments = toSegments(pieces(layout.breakSpans, null))
+  const segments = toSegments(layout.streamPieces)
+  const axisSegments = toSegments(layout.axisPieces)
 
   const breaks: BreakMark[] = []
   const waitsInBreaks: string[] = []
   const labels: { kind: LabelMark['kind']; text: string; center: number }[] = []
-  for (const [i, b] of layout.breakSpans.entries()) {
+  for (const b of layout.breakSpans) {
     const x0 = x(b.u0)
     const x1 = x(b.u1)
     if (!inView(x0, x1)) continue
@@ -521,9 +534,8 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
       x0: list.find((s) => Math.abs(s.x1 - x0) < 1e-6)?.x1 ?? x0,
       x1: list.find((s) => Math.abs(s.x0 - x1) < 1e-6)?.x0 ?? x1,
     })
-    const held = layout.data.waits.filter((_, waitIndex) => layout.waitBreaks[waitIndex] === i).map((w) => w.id)
-    breaks.push({ id: b.id, stream: cut(segments), axis: cut(axisSegments), wait: b.wait, waits: held })
-    waitsInBreaks.push(...held)
+    breaks.push({ id: b.id, stream: cut(segments), axis: cut(axisSegments), wait: b.wait, waits: b.waits })
+    waitsInBreaks.push(...b.waits)
     labels.push({ kind: b.wait ? 'wait' : 'idle', text: b.label, center: (x0 + x1) / 2 })
   }
   const waits: WaitMark[] = []
