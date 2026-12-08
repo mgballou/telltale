@@ -1,22 +1,27 @@
 // `River` on RendererCore: the main stream of one run, its waits and its squeezed idle.
 //
-// Everything that changes per frame lives on this object, outside React: the view span (the
-// camera), the hovered step and the selected one. React hears when the hovered step changes, and
+// Everything that changes per frame lives outside React: the hovered step on this object; the
+// view span (the camera), the selection and the playhead on the page's `RecordController`, which
+// the controls, the table and the detail read too. React hears when the hovered step changes, and
 // the river's counts go to `onState` after each frame. The first frame that draws a run's whole
 // main stream sets a `runs:river-frame` mark with what it drew, so a check reads the drawing
 // without a test hook.
 //
 // Scroll zooms about the pointer's place on the axis, dragging pans, Left and Right move the
-// selection one step and bring it into view, and a click selects the dot under the pointer.
+// selection one step and bring it into view, Space plays and pauses, and a click selects the dot
+// or the wait under the pointer.
 // What is drawn where comes from ./model.ts; this file paints it.
 
 import type { ToolCategory } from 'agent-logs'
 
 import { ArcBuckets, CanvasSurface } from '../canvas'
+import { clockText } from '../record/clock'
+import { momentOf } from '../record/controller'
+import type { RecordChange, RecordController } from '../record/controller'
 import { ALL_TOKENS } from '../tokens/tokens'
-import { BREAK_PX, panned, uOf, uOfX, WHOLE, zoomed } from './axis'
+import { BREAK_PX, panned, uOf, uOfX, zoomed } from './axis'
 import type { ViewSpan } from './axis'
-import { dotAt, nextStep, riverFrame, riverLayout, viewShowing } from './model'
+import { dotAt, LEGEND_BAND_PX, riverFrame, riverLayout, viewShowing, waitAt } from './model'
 import type { DotMark, RiverData, RiverFrame, RiverLayout, RiverStep } from './model'
 
 /** The main stream's line: solid gray, and faint while the main agent waits on a sub-agent. */
@@ -46,6 +51,8 @@ const WHEEL_UNITS_PER_E = 1 / 0.0018
 /** A wheel line is conventionally one line of text; pages use the river's full canvas height. */
 const WHEEL_LINE_PX = 16
 const RIVER_FRAME_MARK = 'runs:river-frame'
+/** The box around a selected wait: this far above and below the stream. */
+const WAIT_BOX_HALF_PX = 7
 /** The deepest zoom: this share of the axis across the plot. */
 export const MIN_SPAN = 1e-4
 const FULL_TURN = Math.PI * 2
@@ -123,6 +130,12 @@ export interface RiverState {
   readonly hoverRings: number
   readonly selected: string | null
   readonly selectedSequence: number | null
+  /** The selected wait, drawn boxed. */
+  readonly selectedWait: string | null
+  /** The playhead's place on the axis and its x, once something has moved it. */
+  readonly playheadU: number | null
+  readonly playheadX: number | null
+  readonly playing: boolean
   readonly frames: number
 }
 
@@ -138,9 +151,9 @@ type Anchor = { readonly x: number; readonly y: number } | null
 
 export interface RiverSceneOptions {
   readonly palette: RiverPalette
+  readonly controller: RecordController
   /** The hovered step changed; `anchor` is the dot's center in window coordinates. */
   readonly onHoverStep?: (step: RiverStep | null, anchor: Anchor) => void
-  readonly onSelectStep?: (step: RiverStep) => void
   readonly onState?: (state: RiverState) => void
   /** The zone the axis's clock times are written in; the system's when not given. */
   readonly timeZone?: string
@@ -162,10 +175,10 @@ export class RiverScene {
   private meta: RiverMeta | null = null
   private layout: RiverLayout | null = null
   private frameModel: RiverFrame | null = null
-  private view: ViewSpan = WHOLE
   private hover: number | null = null
+  /** The selected step's place in `data.steps`, when the river draws it. */
   private selected: number | null = null
-  private selectedId: string | null = null
+  private indexById: ReadonlyMap<string, number> = new Map()
   private pointer: { readonly x: number; readonly y: number } | null = null
   private press: { readonly x: number; readonly view: ViewSpan; moved: boolean; readonly id: number } | null = null
   private markPending = false
@@ -184,6 +197,11 @@ export class RiverScene {
       onFrame: (ctx, _nowMs, width, height) => this.frame(ctx, width, height),
     })
     this.listen()
+    this.cleanups.push(options.controller.subscribe((change) => { this.onChange(change); }))
+  }
+
+  private get view(): ViewSpan {
+    return this.options.controller.view
   }
 
   destroy(): void {
@@ -197,15 +215,15 @@ export class RiverScene {
     this.data = data
     this.meta = meta
     if (newRun) {
-      this.view = WHOLE
-      this.selectedId = null
+      this.options.controller.reset()
       this.widths.clear()
       performance.clearMarks(RIVER_FRAME_MARK)
     }
     this.hover = null
     this.options.onHoverStep?.(null, null)
-    this.selected = this.selectedId === null ? null : (data?.steps.findIndex((s) => s.id === this.selectedId) ?? -1)
-    if (this.selected === -1) this.selected = null
+    this.indexById = new Map(data?.steps.map((s, i) => [s.id, i]))
+    this.options.controller.setSteps(data?.steps ?? [])
+    this.findSelected()
     this.relayout(this.surface.size.width)
     this.markPending = meta?.complete === true
     this.surface.wake()
@@ -242,6 +260,10 @@ export class RiverScene {
       hoverRings: hovered !== null && f?.dots.some((m) => m.index === this.hover) === true ? 1 : 0,
       selected: selected?.id ?? null,
       selectedSequence: selected?.sequenceIndex ?? null,
+      selectedWait: this.options.controller.selection?.kind === 'wait' ? this.options.controller.selection.id : null,
+      playheadU: this.options.controller.playhead?.u ?? null,
+      playheadX: f === null ? null : this.playheadX(f),
+      playing: this.options.controller.playing,
       frames: this.frames,
     }
   }
@@ -253,6 +275,38 @@ export class RiverScene {
 
   private relayout(width: number): void {
     this.layout = this.data === null || width <= 0 ? null : riverLayout(this.data, width)
+    if (this.layout !== null) this.options.controller.setAxis(this.layout.axis, this.layout.data.mode)
+  }
+
+  private findSelected(): void {
+    const selection = this.options.controller.selection
+    this.selected = selection?.kind === 'step' ? (this.indexById.get(selection.id) ?? null) : null
+  }
+
+  /** Something else, or this scene, moved the selection, the playhead or the view. */
+  private onChange(change: RecordChange): void {
+    const { controller } = this.options
+    if (change.what === 'selection') this.findSelected()
+    if (change.what === 'view') {
+      performance.clearMarks(RIVER_FRAME_MARK)
+      if (change.source !== 'river') this.setHover(null)
+    }
+    // A selection made elsewhere, or by a key, comes into view; so does a playhead that plays on.
+    const reveal =
+      change.what === 'selection' && change.source !== 'river' && change.source !== 'scrubber' && change.source !== 'play'
+        ? (controller.selection?.at ?? null)
+        : change.what === 'playhead' && change.source !== 'river'
+          ? (controller.playhead?.time ?? null)
+          : null
+    if (reveal !== null && this.layout !== null) this.setView(viewShowing(this.view, uOf(this.layout.axis, reveal)), change.source)
+    this.surface.wake()
+  }
+
+  private playheadX(f: RiverFrame): number | null {
+    const at = this.options.controller.playhead
+    if (at === null) return null
+    const x = f.left + ((at.u - this.view.startU) / (this.view.endU - this.view.startU)) * f.plotWidth
+    return x < f.left - 0.5 || x > f.left + f.plotWidth + 0.5 ? null : round(x, 2)
   }
 
   private readonly measure = (text: string): number => {
@@ -413,6 +467,8 @@ export class RiverScene {
     for (const s of f.spawns) this.buckets.add(p.tools.Agent, 1, s.x, s.y, SPAWN_RADIUS_PX)
     this.buckets.fill(ctx)
 
+    this.paintSelectedWait(ctx, f)
+
     // One white ring on the hovered dot, and one on the selected dot.
     ctx.strokeStyle = p.ring
     ctx.lineWidth = RING_WIDTH_PX
@@ -438,6 +494,41 @@ export class RiverScene {
       ctx.fillStyle = p.dim
       ctx.fillText(f.laneNote, f.left, f.axisY - 6)
     }
+    this.paintPlayhead(ctx, f)
+  }
+
+  /** A thin box around the selected wait's gap, or around the break that holds it. */
+  private paintSelectedWait(ctx: CanvasRenderingContext2D, f: RiverFrame): void {
+    const selection = this.options.controller.selection
+    if (selection?.kind !== 'wait') return
+    const gap = f.waits.find((w) => w.id === selection.id) ?? (f.waitsInBreaks.includes(selection.id) ? this.breakOf(f, selection.at) : undefined)
+    if (gap === undefined) return
+    ctx.strokeStyle = this.options.palette.ring
+    ctx.lineWidth = 1
+    ctx.strokeRect(Math.round(gap.x0) - 0.5, f.y0 - WAIT_BOX_HALF_PX, Math.max(3, Math.round(gap.x1 - gap.x0)) + 1, WAIT_BOX_HALF_PX * 2)
+  }
+
+  private breakOf(f: RiverFrame, time: number): { x0: number; x1: number } | undefined {
+    if (this.layout === null) return undefined
+    const x = f.left + ((uOf(this.layout.axis, time) - this.view.startU) / (this.view.endU - this.view.startU)) * f.plotWidth
+    return f.breaks.map((b) => b.stream).find((b) => x >= b.x0 - 0.5 && x <= b.x1 + 0.5)
+  }
+
+  private paintPlayhead(ctx: CanvasRenderingContext2D, f: RiverFrame): void {
+    const x = this.playheadX(f)
+    const at = this.options.controller.playhead
+    if (x === null || at === null || this.data === null) return
+    ctx.strokeStyle = this.options.palette.ring
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.moveTo(Math.round(x) + 0.5, LEGEND_BAND_PX - 18)
+    ctx.lineTo(Math.round(x) + 0.5, f.axisY)
+    ctx.stroke()
+    const wall = this.data.end - this.data.start
+    const text = `${clockText(at.time - this.data.start, wall)} / ${clockText(wall, wall)}`
+    const width = ctx.measureText(text).width
+    ctx.fillStyle = this.options.palette.ring
+    ctx.fillText(text, x + 5 + width > f.width - 2 ? x - 5 - width : x + 5, LEGEND_BAND_PX - 8)
   }
 
   /** Each lane: up from the stream (or its parent's lane), along, and back down. */
@@ -477,11 +568,8 @@ export class RiverScene {
     return null
   }
 
-  private setView(view: ViewSpan): void {
-    if (view.startU === this.view.startU && view.endU === this.view.endU) return
-    this.view = view
-    performance.clearMarks(RIVER_FRAME_MARK)
-    this.surface.wake()
+  private setView(view: ViewSpan, source: RecordChange['source'] = 'river'): void {
+    this.options.controller.setView(view, source)
   }
 
   private localPoint(event: MouseEvent): { x: number; y: number } {
@@ -511,16 +599,17 @@ export class RiverScene {
     this.setHover(f === null || at === null || this.press?.moved === true ? null : (dotAt(f, at.x, at.y)?.index ?? null))
   }
 
-  private select(index: number | null, reveal: boolean): void {
-    const steps = this.data?.steps ?? []
-    if (index === null) return
-    const step = steps[index]
-    if (step === undefined) return
-    this.selected = index
-    this.selectedId = step.id
-    if (reveal && this.layout !== null) this.setView(viewShowing(this.view, this.layout.stepU[index] ?? 0))
-    this.surface.wake()
-    this.options.onSelectStep?.(step)
+  /** A click: the dot under the pointer, else the wait whose gap it is on. */
+  private click(f: RiverFrame, at: { readonly x: number; readonly y: number }): void {
+    const hit = dotAt(f, at.x, at.y)
+    const step = hit === null ? undefined : this.data?.steps[hit.index]
+    if (step !== undefined) {
+      this.options.controller.select(momentOf(step), 'river')
+      return
+    }
+    const id = waitAt(f, at.x, at.y)
+    const wait = id === null ? undefined : this.data?.waits.find((w) => w.id === id)
+    if (wait !== undefined) this.options.controller.select({ kind: 'wait', id: wait.id, at: wait.startedAt }, 'river')
   }
 
   private listen(): void {
@@ -582,9 +671,7 @@ export class RiverScene {
       if (canvas.hasPointerCapture(press.id)) canvas.releasePointerCapture(press.id)
       if (!press.moved && event.type === 'pointerup') {
         const f = this.frameModel
-        const at = this.localPoint(event)
-        const hit = f === null ? null : dotAt(f, at.x, at.y)
-        if (hit !== null) this.select(hit.index, false)
+        if (f !== null) this.click(f, this.localPoint(event))
       }
       queueMicrotask(() => {
         this.findHoverAgain()
@@ -599,12 +686,13 @@ export class RiverScene {
     })
 
     on('keydown', (event) => {
-      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
       if (event.altKey || event.ctrlKey || event.metaKey) return
-      const count = this.data?.steps.length ?? 0
-      if (count === 0) return
+      if ((this.data?.steps.length ?? 0) === 0) return
+      if (event.key === ' ') this.options.controller.toggle()
+      else if (event.key === 'ArrowLeft') this.options.controller.stepBy(-1)
+      else if (event.key === 'ArrowRight') this.options.controller.stepBy(1)
+      else return
       event.preventDefault()
-      this.select(nextStep(count, this.selected, event.key === 'ArrowLeft' ? -1 : 1), true)
     })
   }
 }

@@ -2,24 +2,26 @@
 // its sub-agents on their own lanes, its waits as dashed gaps, its idle stretches as breaks, and
 // the tool legend top right.
 //
-// It mounts a RiverScene from an effect and hands it each new set of steps; the scene keeps the
-// view span, hover and selection outside React. What the river drew goes straight to
+// It mounts a RiverScene from an effect and hands it each new set of steps; the scene keeps
+// hover outside React, and the view span, selection and playhead on the page's controller. What the river drew goes straight to
 // `data-state` on its box as JSON counts, not through React state.
 //
 // States: Loading (`Loading run timeline…`) until the reply and the main stream's steps are in;
 // Empty, a run with no tool call on its main stream, keeps the straight baseline under `No tool calls recorded in
 // this run`; Error is a red strip along the top, over whatever steps were read.
 
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 
 import { ColorLegend } from '@/components/primitives/color-legend'
 import type { ColorLegendItem } from '@/components/primitives/color-legend'
 
 import type { ReaderClient, RecordView } from '../reader/api'
+import { RecordController } from '../record/controller'
 import { useRiverSteps } from './river-data'
 import { RiverScene, readRiverPalette } from './river-scene'
 import type { RiverState } from './river-scene'
-import type { RiverStep } from './model'
+import type { RiverData } from './model'
 import { useStepTooltip } from './step-tooltip'
 
 export const RIVER_LOADING_TEXT = 'Loading run timeline…'
@@ -41,7 +43,12 @@ export interface RiverProps {
   readonly view: RecordView | null
   /** Set when `getRecordView` failed: the strip's words. */
   readonly error?: string | null
-  readonly onSelectStep?: (step: RiverStep) => void
+  /** The page's selection, playhead and view; the river keeps its own when none is given. */
+  readonly controller?: RecordController
+  /** Drawn below the canvas with the river's own data: the playback controls. */
+  readonly footer?: (data: RiverData | null) => ReactNode
+  /** A long run puts the legend with its controls, not over the canvas. */
+  readonly legend?: boolean
 }
 
 function writeState(el: HTMLElement | null, state: RiverState): void {
@@ -49,17 +56,17 @@ function writeState(el: HTMLElement | null, state: RiverState): void {
   el.dataset['state'] = JSON.stringify(state)
 }
 
-export function River({ client, view, error = null, onSelectStep }: RiverProps) {
+export function River({ client, view, error = null, controller, footer, legend = true }: RiverProps) {
+  const [own] = useState(() => new RecordController())
+  const shared = controller ?? own
   const boxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const sceneRef = useRef<RiverScene | null>(null)
-  const selectRef = useRef(onSelectStep)
   const { onHoverStep, tooltip } = useStepTooltip()
   const hoverRef = useRef(onHoverStep)
   useEffect(() => {
-    selectRef.current = onSelectStep
     hoverRef.current = onHoverStep
-  }, [onSelectStep, onHoverStep])
+  }, [onHoverStep])
 
   const wanted = useMemo(() => view?.subAgents.map((a) => a.id) ?? [], [view])
   const load = useRiverSteps(client, view, wanted)
@@ -71,11 +78,9 @@ export function River({ client, view, error = null, onSelectStep }: RiverProps) 
     try {
       scene = new RiverScene(canvas, {
         palette: readRiverPalette(document.documentElement),
+        controller: shared,
         onHoverStep: (step, anchor) => {
           hoverRef.current(step, anchor)
-        },
-        onSelectStep: (step) => {
-          selectRef.current?.(step)
         },
         onState: (state) => {
           writeState(boxRef.current, state)
@@ -89,8 +94,9 @@ export function River({ client, view, error = null, onSelectStep }: RiverProps) 
     return () => {
       sceneRef.current = null
       scene.destroy()
+      shared.pause()
     }
-  }, [])
+  }, [shared])
 
   const complete = load.status === 'ready'
   useEffect(() => {
@@ -116,9 +122,10 @@ export function River({ client, view, error = null, onSelectStep }: RiverProps) 
   const status = strip !== null ? 'error' : loading ? 'loading' : empty ? 'empty' : load.status
 
   return (
-    <div ref={boxRef} className="relative h-full w-full overflow-hidden" data-testid="river" data-status={status}>
+    <div className="flex h-full w-full flex-col">
+      <div ref={boxRef} className="relative min-h-0 w-full flex-1 overflow-hidden" data-testid="river" data-status={status}>
       <canvas ref={canvasRef} className="block h-full w-full touch-none outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-rx-focus" role="application" aria-label="Run timeline" tabIndex={0} data-testid="river-canvas" />
-      <ColorLegend items={RIVER_LEGEND} ariaLabel="River legend" className="pointer-events-none absolute top-[8px] right-[14px] justify-end" />
+      {legend ? <ColorLegend items={RIVER_LEGEND} ariaLabel="River legend" className="pointer-events-none absolute top-[8px] right-[14px] justify-end" /> : null}
       {strip !== null ? (
         // The run's own failure is the header's alert; a page the river could not read is the river's.
         <div role={error === null ? 'alert' : undefined} data-testid="river-error" className="absolute inset-x-0 top-0 border-b border-bad bg-[rgba(248,113,113,0.12)] px-[var(--rx-space-md)] py-[3px] font-mono text-data text-bad">
@@ -140,6 +147,8 @@ export function River({ client, view, error = null, onSelectStep }: RiverProps) 
         </div>
       ) : null}
       {tooltip}
+      </div>
+      {footer?.(load.data)}
     </div>
   )
 }

@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { RecordRow, StepRow } from '../src/reader/api'
 import { BREAK_PX, UNMEASURED_RADIUS, WHOLE, zoomed } from '../src/river/axis'
-import { dotAt, nextStep, PLOT_INSET_PX, riverFrame, riverLayout, riverStepsOf, viewShowing } from '../src/river/model'
+import { dotAt, PLOT_INSET_PX, riverFrame, riverLayout, riverStepsOf, viewShowing } from '../src/river/model'
 import type { RiverData, RiverFrame, RiverStep } from '../src/river/model'
 
 const SEC = 1000
@@ -314,16 +314,6 @@ describe('hover and selection', () => {
     expect(dot.r).toBe(2.5)
     expect(dotAt(small, dot.x + 5.9, dot.y)?.index).toBe(dot.index)
     expect(dotAt(small, dot.x + 6.1, dot.y)).toBeNull()
-  })
-
-  it('moves the selection one step with Left and Right, and stops at the ends', () => {
-    expect(nextStep(10, null, 1)).toBe(0)
-    expect(nextStep(10, null, -1)).toBe(9)
-    expect(nextStep(10, 4, 1)).toBe(5)
-    expect(nextStep(10, 4, -1)).toBe(3)
-    expect(nextStep(10, 9, 1)).toBe(9)
-    expect(nextStep(10, 0, -1)).toBe(0)
-    expect(nextStep(0, null, 1)).toBeNull()
   })
 })
 

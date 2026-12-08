@@ -272,6 +272,8 @@ export interface BreakMark {
   /** The same on the axis. */
   readonly axis: { readonly x0: number; readonly x1: number }
   readonly wait: boolean
+  /** The waits squeezed inside it. */
+  readonly waits: readonly string[]
 }
 
 export interface LabelMark {
@@ -468,10 +470,9 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
       x0: list.find((s) => Math.abs(s.x1 - x0) < 1e-6)?.x1 ?? x0,
       x1: list.find((s) => Math.abs(s.x0 - x1) < 1e-6)?.x0 ?? x1,
     })
-    breaks.push({ id: b.id, stream: cut(segments), axis: cut(axisSegments), wait: b.wait })
-    if (b.wait) {
-      for (const [waitIndex, w] of layout.data.waits.entries()) if (layout.waitBreaks[waitIndex] === i) waitsInBreaks.push(w.id)
-    }
+    const held = layout.data.waits.filter((_, waitIndex) => layout.waitBreaks[waitIndex] === i).map((w) => w.id)
+    breaks.push({ id: b.id, stream: cut(segments), axis: cut(axisSegments), wait: b.wait, waits: held })
+    waitsInBreaks.push(...held)
     labels.push({ kind: b.wait ? 'wait' : 'idle', text: b.label, center: (x0 + x1) / 2 })
   }
   const waits: WaitMark[] = []
@@ -570,6 +571,7 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
 
 /** The pointer reaches a dot within its radius plus this, and never less than `HIT_MIN_PX`. */
 const HIT_PAD_PX = 3
+const WAIT_REACH_PX = 10
 const HIT_MIN_PX = 6
 const HIT_MAX_PX = 7 * 1.6 + HIT_PAD_PX
 
@@ -598,11 +600,13 @@ export function dotAt(frame: RiverFrame, px: number, py: number): DotMark | null
   return best
 }
 
-/** Left (-1) or Right (1) from the selected step; from none, Right picks the first and Left the last. */
-export function nextStep(count: number, selected: number | null, dir: -1 | 1): number | null {
-  if (count === 0) return null
-  if (selected === null) return dir > 0 ? 0 : count - 1
-  return Math.max(0, Math.min(count - 1, selected + dir))
+/** The wait whose gap, or whose break, is under (x, y), by id. */
+export function waitAt(frame: RiverFrame, x: number, y: number): string | null {
+  if (Math.abs(y - frame.y0) > WAIT_REACH_PX) return null
+  const gap = frame.waits.find((w) => x >= w.x0 - 1 && x <= w.x1 + 1)
+  if (gap !== undefined) return gap.id
+  const broken = frame.breaks.find((b) => b.wait && x >= b.stream.x0 && x <= b.stream.x1)
+  return broken?.waits[0] ?? null
 }
 
 /** The view, panned the least that puts `u` inside it with `margin` of the span to spare; the same view when it already is. */

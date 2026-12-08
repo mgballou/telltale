@@ -8,6 +8,7 @@ import type { Run, Session, SubAgent, ToolCategory } from 'agent-logs'
 import { act, cleanup, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { RecordController } from '../src/record/controller'
 import type { ReaderClient, RecordRow, RecordStepsRequest, RecordView, Reply, StepPage, StepRow } from '../src/reader/api'
 import { WHOLE_RUN_PAGES, PAGE_ROWS } from '../src/river/river-data'
 import { River, RIVER_EMPTY_TEXT, RIVER_LOADING_TEXT } from '../src/river/river'
@@ -60,6 +61,7 @@ function fakeContext(): CanvasRenderingContext2D {
     },
     fillText: noDraw,
     fillRect: noDraw,
+    strokeRect: noDraw,
     measureText: (text: string) => ({ width: text.length * 7 }),
   }
   return ctx as unknown as CanvasRenderingContext2D
@@ -365,6 +367,51 @@ describe('River', () => {
     expect(stateOf().selectedSequence).toBe(2)
   })
 
+  it('selects a wait with a click on its gap, and boxes it', async () => {
+    const controller = new RecordController()
+    render(<River client={null} view={viewOf()} controller={controller} />)
+    await settle()
+    const [mark] = frameMarks()
+    const [gap] = mark?.['waitGaps'] as { x0: number; x1: number }[]
+    const x = ((gap?.x0 ?? 0) + (gap?.x1 ?? 0)) / 2
+    const y = stateOf().plot.y0
+    act(() => {
+      pointer(screen.getByTestId('river-canvas'), 'pointerdown', x, y, { button: 0, pointerId: 1 })
+      pointer(screen.getByTestId('river-canvas'), 'pointerup', x, y, { button: 0, pointerId: 1 })
+    })
+    await settle()
+    expect(controller.selection).toMatchObject({ kind: 'wait', id: 'w-1' })
+    expect(stateOf().selectedWait).toBe('w-1')
+    expect(stateOf().selected).toBeNull()
+    expect(stateOf().playheadX).toBeGreaterThan(0)
+  })
+
+  it('shows a selection made elsewhere, panning to it, and plays and pauses with Space', async () => {
+    const controller = new RecordController()
+    render(<River client={null} view={viewOf()} controller={controller} />)
+    await settle()
+    const canvas = screen.getByTestId('river-canvas')
+    act(() => {
+      canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -1200, clientX: W - 40, clientY: 100, bubbles: true, cancelable: true }))
+    })
+    await settle()
+    act(() => {
+      controller.select({ kind: 'step', id: 's-1', at: T0 + MIN, sequenceIndex: 1 }, 'table')
+    })
+    await settle()
+    expect(stateOf().selected).toBe('s-1')
+    expect(stateOf().playheadX).not.toBeNull()
+    expect(stateOf().view.startU).toBeLessThan(0.05)
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    })
+    expect(controller.playing).toBe(true)
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    })
+    expect(controller.playing).toBe(false)
+  })
+
   it('rings the hovered dot and shows its step card, est. $ first', async () => {
     render(<River client={null} view={viewOf()} />)
     await settle()
@@ -563,7 +610,7 @@ describe('RiverScene with no 2D context', () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
     const canvas = document.createElement('canvas')
     const listen = vi.spyOn(canvas, 'addEventListener')
-    expect(() => new RiverScene(canvas, { palette: readRiverPalette(null) })).toThrow()
+    expect(() => new RiverScene(canvas, { palette: readRiverPalette(null), controller: new RecordController() })).toThrow()
     expect(listen).not.toHaveBeenCalled()
   })
 })
