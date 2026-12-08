@@ -3,7 +3,8 @@
 //
 //   node scripts/app-check.mjs record-perf --timeout 300                  your logs
 //   node scripts/app-check.mjs record-perf --spec-dataset --timeout 300   the fictional corpus
-//   ... --profile                     also lists where the time goes while playing at 8×
+//   ... --profile                     also lists where the time goes in the first play at 8×,
+//                                     the one that pages rows in (its frame times run slower)
 //
 // Opens the largest transcript and a median run from Ctrl+K, times the reply and the first full
 // frame and counts progress reports; on the run with the most steps times zoom, pan, play at 8×
@@ -198,14 +199,14 @@ async function run(ctx: CheckContext): Promise<void> {
     const allowed = Math.max(BUDGET.frameP95Ms, idle.p95 + 0.5)
     ctx.info('idle', `${timingText(idle)}; a phase may take up to ${allowed.toFixed(1)} ms at p95`)
     for (const [name, act] of phases) {
-      let t = await timed(ctx, act)
-      ctx.info(name, timingText(t))
-      if (name === 'play at 8×' && ctx.args.includes('--profile')) {
-        await profiled(ctx, async () => {
-          t = await timed(ctx, act)
-        })
-        ctx.info(`${name}, profiled`, timingText(t))
+      let t: Awaited<ReturnType<typeof timed>> | undefined
+      const measure = async (): Promise<void> => {
+        t = await timed(ctx, act)
       }
+      if (name === 'play at 8×' && ctx.args.includes('--profile')) await profiled(ctx, measure)
+      else await measure()
+      if (t === undefined) throw new Error(`${name}: nothing was timed`)
+      ctx.info(name, timingText(t))
       if (!(t.p95 <= allowed)) misses.push(`${name} frame p95 ${t.p95.toFixed(1)} ms (budget ${allowed.toFixed(1)})`)
     }
   })

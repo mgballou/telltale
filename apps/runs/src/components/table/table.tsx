@@ -67,6 +67,9 @@ export const TABLE_LOADING_ROWS = 7
 /** Rows rendered beyond the viewport on each side of a virtual table. */
 const OVERSCAN = 10
 
+/** What a table with no sortable column gives the sort model. */
+const NO_ROWS: never[] = []
+
 const FEATURES = tableFeatures({ rowSortingFeature, sortedRowModel: createSortedRowModel() })
 type Features = typeof FEATURES
 
@@ -186,11 +189,14 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
     }))
   }, [columns])
 
+  // A table with no sortable column keeps the caller's order and skips the sort model, whose row
+  // objects cost too much to rebuild each time a long table pages more rows in.
+  const orderable = columns.some(canSort)
   const table = useTable<Features, Row, { sorting: SortingState }>(
     {
       features: FEATURES,
       columns: columnDefs,
-      data: rows,
+      data: orderable ? rows : NO_ROWS,
       getRowId: (row: Row) => getRowId(row),
       state: { sorting },
       enableMultiSort: false,
@@ -198,7 +204,8 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
     },
     (state) => ({ sorting: state.sorting }),
   )
-  const sortedRows = table.getRowModel().rows
+  const asGiven = useMemo(() => (orderable ? NO_ROWS : rows.map((original) => ({ id: getRowId(original), original }))), [orderable, rows, getRowId])
+  const sortedRows: readonly { readonly id: string; readonly original: Row }[] = orderable ? table.getRowModel().rows : asGiven
 
   const requestSort = (column: TableColumn<Row>) => {
     if (!canSort(column)) return
@@ -219,12 +226,14 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
   const activeIndex = active === null ? -1 : (indexById.get(active) ?? -1)
 
   // ---- virtual rows --------------------------------------------------------------------------
+  // Stable, because the virtualizer recomputes every row when this function changes.
+  const getItemKey = useCallback((i: number) => sortedRows[i]?.id ?? i, [sortedRows])
   const virtualizer = useVirtualizer({
     count: sortedRows.length,
     enabled: virtualize,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => TABLE_ROW_HEIGHT,
-    getItemKey: (i) => sortedRows[i]?.id ?? i,
+    getItemKey,
     overscan: OVERSCAN,
     paddingStart: TABLE_HEADER_HEIGHT,
     scrollPaddingStart: TABLE_HEADER_HEIGHT,
