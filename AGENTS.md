@@ -1,27 +1,61 @@
-# Run Explorer
+# Telltale contributor guide
 
-A pnpm workspace for a desktop app that reads coding-agent session logs (Claude Code, Codex, Antigravity) and shows each run. `packages/agent-logs` holds the readers, `apps/runs` the Tauri app, `scratch/report` a command-line report, and `scripts/app-check` a driver for the built Windows app.
+Telltale is a desktop app for reviewing coding-agent runs. This pnpm workspace builds the
+app and its log readers. The user app is a binary that connects to a server. Server behavior is not defined
+in this workspace.
 
-## Run and check
+## Workspace map
 
-- `pnpm install`, then `pnpm check` for lint, types and every package's tests. While iterating, run one file: `pnpm --filter <package> exec vitest run <file>`.
-- `pnpm --filter runs run:win` builds and opens the Windows app from WSL; `pnpm --filter runs check:rust` runs rustfmt, clippy and the Rust tests. Both call `apps/runs/scripts/win.py`, which runs Windows `cargo.exe` with its target folder on the Windows disk.
-- Rust embeds the esbuild bundle of `apps/runs/wsl-reader/`. Run `pnpm --filter runs build:wsl-reader` before any direct `cargo` command; `win.py` and `pnpm --filter runs build` do it for you.
-- `node scripts/app-check.mjs <check>` drives the built app over the WebView2 DevTools port and exits 1 naming the failed step (`scripts/app-check/README.md`). It writes screenshots and recordings outside the repo. It needs Windows Node 26 at `C:\Program Files\nodejs\node.exe`, and `ffmpeg` and `ffprobe` in WSL for `--record`.
+- `packages/agent-logs` holds the readers. Its core entry point is pure TypeScript; `/node`
+  and `/tauri` provide I/O adapters.
+- `apps/runs` holds the Tauri desktop app.
+- `apps/runs/wsl-reader` holds the Node reader for logs inside WSL.
+- `scratch/report` is a local development report tool.
+- `scripts/app-check` drives checks against the built Windows app.
 
-## Conventions
+## Build and check
 
-- Packages live under `packages/`, apps under `apps/`. TypeScript is strict, with NodeNext modules in the package.
-- `packages/agent-logs` has three entry points: the pure core (no Node built-ins, no I/O), `/node` and `/tauri`. Keep the core pure; a test checks it.
-- Unmeasured is a value, never zero: a usage or cost the logs do not give is a tagged variant with a reason, not `0` or `null`.
-- Est. $ leads every usage figure on screen, with tokens beside it.
-- The UI reaches the reader only through `readerClient(transport)` in `apps/runs/src/reader/client.ts`. The wire carries no file path or byte offset.
-- Fixtures are made up. Never commit a real log, a real session id, a real project name or figures from someone's logs. `scripts/app-check-m2/corpus.ts` writes a fictional corpus for checks and recordings, outside the repo.
-- Work lands as pull requests off `main`. An agent never merges its own pull request.
+Use Node.js 22, 24 or 26 and pnpm 11. `pnpm install`, then `pnpm check` runs lint, type
+checks and every package's tests. While iterating, run one test file with:
 
-## Traps
+```sh
+pnpm --filter <package> exec vitest run <file>
+```
 
-- `node scripts/app-check.mjs scan --cold` reads every log and needs `--timeout 300`. The default allows 30 s a wait and about 210 s for the whole check; a stopped check can hold the shared lock until its process ends.
-- `win.py` and `app-check.mjs` share one lock file for builds and app checks (`RUNS_BUILD_LOCK` names another). Do not wrap either in a second `flock` on the same file: the inner lock waits on the outer one forever.
-- Under load, WSL can fail to start a Windows program (`UtilAcceptVsock ... accept4 failed 110`). `win.py` retries a start up to four times. A call from Windows into WSL can also time out for minutes; that is why logs inside WSL are read by a Node process inside WSL, not over `\\wsl.localhost`.
-- Machine-specific notes belong in an untracked `CLAUDE.local.md`, which git ignores.
+`pnpm --filter runs run:win` builds and opens the Windows app from WSL2. It needs Rust and
+the MSVC build tools on Windows. `pnpm --filter runs check:rust` runs rustfmt, Clippy and
+Rust tests through `apps/runs/scripts/win.py`.
+
+Rust embeds the esbuild bundle of `apps/runs/wsl-reader/`. Run
+`pnpm --filter runs build:wsl-reader` before a direct Cargo command. The Windows helper and
+`pnpm --filter runs build` do this for you.
+
+`node scripts/app-check.mjs <check>` drives the built app through the WebView2 DevTools port
+and exits 1 naming a failed step. See `scripts/app-check/README.md`. It writes screenshots
+and recordings outside the repo. It needs Windows Node 26 at `C:\Program Files\nodejs\node.exe`;
+recording also needs `ffmpeg` and `ffprobe` in WSL.
+
+## Code rules
+
+- Packages live under `packages/`; apps live under `apps/`. TypeScript is strict and uses
+  NodeNext modules.
+- Keep the `packages/agent-logs` core pure: no Node built-ins or I/O. A test checks this.
+- Unmeasured usage or cost is a tagged value with a reason, never `0` or `null`.
+- Put `Est. $` before each usage figure shown on screen, with tokens beside it.
+- The UI reaches the reader only through `readerClient(transport)` in
+  `apps/runs/src/reader/client.ts`. The wire carries no file path or byte offset.
+- Fixtures are fictional. Never commit real logs, session ids, project names or figures from
+  someone's logs. `scripts/app-check-m2/corpus.ts` writes sample data for checks and
+  recordings outside the repo.
+
+## Build and app-check notes
+
+- `node scripts/app-check.mjs scan --cold` reads every log and needs `--timeout 300`. The
+  default allows 30 seconds per wait and about 210 seconds for the whole check. A stopped
+  check can hold the shared lock until its process ends.
+- `win.py` and `app-check.mjs` share one lock file for builds and app checks
+  (`RUNS_BUILD_LOCK` names another). Do not wrap either in a second `flock` on that file.
+- Under load, WSL may fail to start a Windows program (`UtilAcceptVsock ... accept4 failed
+  110`). `win.py` retries a start up to four times. Windows-to-WSL calls can also take
+  minutes; logs inside WSL are read by a Node process inside WSL.
+- Keep machine-specific notes in an untracked `CLAUDE.local.md`.

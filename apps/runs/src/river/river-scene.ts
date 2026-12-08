@@ -37,6 +37,9 @@ const TICK_TEXT_PX = 17
 const CLICK_SLOP_PX = 3
 /** How fast the wheel zooms: a factor of e per this many wheel units. */
 const WHEEL_UNITS_PER_E = 1 / 0.0018
+/** A wheel line is conventionally one line of text; pages use the river's full canvas height. */
+const WHEEL_LINE_PX = 16
+const RIVER_FRAME_MARK = 'runs:river-frame'
 /** The deepest zoom: this share of the axis across the plot. */
 export const MIN_SPAN = 1e-4
 const FULL_TURN = Math.PI * 2
@@ -180,6 +183,8 @@ export class RiverScene {
     if (newRun) {
       this.view = WHOLE
       this.selectedId = null
+      this.widths.clear()
+      performance.clearMarks(RIVER_FRAME_MARK)
     }
     this.hover = null
     this.options.onHoverStep?.(null, null)
@@ -250,7 +255,7 @@ export class RiverScene {
     this.paint(ctx, frame)
     if (this.markPending && this.meta !== null) {
       this.markPending = false
-      performance.mark('runs:river-frame', { detail: this.markDetail(layout, frame) })
+      performance.mark(RIVER_FRAME_MARK, { detail: this.markDetail(layout, frame) })
     }
     queueMicrotask(this.publish)
     return false
@@ -390,6 +395,7 @@ export class RiverScene {
   private setView(view: ViewSpan): void {
     if (view.startU === this.view.startU && view.endU === this.view.endU) return
     this.view = view
+    performance.clearMarks(RIVER_FRAME_MARK)
     this.surface.wake()
   }
 
@@ -449,7 +455,12 @@ export class RiverScene {
         event.preventDefault()
         const at = this.localPoint(event)
         const anchorU = uOfX(at.x - f.left, this.view, f.plotWidth)
-        this.setView(zoomed(this.view, anchorU, Math.exp(-event.deltaY / WHEEL_UNITS_PER_E), MIN_SPAN))
+        const scale = event.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? WHEEL_LINE_PX
+          : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+            ? this.canvas.clientHeight || f.height
+            : 1
+        this.setView(zoomed(this.view, anchorU, Math.exp(-(event.deltaY * scale) / WHEEL_UNITS_PER_E), MIN_SPAN))
         this.setHover(null)
       },
       { passive: false },

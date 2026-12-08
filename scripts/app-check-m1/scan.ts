@@ -129,7 +129,7 @@ export async function addFolders(ctx: CheckContext, roots: Readonly<Record<Runne
 /** The page's `runs:*` marks from index `from` on, with their details. */
 export async function marksFrom(ctx: CheckContext, name: string, from: number): Promise<Mark[]> {
   const raw: unknown = await ctx.page.evaluate(
-    `performance.getEntriesByName(${JSON.stringify(name)}).slice(${String(from)}).map((e) => ({ name: e.name, at: e.startTime, detail: e.detail }))`,
+    `(() => { const entries = performance.getEntriesByName(${JSON.stringify(name)}).slice(${String(from)}).map((e) => ({ name: e.name, at: e.startTime, detail: e.detail })); if (${JSON.stringify(name)} === 'runs:river-frame') performance.clearMarks(${JSON.stringify(name)}); return entries })()`,
   )
   if (!Array.isArray(raw)) return []
   return raw.flatMap((m: unknown) => (isRecord(m) && isRecord(m['detail']) ? [{ name: str(m['name']), at: num(m['at']), detail: m['detail'] }] : []))
