@@ -93,10 +93,13 @@ export function useRunTooltip(): RunTooltip {
       if (s?.hidden === true) commit({ ...s, anchor: pointerRef.current, hidden: false })
     }
     // Esc flies the camera out, and F and a double-click fly it in: each slides dots under
-    // a still pointer for 300 ms, as a wheel does.
+    // a still pointer for 300 ms, as a wheel does. Ignore inputs, dialogs and modified keys, as
+    // GalaxyScene does.
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') hide()
-      else if ((event.key === 'f' || event.key === 'F') && !event.ctrlKey && !event.metaKey && !event.altKey) hide()
+      if (event.ctrlKey || event.metaKey || event.altKey) return
+      const target = event.target
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, [role="dialog"]') !== null)) return
+      if (event.key === 'Escape' || event.key === 'f' || event.key === 'F') hide()
     }
     window.addEventListener('pointermove', onMove, { capture: true, passive: true })
     window.addEventListener('wheel', hide, { capture: true, passive: true })

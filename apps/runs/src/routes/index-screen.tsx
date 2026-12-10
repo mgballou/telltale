@@ -107,6 +107,10 @@ export function useIndexView(
   const filtersKey = JSON.stringify(filters)
   const firstDay = pick?.firstDay ?? null
   const lastDay = pick?.lastDay ?? null
+  // Dropping a failed pick triggers an automatic `brush: null` re-ask; keep the failed brush's
+  // error visible across that fallback so the person sees why the brush snapped back, then clear it
+  // on the next good ask.
+  const droppedPickRef = useRef<{ readonly range: TimeRangeKey; readonly filtersKey: string } | null>(null)
 
   useEffect(() => {
     if (client === null) return
@@ -115,10 +119,19 @@ export function useIndexView(
     let inFlight: AbortController | null = null
     // A scan event is newer news than a `getScanStatus` reply still on its way.
     let heard = false
+    const fallback =
+      firstDay === null &&
+      lastDay === null &&
+      droppedPickRef.current?.range === range &&
+      droppedPickRef.current.filtersKey === filtersKey
+    droppedPickRef.current = null
+    let preserveError = fallback
 
     const ask = (): void => {
       asked += 1
       const mine = asked
+      const keepError = preserveError
+      preserveError = false
       inFlight?.abort()
       const controller = new AbortController()
       inFlight = controller
@@ -135,13 +148,14 @@ export function useIndexView(
             badPickRef.current?.()
             return
           }
+          if (request.brush !== null) droppedPickRef.current = { range, filtersKey }
           setState((s) => ({ ...s, error: reply.error }))
           // The brush it carried was never applied: drop the pick, so the same days can be picked again.
           if (request.brush !== null) badPickRef.current?.()
           return
         }
         const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning }
-        setState({ shown: { view: reply.value, meta, asOf }, error: null, scanning: reply.meta.scanning })
+        setState((s) => ({ shown: { view: reply.value, meta, asOf }, error: keepError ? s.error : null, scanning: reply.meta.scanning }))
       })
     }
 

@@ -18,7 +18,7 @@ that connects to a server. This repository holds the app source for contributors
 The Index. Each project is a galaxy, each dot one run. Color is the model, size is tokens.
 The screenshots use sample data.
 
-<img src="docs/assets/record.png" alt="The Record page for one run: its title, estimated cost and tokens; the river, a time line with one dot per step colored by tool, two waits on the user marked in red and a 17-minute idle gap folded out; and a strip of counts for steps, reads, commands, edits, web calls, sub-agents, turns and waits. The step table's panels are still empty." />
+<img src="docs/assets/record.png" alt="The Record page for one run: its title, estimated cost and tokens; the river, a timeline with one dot per step colored by tool, two waits on the user marked in red and a 17m 57s idle gap folded out; and a strip of counts for steps, reads, commands, edits, web calls, sub-agents, turns and waits. The step table's panels are still empty." />
 
 The Record page shows estimated cost, tokens and the run's steps. The river marks waits and
 folds long idle gaps. The step table is still in progress.

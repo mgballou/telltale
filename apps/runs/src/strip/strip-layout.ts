@@ -12,8 +12,8 @@
 
 import { instant } from 'agent-logs'
 
+import { dayIndex, nextDayStart, windowOf } from '../lib/local-days'
 import type { DailyStripCount, DateRangeValue, TimeRangeKey } from '../reader/api'
-import { dayIndex, nextDayStart, windowOf } from '../reader/index-view'
 
 /** The busiest day's column holds this many dots; quieter days hold fewer. */
 export const DOTS_MAX = 12
