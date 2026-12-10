@@ -8,9 +8,12 @@
     "node": "^22.13.0 || ^24.0.0 || >=26.0.0"
   },
   "scripts": {
-    "check": "pnpm lint && pnpm -r --if-present typecheck && pnpm -r --if-present test",
+    "check": "pnpm check:static && pnpm -r --if-present test && pnpm test:pre-push",
+    "check:static": "pnpm lint && pnpm -r --if-present typecheck",
     "lint": "pnpm --filter agent-logs build && pnpm -r --if-present lint",
+    "prepare": "git config core.hooksPath .githooks",
     "test": "pnpm -r --if-present test",
+    "test:pre-push": "node --test scripts/pre-push/pre-push.test.mjs",
     "typecheck": "pnpm -r --if-present typecheck"
   },
   "devDependencies": {
