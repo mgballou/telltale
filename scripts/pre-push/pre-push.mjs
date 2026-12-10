@@ -3,7 +3,9 @@
 // It checks what the pushed branch changed, not the whole repo:
 //   1. lint and type checks on the whole repo (`pnpm check:static`), which are fast;
 //   2. the delta: every file the pushed commits changed since `git merge-base origin/main`;
-//   3. only the tests that delta reaches: `vitest related` in each package with tests;
+//   3. only the tests that delta reaches: `vitest related` in each package with tests,
+//      plus every test that reads files by path (it lists a folder or reads a fixture,
+//      which no import shows) when its own package, or a package it names, changed;
 //   4. the full `pnpm check` when the delta touches what Vitest's import graph cannot
 //      follow (a package.json, the lockfile, a tsconfig or Vitest config, this hook);
 //   5. the Rust checks when the delta touches the Tauri crate, since hosted CI has no
@@ -30,6 +32,9 @@ const GRAPH_BLIND = [
   /^\.githooks\//,
   /^scripts\/pre-push\//,
 ]
+
+/** A test that reads files at run time; the import graph does not show what it reads. */
+const READS_FILES = /\b(readdir|readFile|existsSync|statSync|createReadStream)/
 
 /** Source Vitest reads through imports. */
 const CODE = /\.[cm]?[jt]sx?$/
@@ -65,7 +70,7 @@ export function builtPath(path) {
  * changes: [{ status, path }] from `git diff --name-status --no-renames`, paths relative
  *   to the repo root; status `D` means the pushed commit deleted the file.
  * packages: [{ dir, name, hasTests }], the workspace packages.
- * testsNaming(fileName): the test files (repo-relative) whose text names that file.
+ * tests: [{ path, text }], every test file of the packages with tests, repo-relative.
  *
  * Returns { full: reason } or { full: null, related, suites, rust, notes }:
  *   related: repo-relative files for `vitest related` in every package with tests;
@@ -73,9 +78,10 @@ export function builtPath(path) {
  *   rust: whether the Rust checks run.
  * `rust` is set on a full plan too.
  */
-export function plan(changes, packages, testsNaming) {
+export function plan(changes, packages, tests) {
   const related = new Set()
   const suites = new Set()
+  const touched = new Set()
   const notes = []
   let rust = false
   let full = null
@@ -83,6 +89,7 @@ export function plan(changes, packages, testsNaming) {
     packages
       .filter((p) => path.startsWith(`${p.dir}/`))
       .sort((a, b) => b.dir.length - a.dir.length)[0]
+  const testsNaming = (fileName) => tests.filter((t) => t.text.includes(fileName)).map((t) => t.path)
 
   for (const { status, path } of changes) {
     if (path.startsWith(RUST_DIR)) {
@@ -95,6 +102,7 @@ export function plan(changes, packages, testsNaming) {
     }
     const pkg = packageOf(path)
     const deleted = status === 'D'
+    if (pkg) touched.add(pkg.dir)
     if (CODE.test(path) && !deleted) {
       related.add(path)
       const built = builtPath(path)
@@ -112,14 +120,25 @@ export function plan(changes, packages, testsNaming) {
       continue
     }
     // A file outside every package (README.md, docs, a workflow): run the tests that
-    // name it, since a test that reads a file by path names it.
-    const naming = deleted ? [] : testsNaming(basename(path))
+    // name it, since a test that reads a file by path names it. A deletion too: the
+    // test that read it now fails.
+    const naming = testsNaming(basename(path))
     for (const test of naming) related.add(test)
     if (naming.length === 0 && path.startsWith('.github/')) {
       notes.push(`${path} runs only on GitHub`)
     }
   }
   if (full) return { full, rust }
+  // A test that reads files by path runs when its own package changed, or a package
+  // whose path it names: `packages/agent-logs` or `'packages', 'agent-logs'` (the app's
+  // tests read the core's fixtures that way).
+  const names = (t, dir) =>
+    t.text.includes(dir) || t.text.includes(dir.split('/').map((s) => `'${s}'`).join(', '))
+  for (const t of tests) {
+    if (!READS_FILES.test(t.text)) continue
+    const own = packageOf(t.path)?.dir
+    if ([...touched].some((dir) => dir === own || names(t, dir))) related.add(t.path)
+  }
   return { full: null, related: [...related].sort(), suites: [...suites].sort(), rust, notes }
 }
 
@@ -171,9 +190,8 @@ export function workspacePackages(root) {
     })
 }
 
-/** Test files under each package with tests, as a function from a file name to tests naming it. */
-function testFinder(root, packages) {
-  let tests = null
+/** Every test file under the packages with tests, with its text. */
+function testFiles(root, packages) {
   const walk = (dir) =>
     readdirSync(join(root, dir), { withFileTypes: true }).flatMap((d) => {
       if (d.name === 'node_modules' || d.name === 'dist' || d.name.startsWith('.')) return []
@@ -181,13 +199,10 @@ function testFinder(root, packages) {
       if (d.isDirectory()) return walk(path)
       return /\.test\.[cm]?[jt]sx?$/.test(d.name) ? [path] : []
     })
-  return (fileName) => {
-    tests ??= packages
-      .filter((p) => p.hasTests)
-      .flatMap((p) => walk(p.dir))
-      .map((path) => ({ path, text: readFileSync(join(root, path), 'utf8') }))
-    return tests.filter((t) => t.text.includes(fileName)).map((t) => t.path)
-  }
+  return packages
+    .filter((p) => p.hasTests)
+    .flatMap((p) => walk(p.dir))
+    .map((path) => ({ path, text: readFileSync(join(root, path), 'utf8') }))
 }
 
 /** The pushed branches from Git's stdin lines: `<local ref> <sha> <remote ref> <sha>`. */
@@ -241,7 +256,8 @@ function main() {
   let scope = null
   if (!reason) {
     try {
-      scope = plan(changesOf(pushes), workspacePackages(root), testFinder(root, workspacePackages(root)))
+      const packages = workspacePackages(root)
+      scope = plan(changesOf(pushes), packages, testFiles(root, packages))
       reason = scope.full
     } catch (err) {
       reason = `the scope could not be read (${err.message})`

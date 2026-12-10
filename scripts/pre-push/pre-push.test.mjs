@@ -11,15 +11,30 @@ const PACKAGES = [
   { dir: 'scratch/report', name: 'scratch-report', hasTests: false },
   { dir: 'scripts/app-check', name: 'app-check', hasTests: true },
 ]
-const NAMES = { 'README.md': ['apps/runs/test/app-name.test.ts'] }
-const naming = (name) => NAMES[name] ?? []
+// Stand-ins for this repo's tests: what each imports does not matter here, only what its
+// text says about the files it reads.
+const TESTS = [
+  { path: 'apps/runs/test/app-name.test.ts', text: "readFileSync(resolve(APP_ROOT, '../..', 'README.md'))" },
+  { path: 'apps/runs/test/primitives.test.tsx', text: 'for (const file of readdirSync(PRIMITIVES))' },
+  {
+    path: 'apps/runs/test/reader.test.ts',
+    text: "const FIXTURES = resolve(HERE, '..', '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs')\nreadFileSync(x)",
+  },
+  { path: 'packages/agent-logs/test/purity.test.ts', text: "readdirSync(join(ROOT, 'src')) // fixtures/runs" },
+  { path: 'packages/agent-logs/test/pricing.test.ts', text: "import { priceOf } from '../src/pricing.js'" },
+]
 const changed = (...paths) => paths.map((p) => (typeof p === 'string' ? { status: 'M', path: p } : p))
-const planFor = (...paths) => plan(changed(...paths), PACKAGES, naming)
+const planFor = (...paths) => plan(changed(...paths), PACKAGES, TESTS)
 
-test('a core source file reaches its own tests and, through its build, the app', () => {
+test('a core source file reaches its own tests, the app through its build, and the tests that read files', () => {
   const got = planFor('packages/agent-logs/src/pricing.ts')
   assert.equal(got.full, null)
-  assert.deepEqual(got.related, ['packages/agent-logs/dist/pricing.js', 'packages/agent-logs/src/pricing.ts'])
+  assert.deepEqual(got.related, [
+    'apps/runs/test/reader.test.ts',
+    'packages/agent-logs/dist/pricing.js',
+    'packages/agent-logs/src/pricing.ts',
+    'packages/agent-logs/test/purity.test.ts',
+  ])
   assert.deepEqual(got.suites, [])
   assert.equal(got.rust, false)
 })
@@ -33,7 +48,22 @@ test('builtPath maps core sources only', () => {
 
 test('an app source or test file goes to vitest related as it is', () => {
   const got = planFor('apps/runs/src/river/model.ts', 'apps/runs/test/river-model.test.ts')
-  assert.deepEqual(got.related, ['apps/runs/src/river/model.ts', 'apps/runs/test/river-model.test.ts'])
+  assert.deepEqual(got.related, [
+    'apps/runs/src/river/model.ts',
+    'apps/runs/test/app-name.test.ts',
+    'apps/runs/test/primitives.test.tsx',
+    'apps/runs/test/reader.test.ts',
+    'apps/runs/test/river-model.test.ts',
+  ])
+})
+
+test('a test that lists a folder runs when a new file lands in it', () => {
+  // The primitives test reads every file in its folder and imports none of them.
+  assert.ok(planFor('apps/runs/src/components/primitives/chip.tsx').related.includes('apps/runs/test/primitives.test.tsx'))
+})
+
+test('an app change does not run core tests that only say "runs"', () => {
+  assert.ok(!planFor('apps/runs/src/a.ts').related.includes('packages/agent-logs/test/purity.test.ts'))
 })
 
 test('a file the import graph cannot follow runs the full check', () => {
@@ -54,8 +84,19 @@ test('a file the import graph cannot follow runs the full check', () => {
 })
 
 test('a fixture or stylesheet runs its package suite, and a package with no tests runs none', () => {
-  const got = planFor('packages/agent-logs/test/fixtures/codex/a.jsonl', 'apps/runs/src/tokens.css', 'scratch/report/notes.txt')
+  const got = planFor('packages/agent-logs/fixtures/codex/a.jsonl', 'apps/runs/src/tokens.css', 'scratch/report/notes.txt')
   assert.deepEqual(got.suites, ['apps/runs', 'packages/agent-logs'])
+})
+
+test('a core fixture also runs the app tests that read the core by path', () => {
+  const got = planFor('packages/agent-logs/fixtures/runs/claude/a.jsonl')
+  assert.deepEqual(got.suites, ['packages/agent-logs'])
+  assert.deepEqual(got.related, ['apps/runs/test/reader.test.ts', 'packages/agent-logs/test/purity.test.ts'])
+})
+
+test('a package with no tests runs none', () => {
+  const got = planFor('scratch/report/notes.txt')
+  assert.deepEqual(got.suites, [])
   assert.deepEqual(got.related, [])
 })
 
@@ -66,6 +107,7 @@ test('a deleted module runs its package suite; deleted code outside a package ru
 
 test('a root file runs the tests that name it, and nothing when none does', () => {
   assert.deepEqual(planFor('README.md').related, ['apps/runs/test/app-name.test.ts'])
+  assert.deepEqual(planFor({ status: 'D', path: 'README.md' }).related, ['apps/runs/test/app-name.test.ts'])
   const got = planFor('LICENSE', 'docs/assets/index.png', '.github/workflows/check.yml')
   assert.deepEqual(got.related, [])
   assert.deepEqual(got.suites, [])
