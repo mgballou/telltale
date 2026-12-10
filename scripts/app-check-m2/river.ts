@@ -205,7 +205,7 @@ async function checkMotion(ctx: CheckContext, label: string, d: Record<string, u
     number: tip['step'] === `#${String(want)}`,
     tool: /^(Read|Command|Edit|Web|Sub-agent|Other)$/.test(tip['category'] ?? ''),
     time: /^[A-Z][a-z]{2} \d{1,2} \d\d:\d\d:\d\d$/.test(tip['time'] ?? ''),
-    'est. $': /^est\. (\$|<\$|—)/.test(tip['cost'] ?? ''),
+    'Est. $': /^Est\. (\$|<\$|—)/.test(tip['cost'] ?? ''),
     tokens: /(tok|tokens unmeasured)$/.test(tip['tokens'] ?? ''),
     summary: (tip['summary'] ?? '').length > 0,
   }

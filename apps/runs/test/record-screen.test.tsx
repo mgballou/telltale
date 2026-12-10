@@ -190,7 +190,7 @@ describe('the stats strip', () => {
 
   it('reads est. — with no price, never $0, and $X+ with the unpriced count beside a partial sum', () => {
     const none = stripItems(figuresOfView(viewOf(runOf({ costEstimate: NONE }))))[0]
-    expect(none).toMatchObject({ label: 'Est. $', value: 'est. —', status: 'unmeasured', unavailableReason: 'unmeasured' })
+    expect(none).toMatchObject({ label: 'Est. $', value: 'Est. —', status: 'unmeasured', unavailableReason: 'unmeasured' })
     const partial = stripItems(figuresOfView(viewOf(runOf({ costEstimate: PARTIAL }))))[0]
     expect(partial).toMatchObject({ value: '$41.20+', status: 'unmeasured', unavailableReason: '3 unpriced' })
   })
@@ -313,7 +313,7 @@ const lastMark = (): Record<string, unknown> => {
 }
 
 describe('the record page', () => {
-  it('shows a skeleton until the reply comes, then the header and strip, est. $ first', async () => {
+  it('shows a skeleton until the reply comes, then the header and strip, Est. $ first', async () => {
     const s = scripted(() => ({ ok: true, value: viewOf(runOf()), meta: META }))
     const crumbs: (RecordNames | null)[] = []
     render(<RecordScreen client={s.client} runId={ID} onCrumbs={(c) => crumbs.push(c)} />)
@@ -325,7 +325,7 @@ describe('the record page', () => {
     await s.reply()
     expect(screen.getByTestId('screen-record').dataset['state']).toBe('view')
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe('Add retry to webhook sender')
-    expect(textOf('cost')).toBe('est. $3.20')
+    expect(textOf('cost')).toBe('Est. $3.20')
     expect(textOf('tokens')).toBe('4.1M tok')
     expect(screen.getAllByTestId('stat-cell')[0]?.dataset['label']).toBe('Est. $')
     expect(cellValue('Est. $')).toBe('$3.20')
@@ -369,19 +369,19 @@ describe('the record page', () => {
     expect(Number.parseInt(tip.style.left, 10)).toBe(1280 - 4 - 180)
   })
 
-  it('reads est. — in the header and strip for a run with no price, and $X+ (N unpriced) for a partial one', async () => {
+  it('reads Est. — in the header and strip for a run with no price, and $X+ (N unpriced) for a partial one', async () => {
     const none = scripted(() => ({ ok: true, value: viewOf(runOf({ costEstimate: NONE })), meta: META }))
     render(<RecordScreen client={none.client} runId={ID} onCrumbs={() => undefined} />)
     await none.reply()
-    expect(textOf('cost')).toBe('est. —')
-    expect(cellValue('Est. $')).toBe('est. —')
+    expect(textOf('cost')).toBe('Est. —')
+    expect(cellValue('Est. $')).toBe('Est. —')
     expect(screen.getByTestId('screen-record').textContent).not.toContain('$0')
     cleanup()
 
     const partial = scripted(() => ({ ok: true, value: viewOf(runOf({ costEstimate: PARTIAL })), meta: META }))
     render(<RecordScreen client={partial.client} runId={ID} onCrumbs={() => undefined} />)
     await partial.reply()
-    expect(`${textOf('cost')} ${textOf('cost-note')}`).toBe('est. $41.20+ (3 unpriced)')
+    expect(`${textOf('cost')} ${textOf('cost-note')}`).toBe('Est. $41.20+ (3 unpriced)')
     const est = screen.getAllByTestId('stat-cell')[0]
     expect(est?.textContent).toBe('Est. $$41.20+(3 unpriced)')
   })
@@ -395,7 +395,7 @@ describe('the record page', () => {
     await s.reply()
     expect(screen.getByTestId('screen-record').dataset['state']).toBe('missing')
     expect(screen.getByRole('heading', { level: 1 }).textContent).toBe(run.title)
-    expect(textOf('cost')).toBe('est. $3.20')
+    expect(textOf('cost')).toBe('Est. $3.20')
     expect(textOf('tokens')).toBe('4.1M tok')
     expect(FIELDS.map(textOf)).toEqual(['claude-opus', 'Claude Code', 'dana-mbp', dateSpanText(START, START + 72 * 60_000), 'wall 1h 12m', 'active 41m', '164 steps', '2 sub-agents', '3 turns'])
     expect(['Read', 'Command', 'Edit', 'Web', 'Waits'].map(cellValue)).toEqual(['42', '37', '61', '22', '2 · 1m 36s'])

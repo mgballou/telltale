@@ -81,7 +81,7 @@ describe('StepTable', () => {
 
   it('lists steps and waits in time order, est. $ before tokens', () => {
     shown()
-    expect([...document.querySelectorAll('th')].map((th) => th.textContent)).toEqual(['#', 'time', 'tool', 'est. $', 'tokens', 'summary'])
+    expect([...document.querySelectorAll('th')].map((th) => th.textContent)).toEqual(['#', 'time', 'tool', 'Est. $', 'tokens', 'summary'])
     expect(cells('s-1')).toEqual(['1', expect.stringMatching(/^\d\d:00:00$/), 'Read', '$0.012', '12,904', 'made-up step 1'])
   })
 
@@ -96,7 +96,7 @@ describe('StepTable', () => {
   it('marks a failed step, reads an unpriced one `est. —`, and names a sub-agent’s step', () => {
     shown()
     expect(row('s-2').dataset['tone']).toBe('error')
-    expect(cells('s-3')[3]).toBe('est. —')
+    expect(cells('s-3')[3]).toBe('Est. —')
     expect(cells('s-4')[5]).toBe('sub-agent A · made-up step 4')
   })
 
@@ -180,7 +180,7 @@ describe('StepDetail', () => {
   it('shows a command and its output, the failing lines in red', async () => {
     const { details } = await shown('s-2', detailOf(80, { command: 'make check', isError: true, outputPreview: 'ran 7\nFAIL made-up.test\ndone', costShare: { kind: 'priced', dollars: dollars(0.2), priceTableVersion: PRICES_VERSION } }))
     expect(details).toEqual(['s-2'])
-    expect(within(panel()).getByRole('heading').textContent).toBe('Step 80 · Command · 4.2s · est. $0.20 · 12,904 tok')
+    expect(within(panel()).getByRole('heading').textContent).toBe('Step 80 · Command · 4.2s · Est. $0.20 · 12,904 tok')
     expect(within(panel()).getByText('ERROR')).toBeTruthy()
     expect(screen.getByTestId('detail-command').textContent).toBe('make check')
     const lines = [...screen.getByTestId('detail-output').querySelectorAll('[data-line]')]
@@ -210,7 +210,7 @@ describe('StepDetail', () => {
     await shown('s-4', { ...detailOf(4, { sessionId: 'sub-1', costShare: UNPRICED }), category: 'Web', queryOrUrl: 'made-up query' } as unknown as Step)
     expect(screen.getByTestId('detail-query').textContent).toBe('made-up query')
     expect(screen.getByTestId('detail-lane').textContent).toBe('sub-agent A')
-    expect(within(panel()).getByRole('heading').textContent).toContain('· est. — ·')
+    expect(within(panel()).getByRole('heading').textContent).toContain('· Est. — ·')
   })
 
   it('shows a wait’s length, when it ran and the prompt that ended it', () => {

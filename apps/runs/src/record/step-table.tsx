@@ -63,7 +63,7 @@ function columnsFor(view: RecordView, names: ReadonlyMap<string, string>): Table
           '– – Wait',
         ),
     },
-    { id: 'cost', header: 'est. $', align: 'right', width: '84px', renderCell: (i) => text(i, (s) => costText(s.costShare).value, '—') },
+    { id: 'cost', header: 'Est. $', align: 'right', width: '84px', renderCell: (i) => text(i, (s) => costText(s.costShare).value, '—') },
     { id: 'tokens', header: 'tokens', align: 'right', width: '84px', renderCell: (i) => text(i, (s) => (s.tokenShare.kind === 'measured' ? s.tokenShareTotal.toLocaleString('en-US') : '—'), '—') },
     {
       id: 'summary',

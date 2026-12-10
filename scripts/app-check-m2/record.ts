@@ -496,8 +496,8 @@ async function run(ctx: CheckContext): Promise<void> {
       const header = `${page.fields['cost'] ?? ''}${page.fields['cost-note'] === undefined ? '' : ` ${page.fields['cost-note']}`}`
       const est = page.cells.find((c) => c.label === 'Est. $')
       const strip = `${est?.value ?? ''}${est?.note ? ` ${est.note}` : ''}`
-      const shape = label === 'no price' ? /^est\. — \((unpriced|unmeasured)\)$/ : /^est\. \$[\d,.]+\+ \(\d+ unpriced\)$/
-      const stripShape = label === 'no price' ? /^est\. — \((unpriced|unmeasured)\)$/ : /^\$[\d,.]+\+ \(\d+ unpriced\)$/
+      const shape = label === 'no price' ? /^Est\. — \((unpriced|unmeasured)\)$/ : /^Est\. \$[\d,.]+\+ \(\d+ unpriced\)$/
+      const stripShape = label === 'no price' ? /^Est\. — \((unpriced|unmeasured)\)$/ : /^\$[\d,.]+\+ \(\d+ unpriced\)$/
       const zero = /\$0(?![.,]\d*[1-9])/.test(`${header} ${strip}`)
       ctx.info(label, `cost kind ${cost.kind}; header reads ${label === 'no price' ? header : header.replace(/\d[\d,.]*/g, 'X').replace(/\(X /, '(N ')}; strip reads ${label === 'no price' ? strip : strip.replace(/\d[\d,.]*/g, 'X').replace(/\(X /, '(N ')}; $0 shown ${zero ? 'yes' : 'no'}`)
       if (!shape.test(header) || !stripShape.test(strip) || zero) throw new Error(`The ${label} run's est. $ reads wrong`)

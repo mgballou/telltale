@@ -487,7 +487,7 @@ describe('River', () => {
     expect(stateOf().hovered).toBe('s-4')
     expect(stateOf().hoverRings).toBe(1)
     const tip = screen.getByTestId('tooltip')
-    expect(tip.querySelector('[data-slot="tooltip-cost"]')?.textContent).toBe('est. $0.012')
+    expect(tip.querySelector('[data-slot="tooltip-cost"]')?.textContent).toBe('Est. $0.012')
     expect(tip.querySelector('[data-slot="tooltip-tokens"]')?.textContent).toBe('25K tok')
     expect(tip.querySelector('[data-part="step"]')?.textContent).toBe('#4')
     expect(tip.querySelector('[data-part="category"]')?.textContent).toBe('Web')

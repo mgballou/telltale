@@ -96,7 +96,7 @@ describe('LegendRail', () => {
 
   it('reads est. — with no price at all, and promotes tokens', () => {
     rail({ visibleCost: unmeasured })
-    expect(text('rail-cost')).toBe('est. —')
+    expect(text('rail-cost')).toBe('Est. —')
     expect(text('rail-cost-note')).toBe('(unmeasured)')
     expect(screen.getByTestId('rail-tokens').className).toContain('text-rx-fg')
   })
@@ -260,7 +260,7 @@ const RUN: IndexRow = row(1, {
 describe('the run tooltip', () => {
   it('leads line 1 with est. $ then tokens; line 2 is title, project, model, date, wall, sub-agents, source', () => {
     render(<TooltipCard content={runTooltipOf(RUN)} />)
-    expect(document.querySelector('[data-slot="tooltip-line-1"]')?.textContent).toBe('est. $3.20 4.1M tok')
+    expect(document.querySelector('[data-slot="tooltip-line-1"]')?.textContent).toBe('Est. $3.20 4.1M tok')
     expect(document.querySelector('[data-slot="tooltip-line-2"]')?.textContent.replace(/\u00a0/g, ' ')).toBe('Add retry to webhook sender · billing-api · claude-opus-5 · Nov 20 · 1h 12m · 3 sub-agents · dana-mbp')
     expect(document.querySelector('[data-slot="tooltip-cost"]')?.className).toContain('text-[14px]')
     // Short parts never break inside, and a wrapped line never starts with the dot.
@@ -270,9 +270,9 @@ describe('the run tooltip', () => {
 
   it('reads a partial and an unmeasured cost as the one formatter does', () => {
     const { rerender } = render(<TooltipCard content={runTooltipOf({ ...RUN, costEstimate: partial(41.2, 7, 10) })} />)
-    expect(document.querySelector('[data-slot="tooltip-line-1"]')?.textContent).toBe('est. $41.20+ (3 unpriced) 4.1M tok')
+    expect(document.querySelector('[data-slot="tooltip-line-1"]')?.textContent).toBe('Est. $41.20+ (3 unpriced) 4.1M tok')
     rerender(<TooltipCard content={runTooltipOf({ ...RUN, costEstimate: unmeasured, tokensTotal: 840_000 })} />)
-    expect(document.querySelector('[data-slot="tooltip-line-1"]')?.textContent).toBe('est. — (unmeasured) 840K tok')
+    expect(document.querySelector('[data-slot="tooltip-line-1"]')?.textContent).toBe('Est. — (unmeasured) 840K tok')
     rerender(<TooltipCard content="No price for gemini-4-argon yet" />)
     expect(document.querySelector('[data-slot="tooltip"]')?.textContent).toBe('No price for gemini-4-argon yet')
     expect(document.body.textContent).not.toMatch(/plan|%/i)
