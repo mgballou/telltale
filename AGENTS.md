@@ -27,7 +27,8 @@ and type checks on the whole repo, then only the tests the branch's changes reac
 to a `package.json`, the lockfile, a tsconfig or a Vitest config runs the full `pnpm check`;
 a change to the Tauri crate runs `check:rust`. Set `RUNS_PRE_PUSH_FULL=1` to run every
 check. An install that is already up to date skips `prepare`, so in an older clone run
-`pnpm run prepare` once.
+`pnpm run prepare` once. The setting is shared by every worktree of a clone, so a worktree
+on a branch cut before the hook existed runs no hooks until it merges `main`.
 
 `pnpm --filter runs run:win` builds and opens the Windows app from WSL2. It needs Rust and
 the MSVC build tools on Windows. `pnpm --filter runs check:rust` runs rustfmt, Clippy and

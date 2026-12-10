@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -94,6 +97,15 @@ test('a core fixture also runs the app tests that read the core by path', () => 
   assert.deepEqual(got.related, ['apps/runs/test/reader.test.ts', 'packages/agent-logs/test/purity.test.ts'])
 })
 
+test('an app test that reads core fixtures through nodeFileAccess runs on a fixture change', () => {
+  const heads = {
+    path: 'apps/runs/test/heads.test.ts',
+    text: "const HEAD = resolve(HERE, '..', '..', '..', 'packages', 'agent-logs', 'fixtures', 'head')\nnodeFileAccess()",
+  }
+  const got = plan(changed('packages/agent-logs/fixtures/head/codex/a.jsonl'), PACKAGES, [heads])
+  assert.deepEqual(got.related, ['apps/runs/test/heads.test.ts'])
+})
+
 test('a package with no tests runs none', () => {
   const got = planFor('scratch/report/notes.txt')
   assert.deepEqual(got.suites, [])
@@ -147,4 +159,44 @@ test('workspacePackages reads this repo', () => {
   assert.equal(byDir['apps/runs']?.hasTests, true)
   assert.equal(byDir['scripts/app-check']?.hasTests, true)
   assert.equal(byDir['scratch/report']?.hasTests, false)
+})
+
+// --- install-hooks.mjs, the prepare script ---
+
+const INSTALL = join(dirname(fileURLToPath(import.meta.url)), 'install-hooks.mjs')
+const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')))
+const run = (cmd, args, cwd) => spawnSync(cmd, args, { cwd, env: cleanEnv, encoding: 'utf8' })
+const hooksPathIn = (cwd) => run('git', ['config', '--get', 'core.hooksPath'], cwd).stdout.trim()
+
+test('install-hooks sets core.hooksPath at the top of a checkout', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'install-hooks-'))
+  try {
+    run('git', ['init', '-q'], dir)
+    assert.equal(run('node', [INSTALL, '.githooks'], dir).status, 0)
+    assert.equal(hooksPathIn(dir), '.githooks')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('install-hooks exits 0 and changes nothing outside a checkout or inside another repo', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'install-hooks-'))
+  try {
+    const bare = join(dir, 'copy')
+    mkdirSync(bare)
+    const alone = run('node', [INSTALL, '.githooks'], bare)
+    // A temp folder inside some other checkout would also pass: the script must not fail.
+    assert.equal(alone.status, 0, alone.stderr)
+
+    const outer = join(dir, 'outer')
+    const inner = join(outer, 'vendor', 'copy')
+    mkdirSync(inner, { recursive: true })
+    run('git', ['init', '-q'], outer)
+    const nested = run('node', [INSTALL, '.githooks'], inner)
+    assert.equal(nested.status, 0, nested.stderr)
+    assert.match(nested.stderr, /not the top of a git checkout/)
+    assert.equal(hooksPathIn(outer), '')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

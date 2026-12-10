@@ -34,7 +34,7 @@ const GRAPH_BLIND = [
 ]
 
 /** A test that reads files at run time; the import graph does not show what it reads. */
-const READS_FILES = /\b(readdir|readFile|existsSync|statSync|createReadStream)/
+const READS_FILES = /\b(readdir|readFile|existsSync|statSync|createReadStream|nodeFileAccess|fixtures)/
 
 /** Source Vitest reads through imports. */
 const CODE = /\.[cm]?[jt]sx?$/
