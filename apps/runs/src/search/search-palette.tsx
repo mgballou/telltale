@@ -297,6 +297,7 @@ export function SearchPalette({
                       if (!on) setActiveKey(item.key)
                     }}
                     onClick={() => {
+                      if (typed && loading) return
                       pick(item)
                     }}
                   >

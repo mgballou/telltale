@@ -354,6 +354,21 @@ describe('the record page', () => {
     expect(screen.getByRole('tooltip').textContent).toBe(`price table ${V}`)
   })
 
+  it('keeps the hero tooltip inside the right edge without flipping left of the hero', async () => {
+    const s = scripted(() => ({ ok: true, value: viewOf(runOf()), meta: META }))
+    render(<RecordScreen client={s.client} runId={ID} onCrumbs={() => undefined} />)
+    await s.reply()
+    vi.spyOn(window, 'innerWidth', 'get').mockReturnValue(1280)
+    vi.spyOn(window, 'innerHeight', 'get').mockReturnValue(800)
+    const hero = screen.getByTestId('record-hero')
+    hero.getBoundingClientRect = () => ({ left: 1140, right: 1262, top: 20, bottom: 70, width: 122, height: 50, x: 1140, y: 20, toJSON: () => ({}) })
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(180)
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(28)
+    fireEvent.mouseEnter(hero)
+    const tip = screen.getByRole('tooltip')
+    expect(Number.parseInt(tip.style.left, 10)).toBe(1280 - 4 - 180)
+  })
+
   it('reads est. — in the header and strip for a run with no price, and $X+ (N unpriced) for a partial one', async () => {
     const none = scripted(() => ({ ok: true, value: viewOf(runOf({ costEstimate: NONE })), meta: META }))
     render(<RecordScreen client={none.client} runId={ID} onCrumbs={() => undefined} />)

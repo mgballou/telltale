@@ -297,9 +297,16 @@ export interface StepDetailRequest { readonly runId: RunId; readonly stepId: Ste
 // result: Step, with outputPreview and diffPreview, each capped at 256 KB.
 export interface CompareViewRequest extends QueryScope {
   readonly scope: ProjectId | 'all'
-  readonly periodA: DateRangeValue                // the baseline: prefilled as the equal-length window just before B
+  readonly periodA: DateRangeValue | null         // the baseline; null: the reader takes the equal-length window just before B
   readonly periodB: DateRangeValue                // the window under study: the one picked first
 }
+
+/** One run in a period card: what the galaxy and its tooltip read. A period can hold hundreds,
+ *  and the card shows nothing else about them. No log path. */
+export type CompareRow = Pick<
+  IndexRow,
+  'runId' | 'sourceLabel' | 'projectId' | 'projectName' | 'title' | 'primaryModel' | 'startedAt' | 'wallDuration' | 'subAgentCount' | 'tokensTotal' | 'costEstimate'
+>
 
 export interface CompareView {
   readonly scope: ProjectId | 'all'
@@ -307,8 +314,8 @@ export interface CompareView {
   readonly periodA: DateRangeValue
   readonly periodB: DateRangeValue
   readonly projects: readonly Project[]           // galaxies drawn in each period card
-  readonly periodARuns: readonly IndexRow[]
-  readonly periodBRuns: readonly IndexRow[]
+  readonly periodARuns: readonly CompareRow[]    // newest first
+  readonly periodBRuns: readonly CompareRow[]
   readonly summaryA: PeriodSummary
   readonly summaryB: PeriodSummary
   readonly metrics: readonly CompareMetric[]      // runs, tokens, active, costEstimate, waitedOnYou
