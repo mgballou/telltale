@@ -166,7 +166,7 @@ test('workspacePackages reads this repo', () => {
 const INSTALL = join(dirname(fileURLToPath(import.meta.url)), 'install-hooks.mjs')
 const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')))
 const run = (cmd, args, cwd) => spawnSync(cmd, args, { cwd, env: cleanEnv, encoding: 'utf8' })
-const hooksPathIn = (cwd) => run('git', ['config', '--get', 'core.hooksPath'], cwd).stdout.trim()
+const hooksPathIn = (cwd) => run('git', ['config', '--local', '--get', 'core.hooksPath'], cwd).stdout.trim()
 
 test('install-hooks sets core.hooksPath at the top of a checkout', () => {
   const dir = mkdtempSync(join(tmpdir(), 'install-hooks-'))
