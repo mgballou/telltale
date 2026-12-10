@@ -22,6 +22,13 @@ checks and every package's tests. While iterating, run one test file with:
 pnpm --filter <package> exec vitest run <file>
 ```
 
+`pnpm install` also sets `core.hooksPath` to `.githooks`. Before a push, the hook runs lint
+and type checks on the whole repo, then only the tests the branch's changes reach. A change
+to a `package.json`, the lockfile, a tsconfig or a Vitest config runs the full `pnpm check`;
+a change to the Tauri crate runs `check:rust`. Set `RUNS_PRE_PUSH_FULL=1` to run every
+check. An install that is already up to date skips `prepare`, so in an older clone run
+`pnpm run prepare` once.
+
 `pnpm --filter runs run:win` builds and opens the Windows app from WSL2. It needs Rust and
 the MSVC build tools on Windows. `pnpm --filter runs check:rust` runs rustfmt, Clippy and
 Rust tests through `apps/runs/scripts/win.py`.
