@@ -3,19 +3,24 @@ name: Check
 # Pull requests only, while the repository is private: a push to main runs nothing.
 # GitHub-hosted runners only. A public repository must never send a pull request's
 # code to a self-hosted machine, so no job here may name one.
+# A draft runs nothing. Marking it ready runs the check once, and each later push to the
+# ready pull request runs it again. `edited` stays out: a title or body edit changes no code.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# The draft flag keeps a skipped draft run from cancelling the run for the ready PR.
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.ref }}-${{ github.event.pull_request.draft }}
   cancel-in-progress: true
 
 jobs:
   check:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
