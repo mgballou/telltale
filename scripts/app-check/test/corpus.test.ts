@@ -12,7 +12,7 @@ import { leaksIn, reposIn } from '../../../packages/agent-logs/test/leaks.ts'
 import type { Manifest } from '../../app-check-m2/corpus.ts'
 import type { RunPlan, Runner } from '../../app-check-m2/corpus.ts'
 import type { RiverStats } from '../../app-check-m2/river-runs.ts'
-import { MANIFEST, runFiles, SPEC_DATASET, specPlan, teamPlan, templateOf, writeCorpus } from '../../app-check-m2/corpus.ts'
+import { runFiles, SPEC_DATASET, specPlan, teamPlan, templateOf, writeCorpus } from '../../app-check-m2/corpus.ts'
 
 const made: string[] = []
 afterEach(() => {
@@ -66,6 +66,10 @@ function filesUnder(dir: string): string[] {
     const path = join(dir, name)
     return statSync(path).isDirectory() ? filesUnder(path) : [path]
   })
+}
+
+function treeBytes(dir: string): Map<string, Buffer> {
+  return new Map(filesUnder(dir).map((file) => [file.slice(dir.length + 1), readFileSync(file)]))
 }
 
 /** Every key path in a JSON value, arrays by position: what a rewrite must never change. */
@@ -128,8 +132,20 @@ describe('the corpus generator', () => {
     expect(manifest.byRunner.claude_code + manifest.byRunner.codex + manifest.byRunner.agy).toBe(300)
     expect(manifest.subAgents).toBeGreaterThan(0)
     const again = corpus(teamPlan(300))
-    expect(readFileSync(join(again.dir, MANIFEST), 'utf8')).toBe(readFileSync(join(dir, MANIFEST), 'utf8'))
+    expect(treeBytes(again.dir)).toEqual(treeBytes(dir))
   })
+
+  it('writes 10,000 runs that the reader parses without file errors', async () => {
+    const { dir, manifest } = corpus(teamPlan(10_000))
+    const index = await indexOf(dir, manifest)
+    const entries = index.entries()
+    expect(entries).toHaveLength(10_000)
+    expect(manifest.runs).toBe(10_000)
+    expect(manifest.byRunner.claude_code + manifest.byRunner.codex + manifest.byRunner.agy).toBe(10_000)
+    expect(entries.reduce((sum, entry) => sum + entry.fileFingerprints.length, 0)).toBe(manifest.transcripts)
+    const snapshot = index.snapshot()
+    expect(snapshot.files.every((file) => file.malformedLineCount === 0)).toBe(true)
+  }, 300_000)
 
   it('spreads tokens like real runs: a median near 0.84M and a long tail', async () => {
     const { dir, manifest } = corpus(teamPlan(400))
