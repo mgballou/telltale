@@ -29,6 +29,8 @@ export interface CopyFile {
   readonly stored: string
   /** The bytes the index has read, which is all a copy takes. */
   readonly sizeBytes: number
+  /** Physical size seen by the scan, including any incomplete trailing line. */
+  readonly sourceSizeBytes: number
   readonly mtimeMs: Instant
   /** Its meta file's bytes; 0 where there is none. */
   readonly metaBytes: number
@@ -101,7 +103,7 @@ export function copyPlanOf(
   let estimatedCopyBytes = 0
   for (const f of placed) {
     const { log } = f
-    const bytes = log.sizeBytes + log.metaBytes
+    const bytes = log.byteOffset + log.metaBytes
     const held = matched.has(unitOf(f)) ? excluded : unvouched.has(unitOf(f)) || !known(f) ? unchecked : null
     if (held !== null) {
       held.files += 1
@@ -118,7 +120,8 @@ export function copyPlanOf(
       runId: f.runId,
       cwds: log.cwds,
       stored: storedPathOf(log.path, source, homes),
-      sizeBytes: log.sizeBytes,
+      sizeBytes: log.byteOffset,
+      sourceSizeBytes: log.sizeBytes,
       mtimeMs: log.mtimeMs,
       metaBytes: log.metaBytes,
     })

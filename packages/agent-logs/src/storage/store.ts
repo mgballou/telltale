@@ -75,6 +75,7 @@ export interface MatchedCopies extends CopyTally {
 
 interface Job {
   readonly row: StoredCopy
+  readonly sourceSizeBytes: number
   /** The row as it was, when a whole copy is being replaced. */
   readonly previous: StoredCopy | null
 }
@@ -207,12 +208,13 @@ export class CopyStore {
     let copiedFiles = 0
     let copiedBytes = 0
     let done = 0
+    const landed = new Set<string>()
     try {
       for (const job of jobs) {
         options.signal?.throwIfAborted()
         const why = await this.#copyOne(files, job.row, options, (bytes) => {
           progress.at(done + bytes)
-        })
+        }, () => landed.add(keyOf(job.row.original)), job.sourceSizeBytes)
         done += job.row.sizeBytes
         if (why === null) {
           this.#set({ ...job.row, complete: true })
@@ -226,6 +228,10 @@ export class CopyStore {
     } finally {
       // A new file that never landed leaves the list; a replacement stays listed as incomplete.
       for (const job of jobs) {
+        if (job.previous !== null && !landed.has(keyOf(job.row.original))) {
+          this.#set(job.previous)
+          continue
+        }
         if (job.previous !== null || this.copyOf(job.row.original) !== null) continue
         // Anything already at its name stays listed, so a delete can still reach it.
         const found = await guardedPath(this.#disk, this.#root, job.row.stored).catch(() => null)
@@ -253,14 +259,14 @@ export class CopyStore {
     }
 
     const jobs: Job[] = []
-    const consider = async (file: CopyFile, original: AbsPath, stored: string, indexed: { readonly sizeBytes: number; readonly mtimeMs: Instant } | null): Promise<void> => {
+    const consider = async (file: CopyFile, original: AbsPath, stored: string, indexed: { readonly sizeBytes: number; readonly sourceSizeBytes?: number; readonly mtimeMs: Instant | null } | null): Promise<void> => {
       signal?.throwIfAborted()
       const held = this.#rows.get(keyOf(original))
       // Folders only add up: a copy still holds what it held when the index knew more.
       const cwds = [...new Set([...(held?.cwds ?? []), ...file.cwds])]
       const about = { original, sourceId: file.sourceId, runner: file.runner, runId: file.runId ?? held?.runId ?? null, cwds }
       const unchanged = (size: number, mtime: number): boolean => held?.complete === true && held.sizeBytes === size && held.mtimeMs === mtime
-      if (held !== undefined && indexed !== null && unchanged(indexed.sizeBytes, indexed.mtimeMs)) {
+      if (held?.complete === true && indexed?.mtimeMs !== null && indexed?.mtimeMs !== undefined && unchanged(indexed.sizeBytes, indexed.mtimeMs)) {
         this.#set({ ...held, ...about })
         return
       }
@@ -280,7 +286,11 @@ export class CopyStore {
         this.#set({ ...held, ...about })
         return
       }
-      if (indexed !== null && (info.sizeBytes !== indexed.sizeBytes || info.mtimeMs !== indexed.mtimeMs)) {
+      if (held !== undefined && indexed !== null && indexed.mtimeMs === null && held.sizeBytes === indexed.sizeBytes && info.sizeBytes === indexed.sizeBytes) {
+        this.#set({ ...held, ...about })
+        return
+      }
+      if (indexed !== null && (info.sizeBytes !== (indexed.sourceSizeBytes ?? indexed.sizeBytes) || (indexed.mtimeMs !== null && info.mtimeMs !== indexed.mtimeMs))) {
         skipped.push({ original, why: 'changed' })
         return
       }
@@ -288,6 +298,7 @@ export class CopyStore {
       const mtimeMs = indexed?.mtimeMs ?? info.mtimeMs
       jobs.push({
         row: { ...about, stored: place(original, stored), sizeBytes, mtimeMs, complete: false },
+        sourceSizeBytes: indexed?.sourceSizeBytes ?? indexed?.sizeBytes ?? info.sizeBytes,
         previous: held?.complete === true ? held : null,
       })
     }
@@ -296,14 +307,14 @@ export class CopyStore {
       await consider(file, file.original, file.stored, file)
       if (file.runner === 'claude_code' && SUB_AGENT.test(file.original)) {
         const meta = claudeMetaPathOf(file.original)
-        await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, null)
+        if (file.metaBytes > 0) await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, { sizeBytes: file.metaBytes, mtimeMs: null })
       }
     }
     return jobs
   }
 
   /** Writes one file; says why it was passed over, or `null` when it landed. */
-  async #copyOne(files: FileAccess, row: StoredCopy, options: CopyOptions, onBytes: (bytes: number) => void): Promise<'changed' | 'unreadable' | null> {
+  async #copyOne(files: FileAccess, row: StoredCopy, options: CopyOptions, onBytes: (bytes: number) => void, onLanded: () => void, sourceSizeBytes: number): Promise<'changed' | 'unreadable' | null> {
     const chunk = options.chunkBytes ?? COPY_CHUNK_BYTES
     const partial = `${row.stored}${PARTIAL}`
     const temp = await writing(() => guardedPath(this.#disk, this.#root, partial, true))
@@ -313,6 +324,8 @@ export class CopyStore {
         if (temp.entry !== null) await this.#disk.removeFile(temp.path)
         await this.#disk.create(temp.path, new Uint8Array(0))
       })
+      const initial = await files.stat(row.original).catch(() => null)
+      if (initial === null || initial.isDirectory || initial.sizeBytes !== sourceSizeBytes || initial.mtimeMs !== row.mtimeMs) return 'changed'
       let offset = 0
       while (offset < row.sizeBytes) {
         options.signal?.throwIfAborted()
@@ -328,11 +341,14 @@ export class CopyStore {
         onBytes(offset)
       }
       options.signal?.throwIfAborted()
+      const finalInfo = await files.stat(row.original).catch(() => null)
+      if (finalInfo === null || finalInfo.isDirectory || finalInfo.sizeBytes !== initial.sizeBytes || finalInfo.mtimeMs !== initial.mtimeMs) return 'changed'
       await writing(async () => {
         const final = await guardedPath(this.#disk, this.#root, row.stored)
         await this.#disk.rename(temp.path, final.path)
       })
       landed = true
+      onLanded()
       return null
     } finally {
       if (!landed) await this.#disk.removeFile(temp.path).catch(() => undefined)

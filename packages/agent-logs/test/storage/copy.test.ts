@@ -165,6 +165,52 @@ describe('the copy', () => {
     expect(existsSync(join(w.storage, 'home', relative(w.home, main)))).toBe(false)
   })
 
+  it('skips a rewrite made after the initial progress event', async () => {
+    const w = make()
+    const index = await w.scan()
+    const main = join(w.claude, SLUG, `${MAIN_ID}.jsonl`)
+    const original = readFileSync(main)
+    const mtime = statSync(main).mtimeMs
+    const store = await openStore(w)
+    let rewritten = false
+    const result = await store.copy(files, planFor(w, index), {
+      onProgress(progress) {
+        if (rewritten || progress.bytesDone !== 0) return
+        rewritten = true
+        writeFileSync(main, Buffer.alloc(original.length, 0x78))
+        utimesSync(main, new Date(mtime + 2000), new Date(mtime + 2000))
+      },
+    })
+    expect(result.skipped).toContainEqual({ original: main, why: 'changed' })
+    expect(existsSync(join(w.storage, 'home', relative(w.home, main)))).toBe(false)
+  })
+
+  it('does not copy a sidecar append made after the scan', async () => {
+    const w = make()
+    const index = await w.scan()
+    const sidecar = filesUnder(w.claude).find((path) => path.endsWith('agent-a0000000000000101.meta.json'))
+    if (sidecar === undefined) throw new Error('fixture sidecar is missing')
+    appendFileSync(sidecar, ' ')
+    const result = await (await openStore(w)).copy(files, planFor(w, index))
+    expect(result.skipped).toContainEqual({ original: sidecar, why: 'changed' })
+    expect(existsSync(join(w.storage, 'home', relative(w.home, sidecar)))).toBe(false)
+  })
+
+  it('copies only through the last complete line scanned', async () => {
+    const w = make()
+    const main = join(w.claude, SLUG, `${MAIN_ID}.jsonl`)
+    const complete = readFileSync(main)
+    appendFileSync(main, JSON.stringify({ type: 'user', sessionId: MAIN_ID, cwd: '/private/unscanned', message: { role: 'user', content: 'tail' } }))
+    const index = await w.scan()
+    const log = index.snapshot().files.find((file) => file.path === main)
+    expect(log?.byteOffset).toBe(complete.length)
+    const plan = planFor(w, index)
+    const copy = plan.files.find((file) => file.original === main)
+    expect(copy?.sizeBytes).toBe(complete.length)
+    await (await openStore(w)).copy(files, plan)
+    expect(readFileSync(join(w.storage, 'home', relative(w.home, main)))).toEqual(complete)
+  })
+
   it('reports progress from 0 to the total, at most ten times a second', async () => {
     const w = make()
     const store = await openStore(w)
@@ -295,9 +341,11 @@ describe('what a stopped copy leaves', () => {
   it('keeps a replacement incomplete if the manifest save is interrupted after rename', async () => {
     const w = make()
     const index = await w.scan()
-    await copyAll(w, index)
-    const original = main(w)
-    const oldMtime = statSync(original).mtimeMs
+    const originalStore = await copyAll(w, index)
+    const original = absPath(main(w))
+    const originalCopy = originalStore.copyOf(original)
+    if (originalCopy === null) throw new Error('fixture copy is missing')
+    const oldMtime = originalCopy.mtimeMs
     const replacement = Buffer.alloc(statSync(original).size, 0x78)
     writeFileSync(original, replacement)
     utimesSync(original, new Date(oldMtime + 2000), new Date(oldMtime + 2000))
@@ -325,11 +373,39 @@ describe('what a stopped copy leaves', () => {
     expect(readFileSync(destination)).toEqual(replacement)
     expect(reopened.copies().find((copy) => copy.original === original)).toMatchObject({
       complete: false,
-      mtimeMs: statSync(original).mtimeMs,
+      mtimeMs: Math.round(statSync(original).mtimeMs),
     })
     expect(reopened.storedCopyBytes).toBe(
       reopened.copies().filter((copy) => copy.complete && copy.original !== original).reduce((bytes, copy) => bytes + copy.sizeBytes, 0),
     )
+  })
+
+  it('keeps the prior copy readable when replacement is cancelled before rename', async () => {
+    const w = make()
+    const index = await w.scan()
+    const original = absPath(main(w))
+    const oldBytes = readFileSync(original)
+    const store = await copyAll(w, index)
+    const destination = copyOfMain(w)
+    const originalCopy = store.copyOf(original)
+    if (originalCopy === null) throw new Error('fixture copy is missing')
+    const oldMtime = originalCopy.mtimeMs
+    writeFileSync(original, Buffer.alloc(oldBytes.length, 0x78))
+    utimesSync(original, new Date(oldMtime + 2000), new Date(oldMtime + 2000))
+    await w.scan(index)
+    const stop = new AbortController()
+    await expect(store.copy(files, planFor(w, index), {
+      signal: stop.signal,
+      onProgress(progress) {
+        if (progress.bytesDone === 0) stop.abort()
+      },
+    })).rejects.toThrow()
+    const reopened = await openStore(w)
+    expect(readFileSync(destination)).toEqual(oldBytes)
+    expect(reopened.statCopyOf(original)?.mtimeMs).toBe(oldMtime)
+    const savedCopy = reopened.copyOf(original)
+    if (savedCopy === null) throw new Error('prior copy is missing after cancellation')
+    expect(await reopened.readCopy(savedCopy, 0, oldBytes.length)).toEqual(Uint8Array.from(oldBytes))
   })
 
   it('keeps the folders it once recorded, should the index forget them', async () => {
