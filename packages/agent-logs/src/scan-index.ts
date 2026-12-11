@@ -546,7 +546,7 @@ export class ScanIndex {
   readonly #warm = new Map<RunId, WarmRun>()
   readonly #projects = new Map<ProjectId, ProjectState>()
   readonly #cwdProject = new Map<AbsPath, ProjectId>()
-  /** Every center given out, kept for good. */
+  /** Centers for projects still present in the index. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
   #repriced = 0
 
@@ -556,7 +556,7 @@ export class ScanIndex {
 
   /**
    * A snapshot with another format starts empty, which forces a full scan. It keeps the
-   * snapshot's galaxy centers, which are given out for good, so no galaxy moves.
+   * snapshot's centers until the scan tells us which projects remain.
    */
   static fromSnapshot(snapshot: ScanIndexSnapshot | null): ScanIndex {
     const index = new ScanIndex()
@@ -566,7 +566,7 @@ export class ScanIndex {
       return index
     }
     index.#load(snapshot)
-    index.#place()
+    index.#place(true)
     return index
   }
 
@@ -693,8 +693,8 @@ export class ScanIndex {
     }
   }
 
-  /** Gives a center to every project that holds a run and has none yet. */
-  #place(): void {
+  /** Gives each active project a center and releases the slots of projects no longer in the index. */
+  #place(releaseMissing = false): void {
     const runs = new Map<ProjectId, number>()
     const firstSeen = new Map<ProjectId, number>()
     for (const e of this.#entries.values()) {
@@ -702,6 +702,9 @@ export class ScanIndex {
       const at = Number(e.startedAt)
       const seen = firstSeen.get(e.projectId)
       if (seen === undefined || at < seen) firstSeen.set(e.projectId, at)
+    }
+    if (releaseMissing) {
+      for (const id of this.#layout.keys()) if (!runs.has(id)) this.#layout.delete(id)
     }
     const fresh = [...runs.keys()]
       .filter((id) => !this.#layout.has(id))
@@ -769,7 +772,7 @@ export class ScanIndex {
       throw thrown
     }
     this.#coolDown(newest)
-    this.#place()
+    this.#place(true)
 
     for (const [path, state] of this.#files) {
       if (state.indexed || (state.run !== null && this.#entries.has(state.run))) continue
@@ -842,6 +845,7 @@ export class ScanIndex {
       removedRunIds.push(runId)
       projects.add(entry.projectId)
     }
+    this.#place(true)
     return { removedRunIds, changedProjectIds: [...projects].sort(), removedFiles }
   }
 
@@ -914,7 +918,7 @@ export class ScanIndex {
     }
 
     // The snapshot's own layout is another index's: centers here are this index's to give.
-    this.#place()
+    this.#place(true)
 
     const changed: RunId[] = []
     const removed: RunId[] = []

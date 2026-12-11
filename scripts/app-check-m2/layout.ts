@@ -1,16 +1,17 @@
 // `layout`: every project keeps its galaxy center. It starts from the profile the last
-// `scan --cold` left, so its launch is a relaunch over your real logs, and reads the centers
-// from the snapshot the app saves.
+// `scan --cold` left, or writes the spec dataset into its scratch profile for a fictional run.
+// It reads centers from the snapshot the app saves.
 //
 //   node scripts/app-check.mjs scan --cold --timeout 300    once, to leave a profile
 //   node scripts/app-check.mjs layout --timeout 120
+//   node scripts/app-check.mjs layout --spec-dataset --timeout 300    the fictional 1,070-run corpus
 //
 // 1. After a rescan: per project, its center, its radius and the gap to the nearest hull,
 //    written as numbers to `layout.csv` in the output folder. No two hulls overlap.
 // 2. A folder of the package's fictional fixture runs is added, a new project: every earlier
 //    center is unchanged to the last digit, and the new one is clear of every hull.
 // 3. The window reloads, so the reader starts again from the snapshot, and the fixture folder is
-//    removed so the app saves again: every slot, the fixture project's too, reads back the same.
+//    removed so the app saves again: existing centers stay put and the removed project's slot is free.
 //
 // Project ids are your folder paths, so it prints counts and numbers only, never an id.
 
@@ -21,6 +22,7 @@ import { fileURLToPath } from 'node:url'
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import { invokeError, isRecord, marksFrom, seedWarmProfile, sleep, SNAPSHOT } from '../app-check-m1/scan.ts'
+import { prepareCorpusProfile } from './corpus-check.ts'
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs', 'claude')
 const fixtureRoot = (profile: string): string => join(profile, 'fixture', '.claude', 'projects')
@@ -105,9 +107,11 @@ async function openPage(ctx: CheckContext): Promise<void> {
 }
 
 export default defineCheck({
-  description: 'Every project keeps its galaxy center through a rescan, a new project and a reload.',
-  prepare(profile) {
-    seedWarmProfile(profile, ['--warm'])
+  description: 'Every project keeps its galaxy center through a rescan, a new project and a reload; --spec-dataset uses fictional runs.',
+  flags: ['--spec-dataset'],
+  prepare(profile, args) {
+    if (args.includes('--spec-dataset')) prepareCorpusProfile(profile, args)
+    else seedWarmProfile(profile, ['--warm'])
     cpSync(FIXTURES, fixtureRoot(profile), { recursive: true })
   },
   async run(ctx) {
@@ -153,11 +157,11 @@ export default defineCheck({
       return field
     })
 
-    await ctx.step('after a reload, removing the fixture folder saves every slot as it was', async () => {
+    await ctx.step('after a reload, removing the fixture folder releases its slot', async () => {
       await ctx.page.reload()
       await openPage(ctx)
       // The app saves the index only when it changes, so make it change: remove the fixture
-      // source. Its project keeps its slot, and every other center must read back the same.
+      // source. Its project releases its slot, and every other center must read back the same.
       const id = fixtureSourceId(ctx.profile)
       await ctx.page.evaluate("window.location.hash = '#/readouts'")
       await ctx.page.getByTestId('sources-id').fill(id)
@@ -186,12 +190,14 @@ export default defineCheck({
         await sleep(500)
         field = fieldOf(ctx.profile)
       }
-      if (field.centers.size !== added.centers.size) throw new Error(`${String(added.centers.size)} slots before, ${String(field.centers.size)} after`)
-      for (const [pid, c] of added.centers) {
+      const fixtureProjects = [...added.centers.keys()].filter((pid) => !first.centers.has(pid))
+      if (field.centers.size !== first.centers.size) throw new Error(`${String(first.centers.size)} retained slots expected, ${String(field.centers.size)} after`)
+      for (const [pid, c] of first.centers) {
         const now = field.centers.get(pid)
         if (now?.x !== c.x || now.y !== c.y) throw new Error('A center moved across the reload')
       }
-      ctx.info('slots compared after the reload', `${String(field.centers.size)}, of which ${String(field.centers.size - field.runs.size)} hold no runs now`)
+      if (fixtureProjects.some((pid) => field.centers.has(pid))) throw new Error('A removed fixture project kept its layout slot')
+      ctx.info('slots compared after the reload', `${String(field.centers.size)} retained; ${String(fixtureProjects.length)} removed-project slots released`)
     })
   },
 })

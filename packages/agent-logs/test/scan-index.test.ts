@@ -842,16 +842,26 @@ describe('ScanIndex: galaxy layout', () => {
     }
   })
 
-  it('keeps the slot of a project whose runs all left, so nothing closes in', async () => {
+  it('releases a removed project’s slot without moving the others, and reuses the room', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     newProjectRun(files, '/home/dev/projects/billing-api')
     await update(index, files, host())
     const before = index.snapshot().layout ?? []
+    const removed = before.find((row) => row.projectId.includes('billing-api'))
+    if (removed === undefined) throw new Error('the fixture project has no layout slot')
+    const retained = centers(index)
     files.remove(absPath(`${CLAUDE_ROOT}/-home-dev-projects-billing-api/00000000-0000-4000-8000-0000000009f1.jsonl`))
     await update(index, files, host())
     expect(index.projects().length).toBe(before.length - 1)
-    expect(index.snapshot().layout).toEqual(before)
+    expect(index.snapshot().layout?.some((row) => row.projectId === removed.projectId)).toBe(false)
+    for (const [id, center] of Object.entries(retained)) {
+      if (id !== removed.projectId) expect(centers(index)[id]).toEqual(center)
+    }
+
+    newProjectRun(files, '/home/dev/projects/new-project')
+    await update(index, files, host())
+    expect(centers(index)['/home/dev/projects/new-project']).toEqual({ x: removed.x, y: removed.y })
   })
 })
 
