@@ -1,13 +1,13 @@
 /** The estimate, the copy pass, delete by pattern, and reading a pruned run from its copy. */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { nodeFileAccess } from '../../src/node/file-access-node.js'
 import { nodeStorageDisk } from '../../src/node/storage-disk.js'
-import { absPath } from '../../src/primitives.js'
+import { absPath, type AbsPath } from '../../src/primitives.js'
 import { ScanIndex } from '../../src/scan-index.js'
 import { StorageGuardError } from '../../src/storage/guard.js'
 import { copyPlanOf } from '../../src/storage/plan.js'
@@ -141,14 +141,28 @@ describe('the copy', () => {
     expect(store.storedCopyBytes).toBe(sizeOf(logsOf(w)))
   })
 
-  it('copies only the bytes the index has checked', async () => {
+  it('skips a file that changed after the scan rather than copying unchecked bytes', async () => {
+    const w = make()
+    const index = await w.scan()
+    const main = join(w.claude, SLUG, `${MAIN_ID}.jsonl`)
+    appendFileSync(main, 'written after the scan\n')
+    const result = await (await openStore(w)).copy(files, planFor(w, index))
+    expect(result.skipped).toContainEqual({ original: main, why: 'changed' })
+    expect(existsSync(join(w.storage, 'home', relative(w.home, main)))).toBe(false)
+  })
+
+  it('skips a same-size rewrite made after the scan', async () => {
     const w = make()
     const index = await w.scan()
     const main = join(w.claude, SLUG, `${MAIN_ID}.jsonl`)
     const checked = readFileSync(main)
-    appendFileSync(main, 'written after the scan\n')
-    await copyAll(w, index)
-    expect(readFileSync(join(w.storage, 'home', relative(w.home, main)))).toEqual(checked)
+    const oldMtime = statSync(main).mtimeMs
+    writeFileSync(main, Buffer.alloc(checked.length, 0x78))
+    utimesSync(main, new Date(oldMtime + 2000), new Date(oldMtime + 2000))
+    const store = await openStore(w)
+    const result = await store.copy(files, planFor(w, index))
+    expect(result.skipped).toContainEqual({ original: main, why: 'changed' })
+    expect(existsSync(join(w.storage, 'home', relative(w.home, main)))).toBe(false)
   })
 
   it('reports progress from 0 to the total, at most ten times a second', async () => {
@@ -278,6 +292,46 @@ describe('what a stopped copy leaves', () => {
     expect(existsSync(copyOfMain(w))).toBe(false)
   })
 
+  it('keeps a replacement incomplete if the manifest save is interrupted after rename', async () => {
+    const w = make()
+    const index = await w.scan()
+    await copyAll(w, index)
+    const original = main(w)
+    const oldMtime = statSync(original).mtimeMs
+    const replacement = Buffer.alloc(statSync(original).size, 0x78)
+    writeFileSync(original, replacement)
+    utimesSync(original, new Date(oldMtime + 2000), new Date(oldMtime + 2000))
+    await w.scan(index)
+
+    let replaced = false
+    const destination = copyOfMain(w)
+    const manifest = join(w.storage, 'manifest.json')
+    const interruptedDisk = {
+      ...disk,
+      async rename(from: AbsPath, to: AbsPath): Promise<void> {
+        if (to === destination && !replaced) {
+          await disk.rename(from, to)
+          replaced = true
+          return
+        }
+        if (replaced && to === manifest) throw new Error('simulated interruption before manifest commit')
+        await disk.rename(from, to)
+      },
+    }
+    const store = await CopyStore.open(interruptedDisk, w.storage)
+    await expect(store.copy(files, planFor(w, index))).rejects.toThrow('simulated interruption')
+
+    const reopened = await openStore(w)
+    expect(readFileSync(destination)).toEqual(replacement)
+    expect(reopened.copies().find((copy) => copy.original === original)).toMatchObject({
+      complete: false,
+      mtimeMs: statSync(original).mtimeMs,
+    })
+    expect(reopened.storedCopyBytes).toBe(
+      reopened.copies().filter((copy) => copy.complete && copy.original !== original).reduce((bytes, copy) => bytes + copy.sizeBytes, 0),
+    )
+  })
+
   it('keeps the folders it once recorded, should the index forget them', async () => {
     const w = make()
     const index = await w.scan()
@@ -346,6 +400,25 @@ describe('a pattern added later', () => {
     )
     await w.scan(index)
     expect(store.matching(['secret-site'], index.snapshot()).stored.some((p) => p.endsWith(`${MAIN_ID}.jsonl`))).toBe(true)
+  })
+
+  it('joins previously unassociated copies when a later scan learns their run id', async () => {
+    const w = make()
+    const index = await w.scan()
+    const plan = planFor(w, index)
+    const store = await openStore(w)
+    await store.copy(files, { ...plan, files: plan.files.map((file) => ({ ...file, runId: null })) })
+
+    appendFileSync(
+      join(w.claude, SLUG, `${MAIN_ID}.jsonl`),
+      `${JSON.stringify({ type: 'system', sessionId: MAIN_ID, cwd: '/home/dev/projects/secret-site', timestamp: '2026-11-30T11:00:00.000Z' })}\n`,
+    )
+    await w.scan(index)
+
+    const found = store.matching(['secret-site'], index.snapshot())
+    const runCopies = store.copies().filter((copy) => copy.original.includes(MAIN_ID))
+    expect(runCopies.length).toBeGreaterThan(1)
+    expect(found.stored).toEqual(runCopies.map((copy) => copy.stored).sort())
   })
 
   it('refuses a delete aimed out of the storage folder, and removes nothing', async () => {

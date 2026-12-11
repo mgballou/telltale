@@ -123,8 +123,9 @@ export class CopyStore {
     for (const row of rows) storedParts(row.stored)
     for (const row of rows) {
       const found = await guardedPath(disk, root, row.stored).catch(() => null)
-      // A rename is whole or not at all: a file of the listed size at the listed name is the copy.
-      const complete = found?.entry?.kind === 'file' && found.entry.sizeBytes === row.sizeBytes
+      // A rename is whole or not at all, but a replacement is not committed until its new
+      // manifest row is saved. Keep an interrupted replacement incomplete on reopen.
+      const complete = row.complete && found?.entry?.kind === 'file' && found.entry.sizeBytes === row.sizeBytes
       store.#rows.set(keyOf(row.original), { ...row, complete })
     }
     return store
@@ -197,7 +198,7 @@ export class CopyStore {
     const skipped: SkippedFile[] = []
     const jobs = await this.#jobs(files, plan, skipped, options.signal)
     // Listed before written.
-    for (const job of jobs) this.#set(job.previous === null ? job.row : { ...job.previous, cwds: job.row.cwds, runId: job.row.runId })
+    for (const job of jobs) this.#set(job.row)
     await this.#save()
 
     const bytesTotal = jobs.reduce((n, j) => n + j.row.sizeBytes, 0)
@@ -223,7 +224,7 @@ export class CopyStore {
         if (options.clock === undefined) progress.at(done)
       }
     } finally {
-      // A new file that never landed leaves the list; a replaced one keeps its old copy.
+      // A new file that never landed leaves the list; a replacement stays listed as incomplete.
       for (const job of jobs) {
         if (job.previous !== null || this.copyOf(job.row.original) !== null) continue
         // Anything already at its name stays listed, so a delete can still reach it.
@@ -279,7 +280,7 @@ export class CopyStore {
         this.#set({ ...held, ...about })
         return
       }
-      if (indexed !== null && info.sizeBytes < indexed.sizeBytes) {
+      if (indexed !== null && (info.sizeBytes !== indexed.sizeBytes || info.mtimeMs !== indexed.mtimeMs)) {
         skipped.push({ original, why: 'changed' })
         return
       }
@@ -377,12 +378,17 @@ export class CopyStore {
    */
   matching(patterns: readonly string[], snapshot?: ScanIndexSnapshot): MatchedCopies {
     const matches = neverCopyMatcher(patterns)
-    const unitOf = (row: StoredCopy): string => row.runId ?? keyOf(row.original)
+    const runs = snapshot === undefined ? new Map<AbsPath, RunId>() : runsOf(snapshot)
+    const runByPath = new Map([...runs].map(([path, run]) => [keyOf(path), run]))
+    const unitOf = (row: StoredCopy): string => {
+      const original = keyOf(row.original)
+      const transcript = original.endsWith('.meta.json') ? `${original.slice(0, -'.meta.json'.length)}.jsonl` : original
+      return runByPath.get(original) ?? runByPath.get(transcript) ?? row.runId ?? original
+    }
     const units = new Set<string>()
     for (const row of this.#rows.values()) {
       if (matches(row.original) || row.cwds.some(matches)) units.add(unitOf(row))
     }
-    const runs = snapshot === undefined ? new Map<AbsPath, RunId>() : runsOf(snapshot)
     for (const log of snapshot?.files ?? []) {
       if (!matches(log.path) && !log.cwds.some(matches)) continue
       units.add(runs.get(log.path) ?? keyOf(log.path))
