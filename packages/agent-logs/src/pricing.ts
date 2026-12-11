@@ -58,7 +58,7 @@ import type { Dollars, Instant } from './primitives.js'
 import { dollars } from './primitives.js'
 
 /** The date these rates were checked against their sources. */
-export const PRICES_VERSION = '2026-11-27'
+export const PRICES_VERSION = '2026-12-11'
 
 export interface ModelRate {
   /** Dollars per million input tokens. For Codex, the uncached share only. */
@@ -73,7 +73,7 @@ export interface ModelRate {
   readonly cacheRead?: number
   /**
    * Dollars per million five-minute cache-write tokens. Absent, the Claude
-   * multiple applies. OpenAI has no cache-write charge, so its rows say `0`.
+   * multiple applies. A row with no cache-write charge states `0`.
    */
   readonly cacheWrite5m?: number
   /** Dollars per million one-hour cache-write tokens. Absent, the Claude multiple applies. */
@@ -99,15 +99,15 @@ export interface RateChange {
   readonly cacheRead?: number
 }
 
-/** OpenAI bills no cache write, so these two columns are stated, not inherited. */
+/** Rows with no cache-write charge state zero rather than inheriting Claude's multiples. */
 const NO_CACHE_WRITE = { cacheWrite5m: 0, cacheWrite1h: 0 } as const
 
-const ANTHROPIC_PAGE = 'platform.claude.com/docs/en/about-claude/pricing'
+const ANTHROPIC_PAGE = 'https://platform.claude.com/docs/en/about-claude/pricing'
 const HELM_CORE = 'helm-core pricing.ts (6d8a2d7, 2026-08-23)'
 const WICKMERE_TABLE =
   'wickmere model-orchestration-and-usage.md table, read 2026-09-14; wickmere_cost.py MODEL_RATES'
 /** Google's paid Standard tier, per million tokens, read 2026-11-27. */
-const GOOGLE_PAGE = 'aistudio.google.com/docs/pricing (Standard tier), read 2026-11-27'
+const GOOGLE_PAGE = 'https://aistudio.google.com/docs/pricing (Standard tier), read 2026-12-11'
 
 /** OpenAI's Codex credit table runs 25 credits to the dollar: Astra's $10 input is 250 credits. */
 const OPENAI_CREDITS =
@@ -122,6 +122,16 @@ export const PRICES: Readonly<Record<string, ModelRate>> = {
     cacheRead: 0.25,
     asOf: '2026-09-14',
     source: WICKMERE_TABLE,
+  },
+  'claude-fable-5-2': {
+    input: 8.0,
+    output: 40.0,
+    cacheRead: 0.2,
+    cacheWrite5m: 10.0,
+    cacheWrite1h: 16.0,
+    asOf: '2026-12-11',
+    source:
+      'https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2, read 2026-12-11',
   },
   'claude-mythos-5': { input: 10.0, output: 50.0, asOf: '2026-08-23', source: HELM_CORE },
   'claude-opus-5-5': {
@@ -238,6 +248,19 @@ export const PRICES: Readonly<Record<string, ModelRate>> = {
     asOf: '2026-09-22',
     source: 'wickmere what-sol-changes.md ($2 / $0.20 / $12, read 2026-09-22)',
   },
+  /* OpenAI's model page prices cache writes at $6.25 for 30m and $12.50 for
+     12h. The shared usage fields are named for Claude's 5m/1h slots, so these
+     values occupy its short/long write slots. Prompts over 272K cost 2x input
+     and 1.5x output; the current usage type has no context-length split. */
+  'gpt-5.6-sol': {
+    input: 5.0,
+    output: 30.0,
+    cacheRead: 0.5,
+    cacheWrite5m: 6.25,
+    cacheWrite1h: 12.5,
+    asOf: '2026-12-11',
+    source: 'https://developers.openai.com/api/docs/models/gpt-5.6-sol, read 2026-12-11',
+  },
 
   /* ------------------------------------------------------------- Google -- */
   'gemini-4-hydrogen': {
@@ -266,6 +289,19 @@ export const PRICES: Readonly<Record<string, ModelRate>> = {
     source: GOOGLE_PAGE,
     changes: [{ from: '2026-12-01', input: 4.0, output: 20.0, cacheRead: 0.2 }],
   },
+  /* Google lists Carbon at $2 / $10 / $0.10 through 30 Nov, then $4 / $20 /
+     $0.20 from 1 Dec. Cache writes remain uncharged until Google's announced
+     12 Jan 2027 change; the shared fields represent implicit cache reads. */
+  'gemini-4-carbon': {
+    input: 2.0,
+    output: 10.0,
+    cacheRead: 0.1,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    asOf: '2026-11-27',
+    source: GOOGLE_PAGE,
+    changes: [{ from: '2026-12-01', input: 4.0, output: 20.0, cacheRead: 0.2 }],
+  },
   /* $0.75 / $0.075 / $3.75 through 31 Dec 2026, then $1.50 / $0.15 / $7.50. */
   'gemini-3.8-flash': {
     input: 0.75,
@@ -278,16 +314,13 @@ export const PRICES: Readonly<Record<string, ModelRate>> = {
   },
 
   /* ------------------------------------------------------ Left unpriced --
-     claude-fable-5-2     $8 / $40 is on disk (read 2026-11-21); its cache-read rate is not.
-                          Fable 5.1 reads at a fortieth of input, so the 0.1x multiple would
-                          be wrong, and the multiple is all a missing field falls back to.
-     gemini-4-hydrogen-tiered-*  Antigravity logs this variant (7 calls); Google's page has
-                          no "tiered" model, and its Priority tier costs more, so it is not
-                          assumed to be Hydrogen.
-     gpt-5.6-sol          $4 / $20 or $5 / $30: two sources disagree and nothing settles it.
-     codex-auto-review    The hidden review model. No rate is published.
-     gemini-4-carbon      On Google's page ($2 / $0.10 / $10, doubling 1 Dec), but no agy log
-                          names it yet. Add it when one does. */
+     gemini-4-hydrogen-tiered-*  Google publishes Standard, Flex and Priority rates, but no
+                          mapping from this tiered alias to one service tier. Keep it unknown.
+                          https://aistudio.google.com/docs/pricing, read 2026-12-11.
+     codex-auto-review    Auto-review safety checks have no public per-token rate. OpenAI says
+                          they are free on ChatGPT plans, which is not a token price:
+                          https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan
+     glm-5.3              No vendor-published per-token rate is available. */
 }
 
 export const CACHE_READ_MULTIPLE = 0.1
@@ -331,6 +364,8 @@ export interface TokenSums {
   readonly cacheReadTokens: number
   readonly cacheWrite5mTokens: number
   readonly cacheWrite1hTokens: number
+  /** Write tokens whose provider retention window is not present in the log. */
+  readonly cacheWriteUnknownTokens?: number
 }
 
 export const NO_USAGE: TokenSums = {
@@ -347,6 +382,9 @@ export const plusUsage = (a: TokenSums, b: TokenSums): TokenSums => ({
   cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
   cacheWrite5mTokens: a.cacheWrite5mTokens + b.cacheWrite5mTokens,
   cacheWrite1hTokens: a.cacheWrite1hTokens + b.cacheWrite1hTokens,
+  ...((a.cacheWriteUnknownTokens ?? 0) + (b.cacheWriteUnknownTokens ?? 0) > 0
+    ? { cacheWriteUnknownTokens: (a.cacheWriteUnknownTokens ?? 0) + (b.cacheWriteUnknownTokens ?? 0) }
+    : {}),
 })
 
 /**
@@ -359,6 +397,7 @@ export type Priced =
 
 export function priceUsage(model: string, usage: TokenSums): Priced {
   const rate = rateFor(model)
+  if ((usage.cacheWriteUnknownTokens ?? 0) > 0) return { kind: 'unpriced', model }
   if (rate === null || (rate.changes?.length ?? 0) > 0) return { kind: 'unpriced', model }
   return priceAtRate(rate, usage)
 }
@@ -379,6 +418,7 @@ export function rateAt(rate: ModelRate, at: Instant): ModelRate {
 /** What one model's tokens cost at the time of the call, for a rate that may change. */
 export function priceUsageAt(model: string, usage: TokenSums, at: Instant): Priced {
   const rate = rateFor(model)
+  if ((usage.cacheWriteUnknownTokens ?? 0) > 0) return { kind: 'unpriced', model }
   if (rate === null) return { kind: 'unpriced', model }
   return priceAtRate(rateAt(rate, at), usage)
 }
