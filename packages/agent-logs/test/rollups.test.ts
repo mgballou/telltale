@@ -125,14 +125,14 @@ describe('costEstimateOf', () => {
   it('keeps partialDollars when mixing priced and unpriced models', () => {
     const est = costEstimateOf([
       { model: 'claude-sonnet-5-5', tokens: usage({ inputTokens: MILLION }) },
-      { model: 'claude-fable-5-2', tokens: usage({ inputTokens: MILLION }) },
-      { model: 'claude-fable-5-2', tokens: usage({ outputTokens: MILLION }) },
+      { model: 'gemini-4-hydrogen-tiered-high', tokens: usage({ inputTokens: MILLION }) },
+      { model: 'gemini-4-hydrogen-tiered-high', tokens: usage({ outputTokens: MILLION }) },
     ])
     expect(est).toEqual({
       kind: 'unpriced',
       priceTableVersion: PRICES_VERSION,
-      unpricedModels: ['claude-fable-5-2'],
-      why: 'no published rate for claude-fable-5-2',
+      unpricedModels: ['gemini-4-hydrogen-tiered-high'],
+      why: 'no published rate for gemini-4-hydrogen-tiered-high',
       partialDollars: dollars(2),
       pricedRunCount: 0,
       totalRunCount: 1,
