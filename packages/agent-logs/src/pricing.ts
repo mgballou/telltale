@@ -364,6 +364,8 @@ export interface TokenSums {
   readonly cacheReadTokens: number
   readonly cacheWrite5mTokens: number
   readonly cacheWrite1hTokens: number
+  /** Write tokens whose provider retention window is not present in the log. */
+  readonly cacheWriteUnknownTokens?: number
 }
 
 export const NO_USAGE: TokenSums = {
@@ -380,6 +382,9 @@ export const plusUsage = (a: TokenSums, b: TokenSums): TokenSums => ({
   cacheReadTokens: a.cacheReadTokens + b.cacheReadTokens,
   cacheWrite5mTokens: a.cacheWrite5mTokens + b.cacheWrite5mTokens,
   cacheWrite1hTokens: a.cacheWrite1hTokens + b.cacheWrite1hTokens,
+  ...((a.cacheWriteUnknownTokens ?? 0) + (b.cacheWriteUnknownTokens ?? 0) > 0
+    ? { cacheWriteUnknownTokens: (a.cacheWriteUnknownTokens ?? 0) + (b.cacheWriteUnknownTokens ?? 0) }
+    : {}),
 })
 
 /**
@@ -392,6 +397,7 @@ export type Priced =
 
 export function priceUsage(model: string, usage: TokenSums): Priced {
   const rate = rateFor(model)
+  if ((usage.cacheWriteUnknownTokens ?? 0) > 0) return { kind: 'unpriced', model }
   if (rate === null || (rate.changes?.length ?? 0) > 0) return { kind: 'unpriced', model }
   return priceAtRate(rate, usage)
 }
@@ -412,6 +418,7 @@ export function rateAt(rate: ModelRate, at: Instant): ModelRate {
 /** What one model's tokens cost at the time of the call, for a rate that may change. */
 export function priceUsageAt(model: string, usage: TokenSums, at: Instant): Priced {
   const rate = rateFor(model)
+  if ((usage.cacheWriteUnknownTokens ?? 0) > 0) return { kind: 'unpriced', model }
   if (rate === null) return { kind: 'unpriced', model }
   return priceAtRate(rateAt(rate, at), usage)
 }

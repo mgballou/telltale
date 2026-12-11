@@ -99,6 +99,16 @@ describe('the rate table is the published one, and an id it does not hold is a f
     })
   })
 
+  it('leaves writes unpriced when their retention window is not recorded', () => {
+    expect(
+      priceUsageAt(
+        'gpt-5.6-sol',
+        usage({ inputTokens: MILLION, cacheWriteUnknownTokens: MILLION }),
+        instant(0),
+      ),
+    ).toEqual({ kind: 'unpriced', model: 'gpt-5.6-sol' })
+  })
+
   it.each([
     'gemini-4-hydrogen-tiered-high',
     'codex-auto-review',

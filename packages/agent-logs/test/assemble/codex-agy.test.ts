@@ -22,6 +22,7 @@ import { RunAssemblyError } from '../../src/errors.js'
 import { parseAgyLine } from '../../src/events/agy.js'
 import { parseClaudeLine } from '../../src/events/claude.js'
 import { nodeFileAccess } from '../../src/node/file-access-node.js'
+import type { FileAccess } from '../../src/file-access.js'
 import type { TokenSums } from '../../src/pricing.js'
 import { priceUsageAt } from '../../src/pricing.js'
 import type { AbsPath, SessionId } from '../../src/primitives.js'
@@ -104,6 +105,27 @@ describe('assembleCodexRun', () => {
   beforeAll(async () => {
     assembler = await codexRun('full')
     record = assembler.finish()
+  })
+
+  it('keeps Codex cache writes out of base input and marks unknown retention unpriced', async () => {
+    const files = nodeFileAccess()
+    const root = (await codexFiles())[0]
+    if (root === undefined) throw new Error('no Codex rollout fixture')
+    const original = readFileSync(root.file.path, 'utf8')
+    const changed = original.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":50').replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+    const withWrites: FileAccess = {
+      ...files,
+      readRange(_path, offset, length) {
+        const bytes = new TextEncoder().encode(changed)
+        return Promise.resolve(bytes.slice(offset, offset + length))
+      },
+    }
+    const run = (await assembleCodexRun(withWrites, root, [], OPTIONS('full'))).finish()
+    expect(run.run.rootSession.ownTokens).toEqual({
+      kind: 'measured',
+      tokens: { ...ROOT_TOKENS, inputTokens: ROOT_TOKENS.inputTokens - 50, cacheWriteUnknownTokens: 50 },
+    })
+    expect(run.run.rootSession.ownCostEstimate.kind).toBe('unpriced')
   })
 
   it('joins every sub-agent to its run through payload.session_id', async () => {

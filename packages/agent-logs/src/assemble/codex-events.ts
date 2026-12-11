@@ -46,16 +46,18 @@ const firstLine = (text: string): string => text.trimStart().split('\n')[0] ?? '
 
 /**
  * Codex counts cached input inside `input_tokens`. The run keeps
- * them apart, so input here is the uncached share. OpenAI bills no cache
- * write, and `cache_write_input_tokens` was 0 on every record seen.
+ * them apart, so input here is the uncached, non-write share. Codex reports
+ * cache writes without their retention window, so those tokens remain
+ * explicitly unpriced until the log gives enough information to select a rate.
  */
 export function codexTokenSums(raw: CodexRawTokenUsage): TokenSums {
   return {
-    inputTokens: Math.max(0, raw.inputTokens - raw.cachedInputTokens),
+    inputTokens: Math.max(0, raw.inputTokens - raw.cachedInputTokens - raw.cacheWriteInputTokens),
     outputTokens: raw.outputTokens,
     cacheReadTokens: raw.cachedInputTokens,
     cacheWrite5mTokens: 0,
     cacheWrite1hTokens: 0,
+    ...(raw.cacheWriteInputTokens > 0 ? { cacheWriteUnknownTokens: raw.cacheWriteInputTokens } : {}),
   }
 }
 
