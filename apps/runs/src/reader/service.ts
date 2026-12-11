@@ -18,8 +18,8 @@
 // distro has no Node, the reader falls back to reading the share itself. A launch with a
 // saved source list waits on nothing in WSL, so the index shows from the snapshot at once.
 
-import { absPath, duration, FileAccessError, instant, readStepDetail, ScanIndex, scanIndexSnapshotOf } from 'agent-logs'
-import type { AbsPath, FileAccess, Project, RunId, RunRecord, ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate, Source, SourceId, Step, StepId, StepSource } from 'agent-logs'
+import { absPath, duration, FileAccessError, instant, readStepDetail, ScanIndex, scanIndexSnapshotOf, withStoredCopies } from 'agent-logs'
+import type { AbsPath, FileAccess, Project, RunId, RunRecord, ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate, Source, SourceId, Step, StepId, StepSource, StoredCopies } from 'agent-logs'
 
 import type {
   ApiError,
@@ -186,6 +186,11 @@ export interface ReaderPorts {
   readonly sources: SourcesPort
   /** The reader inside WSL; without it, WSL sources are read over the share. */
   readonly wsl?: WslReaderPort
+  /**
+   * The logs kept in app storage. Where an original is gone, its copy is read instead, so a
+   * pruned run stays in the index and opens in full. Without it, only originals are read.
+   */
+  readonly copies?: () => Promise<StoredCopies>
 }
 
 /** At most this many `scan-progress` events a second. */
@@ -615,7 +620,7 @@ export class ReaderService {
       if (opened) this.#openedForRecords.add(source.id)
     }
     const controller = new AbortController()
-    const files = this.ports.files({ signal: controller.signal, mode: 'incremental' })
+    const files = await this.#files({ signal: controller.signal, mode: 'incremental' })
     let progress = { done: 0, total: 0 }
     // A holder, since the callback below sets it.
     const ticker: { id: ReturnType<typeof setInterval> | null } = { id: null }
@@ -667,6 +672,20 @@ export class ReaderService {
         send()
       }
     }
+  }
+
+  /** The stored copies; `undefined` without any, or when the storage folder cannot be read. */
+  async #copies(): Promise<StoredCopies | undefined> {
+    return this.ports.copies?.().catch(() => undefined)
+  }
+
+  /** One scan's or one read's view of the logs, with the stored copies behind them. */
+  async #files(options: Parameters<ReaderPorts['files']>[0]): Promise<ReturnType<ReaderPorts['files']>> {
+    const files = this.ports.files(options)
+    const copies = await this.#copies()
+    if (copies === undefined) return files
+    const both = withStoredCopies(files, copies)
+    return files.counts === undefined ? both : { ...both, counts: files.counts }
   }
 
   #view(): readonly Source[] {
@@ -780,7 +799,7 @@ export class ReaderService {
         const step = lookup.steps.get(stepId)
         const source = lookup.sources.get(stepId)
         if (step === undefined || source === undefined) return { ok: false, error: { kind: 'not-found', what: 'step', id: stepId } }
-        const files = this.ports.files({ signal: new AbortController().signal, mode: 'incremental' })
+        const files = await this.#files({ signal: new AbortController().signal, mode: 'incremental' })
         let detail
         try {
           detail = await readStepDetail(files, source)
@@ -1059,7 +1078,7 @@ export class ReaderService {
       },
     )
 
-    const files = this.ports.files({ signal: scan.controller.signal, mode: scan.mode })
+    const files = await this.#files({ signal: scan.controller.signal, mode: scan.mode })
     let update: ScanUpdate | null = null
     let outcome: 'done' | 'cancelled' | 'failed' = 'done'
     let error: ApiError | undefined
@@ -1168,6 +1187,9 @@ export class ReaderService {
     if (port === undefined) return await inApp(group)
     const t0 = this.ports.clock()
     const ids = group.map((s) => s.id)
+    const copies = await this.#copies()
+    /** The runs the reader in WSL no longer finds, but the app holds a copy of. */
+    const retain = copies === undefined ? undefined : (path: AbsPath): boolean => copies.copyOf(path) !== null
     const note = (outcome: Extract<ReaderNote, { kind: 'wsl-scanned' }>['outcome'], why: string, done?: Record<string, unknown>): void => {
       const n = (k: string): number => (typeof done?.[k] === 'number' ? done[k] : 0)
       this.ports.note({
@@ -1195,7 +1217,7 @@ export class ReaderService {
       const wanted = new Set<SourceId>(ids)
       if (!this.#index.entries().some((e) => wanted.has(e.sourceId))) {
         const saved = await port.readIndex(distro).then(snapshotOf, () => null)
-        if (saved !== null) return { ...this.#index.adoptSources(saved, ids), problems }
+        if (saved !== null) return { ...this.#index.adoptSources(saved, ids, retain), problems }
       }
       return { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems }
     }
@@ -1247,7 +1269,7 @@ export class ReaderService {
       return await unreachable(`its index could not be read: ${reasonOf(thrown)}`)
     }
     if (snapshot === null) return unreachable('its index is not a snapshot')
-    const adopted = this.#index.adoptSources(snapshot, ids)
+    const adopted = this.#index.adoptSources(snapshot, ids, retain)
     if (last.type === 'busy') {
       // Another reader holds the distro's index (an app opened twice): take what it last saved.
       note('busy', `pid ${String(last.pid)}`)
