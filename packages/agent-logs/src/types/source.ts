@@ -33,6 +33,13 @@ export interface LogFile {
   readonly mtimeMs: Instant
   readonly byteOffset: number
   readonly isSubAgentFile: boolean
+  /**
+   * Every distinct folder the session's records name, the first first; `[]` when none does.
+   * A never-copy pattern is checked against each (`storage/plan.ts`).
+   */
+  readonly cwds: readonly AbsPath[]
+  /** Bytes of the `agent-<id>.meta.json` beside a Claude Code sub-agent file; 0 where there is none. */
+  readonly metaBytes: number
   readonly malformedLineCount: number
   readonly unknownEventCount: number
   readonly cachedAt: Instant

@@ -56,3 +56,16 @@ the app's way, folds it into the parent as this report does. This report retires
   worktrees folded. The page has no script and loads nothing, so it opens
   offline. Project names appear only there, never on stdout.
 - `--full` forgets the snapshot first, as with `--index`.
+
+## Keeping copies
+
+Until the app's Sources screen has its "Keep a copy" panel, this walks the storage engine on
+the fictional corpus: estimate, copy with a never-copy pattern, add a pattern and delete what
+it matches, then prune one run's logs and open it from the copy. It refuses any folder the
+corpus writer did not make.
+
+```sh
+node scripts/app-check-m2/corpus.ts --out /tmp/runs-corpus --spec-dataset
+pnpm --filter scratch-report storage /tmp/runs-corpus /tmp/runs-storage
+```
+

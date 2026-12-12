@@ -1,0 +1,131 @@
+/**
+ * Which files a copy takes, and how many bytes: worked out from the scan index alone, with no
+ * disk read.
+ *
+ * A run is one unit. When a pattern matches any of its files, by path or by a folder its
+ * records name, none of them is copied: a session's transcript holds what its sub-agents were
+ * asked and what they answered.
+ *
+ * Once there is a pattern, a file whose folders the index cannot vouch for is held back too:
+ * one whose records name none, or one not read into a run yet. A held-back root holds back
+ * its run.
+ */
+
+import type { AbsPath, Instant, RunId, SourceId } from '../primitives.js'
+import type { RunnerKind } from '../runner.js'
+import type { ScanIndexSnapshot } from '../scan-index.js'
+import type { LogFile, Source } from '../types/source.js'
+import type { StorageHome } from './layout.js'
+import { storedPathOf } from './layout.js'
+import { neverCopyMatcher } from './patterns.js'
+
+export interface CopyFile {
+  readonly original: AbsPath
+  readonly sourceId: SourceId
+  readonly runner: RunnerKind
+  readonly runId: RunId | null
+  readonly cwds: readonly AbsPath[]
+  /** Where it goes under the storage folder, `/` between parts. */
+  readonly stored: string
+  /** The bytes the index has read, which is all a copy takes. */
+  readonly sizeBytes: number
+  /** Physical size seen by the scan, including any incomplete trailing line. */
+  readonly sourceSizeBytes: number
+  readonly mtimeMs: Instant
+  /** Its meta file's bytes; 0 where there is none. */
+  readonly metaBytes: number
+}
+
+export interface CopyTally {
+  readonly files: number
+  readonly bytes: number
+}
+
+export interface CopyPlan {
+  readonly files: readonly CopyFile[]
+  /** `StoragePolicy.estimatedCopyBytes`: what a copy of `files` takes. */
+  readonly estimatedCopyBytes: number
+  /** Matched by a pattern. */
+  readonly excluded: CopyTally
+  /** Held back because their folders are unknown. */
+  readonly unchecked: CopyTally
+}
+
+interface Placed {
+  readonly log: LogFile
+  readonly runId: RunId | null
+  readonly isRoot: boolean
+  readonly read: boolean
+}
+
+function placedFiles(snapshot: ScanIndexSnapshot): readonly Placed[] {
+  const inRun = new Map<AbsPath, { readonly runId: RunId; readonly isRoot: boolean }>()
+  for (const e of snapshot.entries) {
+    for (const f of e.fileFingerprints) inRun.set(f.path, { runId: e.runId, isRoot: f.path === e.rootFilePath })
+  }
+  const waiting = new Map(snapshot.waiting.map((w) => [w.path, w.runId]))
+  return snapshot.files.map((log) => {
+    const run = inRun.get(log.path)
+    return run === undefined
+      ? { log, runId: waiting.get(log.path) ?? null, isRoot: false, read: false }
+      : { log, runId: run.runId, isRoot: run.isRoot, read: true }
+  })
+}
+
+const unitOf = (file: Placed): string => file.runId ?? file.log.path
+
+/** The run of each file that has one, read or waiting. */
+export function runsOf(snapshot: ScanIndexSnapshot): ReadonlyMap<AbsPath, RunId> {
+  return new Map(placedFiles(snapshot).flatMap((f) => (f.runId === null ? [] : [[f.log.path, f.runId] as const])))
+}
+
+export function copyPlanOf(
+  snapshot: ScanIndexSnapshot,
+  sources: readonly Source[],
+  homes: readonly StorageHome[],
+  excludePatterns: readonly string[],
+): CopyPlan {
+  const matches = neverCopyMatcher(excludePatterns)
+  const bySource = new Map(sources.map((s) => [s.id, s]))
+  const placed = placedFiles(snapshot).filter((f) => bySource.has(f.log.sourceId))
+  const known = (f: Placed): boolean => excludePatterns.length === 0 || (f.read && f.log.cwds.length > 0)
+
+  const matched = new Set<string>()
+  const unvouched = new Set<string>()
+  for (const f of placed) {
+    if (matches(f.log.path) || f.log.cwds.some(matches)) matched.add(unitOf(f))
+    if (f.isRoot && !known(f)) unvouched.add(unitOf(f))
+  }
+
+  const files: CopyFile[] = []
+  const excluded = { files: 0, bytes: 0 }
+  const unchecked = { files: 0, bytes: 0 }
+  let estimatedCopyBytes = 0
+  for (const f of placed) {
+    const { log } = f
+    const bytes = log.byteOffset + log.metaBytes
+    const held = matched.has(unitOf(f)) ? excluded : unvouched.has(unitOf(f)) || !known(f) ? unchecked : null
+    if (held !== null) {
+      held.files += 1
+      held.bytes += bytes
+      continue
+    }
+    const source = bySource.get(log.sourceId)
+    if (source === undefined) continue
+    estimatedCopyBytes += bytes
+    files.push({
+      original: log.path,
+      sourceId: log.sourceId,
+      runner: log.runner,
+      runId: f.runId,
+      cwds: log.cwds,
+      stored: storedPathOf(log.path, source, homes),
+      sizeBytes: log.byteOffset,
+      sourceSizeBytes: log.sizeBytes,
+      mtimeMs: log.mtimeMs,
+      metaBytes: log.metaBytes,
+    })
+  }
+  files.sort((a, b) => (a.original < b.original ? -1 : a.original > b.original ? 1 : 0))
+  return { files, estimatedCopyBytes, excluded, unchecked }
+}

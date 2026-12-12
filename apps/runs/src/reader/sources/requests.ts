@@ -3,7 +3,7 @@
 
 import { absPath, isAbsolutePath, sourceId } from 'agent-logs'
 
-import type { AddSourceRequest, ApiError, RelabelSourceRequest, RemoveSourceRequest } from '../api'
+import type { AddSourceRequest, ApiError, RelabelSourceRequest, RemoveSourceRequest, StoragePolicyPreviewRequest, StoragePolicyRequest } from '../api'
 import type { Checked } from '../wire'
 import { brandOf, invalid, isObject } from '../wire'
 import { checkLabel } from './config'
@@ -43,6 +43,33 @@ export function checkRemoveSource(params: unknown): Checked<RemoveSourceRequest>
   const remove = params['deleteStoredCopy']
   if (typeof remove !== 'boolean') return { ok: false, error: invalid('deleteStoredCopy', 'Expected true or false') }
   return { ok: true, value: { sourceId: id.value, deleteStoredCopy: remove } }
+}
+
+function checkPatterns(raw: unknown): Checked<readonly string[]> {
+  if (!Array.isArray(raw)) return { ok: false, error: invalid('excludePatterns', 'Expected a list of strings') }
+  const patterns: string[] = []
+  for (const [i, value] of raw.entries()) {
+    if (typeof value !== 'string' || value.trim() !== value || value.length === 0) {
+      return { ok: false, error: invalid(`excludePatterns[${String(i)}]`, 'A pattern must be a non-blank string without padding') }
+    }
+    patterns.push(value)
+  }
+  return { ok: true, value: patterns }
+}
+
+export function checkStoragePolicyPreview(params: unknown): Checked<StoragePolicyPreviewRequest> {
+  if (!isObject(params)) return notObject
+  const patterns = checkPatterns(params['excludePatterns'])
+  return patterns.ok ? { ok: true, value: { excludePatterns: patterns.value } } : patterns
+}
+
+export function checkStoragePolicy(params: unknown): Checked<StoragePolicyRequest> {
+  if (!isObject(params)) return notObject
+  if (typeof params['keepCopy'] !== 'boolean') return { ok: false, error: invalid('keepCopy', 'Expected true or false') }
+  if (typeof params['purgeStoredCopy'] !== 'boolean') return { ok: false, error: invalid('purgeStoredCopy', 'Expected true or false') }
+  const patterns = checkPatterns(params['excludePatterns'])
+  if (!patterns.ok) return patterns
+  return { ok: true, value: { keepCopy: params['keepCopy'], purgeStoredCopy: params['purgeStoredCopy'], excludePatterns: patterns.value } }
 }
 
 /** Rust's words when `add_source_folder` finds no folder (`sources.rs` `FolderRefusal::NotAFolder`). */

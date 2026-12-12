@@ -32,9 +32,12 @@ export interface SourceEntry {
 export interface SourcesConfig {
   readonly format: typeof SOURCES_CONFIG_FORMAT
   readonly sources: readonly SourceEntry[]
+  /** Persisted choices only; estimates and byte totals are recomputed from the index and store. */
+  readonly storagePolicy?: { readonly keepCopy: boolean; readonly excludePatterns: readonly string[] }
 }
 
-export const EMPTY_CONFIG: SourcesConfig = { format: SOURCES_CONFIG_FORMAT, sources: [] }
+export const DEFAULT_STORAGE_POLICY: NonNullable<SourcesConfig['storagePolicy']> = { keepCopy: false, excludePatterns: [] }
+export const EMPTY_CONFIG: SourcesConfig = { format: SOURCES_CONFIG_FORMAT, sources: [], storagePolicy: DEFAULT_STORAGE_POLICY }
 
 /** What the bytes held: no file yet, a config, or something that is not one. */
 export type ConfigRead =
@@ -46,6 +49,8 @@ const RUNNERS: readonly SourceRunner[] = ['claude_code', 'codex', 'agy', 'mixed'
 
 type Loose = Readonly<Record<string, unknown>>
 const isObject = (v: unknown): v is Loose => typeof v === 'object' && v !== null && !Array.isArray(v)
+const isPatterns = (v: unknown): v is readonly string[] =>
+  Array.isArray(v) && v.every((pattern) => typeof pattern === 'string' && pattern.length > 0 && pattern.trim() === pattern)
 
 function hostOf(v: unknown): SourceHost | null {
   if (!isObject(v)) return null
@@ -93,7 +98,14 @@ export function readSourcesConfig(bytes: Uint8Array): ConfigRead {
     const entry = entryOf(item)
     if (entry !== null && sources.every((s) => s.id !== entry.id)) sources.push(entry)
   }
-  return { state: 'loaded', config: { format: SOURCES_CONFIG_FORMAT, sources }, dropped: raw.length - sources.length }
+  const savedPolicy = parsed['storagePolicy']
+  const storagePolicy =
+    isObject(savedPolicy) &&
+    typeof savedPolicy['keepCopy'] === 'boolean' &&
+    isPatterns(savedPolicy['excludePatterns'])
+      ? { keepCopy: savedPolicy['keepCopy'], excludePatterns: savedPolicy['excludePatterns'] }
+      : DEFAULT_STORAGE_POLICY
+  return { state: 'loaded', config: { format: SOURCES_CONFIG_FORMAT, sources, storagePolicy }, dropped: raw.length - sources.length }
 }
 
 export const encodeSourcesConfig = (config: SourcesConfig): Uint8Array =>

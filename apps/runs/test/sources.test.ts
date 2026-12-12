@@ -10,8 +10,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { absPath, instant, runId, scanIndexSnapshotOf } from 'agent-logs'
-import type { AbsPath, AgySummaryRow, FileStat, SourceId } from 'agent-logs'
+import { absPath, copyPlanOf, CopyStore, instant, runId, scanIndexSnapshotOf } from 'agent-logs'
+import type { AbsPath, AgySummaryRow, FileStat, SourceId, StorageDisk } from 'agent-logs'
+import { nodeStorageDisk } from 'agent-logs/node'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { ReaderClient, ReaderEvent, SourcesView } from '../src/reader/api'
@@ -347,7 +348,7 @@ interface Harness {
   next(kind: ReaderEvent['kind'], after: number): Promise<ReaderEvent>
 }
 
-function launch(s: ReaderHostServices): Harness {
+function launch(s: ReaderHostServices, copies?: () => Promise<CopyStore>): Harness {
   const { port1, port2 } = new MessageChannel()
   cleanups.push(() => {
     port1.close()
@@ -364,7 +365,7 @@ function launch(s: ReaderHostServices): Harness {
     for (const w of waiters.splice(0)) w()
   })
   const workerSide = port1 as unknown as Port
-  const service = runReaderWorker(workerSide)
+  const service = runReaderWorker(workerSide, undefined, copies)
   port1.start()
   port2.start()
   return {
@@ -441,7 +442,12 @@ describe('the source calls', () => {
       expect(s.maxEndedAt).not.toBeNull()
       expect(s.lastScannedAt).not.toBeNull()
     }
-    expect(v.storagePolicy).toMatchObject({ keepCopy: false, estimatedCopyBytes: v.sources.reduce((n, s) => n + s.totalBytes, 0) })
+    const snapshot = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    if (snapshot === null) throw new Error('the scan did not save an index snapshot')
+    expect(v.storagePolicy).toMatchObject({
+      keepCopy: false,
+      estimatedCopyBytes: copyPlanOf(snapshot, v.sources, [], []).estimatedCopyBytes,
+    })
     expect(h.notes.find((n) => n.kind === 'sources-loaded')).toMatchObject({ state: 'none', added: 3, sources: 3 })
     expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { sources: [{}, {}, {}] } })
   })
@@ -585,6 +591,99 @@ describe('the source calls', () => {
     // The fixture scan is quick: it either refuses, or the scan had already read everything.
     if (!reply.ok) expect(reply.error).toMatchObject({ kind: 'scan-running', scanId: started.kind === 'scan-started' ? started.scanId : '' })
     await h.service.idle()
+  })
+
+  it('copies through the storage disk, previews matching bytes, deletes exclusions, and removes one source copy', async () => {
+    const { defaults, fixture, root } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const storageRoot = join(root, 'app-data', 'storage')
+    let opened: CopyStore | undefined
+    const deleteControl: { blockedPath?: AbsPath } = {}
+    let markDeleteStarted: (() => void) | undefined
+    let releaseDelete: (() => void) | undefined
+    const deleteStarted = new Promise<void>((resolve) => { markDeleteStarted = resolve })
+    const deleteGate = new Promise<void>((resolve) => { releaseDelete = resolve })
+    const baseDisk = nodeStorageDisk()
+    const storageDisk: StorageDisk = {
+      ...baseDisk,
+      removeFile: async (path) => {
+        if (path === deleteControl.blockedPath) {
+          markDeleteStarted?.()
+          await deleteGate
+        }
+        await baseDisk.removeFile(path)
+      },
+    }
+    const copies = async (): Promise<CopyStore> => {
+      opened ??= await CopyStore.open(storageDisk, absPath(storageRoot))
+      return opened
+    }
+    const h = launch(services(defaults, disk), copies)
+    await h.service.idle()
+
+    const enabled = await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })
+    expect(enabled).toMatchObject({ ok: true, value: { keepCopy: true } })
+    await h.service.idle()
+    if (opened === undefined) throw new Error('the app did not open its storage disk')
+    const stored = opened.copies().filter((row) => row.complete)
+    expect(stored.length).toBeGreaterThan(0)
+    expect(stored.every((row) => row.stored.startsWith('sources/'))).toBe(true)
+    expect((await view(h)).storagePolicy.storedCopyBytes).toBe(stored.reduce((n, row) => n + row.sizeBytes, 0))
+
+    const pattern = stored[0]?.original
+    if (pattern === undefined) throw new Error('no copied file to preview')
+    const preview = await h.client.previewStoragePolicy({ excludePatterns: [pattern] })
+    if (!preview.ok) throw new Error(JSON.stringify(preview.error))
+    const beforeDelete = opened.matching([pattern], scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot))) ?? undefined)
+    expect(preview.value).toEqual({ matchCount: beforeDelete.files, matchBytes: beforeDelete.bytes })
+    expect(opened.copies().filter((row) => row.complete)).toHaveLength(stored.length)
+    expect(beforeDelete.stored.length).toBeGreaterThan(0)
+
+    const firstMatch = beforeDelete.stored[0]
+    if (firstMatch === undefined) throw new Error('the matched copy did not have a stored path')
+    deleteControl.blockedPath = absPath(resolve(storageRoot, firstMatch))
+    const changed = await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [pattern], purgeStoredCopy: false })
+    expect(changed).toMatchObject({ ok: true, value: { excludePatterns: [pattern] } })
+    await deleteStarted
+    expect(opened.copies().some((row) => beforeDelete.stored.includes(row.stored))).toBe(true)
+    const eventsBeforeRelease = h.seen.length
+    releaseDelete?.()
+    await h.service.idle()
+    expect(h.seen.slice(eventsBeforeRelease).some((event) => event.kind === 'sources-changed')).toBe(true)
+    expect(opened.copies().some((row) => beforeDelete.stored.includes(row.stored))).toBe(false)
+    expect((await view(h)).storagePolicy.storedCopyBytes).toBe(stored.reduce((n, row) => n + row.sizeBytes, 0) - beforeDelete.bytes)
+
+    const retained = opened.copies().find((row) => row.complete)
+    if (retained === undefined) throw new Error('no copy to retain during source removal')
+    const retainedSourceCopies = opened.copies().filter((row) => row.sourceId === retained.sourceId)
+    const retainedSource = await h.client.removeSource({ sourceId: retained.sourceId, deleteStoredCopy: false })
+    expect(retainedSource).toMatchObject({ ok: true, value: { freedBytes: 0 } })
+    await h.service.idle()
+    expect(opened.copies().filter((row) => row.sourceId === retained.sourceId)).toEqual(retainedSourceCopies)
+
+    const target = opened.copies().find((row) => row.complete && row.sourceId !== retained.sourceId)
+    if (target === undefined) throw new Error('no remaining stored source to remove')
+    const sourceBytes = opened.copies().filter((row) => row.complete && row.sourceId === target.sourceId).reduce((n, row) => n + row.sizeBytes, 0)
+    const removed = await h.client.removeSource({ sourceId: target.sourceId, deleteStoredCopy: true })
+    expect(removed).toMatchObject({ ok: true, value: { freedBytes: sourceBytes } })
+    await h.service.idle()
+    expect(opened.copies().some((row) => row.sourceId === target.sourceId)).toBe(false)
+    expect(opened.copies().some((row) => row.complete && row.sourceId !== target.sourceId)).toBe(true)
+
+    const remainingBytes = opened.storedCopyBytes
+    const stopped = await h.client.setStoragePolicy({ keepCopy: false, excludePatterns: [pattern], purgeStoredCopy: false })
+    expect(stopped).toMatchObject({ ok: true, value: { keepCopy: false, storedCopyBytes: remainingBytes } })
+    expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { storagePolicy: { keepCopy: false, excludePatterns: [pattern] } } })
+    expect(opened.storedCopyBytes).toBe(remainingBytes)
+    const added = await h.client.addSource({ rootPath: absPath(fixture), label: 'team' })
+    if (!added.ok) throw new Error(JSON.stringify(added.error))
+    await h.service.idle()
+    expect(opened.copies().some((row) => row.sourceId === added.value.source.id)).toBe(false)
+
+    const purged = await h.client.setStoragePolicy({ keepCopy: false, excludePatterns: [pattern], purgeStoredCopy: true })
+    expect(purged).toMatchObject({ ok: true, value: { keepCopy: false } })
+    await h.service.idle()
+    expect(opened.storedCopyBytes).toBe(0)
   })
 
   it('a launch drops the runs of a source that is no longer saved', async () => {

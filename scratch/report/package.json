@@ -7,6 +7,8 @@
     "lint": "eslint --config ../../eslint.config.js --max-warnings 0 .",
     "prestart": "pnpm --filter agent-logs build",
     "start": "node --experimental-strip-types src/main.ts",
+    "prestorage": "pnpm --filter agent-logs build",
+    "storage": "node --experimental-strip-types src/storage.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
