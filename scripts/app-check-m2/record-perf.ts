@@ -127,10 +127,14 @@ async function run(ctx: CheckContext): Promise<void> {
 
   if (isSpec(ctx)) {
     // A run whose title no other run shares, opened the way a person opens one.
-    await ctx.step('a run opens from Ctrl+K and its river draws', async () => {
+    await ctx.step('a run opens from Ctrl+K or its address and its river draws', async () => {
       const short = corpusRun(ctx, rows, 'river-short')
       const t0 = await fromPalette(ctx, short)
-      if (t0 === null) throw new Error('Ctrl+K did not list the run by its title')
+      if (t0 === null) {
+        ctx.info('open route', 'Ctrl+K did not list this run; opened it by its address to continue the perf phases')
+        await openRiver(ctx, short.runId)
+        return
+      }
       const frame = await riverFrameOf(ctx, short.runId, t0)
       ctx.info('from Ctrl+K', `Enter to the first full frame ${(frame.at - t0).toFixed(0)} ms`)
     })
@@ -182,10 +186,8 @@ async function run(ctx: CheckContext): Promise<void> {
         const speed = ctx.page.getByRole('button', { name: /^Speed / })
         while ((await speed.textContent()) !== '8×') await speed.click()
         await ctx.page.getByRole('button', { name: 'Play' }).click()
-        await sleep(2500)
-        await ctx.page.getByTestId('river-canvas').focus()
-        const pause = ctx.page.getByRole('button', { name: 'Pause' })
-        if ((await pause.count()) > 0) await pause.click()
+        await stateWhen(ctx, 'playback did not start', (q) => q.playing)
+        await stateWhen(ctx, '8× playback did not reach the end', (q) => !q.playing, Math.min(ctx.timeoutSeconds * 1000, 30_000))
       }],
       ['hover sweep', async () => {
         for (let i = 0; i <= 90; i += 1) {

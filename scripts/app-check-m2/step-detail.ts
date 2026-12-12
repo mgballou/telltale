@@ -10,8 +10,14 @@
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import { sleep } from '../app-check-m1/scan.ts'
+import { addPriceRuns, PRICE_RUNS, priceRunId } from './record.ts'
 import type { Detail, TableRow } from './record-ui.ts'
 import { clickRow, corpusRun, detail, detailOf, findRow, indexRows, isSpec, medianBySteps, openRiver, page, prepareRecord, quiet, records, stateWhen, tableRows } from './record-ui.ts'
+
+function prepare(profile: string, args: readonly string[]): void {
+  prepareRecord(profile, args)
+  if (args.includes('--spec-dataset')) addPriceRuns(profile)
+}
 
 const panel = (d: Detail): string =>
   `${d.kind}: command ${d.command ? 'shown' : '—'}, ${String(d.outputLines)} output lines (${String(d.failLines)} red), file ${d.file ? 'shown' : '—'}, query ${d.query ? 'shown' : '—'}, diff +${String(d.diffAdds)} -${String(d.diffDels)}${d.lane ? ', sub-agent badge' : ''}${d.errorBadge ? ', ERROR badge' : ''}`
@@ -65,7 +71,7 @@ async function run(ctx: CheckContext): Promise<void> {
       ['Web', (r) => r.cells[2] === 'Web', (d) => d.query],
       ['sub-agent step', (r) => /^(sub-agent [A-Z]+|[\w-]+) · /.test(r.cells[5] ?? ''), (d) => d.lane],
       ['error step', (r) => r.tone === 'error', (d) => d.errorBadge],
-      ['unpriced step', (r) => r.cells[3] === 'est. —' && r.tone !== 'wait', (d) => d.heading.includes('est. —')],
+      ['unpriced step', (r) => r.cells[3] === 'Est. —' && r.tone !== 'wait', (d) => d.heading.includes('Est. —')],
     ]
     for (const [label, find, holds] of wanted) {
       const row = await findRow(ctx, find)
@@ -76,9 +82,21 @@ async function run(ctx: CheckContext): Promise<void> {
       await clickRow(ctx, row.id)
       const d = await detailOf(ctx, row.id)
       ctx.info(label, panel(d))
-      // A summary may start like a sub-agent's name, so only a miss on the first four is a fail.
-      if (!holds(d) && !label.includes('step')) throw new Error(`${label}: the panel is missing its part`)
+      if (!holds(d)) throw new Error(`${label}: the panel is missing its part`)
     }
+  })
+
+  await ctx.step('a fictional unpriced step agrees across the river, table and detail', async () => {
+    if (!isSpec(ctx)) return
+    await openRiver(ctx, priceRunId(PRICE_RUNS.none))
+    const row = await findRow(ctx, (r) => r.cells[3] === 'Est. —' && r.tone !== 'wait')
+    if (row === null) throw new Error('The fictional unpriced run has no unpriced step')
+    await clickRow(ctx, row.id)
+    const d = await detailOf(ctx, row.id)
+    const s = await stateWhen(ctx, 'the river did not select the unpriced step', (q) => q.selected === row.id)
+    const selected = (await tableRows(ctx)).find((r) => r.selected)
+    ctx.info('unpriced step', `river, table and detail ${s.selected === row.id && selected?.id === row.id && d.step === row.id ? 'agree' : 'DIFFER'}; row and detail both read Est. —`)
+    if (selected?.id !== row.id || d.step !== row.id || !d.heading.includes('Est. —')) throw new Error('The river, table and detail disagree on the unpriced step')
   })
 
   await ctx.step('a wait selects its gap and shows its length, span and prompt', async () => {
@@ -127,6 +145,6 @@ async function run(ctx: CheckContext): Promise<void> {
 export default defineCheck({
   description: 'One selection across river, table, scrubber and detail: agreement and time to draw, each kind’s panel, waits, and following play.',
   flags: ['--spec-dataset'],
-  prepare: prepareRecord,
+  prepare,
   run,
 })

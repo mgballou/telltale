@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RecordController } from '../src/record/controller'
 import type { ReaderClient, ReaderEvent, RecordRow, RecordStepsRequest, RecordView, Reply, StepPage, StepRow } from '../src/reader/api'
 import { WHOLE_RUN_PAGES, PAGE_ROWS } from '../src/river/river-data'
+import { uOf } from '../src/river/axis'
 import { River, RIVER_EMPTY_TEXT, RIVER_LOADING_TEXT } from '../src/river/river'
 import { RiverScene, readRiverPalette } from '../src/river/river-scene'
 import type { RiverState } from '../src/river/river-scene'
@@ -369,6 +370,42 @@ describe('River', () => {
     await wait()
     expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
     expect(stateOf().glyphs).toEqual([])
+    expect(stateOf().lanesAbove).toBe(1)
+  })
+
+  it('scrubbing into a folded lane opens its group and selects the lane step after it loads', async () => {
+    const small = { ...agent('sub-2', 40, 44), endedAt: instant(T0 + 40 * MIN + 4 * SEC) }
+    const groups = [{ bucketStart: instant(T0 + 40 * MIN), startedAt: small.startedAt, endedAt: small.endedAt, subAgentCount: 1, stepCount: 1, subAgentIds: [small.id] }]
+    const first = viewOf({ mode: 'long', nextCursor: 'c-1', totalInWindow: 1500, subAgents: [small], groups })
+    const root = first.firstPage.rows.filter((r) => r.kind === 'step' && r.step.sessionId === sessionId(ROOT))
+    seq = 200
+    const lane = [stepRow(T0 + 40 * MIN + SEC, 'Edit', 'sub-2')]
+    const laneId = lane[0]?.kind === 'step' ? lane[0].step.id : ''
+    const { client, asked } = scripted((req) => {
+      const rows = req.sessionIds?.[0] === sessionId(ROOT) ? root : lane
+      return { ok: true, value: { runId: first.run.id, window: null, rows, totalInWindow: rows.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }
+    })
+    const controller = new RecordController()
+    render(<River client={client} view={first} controller={controller} />)
+    await settle()
+    const axis = controller.axis
+    expect(axis).not.toBeNull()
+    if (axis === null) throw new Error('The river has no axis')
+    act(() => {
+      controller.seekU(uOf(axis, T0 + 40 * MIN + 2 * SEC))
+    })
+    expect(controller.playhead?.time).toBeGreaterThan(T0 + 40 * MIN + SEC)
+    const wait = async (): Promise<void> => {
+      await settle()
+      await act(async () => {
+        await new Promise((done) => setTimeout(done, 200))
+      })
+      await settle()
+    }
+    await wait()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
+    expect(controller.selection?.id).toBe(laneId)
+    expect(stateOf().selected).toBe(laneId)
     expect(stateOf().lanesAbove).toBe(1)
   })
 
