@@ -50,7 +50,10 @@ const quantile = (xs: readonly number[], q: number): number => {
 
 interface Row {
   readonly runId: string
+  readonly title: string
   readonly path: string
+  readonly projectId: string
+  readonly wallMs: number
   readonly figures: Record<string, unknown>
 }
 
@@ -59,7 +62,10 @@ function rowsOf(mark: Mark | undefined): Row[] {
   if (!Array.isArray(rows)) return []
   return rows.filter(isRecord).map((r) => ({
     runId: str(r['runId']),
+    title: str(r['title']),
     path: str(r['path']),
+    projectId: str(r['projectId']),
+    wallMs: num(r['wallMs']),
     figures: { steps: r['steps'], subAgents: r['subAgents'], turns: r['turns'], waits: r['waits'], tokens: r['tokens'], cost: r['cost'] },
   }))
 }
@@ -244,6 +250,22 @@ async function run(ctx: CheckContext): Promise<void> {
         if (!isRecord(error) || error['kind'] !== 'log-file-missing' || error['runId'] !== target.runId || !isRecord(error['row']) || error['row']['runId'] !== target.runId) {
           throw new Error(`The moved run came back ${m?.detail['ok'] === true ? 'ok' : kindOf(m)}`)
         }
+        const row = error['row']
+        const got = {
+          title: row['title'],
+          projectId: row['projectId'],
+          wallMs: num(row['wallDuration']),
+          figures: {
+            steps: row['stepCount'],
+            subAgents: row['subAgentCount'],
+            turns: row['turnCount'],
+            waits: row['waitCount'],
+            tokens: row['tokensTotal'],
+            cost: row['costEstimate'],
+          },
+        }
+        const want = { title: target.title, projectId: target.projectId, wallMs: target.wallMs, figures: target.figures }
+        if (!isDeepStrictEqual(got, want)) throw new Error('The missing-log response differs from the index row')
         ctx.info('moved aside', `log-file-missing for ${target.runId}, with its index row`)
       } finally {
         renameSync(`${target.path}.aside`, target.path)

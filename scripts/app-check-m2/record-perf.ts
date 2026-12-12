@@ -65,7 +65,7 @@ async function fromPalette(ctx: CheckContext, run: IndexedRun): Promise<number |
   return t0
 }
 
-async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: number, misses: string[]): Promise<void> {
+async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: number, misses: string[], frameBudget?: number): Promise<void> {
   const progressFrom = (await marksFrom(ctx, 'runs:record-progress', 0)).length
   const since = await lastCall(ctx)
   let t0 = await fromPalette(ctx, run)
@@ -75,18 +75,23 @@ async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: n
   }
   const frame = await riverFrameOf(ctx, run.runId, t0)
   const view = (await calls(ctx, since)).find((c) => c['call'] === 'getRecordView' && c['runId'] === run.runId)
+  const page = (await marksFrom(ctx, 'runs:record-page', 0)).find((m) => m.detail['runId'] === run.runId && m.at >= t0 && m.detail['state'] !== 'loading')
   const marks = await marksFrom(ctx, 'runs:record-call', 0)
   const reply = marks.find((m) => m.detail['n'] === view?.['n'])
   const progress = (await marksFrom(ctx, 'runs:record-progress', progressFrom)).filter((m) => m.detail['runId'] === run.runId)
-  const replyMs = (reply?.at ?? Number.NaN) - t0
+  const replyAt = reply?.at ?? page?.at
+  const replyMs = replyAt === undefined ? Number.NaN : replyAt - t0
+  const readerMs = view === undefined ? 'not marked' : `${num(view['readerMs']).toFixed(0)} ms`
+  const frameMs = frame.at - t0
   const last = progress.at(-1)
-  ctx.info(`${label} open`, `${how}: ${mb(sizeOf(run))} root file, ${String(run.steps)} steps, ${String(run.subAgents)} sub-agents; reply ${replyMs.toFixed(0)} ms after Enter (reader ${num(view?.['readerMs']).toFixed(0)} ms); first full frame ${(frame.at - t0).toFixed(0)} ms`)
+  ctx.info(`${label} open`, `${how}: ${mb(sizeOf(run))} root file, ${String(run.steps)} steps, ${String(run.subAgents)} sub-agents; reply ${Number.isNaN(replyMs) ? 'not marked' : `${replyMs.toFixed(0)} ms`} after Enter (reader ${readerMs}); first full frame ${frameMs.toFixed(0)} ms`)
   ctx.info(
     `${label} progress`,
     progress.length === 0 ? 'no record-progress (a small run)' : `${String(progress.length)} reports shown, first at ${((progress[0]?.at ?? 0) - t0).toFixed(0)} ms, last at ${((last?.at ?? 0) - t0).toFixed(0)} ms with ${mb(num(last?.detail['bytesDone']))} of ${mb(num(last?.detail['bytesTotal']))} read`,
   )
   ctx.timing(`${label}: Enter to reply`, Math.round(replyMs))
   if (!(replyMs <= budget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(budget)})`)
+  if (frameBudget !== undefined && !(frameMs <= frameBudget)) misses.push(`${label} first full frame ${frameMs.toFixed(0)} ms (budget ${String(frameBudget)})`)
 }
 
 /** Runs `act` under the CPU profiler and prints the functions with the most time of their own. */
@@ -146,11 +151,21 @@ async function run(ctx: CheckContext): Promise<void> {
   }
 
   await ctx.step('the largest transcript opens', async () => {
-    await open(ctx, 'largest', largest, BUDGET.largestReplyMs, misses)
+    const act = (): Promise<void> => open(ctx, 'largest', largest, BUDGET.largestReplyMs, misses, BUDGET.largestReplyMs)
+    if (ctx.args.includes('--profile')) await profiled(ctx, act)
+    else await act()
   })
   await ctx.step('a median run opens', async () => {
     await open(ctx, 'median', medianBySteps(rows.filter((r) => r.steps > 0)), BUDGET.medianReplyMs, misses)
   })
+
+  if (ctx.args.includes('--open-only')) {
+    await ctx.step('screenshot of the opened run', async () => {
+      await ctx.screenshot('record-perf-open-only')
+    })
+    if (misses.length > 0) throw new Error(`Over budget: ${misses.join('; ')}`)
+    return
+  }
 
   const busiest = most(rows, (r) => r.steps)
   // Every page asked for from here on counts: playing pages the table as it goes.
@@ -266,7 +281,7 @@ async function run(ctx: CheckContext): Promise<void> {
 
 export default defineCheck({
   description: 'The record page measured: open times with progress, frame times in five phases, reply times and memory after the four largest runs.',
-  flags: ['--spec-dataset', '--profile'],
+  flags: ['--spec-dataset', '--profile', '--open-only'],
   prepare: prepareRecord,
   run,
 })
