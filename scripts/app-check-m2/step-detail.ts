@@ -10,6 +10,7 @@
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import { sleep } from '../app-check-m1/scan.ts'
+import type { Mark } from '../app-check-m1/scan.ts'
 import { addPriceRuns, PRICE_RUNS, priceRunId } from './record.ts'
 import type { Detail, TableRow } from './record-ui.ts'
 import { clickRow, corpusRun, detail, detailOf, findRow, indexRows, isSpec, medianBySteps, openRiver, page, prepareRecord, quiet, records, stateWhen, tableRows } from './record-ui.ts'
@@ -21,6 +22,12 @@ function prepare(profile: string, args: readonly string[]): void {
 
 const panel = (d: Detail): string =>
   `${d.kind}: command ${d.command ? 'shown' : '—'}, ${String(d.outputLines)} output lines (${String(d.failLines)} red), file ${d.file ? 'shown' : '—'}, query ${d.query ? 'shown' : '—'}, diff +${String(d.diffAdds)} -${String(d.diffDels)}${d.lane ? ', sub-agent badge' : ''}${d.errorBadge ? ', ERROR badge' : ''}`
+
+/** Count waits from the frame mark for the run currently displayed. */
+export function drawnWaitCount(mark: Pick<Mark, 'detail'>, runId: string): number {
+  if (mark.detail['runId'] !== runId) throw new Error('The river frame belongs to a different run')
+  return records(mark.detail['waitGaps']).length + ((mark.detail['waitsInBreaks'] as unknown[]) ?? []).length
+}
 
 /** The river writes its state on the next frame, so wait for the selection to leave `before`. */
 async function agree(ctx: CheckContext, label: string, from: number, before: string | null): Promise<void> {
@@ -100,12 +107,14 @@ async function run(ctx: CheckContext): Promise<void> {
   })
 
   await ctx.step('a wait selects its gap and shows its length, span and prompt', async () => {
+    // The pricing check above switched runs. Reopen this run so the row and its frame mark match.
+    const { mark: waitMark } = await openRiver(ctx, pick.runId)
     const row = await findRow(ctx, (r) => r.tone === 'wait')
     if (row === null) throw new Error('This run has no wait')
     await clickRow(ctx, row.id)
     const d = await detailOf(ctx, row.id)
     const s = await stateWhen(ctx, 'the river did not select the wait', (q) => q.selectedWait === row.id)
-    const drawnWaits = records(mark.detail['waitGaps']).length + ((mark.detail['waitsInBreaks'] as unknown[]) ?? []).length
+    const drawnWaits = drawnWaitCount(waitMark, pick.runId)
     ctx.info('wait', `river selects it (${s.selectedWait === row.id ? 'same id' : 'other'}), ${String(drawnWaits)} wait gaps drawn with no dot; table row dot: ${row.dot ? 'YES' : 'none'}; detail "${d.heading}", prompt ${d.prompt ? 'shown' : 'MISSING'}`)
     if (row.dot || !d.heading.startsWith('Wait · ') || !d.prompt) throw new Error('The wait reads wrong')
   })

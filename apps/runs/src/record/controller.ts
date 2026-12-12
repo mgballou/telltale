@@ -105,6 +105,11 @@ export class RecordController {
     this.put(selection, source)
   }
 
+  /** Select a step discovered after paging without moving the scrubber or pausing playback. */
+  selectAtPlayhead(selection: Selection, source: ChangeSource): void {
+    this.put(selection, source)
+  }
+
   /** The playhead to a point on the axis, and the step there. */
   seekU(u: number): void {
     this.pause()

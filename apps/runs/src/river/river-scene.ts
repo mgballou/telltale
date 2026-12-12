@@ -191,8 +191,9 @@ export class RiverScene {
   private pointer: { readonly x: number; readonly y: number } | null = null
   private press: { readonly x: number; readonly view: ViewSpan; moved: boolean; readonly id: number } | null = null
   private markPending = false
-  /** A scrub through a folded hour waits for that hour's lane page before choosing its step. */
-  private groupedScrubAt: number | null = null
+  /** A folded hour waits for its lane page; a later selection always wins over that reply. */
+  private groupedScrub: { readonly bucketStart: number; readonly at: number; readonly selectionId: string | null } | null = null
+  private lastPlayheadTime: number | null = null
   private lanesTold = ''
   private drawMs = 0
   private frames = 0
@@ -229,6 +230,8 @@ export class RiverScene {
     this.meta = meta
     if (newRun) {
       this.lanesTold = ''
+      this.groupedScrub = null
+      this.lastPlayheadTime = null
       this.options.controller.reset()
       this.widths.clear()
       performance.clearMarks(RIVER_FRAME_MARK)
@@ -237,12 +240,13 @@ export class RiverScene {
     this.options.onHoverStep?.(null, null)
     this.indexById = new Map(data?.steps.map((s, i) => [s.id, i]))
     this.options.controller.setSteps(data?.steps ?? [])
-    const scrubAt = this.groupedScrubAt
-    if (scrubAt !== null && data !== null) {
-      const step = data.steps.filter((s) => s.agent !== undefined && s.agent !== null && s.startedAt <= scrubAt).at(-1)
-      if (step !== undefined) {
-        this.groupedScrubAt = null
-        this.options.controller.select(momentOf(step), 'scrubber')
+    const pending = this.groupedScrub
+    if (pending !== null && data !== null && meta?.complete === true) {
+      this.groupedScrub = null
+      if ((this.options.controller.selection?.id ?? null) === pending.selectionId) {
+        const at = this.options.controller.playhead?.time ?? pending.at
+        const step = data.steps.filter((s) => s.startedAt <= at).at(-1)
+        if (step !== undefined) this.options.controller.selectAtPlayhead(momentOf(step), this.options.controller.playing ? 'play' : 'scrubber')
       }
     }
     this.findSelected()
@@ -312,8 +316,16 @@ export class RiverScene {
   private onChange(change: RecordChange): void {
     const { controller } = this.options
     if (change.what === 'playhead' && change.source === 'scrubber') this.openHourAtPlayhead()
+    if (change.what === 'playhead' && change.source === 'play') {
+      const previous = this.lastPlayheadTime
+      this.openHourAtPlayhead(previous)
+      this.lastPlayheadTime = controller.playhead?.time ?? null
+    }
     if (change.what === 'selection') {
       if (change.source === 'scrubber') this.openHourAtPlayhead()
+      else if (change.source === 'play' && this.groupedScrub !== null) {
+        this.groupedScrub = { ...this.groupedScrub, at: controller.playhead?.time ?? this.groupedScrub.at, selectionId: controller.selection?.id ?? null }
+      } else this.groupedScrub = null
       this.findSelected()
       this.openHourOfSelected()
     }
@@ -333,7 +345,7 @@ export class RiverScene {
   }
 
   /** A scrub into a folded sub-agent's span opens its hour so the lane can be loaded. */
-  private openHourAtPlayhead(): void {
+  private openHourAtPlayhead(previousTime: number | null = null): void {
     const { controller } = this.options
     const at = controller.playhead?.time
     if (!controller.grouped || at === undefined) return
@@ -341,11 +353,25 @@ export class RiverScene {
     const group = data?.groups?.find((candidate) =>
       candidate.subAgentIds.some((id) => {
         const agent = data.subAgents?.find((item) => item.id === id)
-        return agent !== undefined && at >= agent.startedAt && at <= agent.endedAt
+        return agent !== undefined && at >= agent.startedAt && (at <= agent.endedAt || (previousTime !== null && previousTime <= agent.endedAt))
       }),
     )
-    this.groupedScrubAt = group?.bucketStart === undefined ? null : at
-    if (group !== undefined) controller.openHour(group.bucketStart)
+    if (group === undefined) {
+      if (previousTime === null) this.groupedScrub = null
+      else if (this.groupedScrub !== null) {
+        this.groupedScrub = { ...this.groupedScrub, at, selectionId: controller.selection?.id ?? null }
+      }
+      return
+    }
+    const bucketStart = group.bucketStart
+    const pending = this.groupedScrub
+    const alreadyOpen = controller.fold.all || controller.fold.hours.has(bucketStart)
+    if (alreadyOpen && pending?.bucketStart !== bucketStart) {
+      this.groupedScrub = null
+      return
+    }
+    this.groupedScrub = { bucketStart, at, selectionId: controller.selection?.id ?? null }
+    controller.openHour(bucketStart)
   }
 
   /** A selected sub-agent step inside a grouped hour opens that hour, so it can be seen. */

@@ -19,7 +19,7 @@ import { defineCheck } from '../app-check/check-api.ts'
 import { marksFrom, num, sleep, Stream } from '../app-check-m1/scan.ts'
 import { gpuInfo } from './canvas-bench.ts'
 import { pickRange } from './index.ts'
-import type { IndexedRun } from './record-ui.ts'
+import type { IndexedRun, RiverState } from './record-ui.ts'
 import { calls, corpusRun, indexRows, isSpec, lastCall, medianBySteps, most, openRiver, page, percentile, prepareRecord, quiet, riverFrameOf, stateWhen, timed, timingText } from './record-ui.ts'
 
 const BUDGET = { largestReplyMs: 2000, medianReplyMs: 100, frameP95Ms: 17, stepsP95Ms: 100, detailP95Ms: 100, memoryBytes: 1e9 } as const
@@ -31,6 +31,11 @@ const sizeOf = (run: IndexedRun): number => {
   } catch {
     return 0
   }
+}
+
+/** A pause is not completion: playback must stop at the axis end. */
+export function playbackReachedEnd(state: Pick<RiverState, 'playing' | 'playheadU'>): boolean {
+  return !state.playing && state.playheadU !== null && state.playheadU >= 1
 }
 
 /** Opens a run through the palette, as a person does; false when its title does not list it. */
@@ -187,7 +192,7 @@ async function run(ctx: CheckContext): Promise<void> {
         while ((await speed.textContent()) !== '8×') await speed.click()
         await ctx.page.getByRole('button', { name: 'Play' }).click()
         await stateWhen(ctx, 'playback did not start', (q) => q.playing)
-        await stateWhen(ctx, '8× playback did not reach the end', (q) => !q.playing, Math.min(ctx.timeoutSeconds * 1000, 30_000))
+        await stateWhen(ctx, '8× playback did not reach the end', playbackReachedEnd, Math.min(ctx.timeoutSeconds * 1000, 30_000))
       }],
       ['hover sweep', async () => {
         for (let i = 0; i <= 90; i += 1) {

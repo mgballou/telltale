@@ -201,7 +201,7 @@ function viewOf(o: ViewOptions = {}): RecordView {
   } as unknown as RecordView
 }
 
-function scripted(pages: (req: RecordStepsRequest) => Reply<StepPage>): { client: ReaderClient; asked: RecordStepsRequest[] } {
+function scripted(pages: (req: RecordStepsRequest) => Reply<StepPage> | Promise<Reply<StepPage>>): { client: ReaderClient; asked: RecordStepsRequest[] } {
   const asked: RecordStepsRequest[] = []
   const client = {
     getRecordSteps: (req: RecordStepsRequest) => {
@@ -373,11 +373,11 @@ describe('River', () => {
     expect(stateOf().lanesAbove).toBe(1)
   })
 
-  it('scrubbing into a folded lane opens its group and selects the lane step after it loads', async () => {
+  it('scrubbing into a folded lane keeps its position and selects the latest loaded step across streams', async () => {
     const small = { ...agent('sub-2', 40, 44), endedAt: instant(T0 + 40 * MIN + 4 * SEC) }
     const groups = [{ bucketStart: instant(T0 + 40 * MIN), startedAt: small.startedAt, endedAt: small.endedAt, subAgentCount: 1, stepCount: 1, subAgentIds: [small.id] }]
-    const first = viewOf({ mode: 'long', nextCursor: 'c-1', totalInWindow: 1500, subAgents: [small], groups })
-    const root = first.firstPage.rows.filter((r) => r.kind === 'step' && r.step.sessionId === sessionId(ROOT))
+    const first = viewOf({ mode: 'long', rows: [stepRow(T0 + 40 * MIN + 500), stepRow(T0 + 40 * MIN + 1500)], nextCursor: 'c-1', totalInWindow: 1500, subAgents: [small], groups })
+    const root = first.firstPage.rows
     seq = 200
     const lane = [stepRow(T0 + 40 * MIN + SEC, 'Edit', 'sub-2')]
     const laneId = lane[0]?.kind === 'step' ? lane[0].step.id : ''
@@ -394,7 +394,8 @@ describe('River', () => {
     act(() => {
       controller.seekU(uOf(axis, T0 + 40 * MIN + 2 * SEC))
     })
-    expect(controller.playhead?.time).toBeGreaterThan(T0 + 40 * MIN + SEC)
+    const scrubbedAt = controller.playhead?.time
+    expect(scrubbedAt).toBeGreaterThan(T0 + 40 * MIN + SEC)
     const wait = async (): Promise<void> => {
       await settle()
       await act(async () => {
@@ -403,6 +404,82 @@ describe('River', () => {
       await settle()
     }
     await wait()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
+    const latestMain = root[1]
+    if (latestMain?.kind !== 'step') throw new Error('The main stream has no latest step')
+    expect(laneId).not.toBe(controller.selection?.id)
+    expect(controller.selection?.id).toBe(latestMain.step.id)
+    expect(stateOf().selected).toBe(latestMain.step.id)
+    expect(controller.playhead?.time).toBe(scrubbedAt)
+    expect(stateOf().lanesAbove).toBe(1)
+  })
+
+  it('keeps a newer table selection when a folded lane page arrives', async () => {
+    const small = { ...agent('sub-2', 40, 44), endedAt: instant(T0 + 40 * MIN + 4 * SEC) }
+    const groups = [{ bucketStart: instant(T0 + 40 * MIN), startedAt: small.startedAt, endedAt: small.endedAt, subAgentCount: 1, stepCount: 1, subAgentIds: [small.id] }]
+    const first = viewOf({ mode: 'long', rows: [stepRow(T0 + 40 * MIN + 500), stepRow(T0 + 40 * MIN + 1500)], nextCursor: 'c-1', totalInWindow: 1500, subAgents: [small], groups })
+    const root = first.firstPage.rows
+    let sendLane: ((reply: Reply<StepPage>) => void) | undefined
+    const { client, asked } = scripted((req) => req.sessionIds?.[0] === sessionId(ROOT)
+      ? { ok: true, value: { runId: first.run.id, window: null, rows: root, totalInWindow: root.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }
+      : new Promise<Reply<StepPage>>((resolve) => { sendLane = resolve }))
+    const controller = new RecordController()
+    render(<River client={client} view={first} controller={controller} />)
+    await settle()
+    const axis = controller.axis
+    if (axis === null) throw new Error('The river has no axis')
+    act(() => { controller.seekU(uOf(axis, T0 + 40 * MIN + 2 * SEC)) })
+    await settle()
+    await act(async () => { await new Promise((done) => setTimeout(done, 200)) })
+    await settle()
+    expect(sendLane).toBeTypeOf('function')
+    const picked = root[0]
+    if (picked?.kind !== 'step') throw new Error('The main stream has no table row')
+    act(() => { controller.select({ kind: 'step', id: picked.step.id, at: picked.step.startedAt, sequenceIndex: picked.step.sequenceIndex }, 'table') })
+    const lane = [stepRow(T0 + 40 * MIN + SEC, 'Edit', 'sub-2')]
+    sendLane?.({ ok: true, value: { runId: first.run.id, window: null, rows: lane, totalInWindow: lane.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } })
+    await settle()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
+    expect(controller.selection?.id).toBe(picked.step.id)
+    expect(stateOf().selected).toBe(picked.step.id)
+  })
+
+  it('opens the folded lane reached by playback and leaves an unrelated lane unloaded', async () => {
+    const firstAgent = { ...agent('sub-2', 40, 44), endedAt: instant(T0 + 40 * MIN + 2 * SEC) }
+    const otherAgent = { ...agent('sub-3', 60, 64), endedAt: instant(T0 + 60 * MIN + 2 * SEC) }
+    const groups = [
+      { bucketStart: instant(T0 + 40 * MIN), startedAt: firstAgent.startedAt, endedAt: firstAgent.endedAt, subAgentCount: 1, stepCount: 1, subAgentIds: [firstAgent.id] },
+      { bucketStart: instant(T0 + 60 * MIN), startedAt: otherAgent.startedAt, endedAt: otherAgent.endedAt, subAgentCount: 1, stepCount: 1, subAgentIds: [otherAgent.id] },
+    ]
+    const first = viewOf({ mode: 'long', rows: [stepRow(T0 + MIN)], nextCursor: 'c-1', totalInWindow: 1500, subAgents: [firstAgent, otherAgent], groups })
+    const root = first.firstPage.rows
+    seq = 200
+    const lane = [stepRow(T0 + 40 * MIN + SEC, 'Edit', 'sub-2')]
+    const laneId = lane[0]?.kind === 'step' ? lane[0].step.id : ''
+    const { client, asked } = scripted((req) => {
+      const rows = req.sessionIds?.[0] === sessionId(ROOT) ? root : lane
+      return { ok: true, value: { runId: first.run.id, window: null, rows, totalInWindow: rows.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }
+    })
+    const controller = new RecordController()
+    render(<River client={client} view={first} controller={controller} />)
+    await settle()
+    expect(controller.grouped).toBe(true)
+    controller.speed = 8
+    act(() => { controller.play() })
+    act(() => {
+      for (let i = 0; i < 100 && (controller.playhead?.time ?? 0) <= T0 + 42 * MIN; i += 1) {
+        const due = [...rafQueue.values()]
+        rafQueue = new Map()
+        clock += 100
+        for (const callback of due) callback(clock)
+      }
+      controller.pause()
+    })
+    const reached = controller.playhead?.time ?? T0
+    expect(reached).toBeGreaterThan(T0 + 41 * MIN)
+    await settle()
+    await act(async () => { await new Promise((done) => setTimeout(done, 200)) })
+    await settle()
     expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
     expect(controller.selection?.id).toBe(laneId)
     expect(stateOf().selected).toBe(laneId)
