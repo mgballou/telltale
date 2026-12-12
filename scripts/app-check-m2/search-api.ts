@@ -20,17 +20,17 @@ const TIMES = 20
 const LIMIT = 5
 const FILES_TOOLS_MAX = 20
 const SEARCH_BUDGET_MS = 100
-const QUERIES: readonly { readonly what: string; readonly query: string }[] = [
+const QUERIES: readonly { readonly what: string; readonly query: string; readonly expect?: 'title' | 'file' | 'none' }[] = [
   { what: 'tool name 1', query: 'read' },
   { what: 'tool name 2', query: 'edit' },
   { what: 'file extension 1', query: '.ts' },
-  { what: 'file extension 2', query: '.jsonl' },
+  { what: 'file extension 2', query: '.ts', expect: 'file' },
   { what: 'model family 1', query: 'claude' },
   { what: 'model family 2', query: 'gemini' },
-  { what: 'run text 1', query: 'review' },
+  { what: 'fictional title', query: 'retry', expect: 'title' },
   { what: 'run text 2', query: 'plan' },
   { what: 'one letter', query: 'e' },
-  { what: 'a word with no match', query: 'zqxjvw' },
+  { what: 'a word with no match', query: 'zqxjvw', expect: 'none' },
 ]
 
 function prepare(profile: string, args: readonly string[]): void {
@@ -41,6 +41,12 @@ function prepare(profile: string, args: readonly string[]): void {
 const quantile = (xs: readonly number[], q: number): number => {
   const sorted = [...xs].sort((a, b) => a - b)
   return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? 0
+}
+
+export function assertExpectedSearchMatch(detail: Readonly<Record<string, unknown>>, expected: 'title' | 'file' | 'none'): void {
+  if (expected === 'title' && detail['titleHit'] !== true) throw new Error('Search did not match a fictional run title')
+  if (expected === 'file' && detail['fileHit'] !== true) throw new Error('Search did not match a fictional file')
+  if (expected === 'none' && num(detail['matched']) !== 0) throw new Error(`Search unexpectedly matched ${String(num(detail['matched']))} runs`)
 }
 
 /** Fills the fields, clicks `button` and waits for `count` replies. */
@@ -81,12 +87,13 @@ export async function runSearchApi(ctx: CheckContext): Promise<void> {
     if (num(first.detail['elapsed']) > SEARCH_BUDGET_MS) throw new Error(`First search exceeds ${String(SEARCH_BUDGET_MS)} ms`)
   })
 
-  for (const { what, query } of QUERIES) {
+  for (const { what, query, expect: expected } of QUERIES) {
     await ctx.step(`search ${what}: ${String(TIMES)} requests`, async () => {
       const marks = await ask(ctx, query, TIMES, 'search-run', TIMES)
       const failed = marks.find((m) => m.detail['ok'] !== true)
       if (failed !== undefined) throw new Error(`A reply failed: ${JSON.stringify(failed.detail['error'])}`)
       const d = marks.at(-1)?.detail ?? {}
+      if (corpus && expected !== undefined) assertExpectedSearchMatch(d, expected)
       const broken = [
         num(d['runs']) > LIMIT ? `runs ${String(num(d['runs']))} over the limit` : '',
         num(d['files']) > FILES_TOOLS_MAX ? 'files over 20' : '',

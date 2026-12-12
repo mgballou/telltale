@@ -135,6 +135,20 @@ describe('the corpus generator', () => {
     expect(treeBytes(again.dir)).toEqual(treeBytes(dir))
   })
 
+  it.each([Date.UTC(2024, 0, 15, 9), Date.UTC(2032, 6, 20, 18)])(
+    'keeps the team plan populated in nested recent ranges at %s',
+    (asOf) => {
+      const plan = teamPlan(3, 10_000, asOf)
+      const [dayRun, weekRun, monthRun] = plan.map((run) => run.startedAt)
+      expect(dayRun).toBeGreaterThan(asOf - 86_400_000)
+      expect(dayRun).toBeLessThanOrEqual(asOf)
+      expect(weekRun).toBeGreaterThan(asOf - 7 * 86_400_000)
+      expect(weekRun).toBeLessThanOrEqual(asOf - 86_400_000)
+      expect(monthRun).toBeGreaterThan(asOf - 30 * 86_400_000)
+      expect(monthRun).toBeLessThanOrEqual(asOf - 7 * 86_400_000)
+    },
+  )
+
   it('writes 10,000 runs that the reader parses without file errors', async () => {
     const { dir, manifest } = corpus(teamPlan(10_000))
     const index = await indexOf(dir, manifest)

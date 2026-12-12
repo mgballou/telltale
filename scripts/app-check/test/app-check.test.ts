@@ -14,17 +14,18 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 
 describe('parseArgs', () => {
   it('reads a check and its options', () => {
-    const o = parseArgs(['smoke', '--record', '5', '--out=/tmp/x', '--no-lock', '--timeout', '10'])
+    const o = parseArgs(['smoke', '--record', '5', '--out=/tmp/x', '--profile=/mnt/d/check-profile', '--no-lock', '--timeout', '10'])
     expect(o.check).toBe('smoke')
     expect(o.recordSeconds).toBe(5)
     expect(o.out).toBe('/tmp/x')
+    expect(o.profile).toBe('/mnt/d/check-profile')
     expect(o.lock).toBe(false)
     expect(o.timeoutSeconds).toBe(10)
   })
 
   it('defaults to the lock, 30 s waits and no recording', () => {
     const o = parseArgs(['smoke'])
-    expect(o).toMatchObject({ lock: true, lockSeconds: 120, timeoutSeconds: 30, recordSeconds: null, build: false })
+    expect(o).toMatchObject({ lock: true, lockSeconds: 120, timeoutSeconds: 30, recordSeconds: null, build: false, profile: null })
   })
 
   it("passes options after the check name that it does not know to the check", () => {

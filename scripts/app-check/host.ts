@@ -243,7 +243,9 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
 
   const user = windowsUser()
-  const profile = `C:\\Users\\${user}\\AppData\\Local\\Temp\\runs-check-${check}-${String(process.pid)}`
+  const profile = options.profile === null
+    ? `C:\\Users\\${user}\\AppData\\Local\\Temp\\runs-check-${check}-${String(process.pid)}`
+    : toWindowsPath(options.profile)
   const outWin = toWindowsPath(outDir)
   const job: Job = {
     check,
