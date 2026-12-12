@@ -1,9 +1,9 @@
-// The one formatter for est. $ and tokens, so `$X+ (N unpriced)` reads the
+// The one formatter for Est. $ and tokens, so `$X+ (N unpriced)` reads the
 // same on the rail, the run tooltip, the record header and the stats strip.
 //
 // Rules:
-// - est. $ leads, and a run with no price reads `est. —`, never `$0`.
-// - A mix of priced and unpriced reads `est. $X+ (N unpriced)`, N being `totalRunCount -
+// - Est. $ leads, and a run with no price reads `Est. —`, never `$0`.
+// - A mix of priced and unpriced reads `Est. $X+ (N unpriced)`, N being `totalRunCount -
 //   pricedRunCount`.
 // - Zero reads `$0.00`.
 // - Tokens read `4.1M tok`, `840K tok`.
@@ -21,13 +21,13 @@ export function dollarsText(dollars: number): string {
   return `$${dollars.toLocaleString(US, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 }
 
-/** How a cost reads: the lead (`est. $3.20`, `est. $41.20+`, `est. —`) and a muted note. */
+/** How a cost reads: the lead (`Est. $3.20`, `Est. $41.20+`, `Est. —`) and a muted note. */
 export interface CostText {
   readonly kind: 'priced' | 'partial' | 'none'
   readonly lead: string
   /** `3 unpriced` beside a partial sum; `unmeasured` or `unpriced` beside `est. —`; else null. */
   readonly note: string | null
-  /** A stat cell's value: `$3.20`, `$41.20+`, or `est. —` with no price (a bare `—` is Loading). */
+  /** A stat cell's value: `$3.20`, `$41.20+`, or `Est. —` with no price (a bare `—` is Loading). */
   readonly value: string
 }
 
@@ -40,16 +40,16 @@ function unpricedCount(cost: Extract<CostEstimate, { kind: 'unpriced' }>): numbe
 export function costText(cost: CostEstimate): CostText {
   if (cost.kind === 'priced') {
     const value = dollarsText(cost.dollars)
-    return { kind: 'priced', lead: `est. ${value}`, note: null, value }
+    return { kind: 'priced', lead: `Est. ${value}`, note: null, value }
   }
   if (cost.kind === 'unpriced' && cost.partialDollars !== undefined) {
     const value = `${dollarsText(cost.partialDollars)}+`
-    return { kind: 'partial', lead: `est. ${value}`, note: `${String(unpricedCount(cost))} unpriced`, value }
+    return { kind: 'partial', lead: `Est. ${value}`, note: `${String(unpricedCount(cost))} unpriced`, value }
   }
-  return { kind: 'none', lead: 'est. —', note: cost.kind, value: 'est. —' }
+  return { kind: 'none', lead: 'Est. —', note: cost.kind, value: 'Est. —' }
 }
 
-/** One line, as the run tooltip writes it: `est. $3.20`, `est. $41.20+ (3 unpriced)`, `est. — (unmeasured)`. */
+/** One line, as the run tooltip writes it: `Est. $3.20`, `Est. $41.20+ (3 unpriced)`, `Est. — (unmeasured)`. */
 export function costLine(cost: CostEstimate): string {
   const t = costText(cost)
   return t.note === null ? t.lead : `${t.lead} (${t.note})`

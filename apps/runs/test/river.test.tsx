@@ -8,8 +8,10 @@ import type { Run, Session, SubAgent, ToolCategory } from 'agent-logs'
 import { act, cleanup, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { ReaderClient, RecordRow, RecordStepsRequest, RecordView, Reply, StepPage, StepRow } from '../src/reader/api'
+import { RecordController } from '../src/record/controller'
+import type { ReaderClient, ReaderEvent, RecordRow, RecordStepsRequest, RecordView, Reply, StepPage, StepRow } from '../src/reader/api'
 import { WHOLE_RUN_PAGES, PAGE_ROWS } from '../src/river/river-data'
+import { uOf } from '../src/river/axis'
 import { River, RIVER_EMPTY_TEXT, RIVER_LOADING_TEXT } from '../src/river/river'
 import { RiverScene, readRiverPalette } from '../src/river/river-scene'
 import type { RiverState } from '../src/river/river-scene'
@@ -59,6 +61,8 @@ function fakeContext(): CanvasRenderingContext2D {
       dash = d
     },
     fillText: noDraw,
+    fillRect: noDraw,
+    strokeRect: noDraw,
     measureText: (text: string) => ({ width: text.length * 7 }),
   }
   return ctx as unknown as CanvasRenderingContext2D
@@ -150,12 +154,18 @@ function stepRow(t: number, category: ToolCategory = 'Read', session = ROOT, mea
 
 const waitRow = (id: string, a: number, b: number): RecordRow => ({ kind: 'wait', wait: { id, runId: runId('claude_code:run-1'), turnId: 't', startedAt: instant(a), endedAt: instant(b), duration: duration(b - a) } })
 
+/** A blocking sub-agent of the root's, in minutes after the start, on the first lane above. */
+const agent = (id: string, from: number, to: number): SubAgent =>
+  ({ id: sessionId(id), parentSessionId: sessionId(ROOT), spawnStepId: null, agentType: null, startedAt: instant(T0 + from * MIN), endedAt: instant(T0 + to * MIN), stepCount: 1, blocking: true, lane: -1 }) as unknown as SubAgent
+
 interface ViewOptions {
   readonly rows?: readonly RecordRow[]
   readonly stepCount?: number
   readonly nextCursor?: string | null
   readonly totalInWindow?: number
   readonly subAgents?: readonly SubAgent[]
+  readonly mode?: 'short' | 'long'
+  readonly groups?: RecordView['subAgentGroups']
   readonly id?: string
 }
 
@@ -182,8 +192,9 @@ function viewOf(o: ViewOptions = {}): RecordView {
   } as unknown as Run
   return {
     run,
-    playbackMode: 'short',
+    playbackMode: o.mode ?? 'short',
     subAgents: o.subAgents ?? [],
+    subAgentGroups: o.groups ?? [],
     waits: rows.flatMap((r) => (r.kind === 'wait' ? [r.wait] : [])),
     idleGaps: o.rows === undefined ? [{ id: 'g-1', runId: run.id, startedAt: instant(T0 + 42 * MIN), endedAt: instant(T0 + 60 * MIN), duration: duration(18 * MIN), includesWait: false }] : [],
     firstPage: { runId: run.id, window: null, rows, totalInWindow: o.totalInWindow ?? rows.length, nextCursor: o.nextCursor ?? null },
@@ -296,6 +307,128 @@ describe('River', () => {
     expect(stateOf().dots).toBe(26)
   })
 
+  it('draws a sub-agent on its lane, faint under it, from the reply’s sub-agents', async () => {
+    render(<River client={null} view={viewOf({ subAgents: [agent('sub-1', 40, 44)] })} />)
+    await settle()
+    const s = stateOf()
+    expect(s.steps).toBe(27)
+    expect(s.dots).toBe(27)
+    expect([s.lanesAbove, s.lanesBelow]).toEqual([1, 0])
+    expect(s.faintStretches).toBe(1)
+  })
+
+  it('pages a larger run’s main stream, then its lanes’ sessions, once each', async () => {
+    const first = viewOf({ nextCursor: 'c-1', totalInWindow: PAGE_ROWS * WHOLE_RUN_PAGES + 1, subAgents: [agent('sub-2', 40, 44)] })
+    const root = first.firstPage.rows.filter((r) => r.kind === 'step' && r.step.sessionId === sessionId(ROOT))
+    seq = 200
+    const lane = [stepRow(T0 + 41 * MIN, 'Edit', 'sub-2')]
+    const { client, asked } = scripted((req) => {
+      const rows = req.sessionIds?.[0] === sessionId(ROOT) ? root : lane
+      return { ok: true, value: { runId: first.run.id, window: null, rows, totalInWindow: rows.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }
+    })
+    render(<River client={client} view={first} />)
+    await settle()
+    await settle()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
+    expect(stateOf().complete).toBe(true)
+    expect(stateOf().dots).toBe(27)
+    expect(stateOf().lanesAbove).toBe(1)
+  })
+
+  it('asks a grouped run for its main stream alone, and for a lane’s steps once its hour is opened', async () => {
+    // A two-second sub-agent in a 72-minute run is far under 4 px wide.
+    const small = { ...agent('sub-2', 40, 44), endedAt: instant(T0 + 40 * MIN + 2 * SEC) }
+    const groups = [{ bucketStart: instant(T0), startedAt: small.startedAt, endedAt: small.endedAt, subAgentCount: 1, stepCount: 1, subAgentIds: [small.id] }]
+    const first = viewOf({ mode: 'long', nextCursor: 'c-1', totalInWindow: 1500, subAgents: [small], groups })
+    const root = first.firstPage.rows.filter((r) => r.kind === 'step' && r.step.sessionId === sessionId(ROOT))
+    seq = 200
+    const lane = [stepRow(T0 + 40 * MIN + SEC, 'Edit', 'sub-2')]
+    const { client, asked } = scripted((req) => {
+      const rows = req.sessionIds?.[0] === sessionId(ROOT) ? root : lane
+      return { ok: true, value: { runId: first.run.id, window: null, rows, totalInWindow: rows.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }
+    })
+    const controller = new RecordController()
+    render(<River client={client} view={first} controller={controller} />)
+    // A frame first, which reports the lanes drawn; then past the wait for them to settle.
+    const wait = async (): Promise<void> => {
+      await settle()
+      await act(async () => {
+        await new Promise((done) => setTimeout(done, 200))
+      })
+      await settle()
+    }
+    await wait()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT]])
+    expect(stateOf().glyphs.map((g) => g.count)).toEqual([1])
+    expect(stateOf().lanesAbove).toBe(0)
+    const [glyph] = stateOf().glyphs
+    const canvas = screen.getByTestId('river-canvas')
+    act(() => {
+      pointer(canvas, 'pointerdown', glyph?.x ?? 0, glyph?.y ?? 0, { button: 0, pointerId: 1 })
+      pointer(canvas, 'pointerup', glyph?.x ?? 0, glyph?.y ?? 0, { button: 0, pointerId: 1 })
+    })
+    await wait()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
+    expect(stateOf().glyphs).toEqual([])
+    expect(stateOf().lanesAbove).toBe(1)
+  })
+
+  it('scrubbing into a folded lane opens its group and selects the lane step after it loads', async () => {
+    const small = { ...agent('sub-2', 40, 44), endedAt: instant(T0 + 40 * MIN + 4 * SEC) }
+    const groups = [{ bucketStart: instant(T0 + 40 * MIN), startedAt: small.startedAt, endedAt: small.endedAt, subAgentCount: 1, stepCount: 1, subAgentIds: [small.id] }]
+    const first = viewOf({ mode: 'long', nextCursor: 'c-1', totalInWindow: 1500, subAgents: [small], groups })
+    const root = first.firstPage.rows.filter((r) => r.kind === 'step' && r.step.sessionId === sessionId(ROOT))
+    seq = 200
+    const lane = [stepRow(T0 + 40 * MIN + SEC, 'Edit', 'sub-2')]
+    const laneId = lane[0]?.kind === 'step' ? lane[0].step.id : ''
+    const { client, asked } = scripted((req) => {
+      const rows = req.sessionIds?.[0] === sessionId(ROOT) ? root : lane
+      return { ok: true, value: { runId: first.run.id, window: null, rows, totalInWindow: rows.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } }
+    })
+    const controller = new RecordController()
+    render(<River client={client} view={first} controller={controller} />)
+    await settle()
+    const axis = controller.axis
+    expect(axis).not.toBeNull()
+    if (axis === null) throw new Error('The river has no axis')
+    act(() => {
+      controller.seekU(uOf(axis, T0 + 40 * MIN + 2 * SEC))
+    })
+    expect(controller.playhead?.time).toBeGreaterThan(T0 + 40 * MIN + SEC)
+    const wait = async (): Promise<void> => {
+      await settle()
+      await act(async () => {
+        await new Promise((done) => setTimeout(done, 200))
+      })
+      await settle()
+    }
+    await wait()
+    expect(asked.map((a) => a.sessionIds)).toEqual([[ROOT], ['sub-2']])
+    expect(controller.selection?.id).toBe(laneId)
+    expect(stateOf().selected).toBe(laneId)
+    expect(stateOf().lanesAbove).toBe(1)
+  })
+
+  it('says how much of a large run is read while it opens, and only this run’s', () => {
+    let tell: (event: ReaderEvent) => void = () => undefined
+    const client = {
+      subscribe: (handler: (event: ReaderEvent) => void) => {
+        tell = handler
+        return () => undefined
+      },
+    } as unknown as ReaderClient
+    render(<River client={client} view={null} runId="claude_code:run-1" />)
+    const loading = (): string => screen.getByTestId('river-loading').textContent
+    act(() => {
+      tell({ kind: 'record-progress', runId: runId('claude_code:run-2'), bytesDone: 1, bytesTotal: 2 })
+    })
+    expect(loading()).toBe(RIVER_LOADING_TEXT)
+    act(() => {
+      tell({ kind: 'record-progress', runId: runId('claude_code:run-1'), bytesDone: 41_200_000, bytesTotal: 96_000_000 })
+    })
+    expect(loading()).toBe(`${RIVER_LOADING_TEXT} 41.2 of 96.0 MB read`)
+  })
+
   it('keeps the selected step when the next page is appended', async () => {
     const first = viewOf({ nextCursor: 'c-1', totalInWindow: 2_500 })
     seq = 100
@@ -332,6 +465,51 @@ describe('River', () => {
     expect(stateOf().selectedSequence).toBe(2)
   })
 
+  it('selects a wait with a click on its gap, and boxes it', async () => {
+    const controller = new RecordController()
+    render(<River client={null} view={viewOf()} controller={controller} />)
+    await settle()
+    const [mark] = frameMarks()
+    const [gap] = mark?.['waitGaps'] as { x0: number; x1: number }[]
+    const x = ((gap?.x0 ?? 0) + (gap?.x1 ?? 0)) / 2
+    const y = stateOf().plot.y0
+    act(() => {
+      pointer(screen.getByTestId('river-canvas'), 'pointerdown', x, y, { button: 0, pointerId: 1 })
+      pointer(screen.getByTestId('river-canvas'), 'pointerup', x, y, { button: 0, pointerId: 1 })
+    })
+    await settle()
+    expect(controller.selection).toMatchObject({ kind: 'wait', id: 'w-1' })
+    expect(stateOf().selectedWait).toBe('w-1')
+    expect(stateOf().selected).toBeNull()
+    expect(stateOf().playheadX).toBeGreaterThan(0)
+  })
+
+  it('shows a selection made elsewhere, panning to it, and plays and pauses with Space', async () => {
+    const controller = new RecordController()
+    render(<River client={null} view={viewOf()} controller={controller} />)
+    await settle()
+    const canvas = screen.getByTestId('river-canvas')
+    act(() => {
+      canvas.dispatchEvent(new WheelEvent('wheel', { deltaY: -1200, clientX: W - 40, clientY: 100, bubbles: true, cancelable: true }))
+    })
+    await settle()
+    act(() => {
+      controller.select({ kind: 'step', id: 's-1', at: T0 + MIN, sequenceIndex: 1 }, 'table')
+    })
+    await settle()
+    expect(stateOf().selected).toBe('s-1')
+    expect(stateOf().playheadX).not.toBeNull()
+    expect(stateOf().view.startU).toBeLessThan(0.05)
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    })
+    expect(controller.playing).toBe(true)
+    act(() => {
+      canvas.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    })
+    expect(controller.playing).toBe(false)
+  })
+
   it('rings the hovered dot and shows its step card, est. $ first', async () => {
     render(<River client={null} view={viewOf()} />)
     await settle()
@@ -346,7 +524,7 @@ describe('River', () => {
     expect(stateOf().hovered).toBe('s-4')
     expect(stateOf().hoverRings).toBe(1)
     const tip = screen.getByTestId('tooltip')
-    expect(tip.querySelector('[data-slot="tooltip-cost"]')?.textContent).toBe('est. $0.012')
+    expect(tip.querySelector('[data-slot="tooltip-cost"]')?.textContent).toBe('Est. $0.012')
     expect(tip.querySelector('[data-slot="tooltip-tokens"]')?.textContent).toBe('25K tok')
     expect(tip.querySelector('[data-part="step"]')?.textContent).toBe('#4')
     expect(tip.querySelector('[data-part="category"]')?.textContent).toBe('Web')
@@ -473,7 +651,7 @@ describe('River, across runs and pages', () => {
     expect(stateOf().dots).toBe(27)
   })
 
-  it('says a run with steps only in sub-agents has no tool calls on its main stream', async () => {
+  it('draws nothing for steps of a sub-agent the reply does not name', async () => {
     seq = 0
     render(<River client={null} view={viewOf({ rows: [stepRow(T0 + MIN, 'Read', 'sub-1'), stepRow(T0 + 2 * MIN, 'Edit', 'sub-1')] })} />)
     await settle()
@@ -530,7 +708,7 @@ describe('RiverScene with no 2D context', () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
     const canvas = document.createElement('canvas')
     const listen = vi.spyOn(canvas, 'addEventListener')
-    expect(() => new RiverScene(canvas, { palette: readRiverPalette(null) })).toThrow()
+    expect(() => new RiverScene(canvas, { palette: readRiverPalette(null), controller: new RecordController() })).toThrow()
     expect(listen).not.toHaveBeenCalled()
   })
 })

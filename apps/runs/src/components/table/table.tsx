@@ -15,7 +15,7 @@
 
 import { createSortedRowModel, rowSortingFeature, tableFeatures, useTable, type ColumnDef, type RowData, type SortFn, type SortingState } from '@tanstack/react-table'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { useCallback, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 
 import { cn } from '@/lib/utils'
 
@@ -48,6 +48,14 @@ export interface TableProps<Row> {
   readonly onSortChange?: (columnId: string, direction: SortDirection) => void;
   readonly onRowClick?: (row: Row) => void;
   readonly onRowHover?: (row: Row | null) => void;
+  /** The keyboard moved the selection to this row. */
+  readonly onRowSelect?: (row: Row) => void;
+  /** Brings a row into view each time `key` changes: a selection made elsewhere. */
+  readonly scrollTo?: { readonly index: number; readonly key: string } | null;
+  /** The last row of a virtual table's window, for a caller that pages rows in. */
+  readonly onLastVisible?: (index: number) => void;
+  /** Every row of a virtual table is `TABLE_ROW_HEIGHT`, so none is measured. */
+  readonly fixedRows?: boolean;
 }
 
 /** The smallest row: 12px type at 1.4 line height, 5px padding above and below, one hairline. */
@@ -58,6 +66,9 @@ export const TABLE_HEADER_HEIGHT = 28
 export const TABLE_LOADING_ROWS = 7
 /** Rows rendered beyond the viewport on each side of a virtual table. */
 const OVERSCAN = 10
+
+/** What a table with no sortable column gives the sort model. */
+const NO_ROWS: never[] = []
 
 const FEATURES = tableFeatures({ rowSortingFeature, sortedRowModel: createSortedRowModel() })
 type Features = typeof FEATURES
@@ -178,11 +189,14 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
     }))
   }, [columns])
 
+  // A table with no sortable column keeps the caller's order and skips the sort model, whose row
+  // objects cost too much to rebuild each time a long table pages more rows in.
+  const orderable = columns.some(canSort)
   const table = useTable<Features, Row, { sorting: SortingState }>(
     {
       features: FEATURES,
       columns: columnDefs,
-      data: rows,
+      data: orderable ? rows : NO_ROWS,
       getRowId: (row: Row) => getRowId(row),
       state: { sorting },
       enableMultiSort: false,
@@ -190,7 +204,8 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
     },
     (state) => ({ sorting: state.sorting }),
   )
-  const sortedRows = table.getRowModel().rows
+  const asGiven = useMemo(() => (orderable ? NO_ROWS : rows.map((original) => ({ id: getRowId(original), original }))), [orderable, rows, getRowId])
+  const sortedRows: readonly { readonly id: string; readonly original: Row }[] = orderable ? table.getRowModel().rows : asGiven
 
   const requestSort = (column: TableColumn<Row>) => {
     if (!canSort(column)) return
@@ -211,12 +226,14 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
   const activeIndex = active === null ? -1 : (indexById.get(active) ?? -1)
 
   // ---- virtual rows --------------------------------------------------------------------------
+  // Stable, because the virtualizer recomputes every row when this function changes.
+  const getItemKey = useCallback((i: number) => sortedRows[i]?.id ?? i, [sortedRows])
   const virtualizer = useVirtualizer({
     count: sortedRows.length,
     enabled: virtualize,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => TABLE_ROW_HEIGHT,
-    getItemKey: (i) => sortedRows[i]?.id ?? i,
+    getItemKey,
     overscan: OVERSCAN,
     paddingStart: TABLE_HEADER_HEIGHT,
     scrollPaddingStart: TABLE_HEADER_HEIGHT,
@@ -284,12 +301,25 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
     if (row === undefined) return
     setActive(row.id)
     scrollToRow(next)
+    props.onRowSelect?.(row.original)
   }
+
+  // ---- a caller's scrolling and paging -------------------------------------------------------
+  const scrollKey = props.scrollTo?.key
+  useEffect(() => {
+    const to = latest.current.props.scrollTo
+    if (to != null) scrollToRow(to.index)
+    // Only a new key scrolls, so a reader who scrolled away is not pulled back.
+  }, [scrollKey])
 
   // ---- render --------------------------------------------------------------------------------
   const items = virtualize ? virtualizer.getVirtualItems() : []
   const first = items[0]
   const last = items[items.length - 1]
+  const lastIndex = last?.index
+  useEffect(() => {
+    if (lastIndex !== undefined) latest.current.props.onLastVisible?.(lastIndex)
+  }, [lastIndex])
   const padTop = first === undefined ? 0 : first.start - TABLE_HEADER_HEIGHT
   const padBottom = last === undefined ? 0 : virtualizer.getTotalSize() - last.end
   const visible = virtualize ? items.map((item) => item.index) : sortedRows.map((_, i) => i)
@@ -309,7 +339,7 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
         tone={rowTone?.(row.original) ?? 'default'}
         selected={row.id === active}
         hovered={props.hoveredRowId != null && row.id === props.hoveredRowId}
-        measure={virtualize ? virtualizer.measureElement : undefined}
+        measure={virtualize && props.fixedRows !== true ? virtualizer.measureElement : undefined}
         onClick={onRowClickId}
         onEnter={onRowEnterId}
       />

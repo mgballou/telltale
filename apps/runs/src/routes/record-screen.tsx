@@ -26,6 +26,10 @@ import { costText, tokensExact, tokensShort, tokensText } from '@/lib/usage-form
 
 import type { ApiError, IndexRow, ReaderClient, RecordView } from '../reader/api'
 import { playbackModeFor } from '../reader/record-view'
+import { RecordController } from '../record/controller'
+import { PlaybackControls } from '../record/playback-controls'
+import { StepDetail } from '../record/step-detail'
+import { StepTable } from '../record/step-table'
 import { River } from '../river/river'
 import type { RecordNames } from './index'
 
@@ -285,6 +289,9 @@ const PANEL = 'min-h-0 min-w-0 rounded-md border border-rx-border'
 
 export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
   const state = useRecordView(client, runId)
+  // The one selection, playhead and view that the river and its controls share.
+  const [controller] = useState(() => new RecordController())
+  const view = state.kind === 'view' ? state.view : null
   const figures = state.kind === 'view' ? figuresOfView(state.view) : state.kind === 'missing' ? figuresOfRow(state.row) : null
 
   const crumbProject = figures?.projectName ?? null
@@ -302,7 +309,7 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
   const loading = state.kind === 'loading'
   return (
     <div
-      className="grid h-full min-h-[640px] grid-rows-[auto_minmax(240px,1fr)_auto_minmax(240px,1fr)] bg-rx-bar"
+      className="grid h-full min-h-[660px] grid-rows-[auto_minmax(300px,1.15fr)_auto_minmax(220px,1fr)] bg-rx-bar"
       data-testid="screen-record"
       data-state={state.kind}
       data-mode={figures?.playbackMode ?? ''}
@@ -318,7 +325,7 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
         <RecordHeader {...(figures?.header ?? LOADING_HEADER)} loading={loading} />
       )}
 
-      {/* The river band: the river now; its playback controls later. */}
+      {/* The river band: the river and its playback controls. */}
       <section aria-label="River" data-testid="record-river-slot" className={`relative mx-[10px] my-[6px] overflow-hidden bg-rx-field ${PANEL}`}>
         {state.kind === 'missing' ? (
           <div className="absolute inset-0 flex items-center justify-center p-[var(--rx-space-lg)]">
@@ -328,7 +335,28 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
           </div>
         ) : (
           <div className="absolute inset-0">
-            <River client={client} view={state.kind === 'view' ? state.view : null} error={state.kind === 'error' ? errorText(state.error) : null} />
+            <River
+              client={client}
+              view={view}
+              runId={runId}
+              error={state.kind === 'error' ? errorText(state.error) : null}
+              controller={controller}
+              legend={view?.playbackMode !== 'long'}
+              footer={(data) =>
+                view === null ? null : (
+                  <PlaybackControls
+                    controller={controller}
+                    mode={view.playbackMode}
+                    startedAt={view.run.startedAt}
+                    wallDuration={view.run.wallDuration}
+                    stepCount={view.run.stepCount}
+                    turns={view.turns}
+                    data={data}
+                    grouping={view.subAgentGroups.length > 0}
+                  />
+                )
+              }
+            />
           </div>
         )}
       </section>
@@ -337,10 +365,14 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
         <StatStrip layout="spaced" items={figures !== null ? stripItems(figures) : state.kind === 'error' ? [] : LOADING_ITEMS} loading={loading} />
       </div>
 
-      {/* The lower split: the step table and the step detail will go here. */}
+      {/* The lower split: the step table and the step detail. */}
       <div className="mx-[10px] mt-[8px] mb-[10px] grid min-h-0 grid-cols-[1.3fr_1fr] gap-[10px]" data-testid="record-lower-slot">
-        <section aria-label="Steps" data-testid="record-steps-slot" className={PANEL} />
-        <section aria-label="Step detail" data-testid="record-detail-slot" className={PANEL} />
+        <section aria-label="Steps" data-testid="record-steps-slot" className={`${PANEL} min-h-0 overflow-hidden`}>
+          {view === null ? null : <StepTable client={client} view={view} controller={controller} />}
+        </section>
+        <div data-testid="record-detail-slot" className={`${PANEL} min-h-0 overflow-hidden`}>
+          {view === null ? null : <StepDetail client={client} view={view} controller={controller} />}
+        </div>
       </div>
     </div>
   )

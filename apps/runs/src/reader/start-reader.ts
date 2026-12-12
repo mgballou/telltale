@@ -4,6 +4,7 @@
 
 import type { ReaderClient } from './api'
 import { serveBridge } from './bridge'
+import { markedTransport } from './call-marks'
 import { readerClient } from './client'
 import type { ReaderNote } from './service'
 import { tauriServices } from './tauri-services'
@@ -23,7 +24,7 @@ export function startReader(): StartedReader {
     for (const handler of [...noteHandlers]) handler(note)
   })
   return {
-    client: readerClient(workerTransport(worker)),
+    client: readerClient(markedTransport(workerTransport(worker))),
     onNote(handler) {
       noteHandlers.add(handler)
       return () => {

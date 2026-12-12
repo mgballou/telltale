@@ -1,8 +1,8 @@
 // `RecordHeader`: the Record screen's title band. The
-// title and one mono line of facts on the left; est. $ as the hero on the right, tokens beneath.
+// title and one mono line of facts on the left; Est. $ and tokens together as the hero on the right.
 // Estimated dollars lead; no plan %.
 //
-// est. $ sits in the hero, not in the facts line, so the line ends at turns. Each fact is its
+// Est. $ sits in the hero, not in the facts line, so the line ends at turns. Each fact is its
 // own span with a `data-field`, so `app-check record` reads
 // them one by one.
 
@@ -101,12 +101,6 @@ export function RecordHeader(props: RecordHeaderProps) {
         {...tip.bind}
       >
         <div className="flex items-baseline justify-end gap-[8px] whitespace-nowrap">
-          {promoted ? (
-            // Unmeasured: the tokens move up beside `est. —`.
-            <span data-field="tokens" className="text-data text-rx-fg">
-              {tokens}
-            </span>
-          ) : null}
           <span data-field="cost" className={cn('text-[30px] leading-[1.1] font-medium', cost.kind === 'priced' || loading ? 'text-rx-fg' : 'text-rx-dim', loading && 'text-rx-muted')}>
             {lead}
           </span>
@@ -115,12 +109,10 @@ export function RecordHeader(props: RecordHeaderProps) {
               ({note})
             </span>
           ) : null}
-        </div>
-        {promoted ? null : (
-          <div data-field="tokens" className="text-data text-rx-dim">
+          <span data-field="tokens" className={cn('text-data', promoted ? 'text-rx-fg' : 'text-rx-dim')}>
             {tokens}
-          </div>
-        )}
+          </span>
+        </div>
         {tip.card}
       </div>
     </header>

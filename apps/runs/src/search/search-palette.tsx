@@ -286,6 +286,7 @@ export function SearchPalette({
                     aria-selected={on}
                     data-index={i}
                     data-kind={item.kind}
+                    data-run-id={item.kind === 'run' ? item.row.runId : undefined}
                     data-testid="search-palette-item"
                     className={cn(ROW, on && 'bg-rx-hover')}
                     onMouseDown={(event) => {
