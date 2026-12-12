@@ -1,11 +1,11 @@
 // `index-api`: `getIndexView` through the reader client in the built app, for each
-// range, timed. It drives the index readout on `#/readouts`, which marks every reply.
+// range, a valid brush and each source filter. It drives the index readout on `#/readouts`.
 //
 //   node scripts/app-check.mjs scan --cold --timeout 300      once, to leave your profile
 //   node scripts/app-check.mjs index-api --timeout 120        your logs, from that profile
 //   node scripts/app-check.mjs index-api --corpus --timeout 300   the 10,000-run corpus
 //
-// Per range: the reader's reply time at p50 and p95 over 20 requests that each miss the cache,
+// Per case: the reader's reply time at p50 and p95 over 20 requests that each miss the cache,
 // one that hits it, the reply's size as JSON, runs, visible runs, projects and strip days, and
 // the est. $ sum's kind, N and whether it holds dollars (never the figure). A range with tokens
 // must not sum to unmeasured, and a partial sum must count its visible runs.
@@ -21,6 +21,8 @@ import { isRecord, marksFrom, noUnreachableWsl, num, openReadouts, seedWarmProfi
 import { prepareCorpusProfile } from './corpus-check.ts'
 
 const TIMES = 20
+const INDEX_BUDGET_MS = 250
+const SOURCE_FILTER_BUDGET_MS = 180
 const RANGES = ['24h', '7d', '30d', 'all'] as const
 
 function prepare(profile: string, args: readonly string[]): void {
@@ -87,7 +89,7 @@ const groupsOf = (m: Mark): Group[] =>
     ? m.detail['groups'].filter(isRecord).map((g) => ({ label: str(g['label']), runCount: num(g['runCount']), enabled: g['enabled'] === true }))
     : []
 
-async function run(ctx: CheckContext): Promise<void> {
+export async function runIndexApi(ctx: CheckContext): Promise<void> {
   const corpus = ctx.args.includes('--corpus')
   ctx.info('data', corpus ? 'the 10,000-run corpus, written into the profile' : 'your logs, from the profile the last scan --cold left')
 
@@ -128,6 +130,7 @@ async function run(ctx: CheckContext): Promise<void> {
         `${range} reply`,
         `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${quantile(reader, 0.95).toFixed(0)} ms; page p50 ${quantile(page, 0.5).toFixed(0)} ms, p95 ${quantile(page, 0.95).toFixed(0)} ms; cached ${num(cached.detail['elapsed']).toFixed(0)} ms`,
       )
+      if (quantile(reader, 0.95) > INDEX_BUDGET_MS) throw new Error(`getIndexView ${range} p95 exceeds ${String(INDEX_BUDGET_MS)} ms`)
       ctx.info(
         `${range} figures`,
         `${(num(d['bytes']) / 1000).toFixed(0)} KB, ${String(num(d['runs']))} runs, ${String(num(d['visibleRuns']))} visible, ${String(num(d['projects']))} projects, ${String(num(d['days']))} days`,
@@ -135,6 +138,23 @@ async function run(ctx: CheckContext): Promise<void> {
       ctx.info(`${range} est. $`, costLineOf(d))
     })
   }
+
+  await ctx.step('a valid all-range brush stays inside the 250 ms budget', async () => {
+    const all = byRange.get('all')
+    const dates = all?.detail['dailyDates']
+    if (!Array.isArray(dates) || typeof dates[0] !== 'number' || typeof dates[1] !== 'number') {
+      throw new Error('The all-range reply has no two-day span for a valid brush')
+    }
+    const brushText = `${String(dates[0])},${String(dates[1])}`
+    const marks = await ask(ctx, { 'index-range': 'all', 'index-brush': brushText }, TIMES)
+    const built = marks.filter((m) => m.detail['cached'] !== true)
+    const reader = built.map((m) => num(m.detail['elapsed']))
+    const p95 = quantile(reader, 0.95)
+    const last = built.at(-1)
+    if (last?.detail['ok'] !== true || last.detail['brushRange'] === null) throw new Error('The valid brush was not applied')
+    ctx.info('all brush reply', `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(last.detail['visibleRuns']))} visible runs`)
+    if (p95 > INDEX_BUDGET_MS) throw new Error(`getIndexView all with brush p95 exceeds ${String(INDEX_BUDGET_MS)} ms`)
+  })
 
   await ctx.step('hiding the label with the most runs fades exactly its runs', async () => {
     const shown = byRange.get('all')
@@ -160,6 +180,22 @@ async function run(ctx: CheckContext): Promise<void> {
     const off = checks.filter(([, ok]) => !ok).map(([what]) => what)
     if (off.length > 0) throw new Error(`Hiding a label: ${off.join('; ')}`)
     ctx.info('hidden label', `label 1 of ${String(groups.length)} by runs: ${String(target.runCount)} of ${String(num(s['runs']))} runs faded; visible ${String(num(s['visibleRuns']))} to ${String(num(h['visibleRuns']))}`)
+  })
+
+  await ctx.step('every source filter stays inside the 180 ms fade budget', async () => {
+    const shown = byRange.get('all')
+    if (shown === undefined) throw new Error('No all-range reply')
+    const groups = groupsOf(shown)
+    for (const [i, group] of groups.entries()) {
+      const marks = await ask(ctx, { 'index-range': 'all', 'index-hidden': group.label }, TIMES)
+      const built = marks.filter((m) => m.detail['cached'] !== true)
+      const elapsed = built.map((m) => num(m.detail['elapsed']))
+      const p95 = quantile(elapsed, 0.95)
+      const last = built.at(-1)
+      if (last?.detail['ok'] !== true) throw new Error(`Source filter ${String(i + 1)} failed`)
+      ctx.info(`source filter ${String(i + 1)} of ${String(groups.length)}`, `reader p50 ${quantile(elapsed, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(last.detail['visibleRuns']))} visible runs`)
+      if (p95 > SOURCE_FILTER_BUDGET_MS) throw new Error(`Source filter ${String(i + 1)} p95 exceeds ${String(SOURCE_FILTER_BUDGET_MS)} ms`)
+    }
   })
 
   await ctx.step('a brush outside the range and an unknown time zone are invalid requests', async () => {
@@ -194,8 +230,8 @@ async function run(ctx: CheckContext): Promise<void> {
 }
 
 export default defineCheck({
-  description: 'getIndexView through the reader client for each range, timed; a hidden label; two refusals. --corpus uses the 10,000-run corpus.',
+  description: 'getIndexView through the reader client for each range, a brush and every source filter, with 250 ms and 180 ms budget guards. --corpus uses the 10,000-run corpus.',
   flags: ['--corpus'],
   prepare,
-  run,
+  run: runIndexApi,
 })
