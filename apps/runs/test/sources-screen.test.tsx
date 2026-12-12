@@ -147,6 +147,7 @@ function viewOf(sources: readonly Source[]): SourcesView {
   return {
     sourceLabelCount: new Set(sources.map((s) => s.label)).size,
     sources,
+    storedCopyBytesBySource: Object.fromEntries(sources.map((s) => [s.id, 0])),
     storagePolicy: { keepCopy: false, excludePatterns: [], estimatedCopyBytes: 0, storedCopyBytes: 0 },
   }
 }
@@ -200,8 +201,18 @@ function scriptedClient(sources: readonly Source[]): Scripted {
       getStepDetail: unbuilt,
       getCompareView: unbuilt,
       cancelScan: unbuilt,
-      previewStoragePolicy: unbuilt,
-      setStoragePolicy: unbuilt,
+      previewStoragePolicy: (params) => {
+        scripted.calls.push({ name: 'previewStoragePolicy', params })
+        return ok({ matchCount: params.excludePatterns.length === 0 ? 0 : 2, matchBytes: params.excludePatterns.length === 0 ? 0 : 48_200 })
+      },
+      setStoragePolicy: (params) => {
+        scripted.calls.push({ name: 'setStoragePolicy', params })
+        scripted.view = {
+          ...scripted.view,
+          storagePolicy: { ...scripted.view.storagePolicy, keepCopy: params.keepCopy, excludePatterns: [...params.excludePatterns] },
+        }
+        return ok(scripted.view.storagePolicy)
+      },
     },
   }
   return scripted
@@ -260,11 +271,99 @@ describe('the Sources screen', () => {
     expect(files?.className).toContain('text-right')
   })
 
-  it('reads "Estimated dollars use list prices." at the foot, with no plan window and no storage card', async () => {
+  it('reads "Estimated dollars use list prices." at the foot and shows the storage panel', async () => {
     await mount([DANA_CLAUDE])
     expect(screen.getByTestId('sources-footer').textContent).toBe(SOURCES_FOOTER)
     expect(SOURCES_FOOTER).toBe('Estimated dollars use list prices.')
-    expect(document.body.textContent).not.toMatch(/plan[- ]window|Keep a copy|Storage/i)
+    expect(screen.getByRole('heading', { level: 2, name: 'Storage' })).toBeTruthy()
+    expect(screen.getByRole('checkbox', { name: /Keep a copy/ }).getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByText('Tools prune old logs. Check this to keep history here. Leave unchecked to save space if you manage your own log retention.')).toBeTruthy()
+    expect(document.body.textContent).not.toMatch(/plan[- ]window/i)
+  })
+
+  it('shows the byte-first estimate and each source’s stored bytes', async () => {
+    const s = scriptedClient([DANA_CLAUDE, DANA_CODEX])
+    s.view = {
+      ...s.view,
+      storedCopyBytesBySource: { [DANA_CLAUDE.id]: 18_000, [DANA_CODEX.id]: 30_200 },
+      storagePolicy: { ...s.view.storagePolicy, estimatedCopyBytes: 2_400_000_000, storedCopyBytes: 48_200 },
+    }
+    render(<SourcesScreen client={s.client} clock={() => NOW} />)
+    await flush()
+    expect(screen.getByTestId('storage-estimate').textContent).toMatch(/^would use about 2,400,000,000 B \(2\.4 GB\)/)
+    expect(screen.getByTestId(`source-stored-copy-${DANA_CLAUDE.id}`).textContent).toBe('18 KB')
+    expect(screen.getByTestId(`source-stored-copy-${DANA_CODEX.id}`).textContent).toBe('30 KB')
+  })
+
+  it('shows a zero-byte estimate when there are no sources', async () => {
+    await mount([])
+    expect(screen.getByTestId('storage-estimate').textContent).toContain('would use about 0 B')
+  })
+
+  it('previews never-copy matches and their bytes before saving the pattern', async () => {
+    const s = await mount([DANA_CLAUDE])
+    const input = screen.getByRole('textbox', { name: 'Never copy pattern' })
+    await userEvent.type(input, 'private/**')
+    await flush()
+    expect(s.calls).toContainEqual({ name: 'previewStoragePolicy', params: { excludePatterns: ['private/**'] } })
+    expect(screen.getByTestId('storage-preview').textContent).toContain('2 files · 48,200 B (48 KB) would be deleted')
+    expect(s.calls.some((call) => call.name === 'setStoragePolicy')).toBe(false)
+    await userEvent.click(screen.getByRole('button', { name: 'Save never-copy list' }))
+    const dialog = screen.getByRole('dialog')
+    expect(within(dialog).getByText(/48,200 B \(48 KB\) would be deleted/)).toBeTruthy()
+    expect(s.calls.some((call) => call.name === 'setStoragePolicy')).toBe(false)
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete copies and save' }))
+    await flush()
+    expect(s.calls).toContainEqual({
+      name: 'setStoragePolicy',
+      params: { keepCopy: false, excludePatterns: ['private/**'], purgeStoredCopy: false },
+    })
+  })
+
+  it('shows inline validation for a blank pattern', async () => {
+    await mount([DANA_CLAUDE])
+    await userEvent.type(screen.getByRole('textbox', { name: 'Never copy pattern' }), '   ')
+    expect(screen.getByRole('alert').textContent).toBe('A never-copy pattern cannot be blank.')
+    expect(screen.getByRole('textbox', { name: 'Never copy pattern' }).getAttribute('aria-invalid')).toBe('true')
+  })
+
+  it('disables the copy policy checkbox while copies are being written', async () => {
+    const s = await mount([DANA_CLAUDE])
+    act(() => {
+      s.emit({ kind: 'copy-progress', bytesDone: 20_000, bytesTotal: 48_000 })
+    })
+    expect(screen.getByRole('checkbox', { name: /Keep a copy/ }).hasAttribute('disabled')).toBe(true)
+    expect(screen.getByTestId('storage-estimate').textContent).toContain('Copying 20 KB of 48 KB')
+  })
+
+  it('keeps unsaved never-copy edits out of the stop-copying decision', async () => {
+    const s = scriptedClient([DANA_CLAUDE])
+    s.view = {
+      ...s.view,
+      storagePolicy: { keepCopy: true, excludePatterns: ['saved/**'], estimatedCopyBytes: 2_400_000_000, storedCopyBytes: 48_200 },
+    }
+    render(<SourcesScreen client={s.client} clock={() => NOW} />)
+    await flush()
+    await userEvent.type(screen.getByRole('textbox', { name: 'Never copy pattern' }), 'draft/**')
+    await flush()
+    await userEvent.click(screen.getByRole('checkbox', { name: /Keep a copy/ }))
+    const dialog = screen.getByRole('dialog', { name: 'Stop keeping a copy?' })
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Keep existing copies' }))
+    await flush()
+    expect(s.calls).toContainEqual({
+      name: 'setStoragePolicy',
+      params: { keepCopy: false, excludePatterns: ['saved/**'], purgeStoredCopy: false },
+    })
+  })
+
+  it('shows the source error inline when a reader cannot answer', async () => {
+    const gone = source('D:\\gone\\logs', 'codex', { label: 'old-export', fileCount: 0, totalBytes: 0, status: 'error' })
+    const s = await mount([gone])
+    act(() => {
+      s.emit({ kind: 'scan-problem', scanId: SCAN, report: { sourceId: gone.id, path: gone.rootPath, problem: { kind: 'unreadable', reason: 'io' } } as never })
+    })
+    expect(within(rowOf(gone)).getByTestId('source-error-detail').textContent).toBe('(io)')
+    expect(within(rowOf(gone)).getByTestId('source-error-detail').getAttribute('title')).toContain('could not be read (io)')
   })
 
   it('shows scanning… with live progress during "Rescan all", a loading button, then the status again', async () => {

@@ -342,6 +342,8 @@ export interface CompareMetric {
 export interface SourcesView {
   readonly sourceLabelCount: number               // distinct Source.label values
   readonly sources: readonly Source[]
+  /** Bytes in complete stored copies, grouped by source id. */
+  readonly storedCopyBytesBySource: Readonly<Record<string, number>>
   readonly storagePolicy: StoragePolicy
 }
 export interface AddSourceRequest {

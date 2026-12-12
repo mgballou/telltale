@@ -1,23 +1,27 @@
-// `sources`: the Sources screen in the built app, on a fresh profile and your real logs.
+// `sources`: the Sources screen in the built app. Use --spec-dataset to avoid local logs.
 //
-//   node scripts/app-check.mjs sources
+//   node scripts/app-check.mjs sources --spec-dataset --timeout 300
 //
-// 1. Sources opens (the app itself opens on the Index). The fresh profile starts with your three WSL defaults; once the
-//    launch scan ends, the screen shows one row each: files and size right-aligned, the range as
-//    dates, last scan as relative time, and a status badge. Stills: during the launch scan and
-//    after it.
+// 1. Sources opens (the app itself opens on the Index). The fixture mode starts from a fictional
+//    profile; once its launch scan ends, the screen shows source rows and the storage panel.
 // 2. "Rescan all": the button shows loading, each row's badge reads `scanning…` with live
 //    progress, then its status again. A MutationObserver in the page logs every
 //    badge text with the page's time, so a change faster than a poll still shows.
-// 3. The footer reads "Estimated dollars use list prices." and nothing about plan windows, and
-//    no storage card shows.
+// 3. Storage can be enabled, shows stored bytes per source, previews a pattern, and asks before
+//    deleting matching stored copies. The fictional corpus is the only input in fixture mode.
 //
 // Registered by `scripts/app-check/checks/sources.ts`. Runs under Windows Node next to the app.
-// It prints counts, sizes, dates and timings, never a path below a root of yours. The stills hold
-// your paths: they stay in the output folder outside the repo.
+// In fixture mode it prints only fictional counts, sizes, dates and timings. Stills stay in the
+// output folder outside the repo.
 
 import { defineCheck } from '../app-check/check-api.ts'
 import type { CheckContext } from '../app-check/check-api.ts'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import { prepareCorpusProfile } from '../app-check-m2/corpus-check.ts'
+import type { Manifest } from '../app-check-m2/corpus.ts'
+import { MANIFEST } from '../app-check-m2/corpus.ts'
 
 export interface RowSeen {
   readonly id: string
@@ -46,6 +50,9 @@ export interface ScreenSeen {
   readonly headers: readonly { readonly text: string; readonly align: string }[]
   readonly warnColor: string
   readonly badColor: string
+  readonly storageHeading: string
+  readonly storageEstimate: string
+  readonly keepCopyChecked: string | null
 }
 
 // The page code is a string: the checks compile without DOM types.
@@ -84,6 +91,7 @@ const READ_SCREEN = `(() => {
   })
   const rescan = [...document.querySelectorAll('[data-testid="sources-actions"] button')].find((b) => b.textContent.includes('Rescan all'))
   const headers = table === null ? [] : [...table.querySelectorAll('thead th')].map((th) => ({ text: th.textContent ?? '', align: getComputedStyle(th).textAlign }))
+  const keepCopy = document.querySelector('[data-testid="storage-panel"] [role="checkbox"]')
   return {
     rows,
     heading: document.querySelector('[data-testid="screen-sources"] h1')?.textContent ?? '',
@@ -93,6 +101,9 @@ const READ_SCREEN = `(() => {
     headers,
     warnColor: colorOf('--rx-warn'),
     badColor: colorOf('--rx-bad'),
+    storageHeading: document.querySelector('#storage-panel-title')?.textContent ?? '',
+    storageEstimate: document.querySelector('[data-testid="storage-estimate"]')?.textContent ?? '',
+    keepCopyChecked: keepCopy?.getAttribute('aria-checked') ?? null,
   }
 })()`
 
@@ -201,9 +212,17 @@ export async function waitForLaunchScan(ctx: CheckContext, rows: number): Promis
 const RUNNERS = ['Antigravity', 'Claude Code', 'Codex']
 
 export default defineCheck({
-  description: 'The Sources screen on a fresh profile and your real logs: one row per default, right-aligned files and size, dates, relative last scan, badges; Rescan all with live progress; the footer.',
+  description: 'The Sources screen with its storage panel, source error rows, live scan progress and footer. Use --spec-dataset to write and scan only the fictional corpus.',
+  flags: ['--spec-dataset'],
+  prepare(profile, args) {
+    if (args.includes('--spec-dataset')) prepareCorpusProfile(profile, args)
+  },
   async run(ctx) {
+    const spec = ctx.args.includes('--spec-dataset')
     const machine = (process.env['COMPUTERNAME'] ?? '').trim()
+    const roots = spec
+      ? (JSON.parse(readFileSync(join(ctx.profile, 'corpus', MANIFEST), 'utf8')) as Manifest).roots.length
+      : 3
     await ctx.step('Sources opens', async () => {
       await openSources(ctx)
       const s = await readScreen(ctx)
@@ -211,11 +230,11 @@ export default defineCheck({
       await watchStatus(ctx)
     })
 
-    const launch = await ctx.step('the launch scan of your three defaults settles', () => waitForLaunchScan(ctx, 3))
+    const launch = await ctx.step('the launch scan settles', () => waitForLaunchScan(ctx, roots))
 
-    await ctx.step('one row per default: right-aligned files and size, dates, relative last scan, a badge', async () => {
+    await ctx.step('one row per source: right-aligned files, size and stored bytes, dates, relative last scan, a badge', async () => {
       const runners = launch.rows.map((r) => r.runner).sort()
-      if (JSON.stringify(runners) !== JSON.stringify(RUNNERS)) throw new Error(`The rows' runners are ${runners.join(', ')}`)
+      if (!spec && JSON.stringify(runners) !== JSON.stringify(RUNNERS)) throw new Error(`The rows' runners are ${runners.join(', ')}`)
       for (const r of launch.rows) {
         if (r.filesAlign !== 'right' || r.sizeAlign !== 'right') throw new Error(`${r.runner}: files ${r.filesAlign}, size ${r.sizeAlign}`)
         if (!/^[\d,]+$/.test(r.files) || !/^\d+(\.\d)? (B|KB|MB|GB|TB)$/.test(r.size)) throw new Error(`${r.runner}: files "${r.files}", size "${r.size}"`)
@@ -228,7 +247,7 @@ export default defineCheck({
         ctx.info(r.runner, `${r.files} files, ${r.size}, ${r.range}, last scan ${r.lastScan}, status ${r.status} (${r.tone}), label ${label}, row ${String(r.height)}px`)
       }
       const right = launch.headers.filter((h) => h.align === 'right').map((h) => h.text)
-      if (JSON.stringify(right) !== JSON.stringify(['files', 'size'])) throw new Error(`Right-aligned headers: ${right.join(', ')}`)
+      if (JSON.stringify(right) !== JSON.stringify(['files', 'size', 'stored'])) throw new Error(`Right-aligned headers: ${right.join(', ')}`)
       ctx.info('still', await ctx.screenshot('sources'))
     })
 
@@ -246,7 +265,7 @@ export default defineCheck({
           shot = true
           ctx.info('during the rescan', await ctx.screenshot('sources-rescan'))
         }
-        return settled(s, 3) ? s : undefined
+        return settled(s, roots) ? s : undefined
       })
       ctx.timing('click to every row settled', Date.now() - t0)
       const log = await statusLog(ctx, from)
@@ -269,11 +288,49 @@ export default defineCheck({
       if (!log.some((e) => SCANNING_WITH_PROGRESS.test(e.text))) throw new Error('No row showed progress while it scanned')
     })
 
-    await ctx.step('the footer reads the list-price line, with no plan window and no storage card', async () => {
+    await ctx.step('the footer and storage panel show their current policy and estimate', async () => {
       const s = await readScreen(ctx)
       if (s.footer !== 'Estimated dollars use list prices.') throw new Error(`The footer reads ${JSON.stringify(s.footer)}`)
-      if (/plan[- ]window|Keep a copy|Storage/i.test(s.text)) throw new Error('The screen mentions plan windows or storage')
-      ctx.info('footer', s.footer)
+      if (s.storageHeading !== 'Storage') throw new Error(`Storage heading reads ${JSON.stringify(s.storageHeading)}`)
+      if (s.keepCopyChecked !== 'false') throw new Error(`Keep a copy is ${JSON.stringify(s.keepCopyChecked)}`)
+      if (!s.storageEstimate.startsWith('would use about ')) throw new Error(`Storage estimate reads ${JSON.stringify(s.storageEstimate)}`)
+      if (/plan[- ]window/i.test(s.text)) throw new Error('The screen mentions plan windows')
+      ctx.info('footer and storage panel', `${s.footer}; ${s.storageEstimate}; copy=${s.keepCopyChecked}`)
     })
+
+    if (spec) {
+      await ctx.step('Keep a copy stores fixture files and reports source totals', async () => {
+        await ctx.page.getByRole('checkbox', { name: 'Keep a copy in app storage' }).check()
+        await until('stored bytes to appear for a fixture source', 60, async () => {
+          const hasStored = await ctx.page.evaluate(() =>
+            [...document.querySelectorAll('[data-testid^="source-stored-copy-"]')].some((node) => node.textContent !== '0 B'),
+          )
+          return hasStored ? true : undefined
+        })
+        const enabled = await readScreen(ctx)
+        if (enabled.keepCopyChecked !== 'true') throw new Error('Keep a copy did not stay checked')
+        ctx.info('copy state', 'enabled; at least one fixture source shows stored bytes')
+        ctx.info('still', await ctx.screenshot('sources-copy-on'))
+      })
+
+      await ctx.step('a matching never-copy preview shows before confirmation', async () => {
+        const pattern = ctx.page.getByRole('textbox', { name: 'Never copy pattern' })
+        await pattern.fill('*.jsonl')
+        const preview = await until('the matching copy preview', 30, async () => {
+          const locator = ctx.page.getByTestId('storage-preview')
+          const text = await locator.textContent()
+          return text !== null && /would be deleted/.test(text) ? text : undefined
+        })
+        if (!/[1-9][\d,]* (file|files)/.test(preview)) throw new Error(`No fixture copies matched: ${preview}`)
+        ctx.info('preview', 'a fictional pattern matched stored copies; confirmation is still required')
+        ctx.info('still', await ctx.screenshot('sources-pattern-preview'))
+        await ctx.page.getByRole('button', { name: 'Save never-copy list' }).click()
+        const dialog = ctx.page.getByRole('dialog', { name: 'Delete matching stored copies?' })
+        await dialog.waitFor()
+        if (!(await dialog.textContent())?.includes('would be deleted')) throw new Error('The confirmation did not repeat the matched count and bytes')
+        ctx.info('still', await ctx.screenshot('sources-pattern-confirm'))
+        await dialog.getByRole('button', { name: 'Cancel' }).click()
+      })
+    }
   },
 })

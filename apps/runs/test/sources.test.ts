@@ -628,7 +628,11 @@ describe('the source calls', () => {
     const stored = opened.copies().filter((row) => row.complete)
     expect(stored.length).toBeGreaterThan(0)
     expect(stored.every((row) => row.stored.startsWith('sources/'))).toBe(true)
-    expect((await view(h)).storagePolicy.storedCopyBytes).toBe(stored.reduce((n, row) => n + row.sizeBytes, 0))
+    const storedView = await view(h)
+    expect(storedView.storagePolicy.storedCopyBytes).toBe(stored.reduce((n, row) => n + row.sizeBytes, 0))
+    expect(storedView.storedCopyBytesBySource).toEqual(Object.fromEntries(
+      [...new Set(stored.map((row) => row.sourceId))].map((id) => [id, stored.filter((row) => row.sourceId === id).reduce((n, row) => n + row.sizeBytes, 0)]),
+    ))
 
     const pattern = stored[0]?.original
     if (pattern === undefined) throw new Error('no copied file to preview')

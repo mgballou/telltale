@@ -921,7 +921,12 @@ export class ReaderService {
       case 'getSourcesView': {
         const request = checkNoParams(params)
         if (!request.ok) return request
-        return { ok: true, value: sourcesViewOf(this.#view(), await this.#storageViewPolicy()) }
+        const copies = await this.#copies()
+        const storedCopyBytesBySource: Record<string, number> = {}
+        for (const row of copies?.copies() ?? []) {
+          if (row.complete) storedCopyBytesBySource[row.sourceId] = (storedCopyBytesBySource[row.sourceId] ?? 0) + row.sizeBytes
+        }
+        return { ok: true, value: sourcesViewOf(this.#view(), await this.#storageViewPolicy(), storedCopyBytesBySource) }
       }
       case 'addSource': {
         const request = checkAddSource(params)
