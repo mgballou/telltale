@@ -158,16 +158,31 @@ export default defineCheck({
     })
 
     await ctx.step('after a reload, removing the fixture folder releases its slot', async () => {
-      await ctx.page.reload()
-      await openPage(ctx)
+      const reloadedAt = Date.now()
+      const deadline = reloadedAt + ctx.timeoutSeconds * 1000
+      await ctx.page.evaluate("window.location.hash = '#/readouts'")
+      await ctx.page.reload({ timeout: 30_000 })
+      await ctx.page.getByTestId('scan-readout').waitFor({ timeout: 30_000 })
+      let scanEvents = await marksFrom(ctx, 'runs:reader-event', 0)
+      while (!scanEvents.some((mark) => mark.detail['kind'] === 'scan-finished')) {
+        if (Date.now() > deadline) throw new Error('The reader did not finish its launch rescan after the reload')
+        await sleep(250)
+        scanEvents = await marksFrom(ctx, 'runs:reader-event', 0)
+      }
+      ctx.timing('reload to the launch rescan finishing', Date.now() - reloadedAt)
+      const beforeRemove = fieldOf(ctx.profile)
+      if (beforeRemove === null) throw new Error('No saved layout was available after the reload rescan')
+      for (const [pid, c] of added.centers) {
+        const now = beforeRemove.centers.get(pid)
+        if (now?.x !== c.x || now.y !== c.y) throw new Error('A live center moved across the reload')
+      }
+
       // The app saves the index only when it changes, so make it change: remove the fixture
       // source. Its project releases its slot, and every other center must read back the same.
       const id = fixtureSourceId(ctx.profile)
       await ctx.page.evaluate("window.location.hash = '#/readouts'")
       await ctx.page.getByTestId('sources-id').fill(id)
       // The reload's launch rescan refuses a remove until it ends: try again until it takes.
-      const reloadedAt = Date.now()
-      const deadline = Date.now() + ctx.timeoutSeconds * 1000
       for (;;) {
         await ctx.page.getByTestId('sources-remove').click()
         await sleep(300)
@@ -177,8 +192,10 @@ export default defineCheck({
         await sleep(1000)
       }
       ctx.timing('reload to the launch rescan letting a remove through', Date.now() - reloadedAt)
-      const scanLine = /scan done in [\d.]+ s/.exec(await ctx.page.getByTestId('scan-readout').innerText())
-      if (scanLine !== null) ctx.info('launch rescan after the reload', scanLine[0])
+      const launchFinish = scanEvents.find((mark) => mark.detail['kind'] === 'scan-finished')
+      if (launchFinish !== undefined) {
+        ctx.info('launch rescan after the reload', `${String(launchFinish.detail['outcome'])} in ${(Number(launchFinish.detail['elapsed']) / 1000).toFixed(1)} s`)
+      }
       for (const m of await marksFrom(ctx, 'runs:reader-note', 0)) {
         if (m.detail['kind'] !== 'wsl-scanned') continue
         const d = m.detail

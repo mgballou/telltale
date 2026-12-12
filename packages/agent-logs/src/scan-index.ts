@@ -918,7 +918,14 @@ export class ScanIndex {
     }
 
     // The snapshot's own layout is another index's: centers here are this index's to give.
-    this.#place(true)
+    // An adoption can overlap a scan that temporarily cleared another source's entries.
+    // Release only slots belonging to projects removed from the adopted sources; pruning
+    // every currently absent project here would discard those in-progress scan slots.
+    const activeProjects = new Set([...this.#entries.values()].map((entry) => entry.projectId))
+    for (const entry of before.values()) {
+      if (!activeProjects.has(entry.projectId)) this.#layout.delete(entry.projectId)
+    }
+    this.#place()
 
     const changed: RunId[] = []
     const removed: RunId[] = []
