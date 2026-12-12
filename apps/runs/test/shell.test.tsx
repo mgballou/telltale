@@ -142,6 +142,7 @@ function scriptedClient(): Scripted {
       removeSource: unbuilt,
       rescanSources: unbuilt,
       cancelScan: unbuilt,
+      previewStoragePolicy: unbuilt,
       setStoragePolicy: unbuilt,
     },
   }

@@ -5,6 +5,7 @@
 // `EventMessage` out) and the bridge to the window (`bridge.ts`).
 
 import type { ReaderEvent } from './api'
+import { CopyStore } from 'agent-logs'
 import type { Port } from './bridge'
 import { workerBridge } from './bridge'
 import { scanFiles } from './scan-files'
@@ -22,6 +23,11 @@ const defaultClocks: WorkerClocks = { clock: () => performance.now(), now: () =>
 /** `copies` reads the logs kept in app storage; the app's worker passes none until it writes any. */
 export function runReaderWorker(port: Port, clocks: WorkerClocks = defaultClocks, copies?: ReaderPorts['copies']): ReaderService {
   const bridge = workerBridge(port)
+  let copyStore: ReturnType<NonNullable<ReaderPorts['copies']>> | null = null
+  const appCopies: NonNullable<ReaderPorts['copies']> = copies ?? (() => {
+    copyStore ??= bridge.storageRoot().then((root) => CopyStore.open(bridge.storageDisk, root))
+    return copyStore
+  })
   const service = new ReaderService({
     files: ({ signal, mode }) => scanFiles(bridge, { signal, acrossFiles: mode === 'full' }),
     host: bridge.host,
@@ -45,7 +51,7 @@ export function runReaderWorker(port: Port, clocks: WorkerClocks = defaultClocks
       defaults: () => bridge.defaults(),
     },
     wsl: bridge.wsl,
-    ...(copies === undefined ? {} : { copies }),
+    copies: appCopies,
   })
 
   port.addEventListener('message', (event) => {
