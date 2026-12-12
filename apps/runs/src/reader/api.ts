@@ -46,6 +46,7 @@ export interface ReaderCalls {
   rescanSources:    { params: RescanRequest;        result: ScanTicket }
   cancelScan:       { params: CancelScanRequest;    result: { readonly cancelled: boolean } }
   getScanStatus:    { params: NoParams;             result: ScanStatus | null }
+  previewStoragePolicy: { params: StoragePolicyPreviewRequest; result: StoragePolicyPreview }
   setStoragePolicy: { params: StoragePolicyRequest; result: StoragePolicy }
 }
 export type CallName = keyof ReaderCalls
@@ -348,6 +349,8 @@ export interface CompareMetric {
 export interface SourcesView {
   readonly sourceLabelCount: number               // distinct Source.label values
   readonly sources: readonly Source[]
+  /** Bytes in complete stored copies, grouped by source id. */
+  readonly storedCopyBytesBySource: Readonly<Record<string, number>>
   readonly storagePolicy: StoragePolicy
 }
 export interface AddSourceRequest {
@@ -382,6 +385,9 @@ export interface StoragePolicyRequest {
   /** Required when keepCopy goes from true to false: delete what is stored, or keep it and stop adding. */
   readonly purgeStoredCopy: boolean
 }
+/** A non-destructive count of the stored copies a proposed never-copy list will remove. */
+export interface StoragePolicyPreviewRequest { readonly excludePatterns: readonly string[] }
+export interface StoragePolicyPreview { readonly matchCount: number; readonly matchBytes: number }
 // result: StoragePolicy, with estimatedCopyBytes worked out again from the index
 export type ReaderEvent =
   | { readonly kind: 'scan-started'; readonly scanId: ScanId; readonly sourceIds: readonly SourceId[]; readonly mode: 'incremental' | 'full' }

@@ -37,6 +37,8 @@ export interface SourcesTableLiveProps {
   readonly rootErrors?: ReadonlyMap<SourceId, FileAccessReason>;
   /** Sources whose rescan was asked for and has not started yet: their rescan button spins. */
   readonly rescanning?: ReadonlySet<SourceId>;
+  /** Bytes in complete stored copies, grouped by source id. */
+  readonly storedCopyBytesBySource?: Readonly<Record<string, number>>;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -245,6 +247,7 @@ export function SourcesTable({
   progress,
   rootErrors,
   rescanning,
+  storedCopyBytesBySource,
   now = Date.now(),
 }: SourcesTableProps & SourcesTableLiveProps & { readonly now?: number }) {
   const [removing, setRemoving] = useState<Source | null>(null)
@@ -303,11 +306,25 @@ export function SourcesTable({
       renderCell: (s) => {
         const shown = statusOf(s, progress?.get(s.id), rootErrors?.get(s.id))
         return (
-          <span data-testid="source-status" data-status={s.status}>
-            <Badge label={shown.label} tone={shown.tone} {...(shown.detail === undefined ? {} : { detailTooltip: shown.detail })} />
-          </span>
+          <>
+            <span data-testid="source-status" data-status={s.status}>
+              <Badge label={shown.label} tone={shown.tone} {...(shown.detail === undefined ? {} : { detailTooltip: shown.detail })} />
+            </span>
+            {s.status === 'error' && shown.detail !== undefined ? (
+              <span className="ml-1 text-micro text-bad" title={shown.detail} data-testid="source-error-detail">
+                ({rootErrors?.get(s.id) ?? 'io'})
+              </span>
+            ) : null}
+          </>
         )
       },
+    },
+    {
+      id: 'storedCopy',
+      header: 'stored',
+      align: 'right',
+      width: '86px',
+      renderCell: (s) => <span data-testid={`source-stored-copy-${s.id}`}>{formatBytes(storedCopyBytesBySource?.[s.id] ?? 0)}</span>,
     },
     {
       id: 'actions',

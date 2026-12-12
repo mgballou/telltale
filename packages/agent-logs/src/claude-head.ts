@@ -103,6 +103,9 @@ export function claudeLogPathOf(relative: string): ClaudeLogPath | null {
 
 /* ------------------------------------------------------------------ meta -- */
 
+/** `agent-<id>.meta.json`, beside the transcript `agent-<id>.jsonl`. */
+export const claudeMetaPathOf = (transcript: AbsPath): AbsPath => absPath(`${transcript.slice(0, -'.jsonl'.length)}.meta.json`)
+
 /** What `agent-<id>.meta.json` says about where a sub-agent sits. */
 export interface ClaudeAgentMeta {
   readonly agentType: Fact<string>
@@ -403,7 +406,7 @@ async function agentMetaBeside(
   files: FileAccess,
   transcript: AbsPath,
 ): Promise<ClaudeAgentMeta | null> {
-  const metaPath = absPath(`${transcript.slice(0, -'.jsonl'.length)}.meta.json`)
+  const metaPath = claudeMetaPathOf(transcript)
   try {
     const info = await files.stat(metaPath)
     if (info === null || info.isDirectory) return null

@@ -18,8 +18,8 @@
 // distro has no Node, the reader falls back to reading the share itself. A launch with a
 // saved source list waits on nothing in WSL, so the index shows from the snapshot at once.
 
-import { absPath, duration, FileAccessError, instant, readStepDetail, ScanIndex, scanIndexSnapshotOf } from 'agent-logs'
-import type { AbsPath, FileAccess, Project, RunId, RunRecord, ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate, Source, SourceId, Step, StepId, StepSource } from 'agent-logs'
+import { absPath, copyPlanOf, duration, FileAccessError, instant, readStepDetail, ScanIndex, scanIndexSnapshotOf, StorageError, StorageGuardError, withStoredCopies } from 'agent-logs'
+import type { AbsPath, CopyStore, FileAccess, Project, RunId, RunRecord, ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate, Source, SourceId, Step, StepId, StepSource, StorageHome, StoragePolicy, StoredCopies } from 'agent-logs'
 
 import type {
   ApiError,
@@ -33,6 +33,7 @@ import type {
   ScanId,
   ScanStatus,
   ScanTicket,
+  StoragePolicyRequest,
 } from './api'
 import type { SourceFolder, SourceRunner } from './bridge'
 import type { SourceHost } from './host'
@@ -44,6 +45,7 @@ import {
   conflictOf,
   defaultLabelOf,
   EMPTY_CONFIG,
+  DEFAULT_STORAGE_POLICY,
   encodeSourcesConfig,
   HEALTHY,
   mapEntries,
@@ -67,6 +69,10 @@ import { checkSearchRequest, SearchIndex } from './search'
 import { checkCancelScan, checkNoParams, checkRescan, scanId } from './wire'
 import type { WslJobSource } from './wsl-job'
 import { lineOf, NO_WSL_READER } from './wsl-job'
+import { checkStoragePolicy, checkStoragePolicyPreview } from './sources/requests'
+
+/** CopyStore operations the service needs; the adapter owns its app-data storage root. */
+export type ReaderCopies = StoredCopies & Pick<CopyStore, 'copy' | 'copies' | 'matching' | 'remove' | 'storedCopyBytes'>
 
 /** The snapshot file, as bytes. An empty array means there is none yet. */
 export interface SnapshotStore {
@@ -186,6 +192,11 @@ export interface ReaderPorts {
   readonly sources: SourcesPort
   /** The reader inside WSL; without it, WSL sources are read over the share. */
   readonly wsl?: WslReaderPort
+  /**
+   * The logs kept in app storage. Where an original is gone, its copy is read instead, so a
+   * pruned run stays in the index and opens in full. Without it, only originals are read.
+   */
+  readonly copies?: () => Promise<ReaderCopies>
 }
 
 /** At most this many `scan-progress` events a second. */
@@ -364,6 +375,8 @@ export class ReaderService {
   /** Writes of the config and the snapshot, one at a time. */
   #writes: Promise<void> = Promise.resolve()
   #scan: RunningScan | null = null
+  /** One background copy or purge at a time. */
+  #copyTask: Promise<void> | null = null
   #scanCount = 0
   /** Sources waiting for the running scan to end, and the mode they asked for. */
   #queued = new Map<SourceId, Mode>()
@@ -403,8 +416,9 @@ export class ReaderService {
   /** Settles when the running scan, and any it queued, are over. */
   async idle(): Promise<void> {
     await this.#ready
-    while (this.#scan !== null || this.#addTimer !== null) {
+    while (this.#scan !== null || this.#addTimer !== null || this.#copyTask !== null) {
       if (this.#scan !== null) await this.#scan.done
+      else if (this.#copyTask !== null) await this.#copyTask
       else await new Promise((resolve) => setTimeout(resolve, ADD_SETTLE_MS))
     }
   }
@@ -615,7 +629,7 @@ export class ReaderService {
       if (opened) this.#openedForRecords.add(source.id)
     }
     const controller = new AbortController()
-    const files = this.ports.files({ signal: controller.signal, mode: 'incremental' })
+    const files = await this.#files({ signal: controller.signal, mode: 'incremental' })
     let progress = { done: 0, total: 0 }
     // A holder, since the callback below sets it.
     const ticker: { id: ReturnType<typeof setInterval> | null } = { id: null }
@@ -669,6 +683,20 @@ export class ReaderService {
     }
   }
 
+  /** The stored copies; `undefined` without any, or when the storage folder cannot be read. */
+  async #copies(): Promise<ReaderCopies | undefined> {
+    return this.ports.copies?.().catch(() => undefined)
+  }
+
+  /** One scan's or one read's view of the logs, with the stored copies behind them. */
+  async #files(options: Parameters<ReaderPorts['files']>[0]): Promise<ReturnType<ReaderPorts['files']>> {
+    const files = this.ports.files(options)
+    const copies = await this.#copies()
+    if (copies === undefined) return files
+    const both = withStoredCopies(files, copies)
+    return files.counts === undefined ? both : { ...both, counts: files.counts }
+  }
+
   #view(): readonly Source[] {
     const sums = this.#index.sourceSummaries()
     const scanning = this.#scanningIds()
@@ -679,6 +707,70 @@ export class ReaderService {
     const found = this.#view().find((x) => x.id === id)
     if (found === undefined) throw new Error(`source ${id} is not saved`)
     return found
+  }
+
+  #storageHomes(): readonly StorageHome[] {
+    const seen = new Set<string>()
+    return this.#config.sources.flatMap((entry) => {
+      if (entry.host?.kind !== 'wsl') return []
+      const folder = `home-${entry.host.distro.toLowerCase().replace(/[^a-z0-9._-]/g, '-')}`
+      const key = `${folder}\0${entry.host.home}`
+      if (seen.has(key)) return []
+      seen.add(key)
+      return [{ folder, path: absPath(entry.host.home) }]
+    })
+  }
+
+  #copyPlan(patterns: readonly string[]) {
+    return copyPlanOf(this.#index.snapshot(), this.#view(), this.#storageHomes(), patterns)
+  }
+
+  async #requireCopies(): Promise<ReaderCopies> {
+    if (this.ports.copies === undefined) throw new StorageError('App storage is unavailable.')
+    return this.ports.copies()
+  }
+
+  async #storageViewPolicy(): Promise<StoragePolicy> {
+    const saved = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
+    const plan = this.#copyPlan(saved.excludePatterns)
+    const copies = await this.#copies()
+    return {
+      ...saved,
+      estimatedCopyBytes: plan.estimatedCopyBytes,
+      storedCopyBytes: copies?.storedCopyBytes ?? 0,
+    }
+  }
+
+  #queueCopy(work: () => Promise<void>): void {
+    const previous = this.#copyTask ?? Promise.resolve()
+    const queued = previous
+      .then(work)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.#copyTask === queued) this.#copyTask = null
+      })
+    this.#copyTask = queued
+  }
+
+  #copyEligible(): void {
+    if (!(this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY).keepCopy) return
+    this.#queueCopy(async () => {
+      const copies = await this.#requireCopies()
+      const plan = this.#copyPlan((this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY).excludePatterns)
+      const controller = new AbortController()
+      const files = this.ports.files({ signal: controller.signal, mode: 'incremental' })
+      try {
+        await copies.copy(files, plan, {
+          clock: this.ports.clock,
+          onProgress: ({ bytesDone, bytesTotal }) => {
+            this.ports.emit({ kind: 'copy-progress', bytesDone, bytesTotal })
+          },
+        })
+      } finally {
+        controller.abort()
+      }
+      this.ports.emit({ kind: 'sources-changed' })
+    })
   }
 
   /** Answers one call. Never throws: every failure is an `ApiError`. */
@@ -696,6 +788,7 @@ export class ReaderService {
       }
       return { id, ok: true, result: answer.value, meta }
     } catch (thrown) {
+      if (thrown instanceof StorageError || thrown instanceof StorageGuardError) return fail({ kind: 'storage-failed', why: reasonOf(thrown) })
       return fail({ kind: 'internal', why: reasonOf(thrown) })
     }
   }
@@ -780,7 +873,7 @@ export class ReaderService {
         const step = lookup.steps.get(stepId)
         const source = lookup.sources.get(stepId)
         if (step === undefined || source === undefined) return { ok: false, error: { kind: 'not-found', what: 'step', id: stepId } }
-        const files = this.ports.files({ signal: new AbortController().signal, mode: 'incremental' })
+        const files = await this.#files({ signal: new AbortController().signal, mode: 'incremental' })
         let detail
         try {
           detail = await readStepDetail(files, source)
@@ -834,7 +927,12 @@ export class ReaderService {
       case 'getSourcesView': {
         const request = checkNoParams(params)
         if (!request.ok) return request
-        return { ok: true, value: sourcesViewOf(this.#view()) }
+        const copies = await this.#copies()
+        const storedCopyBytesBySource: Record<string, number> = {}
+        for (const row of copies?.copies() ?? []) {
+          if (row.complete) storedCopyBytesBySource[row.sourceId] = (storedCopyBytesBySource[row.sourceId] ?? 0) + row.sizeBytes
+        }
+        return { ok: true, value: sourcesViewOf(this.#view(), await this.#storageViewPolicy(), storedCopyBytesBySource) }
       }
       case 'addSource': {
         const request = checkAddSource(params)
@@ -849,8 +947,19 @@ export class ReaderService {
       case 'removeSource': {
         const request = checkRemoveSource(params)
         if (!request.ok) return request
-        // `deleteStoredCopy` is accepted and has nothing to delete until the app keeps a copy.
-        return this.#removeSource(request.value.sourceId)
+        return this.#removeSource(request.value.sourceId, request.value.deleteStoredCopy)
+      }
+      case 'previewStoragePolicy': {
+        const request = checkStoragePolicyPreview(params)
+        if (!request.ok) return request
+        const copies = await this.#copies()
+        const matched = copies?.matching(request.value.excludePatterns, this.#index.snapshot())
+        return { ok: true, value: { matchCount: matched?.files ?? 0, matchBytes: matched?.bytes ?? 0 } }
+      }
+      case 'setStoragePolicy': {
+        const request = checkStoragePolicy(params)
+        if (!request.ok) return request
+        return this.#setStoragePolicy(request.value)
       }
       default:
         return { ok: false, error: { kind: 'internal', why: `${call} is not built yet` } }
@@ -929,13 +1038,42 @@ export class ReaderService {
   }
 
   /** Drops the source from the config and its runs from the index; never touches the folder (api `removeSource`). */
-  async #removeSource(id: SourceId): Promise<Answer<'removeSource'>> {
+  async #setStoragePolicy(request: StoragePolicyRequest): Promise<Answer<'setStoragePolicy'>> {
+    const previous = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
+    const copies = await this.#requireCopies()
+    const matches = copies.matching(request.excludePatterns, this.#index.snapshot())
+    const stored = !request.keepCopy && request.purgeStoredCopy
+      ? copies.copies().map((row) => row.stored)
+      : matches.stored
+    const next = { keepCopy: request.keepCopy, excludePatterns: request.excludePatterns }
+    this.#setConfig({ ...this.#config, storagePolicy: next })
+    try {
+      await this.#writeConfig()
+    } catch (thrown) {
+      this.#setConfig({ ...this.#config, storagePolicy: previous })
+      throw thrown
+    }
+    if (stored.length > 0) {
+      this.#queueCopy(async () => {
+        await copies.remove(stored)
+        this.ports.emit({ kind: 'sources-changed' })
+      })
+    }
+    this.ports.emit({ kind: 'sources-changed' })
+    if (request.keepCopy) this.#copyEligible()
+    return { ok: true, value: await this.#storageViewPolicy() }
+  }
+
+  async #removeSource(id: SourceId, deleteStoredCopy: boolean): Promise<Answer<'removeSource'>> {
     const entry: SourceEntry | undefined = this.#config.sources.find((e) => e.id === id)
     if (entry === undefined) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
     const scan = this.#scan
     if (scan !== null && !scan.readDone && scan.sources.some((x) => x.id === id)) {
       return { ok: false, error: { kind: 'scan-running', scanId: scan.id } }
     }
+    const copies = deleteStoredCopy ? await this.#requireCopies() : undefined
+    const sourceCopies = copies?.copies().filter((row) => row.sourceId === id) ?? []
+    const freedBytes = sourceCopies.filter((row) => row.complete).reduce((n, row) => n + row.sizeBytes, 0)
     this.#queued.delete(id)
     this.#added.delete(id)
     this.#setConfig(withoutSource(this.#config, id))
@@ -948,7 +1086,13 @@ export class ReaderService {
       void this.#serial(() => this.#save())
     }
     this.ports.emit({ kind: 'sources-changed' })
-    return { ok: true, value: { removedRunCount: removal.removedRunIds.length, freedBytes: 0 } }
+    if (copies !== undefined && sourceCopies.length > 0) {
+      this.#queueCopy(async () => {
+        await copies.remove(sourceCopies.map((row) => row.stored))
+        this.ports.emit({ kind: 'sources-changed' })
+      })
+    }
+    return { ok: true, value: { removedRunCount: removal.removedRunIds.length, freedBytes } }
   }
 
   #status(): ScanStatus | null {
@@ -1059,7 +1203,7 @@ export class ReaderService {
       },
     )
 
-    const files = this.ports.files({ signal: scan.controller.signal, mode: scan.mode })
+    const files = await this.#files({ signal: scan.controller.signal, mode: scan.mode })
     let update: ScanUpdate | null = null
     let outcome: 'done' | 'cancelled' | 'failed' = 'done'
     let error: ApiError | undefined
@@ -1168,6 +1312,9 @@ export class ReaderService {
     if (port === undefined) return await inApp(group)
     const t0 = this.ports.clock()
     const ids = group.map((s) => s.id)
+    const copies = await this.#copies()
+    /** The runs the reader in WSL no longer finds, but the app holds a copy of. */
+    const retain = copies === undefined ? undefined : (path: AbsPath): boolean => copies.copyOf(path) !== null
     const note = (outcome: Extract<ReaderNote, { kind: 'wsl-scanned' }>['outcome'], why: string, done?: Record<string, unknown>): void => {
       const n = (k: string): number => (typeof done?.[k] === 'number' ? done[k] : 0)
       this.ports.note({
@@ -1195,7 +1342,7 @@ export class ReaderService {
       const wanted = new Set<SourceId>(ids)
       if (!this.#index.entries().some((e) => wanted.has(e.sourceId))) {
         const saved = await port.readIndex(distro).then(snapshotOf, () => null)
-        if (saved !== null) return { ...this.#index.adoptSources(saved, ids), problems }
+        if (saved !== null) return { ...this.#index.adoptSources(saved, ids, retain), problems }
       }
       return { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems }
     }
@@ -1247,7 +1394,7 @@ export class ReaderService {
       return await unreachable(`its index could not be read: ${reasonOf(thrown)}`)
     }
     if (snapshot === null) return unreachable('its index is not a snapshot')
-    const adopted = this.#index.adoptSources(snapshot, ids)
+    const adopted = this.#index.adoptSources(snapshot, ids, retain)
     if (last.type === 'busy') {
       // Another reader holds the distro's index (an app opened twice): take what it last saved.
       note('busy', `pid ${String(last.pid)}`)
@@ -1275,6 +1422,7 @@ export class ReaderService {
     this.#setConfig(mapEntries(this.#config, (e) => (ids.has(e.id) ? { ...e, lastScannedAt: at } : e)))
     await this.#writeConfig().catch(() => undefined)
     this.ports.emit({ kind: 'sources-changed' })
+    this.#copyEligible()
   }
 
   #changed(projectIds: Extract<ReaderEvent, { kind: 'index-changed' }>['projectIds'], runIds: Extract<ReaderEvent, { kind: 'index-changed' }>['runIds']): void {

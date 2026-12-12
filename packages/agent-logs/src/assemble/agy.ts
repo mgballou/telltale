@@ -50,6 +50,8 @@ export async function agySessionFile(
       mtimeMs: info.mtimeMs,
       byteOffset: 0,
       isSubAgentFile: head.head.lineage.kind === 'sub-agent',
+      cwds: head.head.cwd.kind === 'read' ? [head.head.cwd.value] : [],
+      metaBytes: 0,
       malformedLineCount: 0,
       unknownEventCount: 0,
       cachedAt,

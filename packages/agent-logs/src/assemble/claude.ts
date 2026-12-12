@@ -8,7 +8,7 @@
  * Written new. Pure: every read goes through `FileAccess`.
  */
 
-import { claudeLogPathOf, readClaudeHeadFile } from '../claude-head.js'
+import { claudeLogPathOf, claudeMetaPathOf, readClaudeHeadFile } from '../claude-head.js'
 import type { EventTally } from '../events/common.js'
 import { parseClaudeLine } from '../events/claude.js'
 import type { FileAccess } from '../file-access.js'
@@ -37,7 +37,19 @@ export async function claudeSessionFile(
   const path = joinPath(projectsRoot, relative)
   const info = await files.stat(path)
   if (info === null || info.isDirectory) return null
-  const head = await readClaudeHeadFile(files, projectsRoot, relative)
+  // The head read stats a sub-agent's meta file; its size is taken from that answer, with no second ask.
+  const metaPath = claudeMetaPathOf(path)
+  let metaBytes = 0
+  const watched: FileAccess = {
+    async stat(asked) {
+      const found = await files.stat(asked)
+      if (asked === metaPath && found !== null && !found.isDirectory) metaBytes = found.sizeBytes
+      return found
+    },
+    list: (dir) => files.list(dir),
+    readRange: (from, offset, length) => files.readRange(from, offset, length),
+  }
+  const head = await readClaudeHeadFile(watched, projectsRoot, relative)
   if (head.kind !== 'head') return null
   return {
     head: head.head,
@@ -49,6 +61,8 @@ export async function claudeSessionFile(
       mtimeMs: info.mtimeMs,
       byteOffset: 0,
       isSubAgentFile: at.kind === 'sub-agent',
+      cwds: head.head.cwd.kind === 'read' ? [head.head.cwd.value] : [],
+      metaBytes,
       malformedLineCount: 0,
       unknownEventCount: 0,
       cachedAt,
