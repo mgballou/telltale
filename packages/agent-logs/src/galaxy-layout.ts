@@ -2,13 +2,14 @@
  * Where each project's galaxy sits on the Index field.
  *
  * **The rule.** A project gets its center once, the first time the index holds a run
- * of it, and keeps it: no later scan, filter, range or new project moves it. Projects
+ * of it, and keeps it while it remains in the index: no later scan, filter, range or
+ * new project moves it. Removing a project releases its slot for a later addition. Projects
  * placed in the same pass go in the order they were first seen (their earliest run's
  * start, ties by id), so the same set gives the same field in any input order. Each one
  * takes the first point of an outward sunflower spiral from the origin that clears every
  * galaxy already placed by `GALAXY_GAP`, counting each galaxy at its reserve: the radius
- * it would have at `RESERVE_RUNS` times its runs. A project whose runs all go keeps its
- * slot, so its place stays empty rather than the others closing in.
+ * it would have at `RESERVE_RUNS` times its runs. If a removed slot is reused, existing
+ * centers stay fixed and the new project takes the first clear point.
  *
  * A galaxy that later grows past its reserve can reach a neighbor's hull. Centers never
  * move to fix that; the hulls overlap, and the next project placed keeps clear of both.
