@@ -111,8 +111,16 @@ describe('assembleCodexRun', () => {
     const files = nodeFileAccess()
     const root = (await codexFiles())[0]
     if (root === undefined) throw new Error('no Codex rollout fixture')
+    const baseline = (await assembleCodexRun(files, root, [], OPTIONS('full'))).finish()
     const original = readFileSync(root.file.path, 'utf8')
-    const changed = original.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":50').replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+    const changed = original
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => {
+        if (!line.includes('"response_id":"resp-d1-2"')) return line
+        return line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":50')
+      })
+      .join('\n')
     const withWrites: FileAccess = {
       ...files,
       readRange(_path, offset, length) {
@@ -120,12 +128,67 @@ describe('assembleCodexRun', () => {
         return Promise.resolve(bytes.slice(offset, offset + length))
       },
     }
-    const run = (await assembleCodexRun(withWrites, root, [], OPTIONS('full'))).finish()
+    const assembler = await assembleCodexRun(withWrites, root, [], OPTIONS('full'))
+    const run = assembler.finish()
+    const check = assembler.tokenCheck()
     expect(run.run.rootSession.ownTokens).toEqual({
       kind: 'measured',
       tokens: { ...ROOT_TOKENS, inputTokens: ROOT_TOKENS.inputTokens - 50, cacheWriteUnknownTokens: 50 },
     })
-    expect(run.run.rootSession.ownCostEstimate.kind).toBe('unpriced')
+    expect(run.run.rootSession.ownCostEstimate).toMatchObject({
+      kind: 'unpriced',
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
+    const runCost = run.run.costEstimate
+    expect(runCost.kind).toBe('unpriced')
+    if (runCost.kind === 'unpriced') {
+      expect(runCost.why).toContain('cache-write retention window not recorded for gpt-5.6-sol')
+    }
+    expect(check.holds).toBe(true)
+    expect(check.runTokens.cacheWriteUnknownTokens).toBe(50)
+    expect(check.stepTokens.cacheWriteUnknownTokens).toBe(50)
+    expect(run.run.tokensTotal).toBe(baseline.run.tokensTotal)
+    expect(run.steps.find((step) => step.callId === 'call-d1-2')?.tokenShare).toMatchObject({
+      kind: 'measured',
+      tokens: { cacheWriteUnknownTokens: 25 },
+    })
+    expect(run.steps.find((step) => step.callId === 'call-d1-2')?.costShare).toMatchObject({
+      kind: 'unpriced',
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
+  })
+
+  it('keeps unknown-retention writes when duplicate response records are merged', async () => {
+    const files = nodeFileAccess()
+    const root = (await codexFiles())[0]
+    if (root === undefined) throw new Error('no Codex rollout fixture')
+    const original = readFileSync(root.file.path, 'utf8')
+    const changed = original
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => {
+        if (!line.includes('"response_id":"resp-d1-4"')) return line
+        return line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+      })
+      .join('\n')
+    const withWrites: FileAccess = {
+      ...files,
+      readRange(_path, offset, length) {
+        const bytes = new TextEncoder().encode(changed)
+        return Promise.resolve(bytes.slice(offset, offset + length))
+      },
+    }
+    const assembler = await assembleCodexRun(withWrites, root, [], OPTIONS('full'))
+    const run = assembler.finish()
+    expect(assembler.diagnostics.apiCalls).toBe(5)
+    expect(run.run.rootSession.ownTokens).toMatchObject({
+      kind: 'measured',
+      tokens: { cacheWriteUnknownTokens: 56 },
+    })
+    expect(run.run.rootSession.ownCostEstimate).toMatchObject({
+      kind: 'unpriced',
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
   })
 
   it('joins every sub-agent to its run through payload.session_id', async () => {

@@ -37,7 +37,9 @@
  * the rule. A snapshot without a `layout` (an older one) has its projects placed on load.
  *
  * **Repricing.** A snapshot written under another `PRICES_VERSION` is
- * repriced on load from each entry's `tokensBySession`, without a file read.
+ * repriced on load from each entry's `tokensBySession`. Codex entries are
+ * marked for a rescan because older token summaries do not record the cache
+ * write bucket; other runners can be repriced without rereading their files.
  * Each model's tokens are priced at the run's `startedAt`, so a run that
  * spans a dated rate change (`pricing.ts`, `changes`) is priced at the rate
  * in force when it started.
@@ -716,11 +718,17 @@ export class ScanIndex {
     const reprice = snapshot.pricesVersion !== PRICES_VERSION
     for (const stored of snapshot.entries) {
       const entry = reprice ? repriced(stored) : stored
+      const requiresUsageRescan = reprice && entry.runner === 'codex'
       if (reprice) this.#repriced += 1
       this.#entries.set(entry.runId, entry)
       for (const fp of entry.fileFingerprints) {
         const log = logs.get(fp.path) ?? logOfFingerprint(fp, entry)
-        this.#files.set(fp.path, { log, run: entry.runId, isRoot: fp.path === entry.rootFilePath, indexed: true })
+        this.#files.set(fp.path, {
+          log,
+          run: entry.runId,
+          isRoot: fp.path === entry.rootFilePath,
+          indexed: !requiresUsageRescan,
+        })
       }
     }
     for (const wait of snapshot.waiting) {

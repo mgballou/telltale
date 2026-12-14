@@ -136,6 +136,9 @@ const maxUsage = (a: TokenSums, b: TokenSums): TokenSums => ({
   cacheReadTokens: Math.max(a.cacheReadTokens, b.cacheReadTokens),
   cacheWrite5mTokens: Math.max(a.cacheWrite5mTokens, b.cacheWrite5mTokens),
   cacheWrite1hTokens: Math.max(a.cacheWrite1hTokens, b.cacheWrite1hTokens),
+  ...((a.cacheWriteUnknownTokens ?? 0) + (b.cacheWriteUnknownTokens ?? 0) > 0
+    ? { cacheWriteUnknownTokens: Math.max(a.cacheWriteUnknownTokens ?? 0, b.cacheWriteUnknownTokens ?? 0) }
+    : {}),
 })
 
 /* ---------------------------------------------------------------- ledger -- */

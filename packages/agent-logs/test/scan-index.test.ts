@@ -43,6 +43,7 @@ const claudeSubFile = absPath(
 const worktreeFile = absPath(`${CLAUDE_ROOT}/${WT_SLUG}/00000000-0000-4000-8000-000000000201.jsonl`)
 const codexDir = `${CODEX_ROOT}/2026/11/20`
 const codexRootFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-00-00000000-0000-4000-8000-0000000000d1.jsonl`)
+const fixtureCodexRootFile = join(FIXTURES, 'codex', '2026', '11', '20', 'rollout-2026-11-20T10-00-00-00000000-0000-4000-8000-0000000000d1.jsonl')
 const codexSubFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-07-00000000-0000-4000-8000-0000000000d2.jsonl`)
 
 const AGY_ROWS: readonly AgySummaryRow[] = [
@@ -436,7 +437,7 @@ describe('scanIndexSnapshotOf', () => {
 })
 
 describe('ScanIndex: repricing', () => {
-  it('reprices every entry from tokensBySession when PRICES_VERSION changed, reading no file', async () => {
+  it('reprices stale entries and rereads Codex files for token-accounting migrations', async () => {
     const files = tree()
     const first = ScanIndex.fromSnapshot(null)
     await update(first, files, host())
@@ -461,8 +462,55 @@ describe('ScanIndex: repricing', () => {
       if (now.kind === 'priced' && was?.kind === 'priced') expect(now.dollars).toBeCloseTo(was.dollars, 9)
     }
     await update(second, files, host())
-    expect(files.reads.length - mark).toBe(0)
+    const reread = readSince(files, mark)
+    expect(reread).toContain(codexRootFile)
+    expect(reread.every((path) => path.startsWith(codexDir))).toBe(true)
     expect(ScanIndex.fromSnapshot(saved).repricedOnLoad).toBe(0)
+  })
+
+  it('re-reads legacy Codex entries whose index cannot record cache-write retention', async () => {
+    const files = tree()
+    const original = readFileSync(fixtureCodexRootFile, 'utf8')
+    const withWrites = original
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => {
+        if (!line.includes('"response_id":"resp-d1-2"')) return line
+        return line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+      })
+      .join('\n')
+    files.put(codexRootFile, withWrites)
+
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const saved = roundTrip(first.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((entry) => ({
+        ...entry,
+        tokensBySession: entry.tokensBySession.map((session) =>
+          session.map((part) => {
+            const unknown = part.tokens.cacheWriteUnknownTokens ?? 0
+            if (unknown === 0) return part
+            const tokens = { ...part.tokens, inputTokens: part.tokens.inputTokens + unknown }
+            delete tokens.cacheWriteUnknownTokens
+            return { ...part, tokens }
+          }),
+        ),
+      })),
+    }
+
+    const mark = files.reads.length
+    const incremental = ScanIndex.fromSnapshot(stale)
+    await update(incremental, files, host(), { mode: 'incremental' })
+    expect(readSince(files, mark)).toContain(codexRootFile)
+    expect(incremental.entry(CODEX_RUN)?.tokensBySession).toEqual(first.entry(CODEX_RUN)?.tokensBySession)
+    expect(incremental.entry(CODEX_RUN)?.costEstimate).toEqual(first.entry(CODEX_RUN)?.costEstimate)
+    expect(incremental.entry(CODEX_RUN)?.costEstimate).toMatchObject({
+      kind: 'unpriced',
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
   })
 })
 

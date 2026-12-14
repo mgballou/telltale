@@ -138,6 +138,19 @@ describe('costEstimateOf', () => {
       totalRunCount: 1,
     })
   })
+
+  it('reports unknown cache-write retention instead of claiming the model has no rate', () => {
+    expect(
+      costEstimateOf([
+        { model: 'gpt-5.6-sol', tokens: usage({ cacheWriteUnknownTokens: 56 }) },
+      ]),
+    ).toEqual({
+      kind: 'unpriced',
+      priceTableVersion: PRICES_VERSION,
+      unpricedModels: ['gpt-5.6-sol'],
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
+  })
 })
 
 describe('sumCostEstimates', () => {
