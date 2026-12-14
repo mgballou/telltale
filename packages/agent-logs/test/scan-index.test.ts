@@ -184,6 +184,15 @@ const claudeLine = (session: string, uuid: string, at: string): string =>
     },
   })}\n`
 
+/** A fictional Claude run at an arbitrary path, used to exercise project grouping. */
+function putClaudeRun(files: MemoryFileAccess, cwd: string, suffix: string): RunId {
+  const session = `00000000-0000-4000-8000-000000000${suffix}`
+  const uuid = `00000000-0000-4000-8000-000000001${suffix}`
+  const line = claudeLine(session, uuid, '2026-11-21T09:00:00.000Z').replace(JSON.stringify(REPO), JSON.stringify(cwd))
+  files.put(absPath(`${CLAUDE_ROOT}/${cwd.replaceAll('/', '-')}/${session}.jsonl`), line, later(Number.parseInt(suffix, 16)))
+  return runId(`claude_code:${session}`)
+}
+
 /** A fresh index's entry for `id` over the same files: what an incremental result must equal. */
 async function freshEntry(files: MemoryFileAccess, id: RunId): Promise<unknown> {
   const index = ScanIndex.fromSnapshot(null)
@@ -227,6 +236,41 @@ describe('ScanIndex: the first scan', () => {
     expect(projects.map((p) => p.name)).toEqual(['example-app'])
     expect(projects[0]?.worktreePaths).toEqual([REPO, WORKTREE].sort())
     expect(index.entry(CLAUDE_WT)?.projectId).toBe(index.entry(CLAUDE_MAIN)?.projectId)
+  })
+
+  it('groups git-less one-off folders by their parent and keeps each run in the project', async () => {
+    const files = tree()
+    const firstRun = putClaudeRun(files, '/tmp/one-off-a', 'a01')
+    const secondRun = putClaudeRun(files, '/tmp/one-off-b', 'a02')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    const project = index.projects().find((candidate) => candidate.repoRoot === '/tmp')
+    expect(project).toMatchObject({ name: 'tmp', worktreePaths: ['/tmp/one-off-a', '/tmp/one-off-b'] })
+    expect(index.entry(firstRun)?.projectId).toBe(project?.id)
+    expect(index.entry(secondRun)?.projectId).toBe(project?.id)
+    expect(index.projects().find((candidate) => candidate.name === 'example-app')).toBeDefined()
+  })
+
+  it('keeps a run grouped when its log moves between folders', async () => {
+    const files = tree()
+    const run = putClaudeRun(files, '/tmp/one-off-a', 'a03')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const before = index.entry(run)
+    expect(before).toBeDefined()
+
+    const path = before?.rootFilePath
+    if (path === undefined) throw new Error('the fictional run had no root file')
+    const sourceText = new TextDecoder().decode(await files.readRange(path, 0, 1 << 20))
+    const movedPath = absPath(path.replace('/-tmp-one-off-a/', '/-tmp-one-off-b/'))
+    files.remove(path)
+    files.put(movedPath, sourceText.replaceAll('/tmp/one-off-a', '/tmp/one-off-b'), later(9000))
+    await update(index, files, host())
+
+    const project = index.projects().find((candidate) => candidate.repoRoot === '/tmp')
+    expect(index.entry(run)?.projectId).toBe(project?.id)
+    expect(project?.worktreePaths).toEqual(['/tmp/one-off-a', '/tmp/one-off-b'])
   })
 })
 
@@ -405,6 +449,25 @@ describe('ScanIndex: a second scan', () => {
     expect(second.entries()).toHaveLength(4)
   })
 
+  it('rescans an older project mapping after the scan index format changes', async () => {
+    const files = tree()
+    putClaudeRun(files, '/tmp/one-off-a', 'a04')
+    putClaudeRun(files, '/tmp/one-off-b', 'a05')
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const oldFormat = { ...roundTrip(first.snapshot()), format: 2 }
+
+    const second = ScanIndex.fromSnapshot(oldFormat)
+    expect(second.entries()).toEqual([])
+    const mark = files.reads.length
+    await update(second, files, host())
+    expect(readSince(files, mark)).toContain(claudeRootFile)
+    expect(second.projects().find((candidate) => candidate.repoRoot === '/tmp')?.worktreePaths).toEqual([
+      '/tmp/one-off-a',
+      '/tmp/one-off-b',
+    ])
+  })
+
   it('full mode reads every file again', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
@@ -556,13 +619,13 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     expect(loaded.snapshot().layout).toEqual(old.layout)
   })
 
-  it('keeps format-2 entries without rescanning them', async () => {
+  it('keeps current-format entries without rescanning them', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(2)
+    expect(SCAN_INDEX_FORMAT).toBe(3)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())

@@ -27,10 +27,10 @@
  * loaded at the next launch holds entries, not assemblers, so a run that grew
  * between launches is assembled again from its files.
  *
- * **Projects** fold worktrees: `ScanHost.gitCommonDir` is called once
- * per distinct `cwd`, in one batch per update, and a `cwd` the snapshot
- * already placed is never asked again. A run's project comes from its root's
- * `cwd`; a run with none goes to `unassigned`.
+ * **Projects** fold worktrees and group git-less folders under their parent:
+ * `ScanHost.gitCommonDir` is called once per distinct `cwd`, in one batch per
+ * update, and a `cwd` the snapshot already placed is never asked again. A run's
+ * project comes from its root's `cwd`; a run with none goes to `unassigned`.
  *
  * **Galaxy layout.** A project's `galaxyCenter` is set once, the first time the
  * index holds a run of it, and saved in the snapshot's `layout`; `galaxy-layout.ts` holds
@@ -73,7 +73,7 @@ import { readLines } from './file-access.js'
 import { readLineRanges } from './line-ranges.js'
 import { PRICES_VERSION } from './pricing.js'
 import type { AbsPath, Instant, ProjectId, RunId, SessionId, SourceId, StepId } from './primitives.js'
-import { joinPath, projectId, runId } from './primitives.js'
+import { absPath, joinPath, projectId, runId } from './primitives.js'
 import { costEstimateOf, sumCostEstimates } from './rollups.js'
 import type { RunnerKind } from './runner.js'
 import { projectRootOf } from './step-rules.js'
@@ -88,8 +88,9 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 2: entries gain `tokensBySession`, and a run's `costEstimate` sums its sessions, so
  *   an unmeasured session counts as unpriced. A format-1 entry holds the old cost, which a
  *   reprice cannot mend without the sessions, so the run is read again.
+ * - 3: git-less folders group under their parent, so old cwd-to-project mappings must be read again.
  */
-export const SCAN_INDEX_FORMAT = 2
+export const SCAN_INDEX_FORMAT = 3
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500
@@ -343,6 +344,18 @@ const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runn
 
 const lastSegment = (path: string): string =>
   path.split(/[\\/]/).filter((part) => part.length > 0).at(-1) ?? path
+
+/** Parent directory as the grouping key for a git-less folder. */
+function parentFolderOf(path: AbsPath): AbsPath {
+  const isRoot = path === '/' || /^[A-Za-z]:[\\/]$/.test(path)
+  const trimmed = isRoot ? path : path.replace(/[\\/]+$/, '')
+  const separator = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  if (separator < 0) return path
+  if (separator === 0) return absPath(trimmed.slice(0, 1))
+  const parent = trimmed.slice(0, separator)
+  if (/^[A-Za-z]:$/.test(parent)) return absPath(`${parent}${trimmed[separator] ?? '\\'}`)
+  return absPath(parent)
+}
 
 const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.message : String(thrown))
 
@@ -1002,7 +1015,8 @@ export class ScanIndex {
     const unknown = [...new Set(cwds)].filter((cwd) => !this.#cwdProject.has(cwd))
     const common = await Promise.all(unknown.map((cwd) => host.gitCommonDir(cwd).catch(() => null)))
     unknown.forEach((cwd, i) => {
-      const repoRoot = projectRootOf(cwd, common[i] ?? null)
+      const repoRoot =
+        common[i] === null && projectRootOf(cwd, null) === cwd ? parentFolderOf(cwd) : projectRootOf(cwd, common[i] ?? null)
       let id: ProjectId
       try {
         id = projectId(repoRoot)
