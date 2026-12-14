@@ -16,7 +16,7 @@ import { statSync } from 'node:fs'
 
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
-import { marksFrom, num, sleep, Stream } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, num, sleep, Stream } from '../app-check-m1/scan.ts'
 import { gpuInfo } from './canvas-bench.ts'
 import { pickRange } from './index.ts'
 import type { IndexedRun, RiverState } from './record-ui.ts'
@@ -84,7 +84,7 @@ async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: n
   const readerMs = view === undefined ? 'not marked' : `${num(view['readerMs']).toFixed(0)} ms`
   const frameMs = frame.at - t0
   const last = progress.at(-1)
-  ctx.info(`${label} open`, `${how}: ${mb(sizeOf(run))} root file, ${String(run.steps)} steps, ${String(run.subAgents)} sub-agents; reply ${Number.isNaN(replyMs) ? 'not marked' : `${replyMs.toFixed(0)} ms`} after Enter (reader ${readerMs}); first full frame ${frameMs.toFixed(0)} ms`)
+  ctx.info(`${label} open`, `${how}: ${mb(sizeOf(run))} root file, ${String(run.steps)} steps, ${String(run.subAgents)} sub-agents; reply ${Number.isNaN(replyMs) ? 'not marked' : `${replyMs.toFixed(0)} ms`} after Enter (target < ${String(budget)} ms; reader ${readerMs}); first full frame ${frameMs.toFixed(0)} ms${frameBudget === undefined ? '' : ` (target < ${String(frameBudget)} ms)`}`)
   ctx.info(
     `${label} progress`,
     progress.length === 0 ? 'no record-progress (a small run)' : `${String(progress.length)} reports shown, first at ${((progress[0]?.at ?? 0) - t0).toFixed(0)} ms, last at ${((last?.at ?? 0) - t0).toFixed(0)} ms with ${mb(num(last?.detail['bytesDone']))} of ${mb(num(last?.detail['bytesTotal']))} read`,
@@ -110,14 +110,62 @@ async function profiled(ctx: CheckContext, act: () => Promise<void>): Promise<vo
   for (const t of top) ctx.info('profile', `${t.ms.toFixed(0)} ms own: ${t.name}`)
 }
 
-/** The largest working set the app's processes hold, and the reader worker's heap when it says. */
+/** The reader worker's V8 heap, and the largest working set held by the app processes. */
 async function memory(ctx: CheckContext): Promise<{ readonly processes: number; readonly heap: number | null }> {
   const script = `$all = Get-CimInstance Win32_Process; $ids = @(${String(ctx.pid)}); do { $n = $ids.Count; $ids += $all | Where-Object { $ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId } | ForEach-Object { $_.ProcessId } } while ($ids.Count -gt $n); ($all | Where-Object { $ids -contains $_.ProcessId } | Measure-Object -Property PrivatePageCount -Maximum).Maximum`
   const processes = Number(execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' }).trim())
+  const workers = ctx.page.workers()
+  const workerUrls = new Set(workers.map((worker) => worker.url()))
   let heap: number | null = null
-  for (const worker of ctx.page.workers()) {
-    const used: unknown = await worker.evaluate('performance.memory?.usedJSHeapSize ?? null')
-    if (typeof used === 'number') heap = Math.max(heap ?? 0, used)
+  const browser = ctx.page.context().browser()
+  if (browser !== null && workerUrls.size > 0) {
+    const cdp = await browser.newBrowserCDPSession()
+    try {
+      const { targetInfos } = await cdp.send('Target.getTargets')
+      const targets = targetInfos.filter((target) => (target.type === 'worker' || target.type === 'shared_worker') && workerUrls.has(target.url))
+      let used = 0
+      for (const [index, target] of targets.entries()) {
+        const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: false })
+        try {
+          const messageId = index + 1
+          const result = await new Promise<Record<string, unknown> | null>((resolve, reject) => {
+            const timer = setTimeout(() => {
+              cdp.off('Target.receivedMessageFromTarget', onMessage)
+              reject(new Error('Reader worker heap query timed out'))
+            }, 3000)
+            const onMessage = (event: { readonly sessionId: string; readonly message: string }): void => {
+              if (event.sessionId !== sessionId) return
+              let response: unknown
+              try {
+                response = JSON.parse(event.message)
+              } catch {
+                return
+              }
+              if (!isRecord(response) || response['id'] !== messageId) return
+              clearTimeout(timer)
+              cdp.off('Target.receivedMessageFromTarget', onMessage)
+              resolve(isRecord(response['result']) ? response['result'] : null)
+            }
+            cdp.on('Target.receivedMessageFromTarget', onMessage)
+            void cdp.send('Target.sendMessageToTarget', {
+              sessionId,
+              message: JSON.stringify({ id: messageId, method: 'Runtime.getHeapUsage' }),
+            }).catch((error: unknown) => {
+              clearTimeout(timer)
+              cdp.off('Target.receivedMessageFromTarget', onMessage)
+              reject(error)
+            })
+          })
+          const size = result?.['usedSize']
+          if (typeof size === 'number') used += size
+        } finally {
+          await cdp.send('Target.detachFromTarget', { sessionId })
+        }
+      }
+      if (targets.length > 0) heap = used
+    } finally {
+      await cdp.detach()
+    }
   }
   return { processes, heap }
 }
@@ -216,10 +264,7 @@ async function run(ctx: CheckContext): Promise<void> {
         }
       }],
     ]
-    // The display may refresh slower than 60 Hz: two idle seconds say what a frame can be here.
-    const idle = await timed(ctx, () => sleep(2000))
-    const allowed = Math.max(BUDGET.frameP95Ms, idle.p95 + 0.5)
-    ctx.info('idle', `${timingText(idle)}; a phase may take up to ${allowed.toFixed(1)} ms at p95`)
+    ctx.info('frame target', `at least 60 fps; frame p95 ≤ ${String(BUDGET.frameP95Ms)} ms`)
     for (const [name, act] of phases) {
       let t: Awaited<ReturnType<typeof timed>> | undefined
       const measure = async (): Promise<void> => {
@@ -228,8 +273,8 @@ async function run(ctx: CheckContext): Promise<void> {
       if (name === 'play at 8×' && ctx.args.includes('--profile')) await profiled(ctx, measure)
       else await measure()
       if (t === undefined) throw new Error(`${name}: nothing was timed`)
-      ctx.info(name, timingText(t))
-      if (!(t.p95 <= allowed)) misses.push(`${name} frame p95 ${t.p95.toFixed(1)} ms (budget ${allowed.toFixed(1)})`)
+      ctx.info(name, `${timingText(t)}; target at least 60 fps and frame p95 ≤ ${String(BUDGET.frameP95Ms)} ms`)
+      if (!(t.p95 <= BUDGET.frameP95Ms)) misses.push(`${name} frame p95 ${t.p95.toFixed(1)} ms (budget ${String(BUDGET.frameP95Ms)})`)
     }
   })
 
@@ -271,9 +316,9 @@ async function run(ctx: CheckContext): Promise<void> {
     const note = await stream.until('records-held', () => stream.notes.filter((n) => n.detail['kind'] === 'records-held').at(-1))
     const held = Array.isArray(note.detail['runIds']) ? note.detail['runIds'].length : 0
     const m = await memory(ctx)
-    ctx.info('held', `${String(held)} runs held, ${mb(num(note.detail['bytes']))} of files; ${m.heap === null ? 'the worker reports no heap' : `reader worker heap ${mb(m.heap)}`}; largest app process ${mb(m.processes)} private`)
-    const judged = m.heap ?? m.processes
-    if (judged > BUDGET.memoryBytes) misses.push(`${m.heap === null ? 'largest process' : 'reader heap'} ${mb(judged)} (budget 1,000 MB)`)
+    ctx.info('held', `${String(held)} runs held, ${mb(num(note.detail['bytes']))} of files; ${m.heap === null ? 'reader worker heap unavailable' : `reader worker heap ${mb(m.heap)}`}; largest app process ${mb(m.processes)} private (reader heap target < ${mb(BUDGET.memoryBytes)})`)
+    if (m.heap === null) misses.push('reader worker heap unavailable; cannot check the 1,000 MB target')
+    else if (m.heap > BUDGET.memoryBytes) misses.push(`reader worker heap ${mb(m.heap)} (budget 1,000 MB)`)
   })
 
   if (misses.length > 0) throw new Error(`Over budget: ${misses.join('; ')}`)
