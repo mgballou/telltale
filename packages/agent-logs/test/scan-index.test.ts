@@ -150,6 +150,11 @@ const update = (
 const readSince = (files: MemoryFileAccess, mark: number): readonly string[] =>
   [...new Set(files.reads.slice(mark).map((r) => r.path))].sort()
 
+const projectRootOfRun = (index: ScanIndex, id: RunId): string | null | undefined => {
+  const projectId = index.entry(id)?.projectId
+  return index.projects().find((project) => project.id === projectId)?.repoRoot
+}
+
 function roundTrip(snapshot: ScanIndexSnapshot): ScanIndexSnapshot {
   const back = scanIndexSnapshotOf(JSON.parse(JSON.stringify(snapshot)))
   if (back === null) throw new Error('the snapshot did not survive JSON')
@@ -185,11 +190,11 @@ const claudeLine = (session: string, uuid: string, at: string): string =>
   })}\n`
 
 /** A fictional Claude run at an arbitrary path, used to exercise project grouping. */
-function putClaudeRun(files: MemoryFileAccess, cwd: string, suffix: string): RunId {
+function putClaudeRun(files: MemoryFileAccess, cwd: string, suffix: string, folder = cwd.replaceAll('/', '-')): RunId {
   const session = `00000000-0000-4000-8000-000000000${suffix}`
   const uuid = `00000000-0000-4000-8000-000000001${suffix}`
   const line = claudeLine(session, uuid, '2026-11-21T09:00:00.000Z').replace(JSON.stringify(REPO), JSON.stringify(cwd))
-  files.put(absPath(`${CLAUDE_ROOT}/${cwd.replaceAll('/', '-')}/${session}.jsonl`), line, later(Number.parseInt(suffix, 16)))
+  files.put(absPath(`${CLAUDE_ROOT}/${folder}/${session}.jsonl`), line, later(Number.parseInt(suffix, 16)))
   return runId(`claude_code:${session}`)
 }
 
@@ -250,6 +255,71 @@ describe('ScanIndex: the first scan', () => {
     expect(index.entry(firstRun)?.projectId).toBe(project?.id)
     expect(index.entry(secondRun)?.projectId).toBe(project?.id)
     expect(index.projects().find((candidate) => candidate.name === 'example-app')).toBeDefined()
+  })
+
+  it('treats backslashes as ordinary characters in POSIX paths', async () => {
+    const files = tree()
+    const firstRun = putClaudeRun(files, '/tmp/one\\off', 'a06', '-tmp-posix-backslash-a06')
+    const secondRun = putClaudeRun(files, '/tmp/two', 'a07')
+    const h = host()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, h)
+
+    const projects = index.projects().filter((candidate) => candidate.repoRoot === '/tmp')
+    expect(projects).toHaveLength(1)
+    expect(projects[0]?.worktreePaths).toEqual(['/tmp/one\\off', '/tmp/two'])
+    expect(index.entry(firstRun)?.projectId).toBe(projects[0]?.id)
+    expect(index.entry(secondRun)?.projectId).toBe(projects[0]?.id)
+  })
+
+  it('keeps a run when the parent folder has trailing whitespace', async () => {
+    const files = tree()
+    const run = putClaudeRun(files, '/tmp/team /leaf', 'a08')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    expect(index.projects().flatMap((project) => project.worktreePaths)).toContain('/tmp/team /leaf')
+    expect(index.entry(run)?.projectId).toBe(index.projects().find((candidate) => candidate.repoRoot === '/tmp')?.id)
+  })
+
+  it('keeps UNC share roots as separate projects', async () => {
+    const files = tree()
+    const alphaRun = putClaudeRun(files, '\\\\server\\alpha', 'a09', '-unc-alpha-a09')
+    const betaRun = putClaudeRun(files, '\\\\server\\beta', 'a10', '-unc-beta-a10')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    const alpha = index.projects().find((candidate) => candidate.repoRoot === '\\\\server\\alpha')
+    const beta = index.projects().find((candidate) => candidate.repoRoot === '\\\\server\\beta')
+    expect(alpha).toBeDefined()
+    expect(beta).toBeDefined()
+    expect(alpha?.id).not.toBe(beta?.id)
+    expect(index.entry(alphaRun)?.projectId).toBe(alpha?.id)
+    expect(index.entry(betaRun)?.projectId).toBe(beta?.id)
+  })
+
+  it('retries failed Git lookups after restoring a saved snapshot', async () => {
+    const files = tree()
+    const firstRun = putClaudeRun(files, '/tmp/repo-one', 'a11')
+    const secondRun = putClaudeRun(files, '/tmp/repo-two', 'a12')
+    const unavailable: ScanHost = {
+      ...host(),
+      gitCommonDir: () => Promise.reject(new Error('git batch unavailable')),
+    }
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, unavailable)
+    expect(projectRootOfRun(first, firstRun)).toBe('/tmp')
+    expect(projectRootOfRun(first, secondRun)).toBe('/tmp')
+
+    const restored = ScanIndex.fromSnapshot(roundTrip(first.snapshot()))
+    const recovered: ScanHost = {
+      ...host(),
+      gitCommonDir: (cwd) => Promise.resolve(absPath(`${cwd}/.git`)),
+    }
+    await update(restored, files, recovered)
+
+    expect(projectRootOfRun(restored, firstRun)).toBe('/tmp/repo-one')
+    expect(projectRootOfRun(restored, secondRun)).toBe('/tmp/repo-two')
   })
 
   it('keeps a run grouped when its log moves between folders', async () => {
@@ -455,7 +525,7 @@ describe('ScanIndex: a second scan', () => {
     putClaudeRun(files, '/tmp/one-off-b', 'a05')
     const first = ScanIndex.fromSnapshot(null)
     await update(first, files, host())
-    const oldFormat = { ...roundTrip(first.snapshot()), format: 2 }
+    const oldFormat = { ...roundTrip(first.snapshot()), format: 3 }
 
     const second = ScanIndex.fromSnapshot(oldFormat)
     expect(second.entries()).toEqual([])
@@ -625,7 +695,7 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(3)
+    expect(SCAN_INDEX_FORMAT).toBe(4)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())
