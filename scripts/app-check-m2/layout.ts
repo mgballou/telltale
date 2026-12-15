@@ -33,6 +33,45 @@ interface Field {
   readonly mtimeMs: number
 }
 
+type Center = { readonly x: number; readonly y: number }
+
+function assertSameCenters(expected: ReadonlyMap<string, Center>, actual: ReadonlyMap<string, Center>, label: string): void {
+  if (actual.size !== expected.size) throw new Error(`${label}: ${String(expected.size)} live centers expected, ${String(actual.size)} found`)
+  for (const [id, center] of expected) {
+    const now = actual.get(id)
+    if (now?.x !== center.x || now.y !== center.y) throw new Error(`${label}: a live center moved`)
+  }
+}
+
+async function liveCenters(ctx: CheckContext): Promise<Map<string, Center>> {
+  await ctx.page.evaluate("window.location.hash = '#/readouts'")
+  await ctx.page.getByTestId('index-readout').waitFor({ timeout: 20_000 })
+  await ctx.page.getByTestId('index-range').fill('all')
+  await ctx.page.getByTestId('index-hidden').fill('')
+  await ctx.page.getByTestId('index-brush').fill('')
+  await ctx.page.getByTestId('index-zone').fill('')
+  await ctx.page.getByTestId('index-times').fill('1')
+  const from = (await marksFrom(ctx, 'runs:index-reply', 0)).length
+  await ctx.page.getByTestId('index-run').click()
+  const deadline = Date.now() + ctx.timeoutSeconds * 1000
+  for (;;) {
+    const replies = await marksFrom(ctx, 'runs:index-reply', from)
+    const reply = replies.find((mark) => mark.detail['ok'] === true && Array.isArray(mark.detail['centers']))
+    if (reply !== undefined) {
+      const centers = new Map<string, Center>()
+      for (const row of reply.detail['centers'] as unknown[]) {
+        if (!isRecord(row) || typeof row['id'] !== 'string' || typeof row['x'] !== 'number' || typeof row['y'] !== 'number') {
+          throw new Error('getIndexView returned an invalid live center')
+        }
+        centers.set(row['id'], { x: row['x'], y: row['y'] })
+      }
+      return centers
+    }
+    if (Date.now() > deadline) throw new Error('getIndexView did not return live centers')
+    await sleep(100)
+  }
+}
+
 function fieldOf(profile: string): Field | null {
   const file = join(profile, 'data', SNAPSHOT)
   if (!existsSync(file)) return null
@@ -115,6 +154,7 @@ export default defineCheck({
     cpSync(FIXTURES, fixtureRoot(profile), { recursive: true })
   },
   async run(ctx) {
+    let postAddLiveCenters: Map<string, Center> | undefined
     await ctx.step('the app is up on Sources', () => openPage(ctx))
     // Let the launch rescan end, so the click below starts a scan of its own.
     await sleep(8000)
@@ -153,6 +193,9 @@ export default defineCheck({
         if (!(gap > 0)) throw new Error(`The new project's hull is ${gap.toFixed(2)} from the nearest`)
         ctx.info('new project: gap to the nearest hull', `${gap.toFixed(2)} world units`)
       }
+      const live = await liveCenters(ctx)
+      assertSameCenters(field.centers, live, 'after adding the fixture project')
+      postAddLiveCenters = live
       ctx.info('new projects', String(fresh.length))
       return field
     })
@@ -170,12 +213,23 @@ export default defineCheck({
         scanEvents = await marksFrom(ctx, 'runs:reader-event', 0)
       }
       ctx.timing('reload to the launch rescan finishing', Date.now() - reloadedAt)
-      const beforeRemove = fieldOf(ctx.profile)
-      if (beforeRemove === null) throw new Error('No saved layout was available after the reload rescan')
-      for (const [pid, c] of added.centers) {
-        const now = beforeRemove.centers.get(pid)
-        if (now?.x !== c.x || now.y !== c.y) throw new Error('A live center moved across the reload')
+      if (postAddLiveCenters === undefined) throw new Error('No live centers were captured after adding the fixture project')
+      const afterReloadLiveCenters = await liveCenters(ctx)
+      assertSameCenters(postAddLiveCenters, afterReloadLiveCenters, 'after the reload launch scan')
+      const fixtureProject = [...postAddLiveCenters.keys()].find((pid) => !first.centers.has(pid))
+      if (fixtureProject === undefined) throw new Error('No added fixture project was present in the live centers')
+      const fixtureCenter = afterReloadLiveCenters.get(fixtureProject)
+      if (fixtureCenter === undefined) throw new Error('The fixture project has no live center after reload')
+      const shifted = new Map(afterReloadLiveCenters)
+      shifted.set(fixtureProject, { x: fixtureCenter.x + 1, y: fixtureCenter.y })
+      let shiftRejected = false
+      try {
+        assertSameCenters(postAddLiveCenters, shifted, 'fixture-only live-center shift')
+      } catch {
+        shiftRejected = true
       }
+      if (!shiftRejected) throw new Error('The live-center comparison accepted a fixture-only shift')
+      ctx.info('live-center shift negative control', 'a fixture-only shift was rejected; the saved snapshot was untouched')
 
       // The app saves the index only when it changes, so make it change: remove the fixture
       // source. Its project releases its slot, and every other center must read back the same.
@@ -211,7 +265,7 @@ export default defineCheck({
       if (field.centers.size !== first.centers.size) throw new Error(`${String(first.centers.size)} retained slots expected, ${String(field.centers.size)} after`)
       for (const [pid, c] of first.centers) {
         const now = field.centers.get(pid)
-        if (now?.x !== c.x || now.y !== c.y) throw new Error('A center moved across the reload')
+        if (now?.x !== c.x || now.y !== c.y) throw new Error('A center moved after fixture removal')
       }
       if (fixtureProjects.some((pid) => field.centers.has(pid))) throw new Error('A removed fixture project kept its layout slot')
       ctx.info('slots compared after the reload', `${String(field.centers.size)} retained; ${String(fixtureProjects.length)} removed-project slots released`)

@@ -548,6 +548,10 @@ export class ScanIndex {
   readonly #cwdProject = new Map<AbsPath, ProjectId>()
   /** Centers for projects still present in the index. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
+  /** Last complete run counts keep a temporarily absent project at its reserved hull size. */
+  readonly #layoutRuns = new Map<ProjectId, number>()
+  /** Projects whose source rows are temporarily absent during a full rescan. */
+  readonly #fullRescanProjects = new Map<ProjectId, number>()
   #repriced = 0
 
   private constructor() {
@@ -704,13 +708,21 @@ export class ScanIndex {
       if (seen === undefined || at < seen) firstSeen.set(e.projectId, at)
     }
     if (releaseMissing) {
-      for (const id of this.#layout.keys()) if (!runs.has(id)) this.#layout.delete(id)
+      for (const id of this.#layout.keys()) {
+        if (runs.has(id) || this.#fullRescanProjects.has(id)) continue
+        this.#layout.delete(id)
+        this.#layoutRuns.delete(id)
+      }
+    }
+    for (const [id, count] of runs) {
+      const previous = this.#layoutRuns.get(id) ?? 0
+      this.#layoutRuns.set(id, this.#fullRescanProjects.has(id) ? Math.max(previous, count) : count)
     }
     const fresh = [...runs.keys()]
       .filter((id) => !this.#layout.has(id))
       .map((id) => ({ id, firstSeen: firstSeen.get(id) ?? 0, runs: runs.get(id) ?? 0 }))
     if (fresh.length === 0) return
-    const placed = [...this.#layout].map(([id, slot]) => ({ slot, runs: runs.get(id) ?? 0 }))
+    const placed = [...this.#layout].map(([id, slot]) => ({ slot, runs: runs.get(id) ?? this.#layoutRuns.get(id) ?? 0 }))
     for (const [id, slot] of placeGalaxies(placed, fresh)) this.#layout.set(id, slot)
   }
 
@@ -748,6 +760,10 @@ export class ScanIndex {
     sources: readonly Source[],
     options: ScanOptions,
   ): Promise<ScanUpdate> {
+    const fullRescanProjects = options.mode === 'full'
+      ? [...new Set([...this.#entries.values()].filter((entry) => sources.some((source) => source.id === entry.sourceId)).map((entry) => entry.projectId))]
+      : []
+    for (const id of fullRescanProjects) this.#fullRescanProjects.set(id, (this.#fullRescanProjects.get(id) ?? 0) + 1)
     if (options.mode === 'full') this.#forget(sources)
     const changed = new Set<RunId>()
     const removed = new Set<RunId>()
@@ -769,9 +785,19 @@ export class ScanIndex {
       // A project first seen before the scan stopped keeps its runs, so it needs its center now,
       // not at the next scan: `projects()` would put it at the origin until then.
       this.#place()
+      for (const id of fullRescanProjects) {
+        const count = this.#fullRescanProjects.get(id) ?? 0
+        if (count <= 1) this.#fullRescanProjects.delete(id)
+        else this.#fullRescanProjects.set(id, count - 1)
+      }
       throw thrown
     }
     this.#coolDown(newest)
+    for (const id of fullRescanProjects) {
+      const count = this.#fullRescanProjects.get(id) ?? 0
+      if (count <= 1) this.#fullRescanProjects.delete(id)
+      else this.#fullRescanProjects.set(id, count - 1)
+    }
     this.#place(true)
 
     for (const [path, state] of this.#files) {
@@ -923,7 +949,10 @@ export class ScanIndex {
     // every currently absent project here would discard those in-progress scan slots.
     const activeProjects = new Set([...this.#entries.values()].map((entry) => entry.projectId))
     for (const entry of before.values()) {
-      if (!activeProjects.has(entry.projectId)) this.#layout.delete(entry.projectId)
+      if (!activeProjects.has(entry.projectId) && !this.#fullRescanProjects.has(entry.projectId)) {
+        this.#layout.delete(entry.projectId)
+        this.#layoutRuns.delete(entry.projectId)
+      }
     }
     this.#place()
 

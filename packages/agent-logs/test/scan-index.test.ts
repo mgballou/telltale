@@ -799,6 +799,14 @@ describe('ScanIndex: galaxy layout', () => {
     files.put(absPath(`${CLAUDE_ROOT}/${cwd.replaceAll('/', '-')}/${session}.jsonl`), line, later(5000))
   }
 
+  const newCodexProjectRun = async (files: MemoryFileAccess, cwd: string, session: string): Promise<void> => {
+    const original = new TextDecoder().decode(await files.readRange(codexRootFile, 0, 100_000))
+    const line = original
+      .replaceAll('00000000-0000-4000-8000-0000000000d1', session)
+      .replaceAll(JSON.stringify(REPO), JSON.stringify(cwd))
+    files.put(absPath(`${codexDir}/rollout-2026-11-20T10-00-00-${session}.jsonl`), line, later(8000))
+  }
+
   it('gives each project a center once, and a saved snapshot gives the same centers back', async () => {
     const files = tree()
     newProjectRun(files, '/home/dev/projects/billing-api')
@@ -843,6 +851,74 @@ describe('ScanIndex: galaxy layout', () => {
       const gap = Math.hypot((fresh?.x ?? 0) - c.x, (fresh?.y ?? 0) - c.y) - (radii.get(id as never) ?? 0) - (radii.get(added[0] as never) ?? 0)
       expect(gap).toBeGreaterThan(0)
     }
+  })
+
+  it('keeps the shared center and busy hull during WSL adoption in a gated full rescan', async () => {
+    const files = tree()
+    const app = ScanIndex.fromSnapshot(null)
+    await update(app, files, host())
+    const before = centers(app)
+    const sharedCenter = before[REPO]
+    if (sharedCenter === undefined) throw new Error('the shared fixture project has no center')
+
+    const removedId = '00000000-0000-4000-8000-0000000009f7'
+    newProjectRun(files, '/home/dev/projects/released-slot', removedId)
+    await update(app, files, host())
+    const releasedCenter = centers(app)['/home/dev/projects/released-slot']
+    if (releasedCenter === undefined) throw new Error('the removable fixture project has no center')
+    files.remove(absPath(`${CLAUDE_ROOT}/-home-dev-projects-released-slot/${removedId}.jsonl`))
+    await update(app, files, host())
+
+    files.remove(claudeRootFile)
+    newProjectRun(files, REPO, '00000000-0000-4000-8000-0000000009f6')
+    await newCodexProjectRun(files, '/home/dev/projects/wsl-new-project', '00000000-0000-4000-8000-0000000009f5')
+    const wsl = ScanIndex.fromSnapshot(null)
+    await wsl.update(files, host(), SOURCES.slice(1), { now: later(9_000), mode: 'incremental' })
+    const snapshot = wsl.snapshot()
+    const sharedRuns = snapshot.entries.filter((entry) => entry.projectId === REPO)
+    expect(sharedRuns.length).toBeGreaterThan(0)
+    const sharedFiles = new Set(sharedRuns.flatMap((entry) => entry.fileFingerprints.map((fp) => fp.path)))
+    const adopted = {
+      ...snapshot,
+      entries: snapshot.entries.filter((entry) => entry.projectId !== REPO),
+      files: snapshot.files.filter((file) => !sharedFiles.has(file.path)),
+    }
+
+    let unblockRead: (() => void) | undefined
+    let markPaused: (() => void) | undefined
+    const paused = new Promise<void>((resolve) => { markPaused = resolve })
+    const gate = new Promise<void>((resolve) => { unblockRead = resolve })
+    let didPause = false
+    const slowFiles = {
+      stat: files.stat.bind(files),
+      list: files.list.bind(files),
+      readRange: async (...args: Parameters<typeof files.readRange>) => {
+        if (!didPause) {
+          didPause = true
+          markPaused?.()
+          await gate
+        }
+        return files.readRange(...args)
+      },
+    }
+    const claudeSource = SOURCES.find((s) => s.id === sourceId('claude-local'))
+    if (claudeSource === undefined) throw new Error('the local Claude fixture source is missing')
+    const rescanning = app.update(slowFiles, host(), [claudeSource], { now: later(10_000), mode: 'full' })
+    await paused
+    app.adoptSources(adopted, SOURCES.slice(1).map((s) => s.id))
+    unblockRead?.()
+    await rescanning
+
+    const after = centers(app)
+    expect(after[REPO]).toEqual(sharedCenter)
+    const newcomer = after['/home/dev/projects/wsl-new-project']
+    if (newcomer === undefined) throw new Error('the WSL newcomer has no center')
+    expect(newcomer).toEqual(releasedCenter)
+    const radii = new Map(app.projects().map((p) => [p.id, p.galaxyRadius]))
+    const gap = Math.hypot(newcomer.x - sharedCenter.x, newcomer.y - sharedCenter.y)
+      - (radii.get(REPO as never) ?? 0)
+      - (radii.get('/home/dev/projects/wsl-new-project' as never) ?? 0)
+    expect(gap).toBeGreaterThan(0)
   })
 
   it('keeps local centers when WSL adoption overlaps a full rescan', async () => {
