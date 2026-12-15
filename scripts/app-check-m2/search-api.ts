@@ -46,7 +46,9 @@ const quantile = (xs: readonly number[], q: number): number => {
 export function assertExpectedSearchMatch(detail: Readonly<Record<string, unknown>>, expected: 'title' | 'file' | 'none'): void {
   if (expected === 'title' && detail['titleHit'] !== true) throw new Error('Search did not match a fictional run title')
   if (expected === 'file' && detail['fileHit'] !== true) throw new Error('Search did not match a fictional file')
-  if (expected === 'none' && num(detail['matched']) !== 0) throw new Error(`Search unexpectedly matched ${String(num(detail['matched']))} runs`)
+  if (expected === 'none' && (typeof detail['matched'] !== 'number' || !Number.isFinite(detail['matched']) || detail['matched'] !== 0)) {
+    throw new Error(`Search no-match control expected an explicit finite zero, received ${String(detail['matched'])}`)
+  }
 }
 
 export function assertTimedSearchReplies(marks: readonly Mark[], expected: number): void {

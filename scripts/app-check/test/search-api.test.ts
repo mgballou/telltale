@@ -18,7 +18,9 @@ describe('search API positive and negative match assertions', () => {
 
   it('requires the explicit no-match control to stay empty', () => {
     expect(() => assertExpectedSearchMatch({ matched: 0 }, 'none')).not.toThrow()
-    expect(() => assertExpectedSearchMatch({ matched: 1 }, 'none')).toThrow(/unexpectedly matched/)
+    expect(() => assertExpectedSearchMatch({ matched: 1 }, 'none')).toThrow(/explicit finite zero/)
+    expect(() => assertExpectedSearchMatch({}, 'none')).toThrow(/explicit finite zero/)
+    expect(() => assertExpectedSearchMatch({ matched: '0' }, 'none')).toThrow(/explicit finite zero/)
   })
 
   it('uses ten distinct queries with positive title and file controls', () => {
