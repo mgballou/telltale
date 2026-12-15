@@ -51,6 +51,73 @@ export function assertTimedReplies(marks: readonly Mark[], expected: number): vo
   if (untimed !== undefined) throw new Error('An uncached reply had no finite reader timing')
 }
 
+/** A cached repeat is displayed as evidence too, so it must be a successful finite reply. */
+export function assertCachedReply(marks: readonly Mark[]): void {
+  const cached = marks.find((m) => m.detail['cached'] === true)
+  if (cached === undefined || cached.detail['ok'] !== true) throw new Error('The cached repeat failed')
+  if (typeof cached.detail['elapsed'] !== 'number' || !Number.isFinite(cached.detail['elapsed'])) {
+    throw new Error('The cached repeat had no finite reader timing')
+  }
+}
+
+function localParts(ms: number, timeZone: string): { readonly year: number; readonly month: number; readonly day: number; readonly hour: number; readonly minute: number; readonly second: number } {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(ms)
+  const value = (type: Intl.DateTimeFormatPartTypes): number => Number(parts.find((part) => part.type === type)?.value)
+  return { year: value('year'), month: value('month'), day: value('day'), hour: value('hour'), minute: value('minute'), second: value('second') }
+}
+
+function localMidnight(year: number, month: number, day: number, timeZone: string): number {
+  const utc = Date.UTC(year, month - 1, day)
+  const atUtc = localParts(utc, timeZone)
+  const offset = Date.UTC(atUtc.year, atUtc.month - 1, atUtc.day, atUtc.hour, atUtc.minute, atUtc.second) - utc
+  return utc - offset
+}
+
+function dayBoundary(ms: number, days: number, timeZone: string): number {
+  const p = localParts(ms, timeZone)
+  const target = new Date(Date.UTC(p.year, p.month - 1, p.day + days))
+  return localMidnight(target.getUTCFullYear(), target.getUTCMonth() + 1, target.getUTCDate(), timeZone)
+}
+
+/** Ensures a successful reply covers all corpus runs and source groups for its range. */
+export function assertRangeCoverage(
+  manifest: Manifest,
+  rows: readonly Record<string, unknown>[],
+  detail: Readonly<Record<string, unknown>>,
+  range: typeof RANGES[number],
+  asOf: number,
+  timeZone: string,
+): void {
+  if (detail['ok'] !== true) throw new Error(`The ${range} range request failed`)
+  const runs = num(detail['runs'])
+  const visible = num(detail['visibleRuns'])
+  if (range === 'all' && runs !== manifest.runs) throw new Error(`The all range holds ${String(runs)} runs; corpus has ${String(manifest.runs)}`)
+  if (range !== 'all' && visible <= 0) throw new Error(`The ${range} range is empty`)
+  const starts = rows.map((row) => num(row['startedAt'])).filter(Number.isFinite)
+  const earliest = starts.length === 0 ? null : Math.min(...starts)
+  const latest = starts.length === 0 ? null : Math.max(...starts)
+  const today = dayBoundary(asOf, 0, timeZone)
+  const lastDay = latest !== null && latest > asOf ? dayBoundary(latest, 0, timeZone) : today
+  const window = range === '24h'
+    ? { start: asOf - DAY_MS, end: asOf + 1 }
+    : range === 'all'
+      ? { start: earliest === null ? today : Math.min(today, dayBoundary(earliest, 0, timeZone)), end: dayBoundary(lastDay, 1, timeZone) }
+      : { start: dayBoundary(asOf, -(range === '7d' ? 6 : 29), timeZone), end: dayBoundary(asOf, 1, timeZone) }
+  const expected = new Map<string, number>()
+  for (const row of rows) {
+    const startedAt = num(row['startedAt'])
+    if (startedAt < window.start || startedAt >= window.end) continue
+    const source = str(row['sourceLabel'])
+    expected.set(source, (expected.get(source) ?? 0) + 1)
+  }
+  const groups = groupsOf({ name: 'coverage', detail } as Mark)
+  const actual = new Map(groups.map((group) => [group.label, group.runCount]))
+  const labels = [...new Set([...expected.keys(), ...actual.keys()])]
+  for (const label of labels) if ((expected.get(label) ?? 0) !== (actual.get(label) ?? 0)) throw new Error(`Source group counts do not match the corpus (${String(labels.length)} groups)`)
+  const future = Array.isArray(detail['dailyDates']) ? detail['dailyDates'].filter((date): date is number => typeof date === 'number' && date > asOf) : []
+  if (future.length > 0) throw new Error('The index contains future daily starts')
+}
+
 /** Checks that the generated corpus was indexed completely before its latency results count. */
 export function assertCorpusMatches(manifest: Manifest, rows: readonly Record<string, unknown>[]): void {
   if (rows.length !== manifest.runs) throw new Error(`The corpus wrote ${String(manifest.runs)} runs; the index holds ${String(rows.length)}`)
@@ -74,7 +141,9 @@ export function assertCorpusMatches(manifest: Manifest, rows: readonly Record<st
 export function brushForFirstDay(dates: readonly number[], asOf: number): { readonly start: number; readonly end: number } | null {
   const start = dates[0]
   if (start === undefined || !Number.isFinite(start)) return null
-  const end = Math.min(start + DAY_MS, asOf)
+  const day = new Date(start)
+  const endOfDay = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime()
+  const end = Math.min(endOfDay, asOf)
   return end > start ? { start, end } : null
 }
 
@@ -155,12 +224,16 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     await noUnreachableWsl(ctx)
   })
 
+  let corpusRows: Record<string, unknown>[] = []
+  let corpusManifest: Manifest | null = null
   if (corpus) {
     await ctx.step('the corpus is indexed completely before timing it', async () => {
       const manifest = JSON.parse(readFileSync(join(ctx.profile, 'corpus', MANIFEST), 'utf8')) as Manifest
       const raw: unknown = JSON.parse(readFileSync(join(ctx.profile, 'data', SNAPSHOT), 'utf8'))
       const rows = isRecord(raw) && Array.isArray(raw['entries']) ? raw['entries'].filter(isRecord) : []
       assertCorpusMatches(manifest, rows)
+      corpusRows = rows
+      corpusManifest = manifest
       ctx.info('corpus index', `${String(rows.length)} runs and ${String(manifest.transcripts)} transcripts match the generated corpus`)
     })
   }
@@ -170,6 +243,7 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     await ctx.step(`getIndexView ${range}: ${String(TIMES)} requests and a cached one`, async () => {
       const marks = await ask(ctx, { 'index-range': range }, TIMES)
       assertTimedReplies(marks, TIMES)
+      assertCachedReply(marks)
       const built = marks.filter((m) => m.detail['cached'] !== true)
       const reader = built.map((m) => num(m.detail['elapsed']))
       const page = built.map((m) => num(m.detail['wallMs']))
@@ -178,6 +252,11 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
       if (last === undefined || cached === undefined) throw new Error('No replies')
       byRange.set(range, last)
       const d = last.detail
+      if (corpus) {
+        if (corpusManifest === null) throw new Error('The corpus manifest was not checked')
+        const timeZone = await ctx.page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
+        assertRangeCoverage(corpusManifest, corpusRows, d, range, Date.now(), timeZone)
+      }
       ctx.info(
         `${range} reply`,
         `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${quantile(reader, 0.95).toFixed(0)} ms; page p50 ${quantile(page, 0.5).toFixed(0)} ms, p95 ${quantile(page, 0.95).toFixed(0)} ms; cached ${num(cached.detail['elapsed']).toFixed(0)} ms`,
@@ -199,6 +278,7 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     const brushText = `${String(brush.start)},${String(brush.end)}`
     const marks = await ask(ctx, { 'index-range': 'all', 'index-brush': brushText }, TIMES)
     assertTimedReplies(marks, TIMES)
+    assertCachedReply(marks)
     const built = marks.filter((m) => m.detail['cached'] !== true)
     const reader = built.map((m) => num(m.detail['elapsed']))
     const p95 = quantile(reader, 0.95)
@@ -241,6 +321,7 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     for (const [i, group] of groups.entries()) {
       const marks = await ask(ctx, { 'index-range': 'all', 'index-hidden': group.label }, TIMES)
       assertTimedReplies(marks, TIMES)
+      assertCachedReply(marks)
       const built = marks.filter((m) => m.detail['cached'] !== true)
       const elapsed = built.map((m) => num(m.detail['elapsed']))
       const p95 = quantile(elapsed, 0.95)

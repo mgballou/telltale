@@ -178,7 +178,7 @@ export function teamPlan(runs: number, seed = 10_000, asOf = Date.now()): RunPla
     // One real profile's split: Claude Code 50%, Codex 41%, Antigravity 9%.
     const runner: Runner = roll < 0.5 ? 'claude_code' : roll < 0.91 ? 'codex' : 'agy'
     const models = TEAM_MODELS[runner]
-    const startedAt = startIn(from, 365, next)
+    const startedAt = Math.min(startIn(from, 365, next), asOf)
     return {
       runner,
       source: sources[Math.floor(next() * sources.length)] ?? 'host-a',

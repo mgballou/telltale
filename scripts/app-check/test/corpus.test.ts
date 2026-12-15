@@ -123,7 +123,8 @@ describe('the corpus generator', () => {
   }, 30_000)
 
   it('writes the team corpus the reader indexes run for run, the same bytes each time', async () => {
-    const plan = teamPlan(300)
+    const asOf = Date.UTC(2026, 11, 3, 1, 5)
+    const plan = teamPlan(300, 10_000, asOf)
     const { dir, manifest } = corpus(plan)
     const index = await indexOf(dir, manifest)
     expect(index.entries()).toHaveLength(300)
@@ -131,7 +132,7 @@ describe('the corpus generator', () => {
     expect(new Set(index.projects().map((p) => p.name))).toEqual(new Set(plan.map((r) => r.project)))
     expect(manifest.byRunner.claude_code + manifest.byRunner.codex + manifest.byRunner.agy).toBe(300)
     expect(manifest.subAgents).toBeGreaterThan(0)
-    const again = corpus(teamPlan(300))
+    const again = corpus(teamPlan(300, 10_000, asOf))
     expect(treeBytes(again.dir)).toEqual(treeBytes(dir))
   })
 
@@ -148,6 +149,12 @@ describe('the corpus generator', () => {
       expect(monthRun).toBeLessThanOrEqual(asOf - 7 * 86_400_000)
     },
   )
+
+  it('never puts a generated start after an early-morning reference time', () => {
+    const asOf = Date.UTC(2026, 11, 3, 0, 5)
+    const plan = teamPlan(100, 10_000, asOf)
+    expect(plan.every((run) => run.startedAt <= asOf)).toBe(true)
+  })
 
   it('writes 10,000 runs that the reader parses without file errors', async () => {
     const { dir, manifest } = corpus(teamPlan(10_000))

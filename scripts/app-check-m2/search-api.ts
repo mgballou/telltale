@@ -20,11 +20,11 @@ const TIMES = 20
 const LIMIT = 5
 const FILES_TOOLS_MAX = 20
 const SEARCH_BUDGET_MS = 100
-const QUERIES: readonly { readonly what: string; readonly query: string; readonly expect?: 'title' | 'file' | 'none' }[] = [
+export const SEARCH_QUERIES: readonly { readonly what: string; readonly query: string; readonly expect?: 'title' | 'file' | 'none' }[] = [
   { what: 'tool name 1', query: 'read' },
-  { what: 'tool name 2', query: 'edit' },
+  { what: 'tool name 2', query: 'write' },
   { what: 'file extension 1', query: '.ts' },
-  { what: 'file extension 2', query: '.ts', expect: 'file' },
+  { what: 'file extension 2', query: '.jsonl', expect: 'file' },
   { what: 'model family 1', query: 'claude' },
   { what: 'model family 2', query: 'gemini' },
   { what: 'fictional title', query: 'retry', expect: 'title' },
@@ -47,6 +47,14 @@ export function assertExpectedSearchMatch(detail: Readonly<Record<string, unknow
   if (expected === 'title' && detail['titleHit'] !== true) throw new Error('Search did not match a fictional run title')
   if (expected === 'file' && detail['fileHit'] !== true) throw new Error('Search did not match a fictional file')
   if (expected === 'none' && num(detail['matched']) !== 0) throw new Error(`Search unexpectedly matched ${String(num(detail['matched']))} runs`)
+}
+
+export function assertTimedSearchReplies(marks: readonly Mark[], expected: number): void {
+  if (marks.length !== expected) throw new Error(`Expected ${String(expected)} search replies, received ${String(marks.length)}`)
+  for (const mark of marks) {
+    if (mark.detail['ok'] !== true) throw new Error('A search reply failed')
+    if (typeof mark.detail['elapsed'] !== 'number' || !Number.isFinite(mark.detail['elapsed'])) throw new Error('A search reply had no finite reader timing')
+  }
 }
 
 /** Fills the fields, clicks `button` and waits for `count` replies. */
@@ -82,16 +90,16 @@ export async function runSearchApi(ctx: CheckContext): Promise<void> {
 
   await ctx.step('the first search builds the search index', async () => {
     const [first] = await ask(ctx, 'a', 1, 'search-run', 1)
-    if (first?.detail['ok'] !== true) throw new Error(`The first search failed: ${JSON.stringify(first?.detail['error'])}`)
+    if (first === undefined) throw new Error('The first search returned no reply')
+    assertTimedSearchReplies([first], 1)
     ctx.info('first search (builds the index)', `reader ${num(first.detail['elapsed']).toFixed(0)} ms, page ${num(first.detail['wallMs']).toFixed(0)} ms`)
     if (num(first.detail['elapsed']) > SEARCH_BUDGET_MS) throw new Error(`First search exceeds ${String(SEARCH_BUDGET_MS)} ms`)
   })
 
-  for (const { what, query, expect: expected } of QUERIES) {
+  for (const { what, query, expect: expected } of SEARCH_QUERIES) {
     await ctx.step(`search ${what}: ${String(TIMES)} requests`, async () => {
       const marks = await ask(ctx, query, TIMES, 'search-run', TIMES)
-      const failed = marks.find((m) => m.detail['ok'] !== true)
-      if (failed !== undefined) throw new Error(`A reply failed: ${JSON.stringify(failed.detail['error'])}`)
+      assertTimedSearchReplies(marks, TIMES)
       const d = marks.at(-1)?.detail ?? {}
       if (corpus && expected !== undefined) assertExpectedSearchMatch(d, expected)
       const broken = [

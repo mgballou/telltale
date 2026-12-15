@@ -1,14 +1,16 @@
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { UsageError, parseArgs } from '../args.ts'
 import { isFrameManifest, parseEvent } from '../events.ts'
 import { listChecks } from '../host.ts'
 import { isInside, isWindowsPath, toWindowsPath, toWslPath } from '../paths.ts'
 import { concatList, evenSize, parseProbe } from '../record.ts'
+import { assertDisposableProfile, prepareProfile } from '../profile.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -39,6 +41,35 @@ describe('parseArgs', () => {
     expect(() => parseArgs(['smoke', '--record', 'abc'])).toThrow(UsageError)
     expect(() => parseArgs(['--bogus', 'smoke'])).toThrow(UsageError)
     expect(() => parseArgs(['smoke', 'files'])).toThrow(UsageError)
+  })
+})
+
+describe('disposable app-check profiles', () => {
+  it('accepts a missing or empty profile directory', () => {
+    const root = mkdtempSync(join(tmpdir(), 'runs-profile-'))
+    try {
+      const missing = join(root, 'missing')
+      const empty = join(root, 'empty')
+      mkdirSync(empty)
+      expect(() => assertDisposableProfile(missing)).not.toThrow()
+      expect(() => assertDisposableProfile(empty)).not.toThrow()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a nonempty profile and preserves its marker', () => {
+    const root = mkdtempSync(join(tmpdir(), 'runs-profile-'))
+    try {
+      const marker = join(root, 'keep.txt')
+      writeFileSync(marker, 'existing data')
+      const prepare = vi.fn()
+      expect(() => prepareProfile(root, prepare)).toThrow(/not empty/)
+      expect(prepare).not.toHaveBeenCalled()
+      expect(readFileSync(marker, 'utf8')).toBe('existing data')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 

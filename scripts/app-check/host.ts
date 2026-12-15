@@ -23,6 +23,7 @@ import {
   windowsUser,
 } from './paths.ts'
 import { encode } from './record.ts'
+import { assertDisposableProfile } from './profile.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..', '..')
@@ -246,6 +247,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   const profile = options.profile === null
     ? `C:\\Users\\${user}\\AppData\\Local\\Temp\\runs-check-${check}-${String(process.pid)}`
     : toWindowsPath(options.profile)
+  if (options.profile !== null) assertDisposableProfile(toWslPath(profile))
   const outWin = toWindowsPath(outDir)
   const job: Job = {
     check,
