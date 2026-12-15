@@ -40,6 +40,8 @@ export interface LogFile {
   readonly cwds: readonly AbsPath[]
   /** Bytes of the `agent-<id>.meta.json` beside a Claude Code sub-agent file; 0 where there is none. */
   readonly metaBytes: number
+  /** Scan-time mtime of that sidecar; null where there is none. */
+  readonly metaMtimeMs: Instant | null
   readonly malformedLineCount: number
   readonly unknownEventCount: number
   readonly cachedAt: Instant

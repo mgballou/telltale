@@ -40,10 +40,14 @@ export async function claudeSessionFile(
   // The head read stats a sub-agent's meta file; its size is taken from that answer, with no second ask.
   const metaPath = claudeMetaPathOf(path)
   let metaBytes = 0
+  let metaMtimeMs: Instant | null = null
   const watched: FileAccess = {
     async stat(asked) {
       const found = await files.stat(asked)
-      if (asked === metaPath && found !== null && !found.isDirectory) metaBytes = found.sizeBytes
+      if (asked === metaPath && found !== null && !found.isDirectory) {
+        metaBytes = found.sizeBytes
+        metaMtimeMs = found.mtimeMs
+      }
       return found
     },
     list: (dir) => files.list(dir),
@@ -63,6 +67,7 @@ export async function claudeSessionFile(
       isSubAgentFile: at.kind === 'sub-agent',
       cwds: head.head.cwd.kind === 'read' ? [head.head.cwd.value] : [],
       metaBytes,
+      metaMtimeMs,
       malformedLineCount: 0,
       unknownEventCount: 0,
       cachedAt,
