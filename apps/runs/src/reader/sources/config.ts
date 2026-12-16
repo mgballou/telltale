@@ -33,7 +33,7 @@ export interface SourcesConfig {
   readonly format: typeof SOURCES_CONFIG_FORMAT
   readonly sources: readonly SourceEntry[]
   /** Persisted choices only; estimates and byte totals are recomputed from the index and store. */
-  readonly storagePolicy?: { readonly keepCopy: boolean; readonly excludePatterns: readonly string[] }
+  readonly storagePolicy?: { readonly keepCopy: boolean; readonly excludePatterns: readonly string[]; readonly purgeStoredCopy?: boolean }
 }
 
 export const DEFAULT_STORAGE_POLICY: NonNullable<SourcesConfig['storagePolicy']> = { keepCopy: false, excludePatterns: [] }
@@ -103,7 +103,7 @@ export function readSourcesConfig(bytes: Uint8Array): ConfigRead {
     isObject(savedPolicy) &&
     typeof savedPolicy['keepCopy'] === 'boolean' &&
     isPatterns(savedPolicy['excludePatterns'])
-      ? { keepCopy: savedPolicy['keepCopy'], excludePatterns: savedPolicy['excludePatterns'] }
+      ? { keepCopy: savedPolicy['keepCopy'], excludePatterns: savedPolicy['excludePatterns'], ...(savedPolicy['purgeStoredCopy'] === true ? { purgeStoredCopy: true } : {}) }
       : DEFAULT_STORAGE_POLICY
   return { state: 'loaded', config: { format: SOURCES_CONFIG_FORMAT, sources, storagePolicy }, dropped: raw.length - sources.length }
 }

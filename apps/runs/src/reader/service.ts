@@ -469,6 +469,8 @@ export class ReaderService {
       await this.#writeConfig().catch(() => undefined)
     }
 
+    this.#reconcileStoragePolicy()
+
     const saved = new Set(this.#config.sources.map((e) => e.id))
     let pruned = 0
     for (const id of this.#index.sourceSummaries().keys()) {
@@ -754,8 +756,17 @@ export class ReaderService {
   #copyEligible(): void {
     if (!(this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY).keepCopy) return
     this.#queueCopy(async () => {
+      const policy = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
+      if (!policy.keepCopy) return
       const copies = await this.#requireCopies()
-      const plan = this.#copyPlan((this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY).excludePatterns)
+      const wslSources = this.#config.sources.filter((source) => this.#readInWsl(source))
+      for (const source of wslSources) {
+        if (!this.#openedForRecords.has(source.id)) {
+          const opened = await this.ports.sources.openFolder(source.rootPath, source.runner).then(() => true, () => false)
+          if (opened) this.#openedForRecords.add(source.id)
+        }
+      }
+      const plan = this.#copyPlan(policy.excludePatterns)
       const controller = new AbortController()
       const files = this.ports.files({ signal: controller.signal, mode: 'incremental' })
       try {
@@ -769,6 +780,24 @@ export class ReaderService {
         controller.abort()
       }
       this.ports.emit({ kind: 'sources-changed' })
+    })
+  }
+
+  /** Replays policy deletions whose queued disk operation did not finish before shutdown. */
+  #reconcileStoragePolicy(): void {
+    this.#queueCopy(async () => {
+      const policy = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
+      if (!policy.purgeStoredCopy && policy.excludePatterns.length === 0) return
+      const copies = await this.#requireCopies()
+      const stored = policy.purgeStoredCopy
+        ? copies.copies().map((row) => row.stored)
+        : copies.matching(policy.excludePatterns, this.#index.snapshot()).stored
+      if (stored.length > 0) await copies.remove(stored)
+      if (policy.purgeStoredCopy) {
+        const next = { keepCopy: policy.keepCopy, excludePatterns: policy.excludePatterns }
+        this.#setConfig({ ...this.#config, storagePolicy: next })
+        await this.#writeConfig()
+      }
     })
   }
 
@@ -1034,7 +1063,7 @@ export class ReaderService {
     const stored = !request.keepCopy && request.purgeStoredCopy
       ? copies.copies().map((row) => row.stored)
       : matches.stored
-    const next = { keepCopy: request.keepCopy, excludePatterns: request.excludePatterns }
+    const next = { keepCopy: request.keepCopy, excludePatterns: request.excludePatterns, ...(request.purgeStoredCopy && !request.keepCopy ? { purgeStoredCopy: true } : {}) }
     this.#setConfig({ ...this.#config, storagePolicy: next })
     try {
       await this.#writeConfig()
@@ -1042,9 +1071,17 @@ export class ReaderService {
       this.#setConfig({ ...this.#config, storagePolicy: previous })
       throw thrown
     }
-    if (stored.length > 0) {
+    if (stored.length > 0 || request.purgeStoredCopy || request.excludePatterns.length > 0) {
       this.#queueCopy(async () => {
-        await copies.remove(stored)
+        const policy = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
+        const targets = policy.purgeStoredCopy
+          ? copies.copies().map((row) => row.stored)
+          : copies.matching(policy.excludePatterns, this.#index.snapshot()).stored
+        if (targets.length > 0) await copies.remove(targets)
+        if (policy.purgeStoredCopy) {
+          this.#setConfig({ ...this.#config, storagePolicy: { keepCopy: policy.keepCopy, excludePatterns: policy.excludePatterns } })
+          await this.#writeConfig()
+        }
         this.ports.emit({ kind: 'sources-changed' })
       })
     }
@@ -1075,9 +1112,10 @@ export class ReaderService {
       void this.#serial(() => this.#save())
     }
     this.ports.emit({ kind: 'sources-changed' })
-    if (copies !== undefined && sourceCopies.length > 0) {
+    if (copies !== undefined && deleteStoredCopy) {
       this.#queueCopy(async () => {
-        await copies.remove(sourceCopies.map((row) => row.stored))
+        const targets = copies.copies().filter((row) => row.sourceId === id).map((row) => row.stored)
+        if (targets.length > 0) await copies.remove(targets)
         this.ports.emit({ kind: 'sources-changed' })
       })
     }
