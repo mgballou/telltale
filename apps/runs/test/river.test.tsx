@@ -4,11 +4,13 @@
 // Windows app. Every run here is made up.
 
 import { dollars, duration, instant, PRICES_VERSION, runId, sessionId, stepId } from 'agent-logs'
-import type { Run, Session, SubAgent, ToolCategory } from 'agent-logs'
-import { act, cleanup, render, screen, within } from '@testing-library/react'
+import type { Run, Session, Step, SubAgent, ToolCategory } from 'agent-logs'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { RecordController } from '../src/record/controller'
+import { StepDetail } from '../src/record/step-detail'
+import { StepTable } from '../src/record/step-table'
 import type { ReaderClient, ReaderEvent, RecordRow, RecordStepsRequest, RecordView, Reply, StepPage, StepRow } from '../src/reader/api'
 import { WHOLE_RUN_PAGES, PAGE_ROWS } from '../src/river/river-data'
 import { uOf } from '../src/river/axis'
@@ -167,6 +169,8 @@ interface ViewOptions {
   readonly mode?: 'short' | 'long'
   readonly groups?: RecordView['subAgentGroups']
   readonly id?: string
+  /** The run's length in minutes; 72 when not given. */
+  readonly endMin?: number
 }
 
 /** A 72-minute run: steps every 2 minutes, one wait at 21:59 for 1m 12s, idle 22:20 to 22:38. */
@@ -186,7 +190,7 @@ function viewOf(o: ViewOptions = {}): RecordView {
     id: runId(o.id ?? 'claude_code:run-1'),
     rootSession: { id: sessionId(ROOT) } as unknown as Session,
     startedAt: instant(T0),
-    endedAt: instant(T0 + 72 * MIN),
+    endedAt: instant(T0 + (o.endMin ?? 72) * MIN),
     stepCount,
     waitCount: rows.filter((r) => r.kind === 'wait').length,
   } as unknown as Run
@@ -787,5 +791,269 @@ describe('RiverScene with no 2D context', () => {
     const listen = vi.spyOn(canvas, 'addEventListener')
     expect(() => new RiverScene(canvas, { palette: readRiverPalette(null), controller: new RecordController() })).toThrow()
     expect(listen).not.toHaveBeenCalled()
+  })
+})
+
+// ---------------------------------------------------------------------------------------------
+// A grouped run with the river, the step table and the step detail on one controller, as the
+// record page wires them.
+
+describe('a grouped run across the river, table and detail', () => {
+  const ROW = 30
+  const TABLE_H = 600
+
+  beforeEach(() => {
+    // What the virtualized table needs of a layout engine; the canvas keeps its own mocks above.
+    Element.prototype.scrollIntoView = () => undefined
+    Element.prototype.scrollTo = () => undefined
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe(): void {
+          // Sizes are fixed in these tests.
+        }
+        unobserve(): void {
+          // Nothing watched.
+        }
+        disconnect(): void {
+          // Nothing to let go of.
+        }
+      },
+    )
+    const height = function (this: Element): number {
+      return this.getAttribute('data-slot') === 'table-viewport' ? TABLE_H : ROW
+    }
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(height)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(height)
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(820)
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const h = height.call(this)
+      return { x: 0, y: 0, top: 0, left: 0, right: 820, bottom: h, width: 820, height: h, toJSON: () => ({}) }
+    })
+  })
+
+  /** A sub-agent from `from` minutes after the start, for `seconds`. */
+  const lasting = (id: string, from: number, seconds: number): SubAgent => ({ ...agent(id, from, from), endedAt: instant(T0 + from * MIN + seconds * SEC) })
+  const hour = (bucketMin: number, a: SubAgent) => ({ bucketStart: instant(T0 + bucketMin * MIN), startedAt: a.startedAt, endedAt: a.endedAt, subAgentCount: 1, stepCount: 1, subAgentIds: [a.id] })
+  const idAt = (rows: readonly RecordRow[], i: number): string => {
+    const row = rows[i]
+    if (row === undefined) throw new Error(`No row ${String(i)}`)
+    return row.kind === 'step' ? row.step.id : row.wait.id
+  }
+
+  interface Fixture {
+    readonly rows: readonly RecordRow[]
+    readonly agents: readonly SubAgent[]
+    readonly groups: RecordView['subAgentGroups']
+    /** Holds back each lane's reply until the test sends it. */
+    readonly held?: boolean
+  }
+
+  async function open(f: Fixture) {
+    const view = {
+      ...viewOf({ mode: 'long', endMin: 180, rows: f.rows, nextCursor: 'c-1', subAgents: f.agents, groups: f.groups }),
+      turns: [],
+    } as unknown as RecordView
+    const send: (() => void)[] = []
+    const lanes: string[] = []
+    const page = (rows: readonly RecordRow[]): Reply<StepPage> => ({ ok: true, value: { runId: view.run.id, window: null, rows, totalInWindow: rows.length, nextCursor: null }, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } })
+    const client = {
+      getRecordSteps: (req: RecordStepsRequest) => {
+        const ids: readonly string[] = req.sessionIds ?? []
+        const rows = f.rows.filter((r) => r.kind === 'step' && ids.includes(r.step.sessionId))
+        if (ids[0] === ROOT) return Promise.resolve(page(rows))
+        lanes.push(...ids)
+        if (f.held !== true) return Promise.resolve(page(rows))
+        return new Promise<Reply<StepPage>>((resolve) => { send.push(() => { resolve(page(rows)) }) })
+      },
+      getStepDetail: (req: { readonly stepId: string }) => {
+        const row = f.rows.find((r) => r.kind === 'step' && r.step.id === req.stepId)
+        const step = row?.kind === 'step' ? (row.step as unknown as Step) : undefined
+        return Promise.resolve({ ok: true, value: step, meta: { indexVersion: 1, scanning: false, elapsed: duration(1) } })
+      },
+      subscribe: () => noDraw,
+    } as unknown as ReaderClient
+    const controller = new RecordController()
+    render(
+      <>
+        <River client={client} view={view} controller={controller} />
+        <StepTable client={client} view={view} controller={controller} />
+        <StepDetail client={client} view={view} controller={controller} />
+      </>,
+    )
+    await settle()
+    expect(controller.grouped).toBe(true)
+    return { controller, lanes, send }
+  }
+
+  /** Past the wait for the drawn lanes to settle, their pages and the frames after. */
+  async function lanesSettle(): Promise<void> {
+    await settle()
+    await act(async () => {
+      await new Promise((done) => setTimeout(done, 200))
+    })
+    await settle()
+    await settle()
+  }
+
+  const seek = (controller: RecordController, min: number): void => {
+    const axis = controller.axis
+    if (axis === null) throw new Error('The river has no axis')
+    act(() => { controller.seekU(uOf(axis, T0 + min * MIN)) })
+  }
+  const space = (): void => {
+    act(() => {
+      screen.getByTestId('river-canvas').dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }))
+    })
+  }
+  /** Runs animation frames 100 ms apart, 54 s of this run each, until the playhead passes `min`. */
+  const playTo = (controller: RecordController, min: number): void => {
+    act(() => {
+      for (let i = 0; i < 400 && (controller.playhead?.time ?? 0) < T0 + min * MIN; i += 1) {
+        const due = [...rafQueue.values()]
+        rafQueue = new Map()
+        clock += 100
+        for (const callback of due) callback(clock)
+      }
+    })
+    expect(controller.playhead?.time).toBeGreaterThanOrEqual(T0 + min * MIN)
+  }
+  const clickTableRow = async (id: string): Promise<void> => {
+    const cell = document.querySelector(`[data-testid="step-table"] tr[data-row-id="${id}"] td`)
+    if (cell === null) throw new Error(`The table has no row ${id}`)
+    fireEvent.click(cell)
+    await settle()
+  }
+  /** What each of the three views shows as selected. */
+  const shown = () => ({
+    river: stateOf().selected ?? stateOf().selectedWait,
+    table: document.querySelector('[data-testid="step-table"] tr[aria-selected="true"]')?.getAttribute('data-row-id') ?? null,
+    detail: screen.getByTestId('step-detail').dataset['step'],
+  })
+  const all = (id: string) => ({ river: id, table: id, detail: id })
+
+  /** An agent from minute 58 to 66, one in the next hour from 60:00 to 60:04, and an unrelated one. */
+  function overlapping(held = false): Fixture {
+    seq = 0
+    const rows = [stepRow(T0 + 10 * MIN), stepRow(T0 + 57 * MIN), stepRow(T0 + 58.5 * MIN, 'Edit', 'sub-a'), stepRow(T0 + 60 * MIN + SEC, 'Edit', 'sub-b'), stepRow(T0 + 150 * MIN + SEC, 'Edit', 'sub-c')]
+    const a = agent('sub-a', 58, 66)
+    const b = lasting('sub-b', 60, 4)
+    const c = lasting('sub-c', 150, 2)
+    return { rows, agents: [a, b, c], groups: [hour(0, a), hour(60, b), hour(120, c)], held }
+  }
+
+  it('scrubbing into a second hour that an open one overlaps loads its lane and selects its step', async () => {
+    const f = overlapping()
+    const { controller, lanes } = await open(f)
+    seek(controller, 59)
+    await lanesSettle()
+    expect(lanes).toEqual(['sub-a'])
+    expect(shown()).toEqual(all(idAt(f.rows, 2)))
+    seek(controller, 60 + 2 / 60)
+    const at = controller.playhead?.time
+    await lanesSettle()
+    expect(lanes).toEqual(['sub-a', 'sub-b'])
+    expect(shown()).toEqual(all(idAt(f.rows, 3)))
+    expect(controller.playhead?.time).toBe(at)
+    expect(stateOf().lanesAbove).toBe(2)
+    expect(stateOf().glyphs.map((g) => g.count)).toEqual([1])
+  })
+
+  it('selects the second lane’s step when the first lane’s page lands after the scrub has moved on', async () => {
+    const f = overlapping(true)
+    const { controller, lanes, send } = await open(f)
+    seek(controller, 59)
+    await lanesSettle()
+    expect(send).toHaveLength(1)
+    seek(controller, 60 + 2 / 60)
+    act(() => { send[0]?.() })
+    await lanesSettle()
+    act(() => { for (const reply of send.slice(1)) reply() })
+    await lanesSettle()
+    expect(lanes).not.toContain('sub-c')
+    expect(shown()).toEqual(all(idAt(f.rows, 3)))
+  })
+
+  it('playing into a second hour that an open one overlaps loads its lane and selects its step', async () => {
+    const f = overlapping()
+    const { controller, lanes } = await open(f)
+    seek(controller, 57.5)
+    space()
+    playTo(controller, 61)
+    space()
+    await lanesSettle()
+    expect([...new Set(lanes)].sort()).toEqual(['sub-a', 'sub-b'])
+    expect(shown()).toEqual(all(idAt(f.rows, 3)))
+    expect(stateOf().glyphs.map((g) => g.count)).toEqual([1])
+  })
+
+  /** A sub-agent at minute 40 to skip, a wait, two later main steps and an unrelated sub-agent. */
+  function skippable(): Fixture {
+    seq = 0
+    const rows = [
+      stepRow(T0 + MIN),
+      stepRow(T0 + 40 * MIN + SEC, 'Edit', 'sub-a'),
+      waitRow('w-1', T0 + 70 * MIN, T0 + 75 * MIN),
+      stepRow(T0 + 80 * MIN),
+      stepRow(T0 + 100 * MIN),
+      stepRow(T0 + 150 * MIN + SEC, 'Edit', 'sub-c'),
+    ]
+    const a = lasting('sub-a', 40, 2)
+    const c = lasting('sub-c', 150, 2)
+    return { rows, agents: [a, c], groups: [hour(0, a), hour(120, c)] }
+  }
+
+  async function playedBriefly() {
+    const f = skippable()
+    const opened = await open(f)
+    space()
+    playTo(opened.controller, 5)
+    space()
+    await settle()
+    expect(shown()).toEqual(all(idAt(f.rows, 0)))
+    return { ...opened, f }
+  }
+
+  /** Resumes, plays to `min`, pauses, and lets any lane that was asked for land. */
+  async function resumeTo(controller: RecordController, min: number): Promise<void> {
+    space()
+    playTo(controller, min)
+    space()
+    await lanesSettle()
+  }
+
+  it('resumes after a table jump from the picked row, asking for no skipped lane', async () => {
+    const { controller, lanes, f } = await playedBriefly()
+    await clickTableRow(idAt(f.rows, 3))
+    await resumeTo(controller, 83)
+    expect(shown()).toEqual(all(idAt(f.rows, 3)))
+    expect(lanes).toEqual([])
+    expect(stateOf().glyphs.map((g) => g.count)).toEqual([1, 1])
+    await resumeTo(controller, 102)
+    expect(shown()).toEqual(all(idAt(f.rows, 4)))
+    expect(lanes).toEqual([])
+  })
+
+  it('resumes after a scrub jump from the scrubbed step, asking for no skipped lane', async () => {
+    const { controller, lanes, f } = await playedBriefly()
+    seek(controller, 85)
+    await settle()
+    expect(shown()).toEqual(all(idAt(f.rows, 3)))
+    await resumeTo(controller, 88)
+    expect(shown()).toEqual(all(idAt(f.rows, 3)))
+    expect(controller.playhead?.time).toBeGreaterThanOrEqual(T0 + 88 * MIN)
+    expect(lanes).toEqual([])
+    expect(stateOf().glyphs.map((g) => g.count)).toEqual([1, 1])
+  })
+
+  it('keeps a picked wait selected on resume until the playhead reaches a later step', async () => {
+    const { controller, lanes, f } = await playedBriefly()
+    await clickTableRow(idAt(f.rows, 2))
+    await resumeTo(controller, 73)
+    expect(controller.selection?.id).toBe('w-1')
+    expect(stateOf().selectedWait).toBe('w-1')
+    expect(lanes).toEqual([])
+    await resumeTo(controller, 82)
+    expect(shown()).toEqual(all(idAt(f.rows, 3)))
   })
 })

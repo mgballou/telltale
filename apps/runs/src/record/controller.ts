@@ -3,7 +3,8 @@
 //
 // The river, the playback controls, the step table and the step detail all read this object, and
 // none owns it. Selecting a step or a wait anywhere moves the playhead to it. A point on the
-// scrubber selects the latest step at or before it, and so does the playhead as it plays.
+// scrubber selects the latest step at or before it, and so does the playhead as it plays. A step,
+// dot or wait picked by hand stays selected until the playhead reaches a step that starts after it.
 //
 // The playhead lives in `u`, its place on the river's squeezed axis, not in time: playing moves it
 // at one speed across the drawn axis, so an idle break takes no longer than its 26 px, and a time
@@ -60,6 +61,8 @@ export class RecordController {
   private steps: readonly StepMoment[] = []
   /** Null until something moves it. */
   private u: number | null = null
+  /** True while the playhead chose the selection; false once a person picks one by hand. */
+  private following = false
   private last = 0
   private raf: number | null = null
   private readonly listeners = new Set<(change: RecordChange) => void>()
@@ -91,22 +94,19 @@ export class RecordController {
     }
   }
 
-  /** The steps on the river, in time order. */
+  /** The steps on the river, in time order. A lane's page may bring one the playhead has reached. */
   setSteps(steps: readonly StepMoment[]): void {
     this.steps = steps
+    this.pickAtPlayhead(this.playing ? 'play' : 'scrubber')
   }
 
   select(selection: Selection, source: ChangeSource): void {
     this.pause()
+    this.following = false
     if (this.axis !== null) {
       this.u = uOf(this.axis, selection.at)
       this.emit('playhead', source)
     }
-    this.put(selection, source)
-  }
-
-  /** Select a step discovered after paging without moving the scrubber or pausing playback. */
-  selectAtPlayhead(selection: Selection, source: ChangeSource): void {
     this.put(selection, source)
   }
 
@@ -116,6 +116,7 @@ export class RecordController {
     if (this.axis === null) return
     this.u = Math.max(0, Math.min(1, u))
     this.emit('playhead', 'scrubber')
+    this.following = true
     this.pickAtPlayhead('scrubber')
   }
 
@@ -142,6 +143,7 @@ export class RecordController {
     if (this.playing || this.axis === null) return
     if (this.u === null || this.u >= 1) {
       this.u = 0
+      this.following = true
       this.emit('playhead', 'play')
     }
     this.playing = true
@@ -197,6 +199,7 @@ export class RecordController {
   reset(): void {
     this.pause()
     this.u = null
+    this.following = false
     this.axis = null
     this.steps = []
     this.view = WHOLE
@@ -234,10 +237,14 @@ export class RecordController {
     const at = this.playhead
     if (at === null) return
     const n = this.countThrough(at.time + SLACK_MS)
+    const held = this.selection
+    if (!this.following && held !== null && n <= this.countThrough(held.at + SLACK_MS)) return
     // Playing passes steps as it reaches them; a point before the first step means the first.
     if (n === 0 && source === 'play') return
     const step = this.steps[Math.max(0, n - 1)]
-    if (step !== undefined) this.put(momentOf(step), source)
+    if (step === undefined) return
+    this.following = true
+    this.put(momentOf(step), source)
   }
 
   private put(selection: Selection | null, source: ChangeSource): void {
