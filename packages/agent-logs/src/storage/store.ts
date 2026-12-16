@@ -307,7 +307,7 @@ export class CopyStore {
       await consider(file, file.original, file.stored, file)
       if (file.runner === 'claude_code' && SUB_AGENT.test(file.original)) {
         const meta = claudeMetaPathOf(file.original)
-        if (file.metaBytes > 0) await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, { sizeBytes: file.metaBytes, mtimeMs: null })
+        if (file.metaBytes > 0) await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, { sizeBytes: file.metaBytes, mtimeMs: file.metaMtimeMs })
       }
     }
     return jobs

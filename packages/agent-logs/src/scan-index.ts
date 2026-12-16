@@ -89,8 +89,9 @@ import type { LogFile, Project, Source } from './types/source.js'
  *   an unmeasured session counts as unpriced. A format-1 entry holds the old cost, which a
  *   reprice cannot mend without the sessions, so the run is read again.
  * - 3: files gain `cwds` and `metaBytes`, which never-copy and the copy estimate read.
+ * - 4: files gain `metaMtimeMs`, so copies can verify Claude sidecars against the scan.
  */
-export const SCAN_INDEX_FORMAT = 3
+export const SCAN_INDEX_FORMAT = 4
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500
@@ -1084,6 +1085,7 @@ const logOfFingerprint = (fp: FileFingerprint, entry: ScanIndexEntry): LogFile =
   isSubAgentFile: fp.path !== entry.rootFilePath,
   cwds: [],
   metaBytes: 0,
+  metaMtimeMs: null,
   malformedLineCount: 0,
   unknownEventCount: 0,
   cachedAt: entry.endedAt,
@@ -1184,7 +1186,7 @@ class SourceScan {
         continue
       }
       dirty.add(state.run)
-      if (info.sizeBytes < state.log.byteOffset) cold.add(state.run)
+      if (info.sizeBytes < state.log.byteOffset || (info.sizeBytes === state.log.sizeBytes && info.mtimeMs !== state.log.mtimeMs)) cold.add(state.run)
     }
 
     /* what is gone */
