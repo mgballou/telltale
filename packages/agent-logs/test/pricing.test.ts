@@ -99,21 +99,89 @@ describe('the rate table is the published one, and an id it does not hold is a f
     })
   })
 
+  it('leaves writes unpriced when their retention window is not recorded', () => {
+    expect(
+      priceUsageAt(
+        'gpt-5.6-sol',
+        usage({ inputTokens: MILLION, cacheWriteUnknownTokens: MILLION }),
+        instant(0),
+      ),
+    ).toEqual({ kind: 'unpriced', model: 'gpt-5.6-sol' })
+  })
+
   it.each([
-    'claude-fable-5-2',
     'gemini-4-hydrogen-tiered-high',
-    'gemini-4-carbon-high',
-    'gpt-5.6-sol',
     'codex-auto-review',
     'glm-5.3',
-  ])('leaves %s unpriced, since no source on disk holds a complete rate for it', (model) => {
+  ])('leaves %s unpriced when no public rate maps to the exact model id', (model) => {
     expect(priceUsage(model, usage({ inputTokens: MILLION }))).toEqual({ kind: 'unpriced', model })
+  })
+
+  it('prices Claude Fable 5.2 input, output and both cache write durations at its published rates', () => {
+    expect(rateFor('claude-fable-5-2')).toMatchObject({
+      input: 8,
+      output: 40,
+      cacheRead: 0.2,
+      cacheWrite5m: 10,
+      cacheWrite1h: 16,
+      asOf: '2026-12-11',
+    })
+    expect(
+      priceOf(
+        'claude-fable-5-2',
+        usage({
+          inputTokens: MILLION,
+          outputTokens: MILLION,
+          cacheReadTokens: MILLION,
+          cacheWrite5mTokens: MILLION,
+          cacheWrite1hTokens: MILLION,
+        }),
+      ),
+    ).toBeCloseTo(74.2, 10)
+  })
+
+  it('prices GPT-5.6 Sol at the standard published rate including cached reads and writes', () => {
+    expect(rateFor('gpt-5.6-sol')).toMatchObject({
+      input: 5,
+      output: 30,
+      cacheRead: 0.5,
+      cacheWrite5m: 6.25,
+      cacheWrite1h: 12.5,
+      asOf: '2026-12-11',
+    })
+    expect(
+      priceOf(
+        'gpt-5.6-sol',
+        usage({
+          inputTokens: MILLION,
+          outputTokens: MILLION,
+          cacheReadTokens: MILLION,
+          cacheWrite5mTokens: MILLION,
+          cacheWrite1hTokens: MILLION,
+        }),
+      ),
+    ).toBeCloseTo(54.25, 10)
+  })
+
+  it('prices Gemini 4 Carbon at the current rate for a dated call, including its cache read', () => {
+    expect(rateFor('gemini-4-carbon-high')).toMatchObject({
+      input: 2,
+      output: 10,
+      cacheRead: 0.1,
+      changes: [{ from: '2026-12-01', input: 4, output: 20, cacheRead: 0.2 }],
+    })
+    const priced = priceUsageAt(
+      'gemini-4-carbon-high',
+      usage({ inputTokens: MILLION, outputTokens: MILLION, cacheReadTokens: MILLION }),
+      instant(Date.parse('2026-12-11T12:00:00Z')),
+    )
+    expect(priced.kind === 'priced' ? priced.dollars : Number.NaN).toBeCloseTo(24.2, 10)
   })
 })
 
 describe('every row says when and where its rate was read', () => {
   it('stamps the table with the date the rates were checked', () => {
-    expect(PRICES_VERSION).toBe('2026-11-27')
+    expect(PRICES_VERSION).toBe('2026-12-11')
   })
 
   it('gives every row an ISO asOf no later than the table date, and a source', () => {
@@ -226,7 +294,7 @@ describe('Opus 5.5 reads its cache at a twentieth of input, and the multiple wou
         .filter(([model, rate]) => model.startsWith('claude-') && rate.cacheRead !== undefined)
         .map(([model]) => model)
         .sort(),
-    ).toEqual(['claude-fable-5-1', 'claude-haiku-5-5', OPUS_5_5, SONNET_5_5])
+    ).toEqual(['claude-fable-5-1', 'claude-fable-5-2', 'claude-haiku-5-5', OPUS_5_5, SONNET_5_5])
   })
 
   it('leaves every row that states no cache column priced exactly as the multiples priced it', () => {
@@ -250,7 +318,7 @@ describe('Opus 5.5 reads its cache at a twentieth of input, and the multiple wou
   })
 })
 
-describe('Codex rows state their own cached input, and OpenAI charges nothing to write a cache', () => {
+describe('Codex rows state cached input and no writes; GPT-5.6 Sol states its write prices', () => {
   const codexModels = Object.keys(PRICES).filter((model) => model.startsWith('gpt-'))
 
   it('prices gpt-6-luna at ten cents in, a cent cached, fifty cents out, dated 21 November', () => {
@@ -283,9 +351,10 @@ describe('Codex rows state their own cached input, and OpenAI charges nothing to
     expect(byTheMultiples(LUNA, usage({ cacheWrite1hTokens: MILLION }))).toBeCloseTo(0.2, 10)
   })
 
-  it('states all three cache columns on every Codex row, each dated and sourced', () => {
-    expect(codexModels.length).toBeGreaterThanOrEqual(8)
-    for (const model of codexModels) {
+  it('states all cache columns on every Codex row, each dated and sourced', () => {
+    const codexRows = codexModels.filter((model) => model !== 'gpt-5.6-sol')
+    expect(codexRows.length).toBeGreaterThanOrEqual(8)
+    for (const model of codexRows) {
       const rate = PRICES[model]
       expect(rate?.cacheRead, model).toBeTypeOf('number')
       expect(rate?.cacheWrite5m, model).toBe(0)

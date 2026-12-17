@@ -131,11 +131,21 @@ export function usageOf(usage: Readonly<Record<string, unknown>>): TokenSums {
 
 /** Each column's larger figure. Not a sum: the records of one call restate it. */
 const maxUsage = (a: TokenSums, b: TokenSums): TokenSums => ({
-  inputTokens: Math.max(a.inputTokens, b.inputTokens),
+  /* A cache write can be absent from one duplicate row and present in another.
+   * Keep the largest measured input total while moving those tokens into exactly
+   * one billing bucket. */
+  inputTokens:
+    Math.max(
+      a.inputTokens + (a.cacheWriteUnknownTokens ?? 0),
+      b.inputTokens + (b.cacheWriteUnknownTokens ?? 0),
+    ) - Math.max(a.cacheWriteUnknownTokens ?? 0, b.cacheWriteUnknownTokens ?? 0),
   outputTokens: Math.max(a.outputTokens, b.outputTokens),
   cacheReadTokens: Math.max(a.cacheReadTokens, b.cacheReadTokens),
   cacheWrite5mTokens: Math.max(a.cacheWrite5mTokens, b.cacheWrite5mTokens),
   cacheWrite1hTokens: Math.max(a.cacheWrite1hTokens, b.cacheWrite1hTokens),
+  ...((a.cacheWriteUnknownTokens ?? 0) + (b.cacheWriteUnknownTokens ?? 0) > 0
+    ? { cacheWriteUnknownTokens: Math.max(a.cacheWriteUnknownTokens ?? 0, b.cacheWriteUnknownTokens ?? 0) }
+    : {}),
 })
 
 /* ---------------------------------------------------------------- ledger -- */
