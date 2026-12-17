@@ -1,0 +1,6 @@
+#!/bin/sh
+# Git reads hooks only from core.hooksPath once it is set, so a commit-msg hook installed
+# in this clone's .git/hooks would stop running. This runs it when one is there.
+hook="$(git rev-parse --git-common-dir)/hooks/commit-msg" || exit 1
+[ -x "$hook" ] || exit 0
+exec "$hook" "$@"

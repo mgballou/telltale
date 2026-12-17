@@ -228,6 +228,21 @@ describe('placeTooltip', () => {
     expect(p.y + 50).toBeLessThanOrEqual(96)
     expect(p.y).toBeGreaterThanOrEqual(4)
   })
+
+  it('clamps inside the window on both sides without flipping left when flipX is false', () => {
+    expect(placeTooltip({ x: 1150, y: 60 }, { width: 180, height: 28 }, { width: 1280, height: 800 }, 14, 4, false)).toEqual({
+      x: 1280 - 4 - 180,
+      y: 74,
+    })
+    expect(placeTooltip({ x: -10, y: 60 }, { width: 180, height: 28 }, { width: 1280, height: 800 }, 14, 4, false)).toEqual({
+      x: 4,
+      y: 74,
+    })
+    expect(placeTooltip({ x: 20, y: 60 }, { width: 180, height: 28 }, { width: 1280, height: 800 }, 14, 4, false)).toEqual({
+      x: 20,
+      y: 74,
+    })
+  })
 })
 
 const RUN: IndexRow = row(1, {
