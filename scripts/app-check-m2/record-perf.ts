@@ -16,6 +16,7 @@ import { statSync } from 'node:fs'
 
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
+import type { Mark } from '../app-check-m1/scan.ts'
 import { marksFrom, num, sleep, Stream } from '../app-check-m1/scan.ts'
 import { gpuInfo } from './canvas-bench.ts'
 import { pickRange } from './index.ts'
@@ -65,28 +66,65 @@ async function fromPalette(ctx: CheckContext, run: IndexedRun): Promise<number |
   return t0
 }
 
-async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: number, misses: string[]): Promise<void> {
+/** How a run was opened: through the palette as a person does, or by its address after the palette did not list it. */
+export type OpenRoute = 'palette' | 'address'
+
+/**
+ * The reader's successful `getRecordView` reply for `runId` after `openedAt`, from the
+ * `runs:record-call` marks. A failed reply is not an answer, and a page mark is not a reply.
+ */
+export function readerReply(marks: readonly Mark[], runId: string, openedAt: number): { readonly at: number; readonly readerMs: number | null } | null {
+  const reply = marks.find((m) => m.detail['call'] === 'getRecordView' && m.detail['runId'] === runId && m.detail['ok'] === true && m.at >= openedAt)
+  if (reply === undefined) return null
+  const readerMs = reply.detail['readerMs']
+  return { at: reply.at, readerMs: typeof readerMs === 'number' ? readerMs : null }
+}
+
+/**
+ * The budgets an open misses. Only a run opened from Ctrl+K has an Enter-to-reply time. When the
+ * check needs Ctrl+K and the palette did not list the run, the address fallback is a miss, not a
+ * sample. When it does not, the fallback is judged as an address open under its own label.
+ */
+export function openMisses(sample: {
+  readonly label: string
+  readonly route: OpenRoute
+  readonly needsPalette: boolean
+  readonly replyMs: number | null
+  readonly frameMs: number
+  readonly replyBudget: number
+  readonly frameBudget?: number | undefined
+}): string[] {
+  const { route, replyMs, frameMs, replyBudget, frameBudget } = sample
+  if (route === 'address' && sample.needsPalette) return [`${sample.label} was not listed by Ctrl+K, so no Enter-to-reply time was measured (it opened by its address)`]
+  const label = route === 'address' ? `${sample.label} by address` : sample.label
+  const misses: string[] = []
+  if (replyMs === null) misses.push(`${label} had no successful reader reply after ${route === 'address' ? 'navigation' : 'Enter'}`)
+  else if (!(replyMs <= replyBudget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(replyBudget)})`)
+  if (frameBudget !== undefined && !(frameMs <= frameBudget)) misses.push(`${label} first full frame ${frameMs.toFixed(0)} ms (budget ${String(frameBudget)})`)
+  return misses
+}
+
+async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: number, misses: string[], needsPalette: boolean, frameBudget?: number): Promise<void> {
   const progressFrom = (await marksFrom(ctx, 'runs:record-progress', 0)).length
-  const since = await lastCall(ctx)
-  let t0 = await fromPalette(ctx, run)
-  const how = t0 === null ? 'by its address (its title did not list it in Ctrl+K)' : 'from Ctrl+K'
-  if (t0 === null) {
-    t0 = num(await ctx.page.evaluate(`(() => { const t = performance.now(); window.location.hash = ${JSON.stringify(`#/run/${encodeURIComponent(run.runId)}`)}; return t })()`))
-  }
+  const fromMenu = await fromPalette(ctx, run)
+  const route: OpenRoute = fromMenu === null ? 'address' : 'palette'
+  const how = route === 'address' ? 'by its address (its title did not list it in Ctrl+K)' : 'from Ctrl+K'
+  const t0 =
+    fromMenu ?? num(await ctx.page.evaluate(`(() => { const t = performance.now(); window.location.hash = ${JSON.stringify(`#/run/${encodeURIComponent(run.runId)}`)}; return t })()`))
   const frame = await riverFrameOf(ctx, run.runId, t0)
-  const view = (await calls(ctx, since)).find((c) => c['call'] === 'getRecordView' && c['runId'] === run.runId)
-  const marks = await marksFrom(ctx, 'runs:record-call', 0)
-  const reply = marks.find((m) => m.detail['n'] === view?.['n'])
+  const reply = readerReply(await marksFrom(ctx, 'runs:record-call', 0), run.runId, t0)
   const progress = (await marksFrom(ctx, 'runs:record-progress', progressFrom)).filter((m) => m.detail['runId'] === run.runId)
-  const replyMs = (reply?.at ?? Number.NaN) - t0
+  const replyMs = reply === null ? null : reply.at - t0
+  const readerMs = reply?.readerMs == null ? 'not marked' : `${reply.readerMs.toFixed(0)} ms`
+  const frameMs = frame.at - t0
   const last = progress.at(-1)
-  ctx.info(`${label} open`, `${how}: ${mb(sizeOf(run))} root file, ${String(run.steps)} steps, ${String(run.subAgents)} sub-agents; reply ${replyMs.toFixed(0)} ms after Enter (reader ${num(view?.['readerMs']).toFixed(0)} ms); first full frame ${(frame.at - t0).toFixed(0)} ms`)
+  ctx.info(`${label} open`, `${how}: ${mb(sizeOf(run))} root file, ${String(run.steps)} steps, ${String(run.subAgents)} sub-agents; reply ${replyMs === null ? 'not marked' : `${replyMs.toFixed(0)} ms`} after ${route === 'palette' ? 'Enter' : 'navigation'} (reader ${readerMs}); first full frame ${frameMs.toFixed(0)} ms`)
   ctx.info(
     `${label} progress`,
     progress.length === 0 ? 'no record-progress (a small run)' : `${String(progress.length)} reports shown, first at ${((progress[0]?.at ?? 0) - t0).toFixed(0)} ms, last at ${((last?.at ?? 0) - t0).toFixed(0)} ms with ${mb(num(last?.detail['bytesDone']))} of ${mb(num(last?.detail['bytesTotal']))} read`,
   )
-  ctx.timing(`${label}: Enter to reply`, Math.round(replyMs))
-  if (!(replyMs <= budget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(budget)})`)
+  if (route === 'palette') ctx.timing(`${label}: Enter to reply`, Math.round(replyMs ?? Number.NaN))
+  misses.push(...openMisses({ label, route, needsPalette, replyMs, frameMs, replyBudget: budget, frameBudget }))
 }
 
 /** Runs `act` under the CPU profiler and prints the functions with the most time of their own. */
@@ -146,11 +184,22 @@ async function run(ctx: CheckContext): Promise<void> {
   }
 
   await ctx.step('the largest transcript opens', async () => {
-    await open(ctx, 'largest', largest, BUDGET.largestReplyMs, misses)
+    const act = (): Promise<void> => open(ctx, 'largest', largest, BUDGET.largestReplyMs, misses, true, BUDGET.largestReplyMs)
+    if (ctx.args.includes('--profile')) await profiled(ctx, act)
+    else await act()
   })
   await ctx.step('a median run opens', async () => {
-    await open(ctx, 'median', medianBySteps(rows.filter((r) => r.steps > 0)), BUDGET.medianReplyMs, misses)
+    // The palette lists at most 20 runs and matches titles, which most runs share: a median run can open by address.
+    await open(ctx, 'median', medianBySteps(rows.filter((r) => r.steps > 0)), BUDGET.medianReplyMs, misses, false)
   })
+
+  if (ctx.args.includes('--open-only')) {
+    await ctx.step('screenshot of the opened run', async () => {
+      await ctx.screenshot('record-perf-open-only')
+    })
+    if (misses.length > 0) throw new Error(`Over budget: ${misses.join('; ')}`)
+    return
+  }
 
   const busiest = most(rows, (r) => r.steps)
   // Every page asked for from here on counts: playing pages the table as it goes.
@@ -266,7 +315,7 @@ async function run(ctx: CheckContext): Promise<void> {
 
 export default defineCheck({
   description: 'The record page measured: open times with progress, frame times in five phases, reply times and memory after the four largest runs.',
-  flags: ['--spec-dataset', '--profile'],
+  flags: ['--spec-dataset', '--profile', '--open-only'],
   prepare: prepareRecord,
   run,
 })
