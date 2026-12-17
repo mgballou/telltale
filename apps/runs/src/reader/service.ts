@@ -1005,7 +1005,7 @@ export class ReaderService {
         return this.#setStoragePolicy(request.value)
       }
       default:
-        return { ok: false, error: { kind: 'internal', why: `${call} is not built yet` } }
+        return { ok: false, error: { kind: 'internal', why: `${String(call)} is not built yet` } }
     }
   }
 
