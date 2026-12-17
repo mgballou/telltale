@@ -547,8 +547,12 @@ export class ScanIndex {
   readonly #warm = new Map<RunId, WarmRun>()
   readonly #projects = new Map<ProjectId, ProjectState>()
   readonly #cwdProject = new Map<AbsPath, ProjectId>()
-  /** Every center given out, kept for good. */
+  /** Centers for projects still present in the index. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
+  /** Last complete run counts keep a temporarily absent project at its reserved hull size. */
+  readonly #layoutRuns = new Map<ProjectId, number>()
+  /** Projects whose source rows can be temporarily absent while their source is scanning. */
+  readonly #scanningProjects = new Map<ProjectId, number>()
   #repriced = 0
 
   private constructor() {
@@ -557,7 +561,7 @@ export class ScanIndex {
 
   /**
    * A snapshot with another format starts empty, which forces a full scan. It keeps the
-   * snapshot's galaxy centers, which are given out for good, so no galaxy moves.
+   * snapshot's centers until the scan tells us which projects remain.
    */
   static fromSnapshot(snapshot: ScanIndexSnapshot | null): ScanIndex {
     const index = new ScanIndex()
@@ -567,7 +571,7 @@ export class ScanIndex {
       return index
     }
     index.#load(snapshot)
-    index.#place()
+    index.#place(true)
     return index
   }
 
@@ -711,8 +715,8 @@ export class ScanIndex {
     }
   }
 
-  /** Gives a center to every project that holds a run and has none yet. */
-  #place(): void {
+  /** Gives each active project a center and releases the slots of projects no longer in the index. */
+  #place(releaseMissing = false): void {
     const runs = new Map<ProjectId, number>()
     const firstSeen = new Map<ProjectId, number>()
     for (const e of this.#entries.values()) {
@@ -721,11 +725,27 @@ export class ScanIndex {
       const seen = firstSeen.get(e.projectId)
       if (seen === undefined || at < seen) firstSeen.set(e.projectId, at)
     }
+    if (releaseMissing) {
+      for (const id of this.#layout.keys()) {
+        if (runs.has(id) || this.#scanningProjects.has(id)) continue
+        this.#layout.delete(id)
+        this.#layoutRuns.delete(id)
+      }
+    }
+    for (const [id, count] of runs) {
+      const previous = this.#layoutRuns.get(id) ?? 0
+      this.#layoutRuns.set(id, this.#scanningProjects.has(id) ? Math.max(previous, count) : count)
+    }
     const fresh = [...runs.keys()]
       .filter((id) => !this.#layout.has(id))
       .map((id) => ({ id, firstSeen: firstSeen.get(id) ?? 0, runs: runs.get(id) ?? 0 }))
     if (fresh.length === 0) return
-    const placed = [...this.#layout].map(([id, slot]) => ({ slot, runs: runs.get(id) ?? 0 }))
+    const placed = [...this.#layout].map(([id, slot]) => ({
+      slot,
+      runs: this.#scanningProjects.has(id)
+        ? Math.max(runs.get(id) ?? 0, this.#layoutRuns.get(id) ?? 0)
+        : runs.get(id) ?? this.#layoutRuns.get(id) ?? 0,
+    }))
     for (const [id, slot] of placeGalaxies(placed, fresh)) this.#layout.set(id, slot)
   }
 
@@ -763,6 +783,11 @@ export class ScanIndex {
     sources: readonly Source[],
     options: ScanOptions,
   ): Promise<ScanUpdate> {
+    const sourceIds = new Set(sources.map((source) => source.id))
+    const scanningProjects = [...new Set([...this.#entries.values()]
+      .filter((entry) => sourceIds.has(entry.sourceId))
+      .map((entry) => entry.projectId))]
+    for (const id of scanningProjects) this.#scanningProjects.set(id, (this.#scanningProjects.get(id) ?? 0) + 1)
     if (options.mode === 'full') this.#forget(sources)
     const changed = new Set<RunId>()
     const removed = new Set<RunId>()
@@ -784,10 +809,20 @@ export class ScanIndex {
       // A project first seen before the scan stopped keeps its runs, so it needs its center now,
       // not at the next scan: `projects()` would put it at the origin until then.
       this.#place()
+      for (const id of scanningProjects) {
+        const count = this.#scanningProjects.get(id) ?? 0
+        if (count <= 1) this.#scanningProjects.delete(id)
+        else this.#scanningProjects.set(id, count - 1)
+      }
       throw thrown
     }
     this.#coolDown(newest)
-    this.#place()
+    for (const id of scanningProjects) {
+      const count = this.#scanningProjects.get(id) ?? 0
+      if (count <= 1) this.#scanningProjects.delete(id)
+      else this.#scanningProjects.set(id, count - 1)
+    }
+    this.#place(true)
 
     for (const [path, state] of this.#files) {
       if (state.indexed || (state.run !== null && this.#entries.has(state.run))) continue
@@ -860,6 +895,7 @@ export class ScanIndex {
       removedRunIds.push(runId)
       projects.add(entry.projectId)
     }
+    this.#place(true)
     return { removedRunIds, changedProjectIds: [...projects].sort(), removedFiles }
   }
 
@@ -932,6 +968,16 @@ export class ScanIndex {
     }
 
     // The snapshot's own layout is another index's: centers here are this index's to give.
+    // An adoption can overlap a scan that temporarily cleared another source's entries.
+    // Release only slots belonging to projects removed from the adopted sources; pruning
+    // every currently absent project here would discard those in-progress scan slots.
+    const activeProjects = new Set([...this.#entries.values()].map((entry) => entry.projectId))
+    for (const entry of before.values()) {
+      if (!activeProjects.has(entry.projectId) && !this.#scanningProjects.has(entry.projectId)) {
+        this.#layout.delete(entry.projectId)
+        this.#layoutRuns.delete(entry.projectId)
+      }
+    }
     this.#place()
 
     const changed: RunId[] = []

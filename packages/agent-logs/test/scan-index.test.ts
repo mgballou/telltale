@@ -787,13 +787,25 @@ describe('ScanIndex: galaxy layout', () => {
     Object.fromEntries(index.projects().map((p) => [p.id, p.galaxyCenter]))
 
   /** A one-line Claude Code run in `cwd`, a project no other run shares. */
-  const newProjectRun = (files: MemoryFileAccess, cwd: string): void => {
-    const session = '00000000-0000-4000-8000-0000000009f1'
-    const line = claudeLine(session, '00000000-0000-4000-8000-0000000009f2', '2026-11-21T09:00:00.000Z').replace(
+  const newProjectRun = (
+    files: MemoryFileAccess,
+    cwd: string,
+    session = '00000000-0000-4000-8000-0000000009f1',
+    at = '2026-11-21T09:00:00.000Z',
+  ): void => {
+    const line = claudeLine(session, '00000000-0000-4000-8000-0000000009f2', at).replace(
       JSON.stringify(REPO),
       JSON.stringify(cwd),
     )
     files.put(absPath(`${CLAUDE_ROOT}/${cwd.replaceAll('/', '-')}/${session}.jsonl`), line, later(5000))
+  }
+
+  const newCodexProjectRun = async (files: MemoryFileAccess, cwd: string, session: string): Promise<void> => {
+    const original = new TextDecoder().decode(await files.readRange(codexRootFile, 0, 100_000))
+    const line = original
+      .replaceAll('00000000-0000-4000-8000-0000000000d1', session)
+      .replaceAll(JSON.stringify(REPO), JSON.stringify(cwd))
+    files.put(absPath(`${codexDir}/rollout-2026-11-20T10-00-00-${session}.jsonl`), line, later(8000))
   }
 
   it('gives each project a center once, and a saved snapshot gives the same centers back', async () => {
@@ -842,16 +854,167 @@ describe('ScanIndex: galaxy layout', () => {
     }
   })
 
-  it('keeps the slot of a project whose runs all left, so nothing closes in', async () => {
+  it('keeps the shared center and busy hull during WSL adoption in a gated full rescan', async () => {
+    const files = tree()
+    for (let i = 0; i < 100; i += 1) {
+      const suffix = (0x1000 + i).toString(16).padStart(12, '0')
+      newProjectRun(files, REPO, `00000000-0000-4000-8000-${suffix}`)
+    }
+    const app = ScanIndex.fromSnapshot(null)
+    await update(app, files, host())
+    expect(app.entries().filter((entry) => entry.projectId === REPO && entry.sourceId === sourceId('claude-local')))
+      .toHaveLength(102)
+    const before = centers(app)
+    const sharedCenter = before[REPO]
+    if (sharedCenter === undefined) throw new Error('the shared fixture project has no center')
+
+    files.remove(claudeRootFile)
+    newProjectRun(files, REPO, '00000000-0000-4000-8000-0000000009f6')
+    await newCodexProjectRun(files, '/home/dev/projects/wsl-new-project', '00000000-0000-4000-8000-0000000009f5')
+    const wsl = ScanIndex.fromSnapshot(null)
+    await wsl.update(files, host(), SOURCES.slice(1), { now: later(9_000), mode: 'incremental' })
+    const snapshot = wsl.snapshot()
+    expect(snapshot.entries.some((entry) => entry.runId === CODEX_RUN)).toBe(true)
+
+    let unblockRead: (() => void) | undefined
+    let markPaused: (() => void) | undefined
+    const paused = new Promise<void>((resolve) => { markPaused = resolve })
+    const gate = new Promise<void>((resolve) => { unblockRead = resolve })
+    let didPause = false
+    const slowFiles = {
+      stat: files.stat.bind(files),
+      list: files.list.bind(files),
+      readRange: async (...args: Parameters<typeof files.readRange>) => {
+        if (!didPause) {
+          didPause = true
+          markPaused?.()
+          await gate
+        }
+        return files.readRange(...args)
+      },
+    }
+    const claudeSource = SOURCES.find((s) => s.id === sourceId('claude-local'))
+    if (claudeSource === undefined) throw new Error('the local Claude fixture source is missing')
+    const rescanning = app.update(slowFiles, host(), [claudeSource], { now: later(10_000), mode: 'full' })
+    await paused
+    expect(app.entries().filter((entry) => entry.projectId === REPO && entry.sourceId === sourceId('claude-local')))
+      .toHaveLength(0)
+    expect(app.entries().some((entry) => entry.runId === CODEX_RUN)).toBe(true)
+    app.adoptSources(snapshot, SOURCES.slice(1).map((s) => s.id))
+    unblockRead?.()
+    await rescanning
+
+    const after = centers(app)
+    expect(after[REPO]).toEqual(sharedCenter)
+    const newcomer = after['/home/dev/projects/wsl-new-project']
+    if (newcomer === undefined) throw new Error('the WSL newcomer has no center')
+    const radii = new Map(app.projects().map((p) => [p.id, p.galaxyRadius]))
+    const gap = Math.hypot(newcomer.x - sharedCenter.x, newcomer.y - sharedCenter.y)
+      - (radii.get(REPO as never) ?? 0)
+      - (radii.get('/home/dev/projects/wsl-new-project' as never) ?? 0)
+    expect(gap).toBeGreaterThan(0)
+  })
+
+  it('keeps a shared center when WSL removes its run during a gated incremental replacement', async () => {
+    const files = tree()
+    const shared = '/home/dev/projects/wsl-shared'
+    const anchor = '/home/dev/projects/layout-anchor'
+    const anchorRun = '00000000-0000-4000-8000-0000000000a1'
+    const localRun = '00000000-0000-4000-8000-0000000000a2'
+    newProjectRun(files, anchor, anchorRun, '2026-11-19T09:00:00.000Z')
+    newProjectRun(files, shared, localRun)
+    const codexBytes = await files.readRange(codexRootFile, 0, 100_000)
+    const codexText = new TextDecoder().decode(codexBytes)
+    files.put(codexRootFile, codexText.replaceAll(JSON.stringify(REPO), JSON.stringify(shared)), later(8_000))
+    const app = ScanIndex.fromSnapshot(null)
+    await update(app, files, host())
+    const before = centers(app)
+    const sharedCenter = before[shared]
+    if (sharedCenter === undefined || (sharedCenter.x === 0 && sharedCenter.y === 0)) {
+      throw new Error('the shared fixture project needs a non-origin center')
+    }
+    expect(before[anchor]).toEqual({ x: 0, y: 0 })
+    files.remove(absPath(`${CLAUDE_ROOT}/-home-dev-projects-layout-anchor/${anchorRun}.jsonl`))
+    await update(app, files, host())
+    expect(app.snapshot().layout?.some((row) => row.projectId === anchor)).toBe(false)
+
+    const wsl = ScanIndex.fromSnapshot(null)
+    await wsl.update(files, host(), SOURCES.filter((s) => s.id !== sourceId('claude-local')), {
+      now: T0,
+      mode: 'incremental',
+    })
+
+    files.remove(absPath(`${CLAUDE_ROOT}/-home-dev-projects-wsl-shared/${localRun}.jsonl`))
+    const replacementRun = '00000000-0000-4000-8000-0000000009f3'
+    newProjectRun(files, shared, replacementRun)
+
+    let unblockRead: (() => void) | undefined
+    let markPaused: (() => void) | undefined
+    const paused = new Promise<void>((resolve) => {
+      markPaused = resolve
+    })
+    const gate = new Promise<void>((resolve) => {
+      unblockRead = resolve
+    })
+    let didPauseOnReplacement = false
+    const slowFiles = {
+      stat: files.stat.bind(files),
+      list: files.list.bind(files),
+      readRange: async (...args: Parameters<typeof files.readRange>) => {
+        if (!didPauseOnReplacement) {
+          didPauseOnReplacement = true
+          markPaused?.()
+          await gate
+        }
+        return files.readRange(...args)
+      },
+    }
+    const claudeSource = SOURCES.find((s) => s.id === sourceId('claude-local'))
+    if (claudeSource === undefined) throw new Error('the local Claude fixture source is missing')
+    const rescanning = app.update(slowFiles, host(), [claudeSource], { now: later(10_000), mode: 'incremental' })
+    await paused
+    expect(app.entries().some((entry) => entry.runId === runId(`claude_code:${localRun}`))).toBe(false)
+    expect(app.entry(CODEX_RUN)).not.toBeNull()
+    const wslSnapshot = wsl.snapshot()
+    const codexSource = sourceId('codex-local')
+    const adopted = app.adoptSources({
+      ...wslSnapshot,
+      entries: wslSnapshot.entries.filter((entry) => entry.runId !== CODEX_RUN),
+      files: wslSnapshot.files.filter((file) => file.sourceId !== codexSource),
+    }, SOURCES.slice(1).map((s) => s.id))
+    expect(adopted.removedRunIds).toContain(CODEX_RUN)
+    expect(app.snapshot().layout?.find((row) => row.projectId === shared)).toEqual({
+      projectId: shared,
+      ...sharedCenter,
+    })
+    unblockRead?.()
+    await rescanning
+
+    const after = centers(app)
+    expect(app.entries().some((entry) => entry.runId === runId(`claude_code:${replacementRun}`))).toBe(true)
+    expect(after[shared]).toEqual(sharedCenter)
+  })
+
+  it('releases a removed project’s slot without moving the others, and reuses the room', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     newProjectRun(files, '/home/dev/projects/billing-api')
     await update(index, files, host())
     const before = index.snapshot().layout ?? []
+    const removed = before.find((row) => row.projectId.includes('billing-api'))
+    if (removed === undefined) throw new Error('the fixture project has no layout slot')
+    const retained = centers(index)
     files.remove(absPath(`${CLAUDE_ROOT}/-home-dev-projects-billing-api/00000000-0000-4000-8000-0000000009f1.jsonl`))
     await update(index, files, host())
     expect(index.projects().length).toBe(before.length - 1)
-    expect(index.snapshot().layout).toEqual(before)
+    expect(index.snapshot().layout?.some((row) => row.projectId === removed.projectId)).toBe(false)
+    for (const [id, center] of Object.entries(retained)) {
+      if (id !== removed.projectId) expect(centers(index)[id]).toEqual(center)
+    }
+
+    newProjectRun(files, '/home/dev/projects/new-project')
+    await update(index, files, host())
+    expect(centers(index)['/home/dev/projects/new-project']).toEqual({ x: removed.x, y: removed.y })
   })
 })
 
