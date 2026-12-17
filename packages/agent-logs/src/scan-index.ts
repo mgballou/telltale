@@ -342,6 +342,8 @@ const OPEN_RUN_IO_CONCURRENCY = 16
 const SCAN_FILE_IO_CONCURRENCY = 16
 /** Bounded parallelism across independent runs; file order within each run stays serial. */
 const SCAN_RUN_IO_CONCURRENCY = 16
+/** Directory listings are independent within one discovery level. */
+const SCAN_DISCOVERY_IO_CONCURRENCY = 64
 const PROGRESS_EVERY_MS = 100
 
 async function mapInBatches<T, U>(values: readonly T[], size: number, work: (value: T) => Promise<U>): Promise<U[]> {
@@ -445,15 +447,29 @@ class Discovery {
   /** `<slug>/<session>.jsonl` and `<slug>/<session>/subagents/agent-<id>.jsonl` only; never `tool-results/`. */
   async #claude(): Promise<void> {
     const root = this.source.rootPath
-    for (const slug of (await this.list(root, true)) ?? []) {
-      if (!slug.isDirectory) continue
-      for (const entry of (await this.list(joinPath(root, slug.name), false)) ?? []) {
+    const slugs = (await this.list(root, true))?.filter((entry) => entry.isDirectory) ?? []
+    const slugRows = await mapInBatches(slugs, SCAN_DISCOVERY_IO_CONCURRENCY, async (slug) => ({
+      slug,
+      entries: (await this.list(joinPath(root, slug.name), false)) ?? [],
+    }))
+    const nested = slugRows.flatMap(({ slug, entries }) =>
+      entries
+        .filter((entry) => entry.isDirectory)
+        .map((entry) => ({ slug, entry, path: joinPath(root, slug.name, entry.name, 'subagents') })),
+    )
+    const subRows = await mapInBatches(nested, SCAN_DISCOVERY_IO_CONCURRENCY, async (target) => ({
+      target,
+      entries: (await this.list(target.path, false)) ?? [],
+    }))
+    const subsByPath = new Map(subRows.map(({ target, entries }) => [target.path, entries]))
+    for (const { slug, entries } of slugRows) {
+      for (const entry of entries) {
         if (!entry.isDirectory) {
           this.add(`${slug.name}/${entry.name}`)
           continue
         }
         const subagents = joinPath(root, slug.name, entry.name, 'subagents')
-        for (const sub of (await this.list(subagents, false)) ?? []) {
+        for (const sub of subsByPath.get(subagents) ?? []) {
           if (!sub.isDirectory) this.add(`${slug.name}/${entry.name}/subagents/${sub.name}`)
         }
       }
@@ -469,10 +485,21 @@ class Discovery {
   }
 
   async #walk(dir: AbsPath, prefix: string, isRoot: boolean): Promise<void> {
-    for (const entry of (await this.list(dir, isRoot)) ?? []) {
-      const relative = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`
-      if (entry.isDirectory) await this.#walk(joinPath(dir, entry.name), relative, false)
-      else this.add(relative)
+    let level = [{ dir, prefix, isRoot }]
+    while (level.length > 0) {
+      const rows = await mapInBatches(level, SCAN_DISCOVERY_IO_CONCURRENCY, async (current) => ({
+        current,
+        entries: (await this.list(current.dir, current.isRoot)) ?? [],
+      }))
+      const next: typeof level = []
+      for (const { current, entries } of rows) {
+        for (const entry of entries) {
+          const relative = current.prefix.length === 0 ? entry.name : `${current.prefix}/${entry.name}`
+          if (entry.isDirectory) next.push({ dir: joinPath(current.dir, entry.name), prefix: relative, isRoot: false })
+          else this.add(relative)
+        }
+      }
+      level = next
     }
   }
 }
@@ -1260,9 +1287,20 @@ class SourceScan {
     }
 
     /* the plans */
+    const pathsByRun = new Map<RunId, { root: AbsPath | null; subs: AbsPath[] }>()
+    for (const [path, state] of files) {
+      if (state.run === null || !dirty.has(state.run)) continue
+      let group = pathsByRun.get(state.run)
+      if (group === undefined) {
+        group = { root: null, subs: [] }
+        pathsByRun.set(state.run, group)
+      }
+      if (state.isRoot && group.root === null) group.root = path
+      else group.subs.push(path)
+    }
     const plans: Plan[] = []
     for (const run of dirty) {
-      const plan = this.#plan(run, cold.has(run))
+      const plan = this.#plan(run, cold.has(run), pathsByRun.get(run))
       if (plan !== null) plans.push(plan)
     }
 
@@ -1304,21 +1342,16 @@ class SourceScan {
 
   /* ---------------------------------------------------------- planning -- */
 
-  #plan(run: RunId, cold: boolean): Plan | null {
+  #plan(run: RunId, cold: boolean, group: { root: AbsPath | null; subs: AbsPath[] } | undefined): Plan | null {
     const files = this.index._files
-    let root: AbsPath | null = null
-    const subs: AbsPath[] = []
-    for (const [path, state] of files) {
-      if (state.run !== run) continue
-      if (state.isRoot && root === null) root = path
-      else subs.push(path)
-    }
+    const root = group?.root ?? null
     if (root === null) {
       this.#removeRun(run)
       return null
     }
     const runner = files.get(root)?.log.runner
     if (runner === undefined) return null
+    const subs = group?.subs ?? []
     subs.sort()
     const warm = this.index._warm.get(run)
     const paths = [root, ...subs]
@@ -1534,8 +1567,28 @@ class SourceScan {
     this.tallies.changed.add(plan.run)
     this.tallies.projectsTouched.add(entry.projectId)
     this.tallies.newest.set(plan.run, fingerprints.reduce((n, f) => Math.max(n, f.mtimeMs), 0))
-    if (RESUMABLE.has(plan.runner)) this.index._warm.set(plan.run, { assembler, project, sessions })
-    else this.index._warm.delete(plan.run)
+    if (RESUMABLE.has(plan.runner)) {
+      this.index._warm.set(plan.run, { assembler, project, sessions })
+      this.#coolDownWarm()
+    } else this.index._warm.delete(plan.run)
+  }
+
+  /** Keep the warm assembler cache bounded while a large first scan is still running. */
+  #coolDownWarm(): void {
+    const warm = this.index._warm
+    if (warm.size <= WARM_RUNS) return
+    const entries = this.index._entries
+    let oldest: RunId | null = null
+    let oldestAt = Number.POSITIVE_INFINITY
+    for (const id of warm.keys()) {
+      const at = this.tallies.newest.get(id) ?? entries.get(id)?.endedAt ?? 0
+      // On ties, discard the later insertion, as the end-of-update stable sort does.
+      if (at <= oldestAt) {
+        oldest = id
+        oldestAt = at
+      }
+    }
+    if (oldest !== null) warm.delete(oldest)
   }
 
   #removeRun(run: RunId): void {

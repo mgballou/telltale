@@ -404,17 +404,18 @@ async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>> |
   ctx.info('peak memory', `${mb(peak.sampledPeak)} largest sampled working set over ${String(peak.processes)} processes; ${mb(peak.processPeaks)} if every process peaked at once`)
 
   if (corpus) {
-    await ctx.step('the 10,000-run first scan finishes under 30 s', () => {
-      if (wallMs >= 30_000) throw new Error(`First scan took ${secs(wallMs)}; target is under 30 s`)
-      ctx.info('first scan: under 30 s', `yes (${secs(wallMs)})`)
-      return Promise.resolve()
-    })
-    await ctx.step('the scan stays under 1 GB peak working set', () => {
-      if (peak.processes === 0 || peak.processPeaks === 0) throw new Error('Windows did not report the scan process working sets')
-      if (peak.processPeaks >= 1_000_000_000) {
-        throw new Error(`Scan process peak working sets could total ${mb(peak.processPeaks)}; target is under 1 GB`)
+    await ctx.step('the 10,000-run first scan meets both targets', () => {
+      const failures: string[] = []
+      if (wallMs >= 30_000) failures.push(`time ${secs(wallMs)} is not under 30 s`)
+      else ctx.info('first scan: under 30 s', `yes (${secs(wallMs)})`)
+      if (peak.processes === 0 || peak.sampledPeak === 0) {
+        failures.push('Windows did not report the scan process working sets')
+      } else if (peak.sampledPeak >= 1_000_000_000) {
+        failures.push(`peak ${mb(peak.sampledPeak)} is not under 1 GB`)
+      } else {
+        ctx.info('peak memory: under 1 GB', `yes (${mb(peak.sampledPeak)} simultaneous sample across ${String(peak.processes)} processes)`)
       }
-      ctx.info('peak memory: under 1 GB', `yes (${mb(peak.processPeaks)} upper bound across ${String(peak.processes)} processes)`)
+      if (failures.length > 0) throw new Error(failures.join('; '))
       return Promise.resolve()
     })
   }

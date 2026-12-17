@@ -37,6 +37,7 @@ export interface ReaderHostServices {
   stat(path: AbsPath): Promise<FileStat | null>
   list(path: AbsPath): Promise<readonly ListedEntry[]>
   read(path: AbsPath, offset: number, length: number): Promise<Uint8Array>
+  readBatch?(requests: readonly ReadRequest[]): Promise<Uint8Array>
   gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly (AbsPath | null)[]>
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
   readSnapshot(): Promise<Uint8Array>
@@ -60,6 +61,7 @@ export type BridgeRequest =
   | { readonly op: 'stat'; readonly path: string }
   | { readonly op: 'list'; readonly path: string }
   | { readonly op: 'read'; readonly path: string; readonly offset: number; readonly length: number }
+  | { readonly op: 'read-batch'; readonly requests: readonly ReadRequest[] }
   | { readonly op: 'git'; readonly cwds: readonly string[] }
   | { readonly op: 'agy'; readonly root: string }
   | { readonly op: 'snapshot-read' }
@@ -78,6 +80,12 @@ export interface BridgeError {
   readonly reason: FileAccessReason | null
   readonly path: string | null
   readonly message: string
+}
+
+export interface ReadRequest {
+  readonly path: AbsPath
+  readonly offset: number
+  readonly length: number
 }
 
 export type BridgeReply =
@@ -209,6 +217,16 @@ function asRequest(v: unknown): BridgeRequest | null {
       return isString(path) ? { op: v['op'], path } : null
     case 'read':
       return isString(path) && isCount(offset) && isCount(length) ? { op: 'read', path, offset, length } : null
+    case 'read-batch': {
+      const raw: unknown = v['requests']
+      if (!Array.isArray(raw) || raw.length > 32) return null
+      const requests: ReadRequest[] = []
+      for (const row of raw) {
+        if (!isObject(row) || !isString(row['path']) || !isCount(row['offset']) || !isCount(row['length'])) return null
+        requests.push({ path: absPath(row['path']), offset: row['offset'], length: row['length'] })
+      }
+      return { op: 'read-batch', requests }
+    }
     case 'git':
       return Array.isArray(cwds) && cwds.every(isString) ? { op: 'git', cwds } : null
     case 'agy':
@@ -316,6 +334,12 @@ async function perform(
       return { value: await services.list(absPath(request.path)), transfer: [] }
     case 'read': {
       const bytes = owned(await services.read(absPath(request.path), request.offset, request.length))
+      return { value: bytes, transfer: [bytes.buffer] }
+    }
+    case 'read-batch': {
+      const bytes = owned(services.readBatch === undefined
+        ? new Uint8Array(await Promise.all(request.requests.map((r) => services.read(absPath(r.path), r.offset, r.length))).then((rows) => encodeReadBatch(rows)))
+        : await services.readBatch(request.requests))
       return { value: bytes, transfer: [bytes.buffer] }
     }
     case 'git':
@@ -479,6 +503,31 @@ export interface WorkerBridge {
   readonly wsl: WslReaderPort
 }
 
+function encodeReadBatch(rows: readonly Uint8Array[]): number[] {
+  const out: number[] = []
+  for (const bytes of rows) {
+    const size = bytes.length
+    out.push(size & 0xff, (size >>> 8) & 0xff, (size >>> 16) & 0xff, (size >>> 24) & 0xff)
+    for (const byte of bytes) out.push(byte)
+  }
+  return out
+}
+
+function decodeReadBatch(bytes: Uint8Array, requests: readonly ReadRequest[]): Uint8Array[] {
+  const rows: Uint8Array[] = []
+  let at = 0
+  for (const request of requests) {
+    if (at + 4 > bytes.length) throw new Error('Incomplete batched read response')
+    const size = (bytes[at] ?? 0) | ((bytes[at + 1] ?? 0) << 8) | ((bytes[at + 2] ?? 0) << 16) | ((bytes[at + 3] ?? 0) << 24)
+    at += 4
+    if (size < 0 || size > request.length || at + size > bytes.length) throw new Error('Invalid batched read response')
+    rows.push(bytes.slice(at, at + size))
+    at += size
+  }
+  if (at !== bytes.length) throw new Error('Trailing bytes in batched read response')
+  return rows
+}
+
 function asWslRun(v: unknown): WslRun {
   if (!isObject(v)) return { code: null, last: null, stderr: '', elapsedMs: 0 }
   const { code, last, stderr, elapsedMs } = v
@@ -496,6 +545,13 @@ export function workerBridge(port: Port): WorkerBridge {
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>()
   const sourceHandlers: ((folders: readonly SourceFolder[]) => void)[] = []
   const wslHandlers = new Map<string, (line: string) => void>()
+  interface PendingRead {
+    readonly request: ReadRequest
+    readonly resolve: (bytes: Uint8Array) => void
+    readonly reject: (error: Error) => void
+  }
+  const readQueue: PendingRead[] = []
+  let readTimer: ReturnType<typeof setTimeout> | null = null
 
   port.addEventListener('message', (event) => {
     const data: unknown = event.data
@@ -528,6 +584,27 @@ export function workerBridge(port: Port): WorkerBridge {
       port.postMessage({ bridge: id, request }, transfer)
     })
 
+  const flushReads = (): void => {
+    readTimer = null
+    const batch = readQueue.splice(0, 32)
+    if (batch.length === 0) return
+    const requests = batch.map((row) => row.request)
+    ask({ op: 'read-batch', requests }).then((value) => {
+      const rows = decodeReadBatch(asBytes(value), requests)
+      rows.forEach((bytes, i) => batch[i]?.resolve(bytes))
+    }).catch(async () => {
+      // A missing or unreadable file should fail only its own read, as it did before batching.
+      await Promise.all(batch.map(async (row) => {
+        try {
+          row.resolve(asBytes(await ask({ op: 'read', ...row.request })))
+        } catch (thrown) {
+          row.reject(thrown instanceof Error ? thrown : new Error(String(thrown)))
+        }
+      }))
+    })
+    if (readQueue.length > 0) readTimer = setTimeout(flushReads, 0)
+  }
+
   // git calls made in one turn go to the window as one batch, so Rust starts `wsl.exe` once.
   let gitBatch: { cwd: AbsPath; resolve: (d: AbsPath | null) => void }[] = []
   const flushGit = (): void => {
@@ -552,7 +629,13 @@ export function workerBridge(port: Port): WorkerBridge {
   return {
     stat: async (path) => asFileStat(await ask({ op: 'stat', path })),
     list: async (path) => asListing(await ask({ op: 'list', path })),
-    read: async (path, offset, length) => asBytes(await ask({ op: 'read', path, offset, length })),
+    read: (path, offset, length) => new Promise((resolve, reject) => {
+      readQueue.push({ request: { path, offset, length }, resolve, reject })
+      if (readQueue.length >= 32) {
+        if (readTimer !== null) clearTimeout(readTimer)
+        flushReads()
+      } else readTimer ??= setTimeout(flushReads, 0)
+    }),
     host: {
       gitCommonDir: (cwd) =>
         new Promise((resolve) => {

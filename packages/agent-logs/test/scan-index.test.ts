@@ -16,7 +16,7 @@ import { absPath, instant, runId, sourceId } from '../src/primitives.js'
 import { PRICES_VERSION } from '../src/pricing.js'
 import type { FileAccess } from '../src/file-access.js'
 import type { ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate } from '../src/scan-index.js'
-import { SCAN_INDEX_FORMAT, ScanIndex, scanIndexSnapshotOf } from '../src/scan-index.js'
+import { SCAN_INDEX_FORMAT, ScanIndex, WARM_RUNS, scanIndexSnapshotOf } from '../src/scan-index.js'
 import { readStepDetail } from '../src/assemble/step-detail.js'
 import type { Source } from '../src/types/source.js'
 import type { MemoryFileAccess } from './memory-file-access.js'
@@ -255,6 +255,23 @@ describe('ScanIndex: the first scan', () => {
       expect(entry.tokensByModel.length).toBeGreaterThan(0)
       for (const fp of entry.fileFingerprints) expect(fp.byteOffset).toBe(fp.sizeBytes)
     }
+  })
+
+  it('bounds warm assemblers while a first scan commits many runs', async () => {
+    const files = tree()
+    const templatePath = join(FIXTURES, 'claude', SLUG, '00000000-0000-4000-8000-000000000101.jsonl')
+    const template = readFileSync(templatePath, 'utf8')
+    for (let i = 0; i < WARM_RUNS + 8; i += 1) {
+      const tail = String(1000 + i).padStart(12, '0')
+      const session = `00000000-0000-4000-8000-${tail}`
+      files.put(absPath(`${CLAUDE_ROOT}/${SLUG}/${session}.jsonl`), template.replaceAll('000000000101', tail))
+    }
+
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    expect(index.entries().filter((entry) => entry.runner === 'claude_code')).toHaveLength(WARM_RUNS + 10)
+    expect(index._warm.size).toBeLessThanOrEqual(WARM_RUNS)
   })
 
   it('folds a worktree into its repository and asks git once per distinct cwd', async () => {

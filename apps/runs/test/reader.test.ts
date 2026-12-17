@@ -272,13 +272,17 @@ describe('the reader', () => {
     // The view's counts ride along: every file read, and stats served from listings.
     expect(settled?.kind === 'scan-settled' ? settled.io : {}).toMatchObject({ statsFromListings: expect.any(Number) as number })
     expect(settled?.kind === 'scan-settled' ? (settled.io['reads'] ?? 0) : 0).toBeGreaterThan(3 + EXTRA_RUNS)
+    expect(h.wire.some((message) => {
+      if (typeof message !== 'object' || message === null || !('request' in message)) return false
+      const request: unknown = message.request
+      return typeof request === 'object' && request !== null && 'op' in request && request.op === 'read-batch'
+    })).toBe(true)
   })
 
   it('paces progress to ten a second and index-changed to one a second during a first scan', async () => {
     const { folders } = corpus()
-    // The waits alone take about 2.7 s, so the scan outlasts the first one-second tick however
-    // fast the disk is. At 15 ms a read, a fast runner finished in under a second and sent one.
-    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 50 }))
+    // Keep the scan active across a tick even when run plans are assembled concurrently.
+    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 400 }))
     await h.next('scan-finished')
 
     const progress = h.seen.filter((s) => s.event.kind === 'scan-progress')
@@ -362,7 +366,7 @@ describe('the reader', () => {
   it('cancelScan stops reading within 200 ms, and the index keeps what it finished', async () => {
     const { folders } = corpus()
     const snapshot = { bytes: new Uint8Array(0) }
-    const services = nodeServices(folders, snapshot, { readDelayMs: 20 })
+    const services = nodeServices(folders, snapshot, { readDelayMs: 100 })
     const h = start(services)
     const started = await h.next('scan-started')
     const id = started.event.kind === 'scan-started' ? started.event.scanId : ('' as ScanId)
@@ -425,7 +429,7 @@ describe('the reader', () => {
   it('a rescan sent after a cancel starts a new scan, not the cancelled one', async () => {
     const { folders } = corpus()
     // A slow save keeps the cancelled scan ending while the rescan arrives, as a large snapshot does.
-    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 20, writeDelayMs: 500 }))
+    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 200, writeDelayMs: 500 }))
     const started = await h.next('scan-started')
     const first = started.event.kind === 'scan-started' ? started.event.scanId : ('' as ScanId)
     await h.next('index-changed')
