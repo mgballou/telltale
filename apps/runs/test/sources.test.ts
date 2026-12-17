@@ -458,6 +458,40 @@ describe('the source calls', () => {
     expect(opened.storedCopyBytes).toBeGreaterThan(0)
   })
 
+  it('tells the UI when a background copy fails, so progress can end', async () => {
+    const { defaults, root } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const storageRoot = absPath(join(root, 'app-data', 'storage'))
+    const baseDisk = nodeStorageDisk()
+    let failWrites = false
+    const storageDisk: StorageDisk = {
+      ...baseDisk,
+      create: async (path, bytes) => {
+        if (failWrites && path.startsWith(`${storageRoot}/sources/`)) throw new Error('the storage disk is full')
+        await baseDisk.create(path, bytes)
+      },
+      append: async (path, bytes) => {
+        if (failWrites && path.startsWith(`${storageRoot}/sources/`)) throw new Error('the storage disk is full')
+        await baseDisk.append(path, bytes)
+      },
+    }
+    let opened: CopyStore | undefined
+    const copies = async (): Promise<CopyStore> => {
+      opened ??= await CopyStore.open(storageDisk, storageRoot)
+      return opened
+    }
+    const h = launch(services(defaults, disk), copies)
+    await h.service.idle()
+    failWrites = true
+    const from = h.seen.length
+    expect(await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).toMatchObject({ ok: true })
+    await h.service.idle()
+    // Events cross a message port, so the UI side hears them a turn later.
+    const failed = await h.next('copy-failed', from)
+    expect(failed).toMatchObject({ kind: 'copy-failed', why: expect.stringContaining('the storage disk is full') as unknown })
+    expect(h.seen.slice(from).filter((event) => event.kind === 'copy-failed')).toHaveLength(1)
+  })
+
   it('retries an acknowledged purge after the storage disk recovers and the profile reopens', async () => {
     const { defaults, root } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }

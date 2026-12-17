@@ -503,3 +503,146 @@ describe('the Sources screen', () => {
     expect(screen.getByRole('alert').textContent).toBe('That folder is already a source (dana-mbp).')
   })
 })
+
+// ---------------------------------------------------------------------------------------------
+// The storage panel never writes a list the user has not seen previewed, and never before the
+// saved policy has loaded.
+
+type Policy = SourcesView['storagePolicy']
+
+const NEVER = 'Never copy pattern'
+const SAVE_LIST = 'Save never-copy list'
+
+/** A client whose preview matches stored copies only when the list holds `matching`, or fails. */
+async function mountPanel(
+  policy: Partial<Policy>,
+  options: { readonly matching?: string; readonly failPreview?: () => boolean } = {},
+): Promise<Scripted> {
+  const s = scriptedClient([DANA_CLAUDE])
+  s.view = { ...s.view, storagePolicy: { ...s.view.storagePolicy, ...policy } }
+  const base = s.client
+  const client: ReaderClient = {
+    ...base,
+    previewStoragePolicy: (params) => {
+      s.calls.push({ name: 'previewStoragePolicy', params })
+      if (options.failPreview?.() === true) return Promise.resolve({ ok: false, error: { kind: 'internal', why: 'the preview could not run' } })
+      const hit = options.matching !== undefined && params.excludePatterns.includes(options.matching)
+      return Promise.resolve({ ok: true, value: { matchCount: hit ? 2 : 0, matchBytes: hit ? 48_200 : 0 }, meta: META })
+    },
+  }
+  render(<SourcesScreen client={client} clock={() => NOW} />)
+  await flush()
+  return s
+}
+
+const writes = (s: Scripted): unknown[] => s.calls.filter((call) => call.name === 'setStoragePolicy').map((call) => call.params)
+
+describe('the storage panel saves only the list it previewed', () => {
+  it('previews the typed pattern again after a saved chip is removed, and asks before deleting', async () => {
+    const s = await mountPanel({ excludePatterns: ['other/**'], storedCopyBytes: 48_200 }, { matching: 'draft/**' })
+    await userEvent.type(screen.getByRole('textbox', { name: NEVER }), 'draft/**')
+    await flush()
+    await userEvent.click(screen.getByRole('button', { name: 'Remove never-copy pattern other/**' }))
+    await flush()
+    expect(s.calls).toContainEqual({ name: 'previewStoragePolicy', params: { excludePatterns: ['draft/**'] } })
+    expect(screen.getByTestId('storage-preview').textContent).toContain('2 files')
+
+    await userEvent.click(screen.getByRole('button', { name: SAVE_LIST }))
+    const dialog = screen.getByRole('dialog', { name: 'Delete matching stored copies?' })
+    expect(writes(s)).toEqual([])
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete copies and save' }))
+    await flush()
+    expect(writes(s)).toEqual([{ keepCopy: false, excludePatterns: ['draft/**'], purgeStoredCopy: false }])
+  })
+
+  it('writes nothing after a failed preview, by the button or by Enter', async () => {
+    let fail = false
+    const s = await mountPanel({ excludePatterns: ['other/**'], storedCopyBytes: 48_200 }, { matching: 'draft/**', failPreview: () => fail })
+    fail = true
+    const input = screen.getByRole('textbox', { name: NEVER })
+    await userEvent.type(input, 'draft/**')
+    await flush()
+    expect(screen.getByRole('alert').textContent).toContain('the preview could not run')
+    expect(screen.getByRole('button', { name: SAVE_LIST }).hasAttribute('disabled')).toBe(true)
+    await userEvent.type(input, '{Enter}')
+    await flush()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(writes(s)).toEqual([])
+
+    // A removed chip after the failure leaves the new list unpreviewed too.
+    await userEvent.click(screen.getByRole('button', { name: 'Remove never-copy pattern other/**' }))
+    await flush()
+    expect(screen.getByRole('button', { name: SAVE_LIST }).hasAttribute('disabled')).toBe(true)
+    await userEvent.type(input, '{Enter}')
+    await flush()
+    expect(writes(s)).toEqual([])
+  })
+
+  it('saves a list whose preview matched nothing without a dialog', async () => {
+    const s = await mountPanel({ excludePatterns: [] }, { matching: 'draft/**' })
+    await userEvent.type(screen.getByRole('textbox', { name: NEVER }), 'quiet/**')
+    await flush()
+    await userEvent.click(screen.getByRole('button', { name: SAVE_LIST }))
+    await flush()
+    expect(writes(s)).toEqual([{ keepCopy: false, excludePatterns: ['quiet/**'], purgeStoredCopy: false }])
+  })
+})
+
+describe('the storage panel and the saved policy', () => {
+  it('writes nothing before the policy arrives, then keeps the saved exclusions', async () => {
+    const s = scriptedClient([DANA_CLAUDE])
+    s.view = { ...s.view, storagePolicy: { ...s.view.storagePolicy, excludePatterns: ['saved/**'] } }
+    let release: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const client: ReaderClient = { ...s.client, getSourcesView: async (params) => { await gate; return s.client.getSourcesView(params) } }
+    render(<SourcesScreen client={client} clock={() => NOW} />)
+    await flush()
+    const box = screen.getByRole('checkbox', { name: /Keep a copy/ })
+    await userEvent.click(box)
+    await flush()
+    expect(writes(s)).toEqual([])
+
+    release?.()
+    await flush()
+    await userEvent.click(screen.getByRole('checkbox', { name: /Keep a copy/ }))
+    await flush()
+    expect(writes(s)).toEqual([{ keepCopy: true, excludePatterns: ['saved/**'], purgeStoredCopy: false }])
+  })
+
+  it('stops keeping copies at once when none are stored', async () => {
+    const s = await mountPanel({ keepCopy: true, excludePatterns: ['saved/**'], storedCopyBytes: 0 })
+    await userEvent.click(screen.getByRole('checkbox', { name: /Keep a copy/ }))
+    await flush()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(writes(s)).toEqual([{ keepCopy: false, excludePatterns: ['saved/**'], purgeStoredCopy: false }])
+  })
+
+  it('puts the box back and writes nothing when Escape closes the stop dialog', async () => {
+    const s = await mountPanel({ keepCopy: true, excludePatterns: ['saved/**'], storedCopyBytes: 48_200 })
+    await userEvent.click(screen.getByRole('checkbox', { name: /Keep a copy/ }))
+    expect(screen.getByRole('dialog', { name: 'Stop keeping a copy?' })).toBeTruthy()
+    await userEvent.keyboard('{Escape}')
+    await flush()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByRole('checkbox', { name: /Keep a copy/ }).getAttribute('aria-checked')).toBe('true')
+    expect(writes(s)).toEqual([])
+  })
+})
+
+describe('the storage panel when a background copy fails', () => {
+  it('clears progress, frees the controls and shows why', async () => {
+    const s = await mountPanel({ keepCopy: true })
+    act(() => {
+      s.emit({ kind: 'copy-progress', bytesDone: 20_000, bytesTotal: 48_000 })
+    })
+    const box = screen.getByRole('checkbox', { name: /Keep a copy/ })
+    expect(box.hasAttribute('disabled')).toBe(true)
+    act(() => {
+      s.emit({ kind: 'copy-failed', why: 'the storage disk is full' })
+    })
+    await flush()
+    expect(screen.getByTestId('storage-estimate').textContent).not.toContain('Copying')
+    expect(screen.getByRole('checkbox', { name: /Keep a copy/ }).hasAttribute('disabled')).toBe(false)
+    expect(screen.getByRole('alert').textContent).toContain('the storage disk is full')
+  })
+})

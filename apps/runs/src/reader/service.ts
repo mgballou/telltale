@@ -746,7 +746,9 @@ export class ReaderService {
     const previous = this.#copyTask ?? Promise.resolve()
     const queued = previous
       .then(work)
-      .catch(() => undefined)
+      .catch((thrown: unknown) => {
+        this.ports.emit({ kind: 'copy-failed', why: reasonOf(thrown) })
+      })
       .finally(() => {
         if (this.#copyTask === queued) this.#copyTask = null
       })

@@ -174,6 +174,8 @@ export const settled = (s: ScreenSeen, rows: number): boolean =>
 
 /** Your first full scan reads about 8 GB over the share: 680 s at a load near 9, over 900 s at more. */
 export const LAUNCH_SCAN_SECONDS = 1800
+/** Copying the fictional corpus took 175 s on one built app, and the stored total shows only when it ends. */
+export const COPY_SECONDS = 600
 
 export const RANGE = /^[A-Z][a-z]{2} \d{1,2}(, \d{4})? – [A-Z][a-z]{2} \d{1,2}$/
 export const RELATIVE = /^(just now|\d+ min ago|\d+ h ago|yesterday|\d+ days ago|[A-Z][a-z]{2} \d{1,2}, \d{4})$/
@@ -301,15 +303,21 @@ export default defineCheck({
     if (spec) {
       await ctx.step('Keep a copy stores fixture files and reports source totals', async () => {
         await ctx.page.getByRole('checkbox', { name: 'Keep a copy in app storage' }).check()
-        await until('stored bytes to appear for a fixture source', 60, async () => {
-          const hasStored = await ctx.page.evaluate(() =>
-            [...document.querySelectorAll('[data-testid^="source-stored-copy-"]')].some((node) => node.textContent !== '0 B'),
-          )
-          return hasStored ? true : undefined
+        const t0 = Date.now()
+        // The copy has ended when its progress line is gone and the panel reports a stored total.
+        const stored = await until('the copy to end with a stored total', COPY_SECONDS, async () => {
+          const found = await ctx.page.evaluate(() => {
+            const estimate = document.querySelector('[data-testid="storage-estimate"]')?.textContent ?? ''
+            const rows = [...document.querySelectorAll('[data-testid^="source-stored-copy-"]')].map((node) => node.textContent ?? '')
+            return { estimate, hasRowBytes: rows.some((text) => text !== '0 B') }
+          })
+          const total = /([\d.]+ (?:B|KB|MB|GB)) stored/.exec(found.estimate)
+          return found.hasRowBytes && total !== null && !found.estimate.includes('Copying') ? total[1] : undefined
         })
+        ctx.timing('Keep a copy to stored total', Date.now() - t0)
         const enabled = await readScreen(ctx)
         if (enabled.keepCopyChecked !== 'true') throw new Error('Keep a copy did not stay checked')
-        ctx.info('copy state', 'enabled; at least one fixture source shows stored bytes')
+        ctx.info('copy state', `enabled; the panel reports ${stored} stored and a fixture source shows stored bytes`)
         ctx.info('still', await ctx.screenshot('sources-copy-on'))
       })
 
@@ -330,6 +338,10 @@ export default defineCheck({
         if (!(await dialog.textContent())?.includes('would be deleted')) throw new Error('The confirmation did not repeat the matched count and bytes')
         ctx.info('still', await ctx.screenshot('sources-pattern-confirm'))
         await dialog.getByRole('button', { name: 'Cancel' }).click()
+        await dialog.waitFor({ state: 'hidden' })
+        const after = (await ctx.page.getByTestId('storage-estimate').textContent()) ?? ''
+        if (!after.includes(' stored')) throw new Error(`Cancel left no stored total: ${after}`)
+        ctx.info('cancel', 'the dialog closed and the stored total is still reported; nothing was deleted')
       })
     }
   },

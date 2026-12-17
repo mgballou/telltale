@@ -148,6 +148,7 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
   const [rescanning, setRescanning] = useState<ReadonlySet<SourceId>>(new Set())
   const [adding, setAdding] = useState(false)
   const [copyProgress, setCopyProgress] = useState<{ readonly bytesDone: number; readonly bytesTotal: number } | null>(null)
+  const [copyError, setCopyError] = useState<string | null>(null)
   const [now, setNow] = useState(clock)
   const rootErrors = useRootErrors(client)
   const [refreshKey, setRefreshKey] = useState(0)
@@ -214,7 +215,13 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
           refresh()
           return
         case 'copy-progress':
+          setCopyError(null)
           setCopyProgress({ bytesDone: event.bytesDone, bytesTotal: event.bytesTotal })
+          return
+        case 'copy-failed':
+          setCopyProgress(null)
+          setCopyError(event.why)
+          refresh()
           return
         default:
           return
@@ -331,13 +338,18 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
       </div>
 
       <StoragePanel
-        client={client}
+        // No write before the saved policy arrives: a write now would send the empty fallback list.
+        client={view === null ? null : client}
         keepCopy={view?.storagePolicy.keepCopy ?? false}
         excludePatterns={view?.storagePolicy.excludePatterns ?? []}
         estimatedCopyBytes={view?.storagePolicy.estimatedCopyBytes ?? 0}
         storedCopyBytes={view?.storagePolicy.storedCopyBytes ?? 0}
         copyProgress={copyProgress}
-        onSaved={refresh}
+        copyError={copyError}
+        onSaved={() => {
+          setCopyError(null)
+          refresh()
+        }}
       />
 
       <footer className="mt-auto px-1 pt-10 font-sans text-body text-rx-dim" data-testid="sources-footer">

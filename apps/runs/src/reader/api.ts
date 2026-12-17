@@ -403,6 +403,8 @@ export type ReaderEvent =
   | { readonly kind: 'sources-changed' }          // the UI calls getSourcesView again
   | { readonly kind: 'record-progress'; readonly runId: RunId; readonly bytesDone: number; readonly bytesTotal: number }
   | { readonly kind: 'copy-progress'; readonly bytesDone: number; readonly bytesTotal: number }
+  // A queued copy or delete failed in the background: the UI ends its copy progress and shows `why`.
+  | { readonly kind: 'copy-failed'; readonly why: string }
 export type ApiError =
   | { readonly kind: 'invalid-request'; readonly field: string; readonly why: string }
   | { readonly kind: 'not-found'; readonly what: 'run' | 'project' | 'source' | 'step' | 'scan'; readonly id: string }

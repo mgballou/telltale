@@ -16,8 +16,19 @@ export interface StoragePanelProps {
   readonly estimatedCopyBytes: number
   readonly storedCopyBytes: number
   readonly copyProgress: { readonly bytesDone: number; readonly bytesTotal: number } | null
+  /** Why the last background copy failed, or null. */
+  readonly copyError: string | null
   readonly onSaved: () => void
 }
+
+/** The list a preview answered for, and what it answered. A save sends exactly this list. */
+interface PreviewedList {
+  readonly patterns: readonly string[]
+  readonly value: StoragePolicyPreview
+}
+
+const withInput = (patterns: readonly string[], input: string): readonly string[] =>
+  input.trim() === '' ? patterns : [...patterns, input.trim()]
 
 const exactByteAmount = (bytes: number): string => `${bytes.toLocaleString('en-US')} B (${formatBytes(bytes)})`
 
@@ -28,12 +39,13 @@ export function StoragePanel({
   estimatedCopyBytes,
   storedCopyBytes,
   copyProgress,
+  copyError,
   onSaved,
 }: StoragePanelProps) {
   const [draftKeepCopy, setDraftKeepCopy] = useState(keepCopy)
   const [draftPatterns, setDraftPatterns] = useState<readonly string[]>(excludePatterns)
   const [patternInput, setPatternInput] = useState('')
-  const [preview, setPreview] = useState<StoragePolicyPreview | null>(null)
+  const [preview, setPreview] = useState<PreviewedList | null>(null)
   const [previewing, setPreviewing] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -42,12 +54,14 @@ export function StoragePanel({
   const previewSequence = useRef(0)
   const savedPatternKey = excludePatterns.join('\0')
   const pendingBlank = patternInput.length > 0 && patternInput.trim() === ''
-  const candidatePatterns = patternInput.trim() === '' ? draftPatterns : [...draftPatterns, patternInput.trim()]
+  const candidatePatterns = withInput(draftPatterns, patternInput)
   const checked = checkExcludePatterns(candidatePatterns)
   const invalidPattern = candidatePatterns.some((pattern) => pattern.includes('\0'))
   const validation = pendingBlank || !checked.ok ? 'A never-copy pattern cannot be blank.' : invalidPattern ? 'A never-copy pattern cannot contain a null character.' : null
   const changedPatterns = checked.ok && JSON.stringify(checked.patterns) !== JSON.stringify(excludePatterns)
   const busy = saving || copyProgress !== null
+  // Only a preview of the exact list that would be saved lets the save go ahead.
+  const previewed = checked.ok && !invalidPattern && preview !== null && JSON.stringify(preview.patterns) === JSON.stringify(checked.patterns) ? preview : null
 
   useEffect(() => {
     setDraftKeepCopy(keepCopy)
@@ -68,7 +82,7 @@ export function StoragePanel({
       return
     }
     if (next.length === 0) {
-      setPreview({ matchCount: 0, matchBytes: 0 })
+      setPreview({ patterns: [], value: { matchCount: 0, matchBytes: 0 } })
       setPreviewing(false)
       return
     }
@@ -77,7 +91,7 @@ export function StoragePanel({
     if (sequence !== previewSequence.current) return
     setPreviewing(false)
     if (reply.ok) {
-      setPreview(reply.value)
+      setPreview({ patterns: result.patterns, value: reply.value })
       setError(null)
     } else {
       setPreview(null)
@@ -85,9 +99,8 @@ export function StoragePanel({
     }
   }
 
-  const save = async (purgeStoredCopy = false, nextPatterns?: readonly string[]): Promise<void> => {
-    const patternsToSave = nextPatterns ?? (checked.ok ? checked.patterns : null)
-    if (client === null || patternsToSave === null || (nextPatterns === undefined && invalidPattern) || busy) return
+  const save = async (purgeStoredCopy: boolean, patternsToSave: readonly string[]): Promise<void> => {
+    if (client === null || busy) return
     setSaving(true)
     setError(null)
     const reply = await client.setStoragePolicy({ keepCopy: draftKeepCopy, excludePatterns: patternsToSave, purgeStoredCopy })
@@ -103,13 +116,14 @@ export function StoragePanel({
   }
 
   const changeKeepCopy = (checkedNow: boolean): void => {
+    if (client === null) return
     setDraftKeepCopy(checkedNow)
-    if (!checkedNow && keepCopy) {
+    // With nothing stored there is nothing to keep or delete, so there is nothing to ask.
+    if (!checkedNow && keepCopy && storedCopyBytes > 0) {
       setConfirmingDisable(true)
       return
     }
     void (async () => {
-      if (client === null) return
       setSaving(true)
       setError(null)
       const reply = await client.setStoragePolicy({ keepCopy: checkedNow, excludePatterns, purgeStoredCopy: false })
@@ -124,9 +138,15 @@ export function StoragePanel({
   }
 
   const commitPatterns = (): void => {
-    if (client === null || !checked.ok || invalidPattern || busy || previewing) return
-    if ((preview?.matchCount ?? 0) > 0) setConfirmingPattern(true)
-    else void save(false)
+    if (client === null || previewed === null || busy || previewing) return
+    if (previewed.value.matchCount > 0) setConfirmingPattern(true)
+    else void save(false, previewed.patterns)
+  }
+
+  const cancelDisable = (): void => {
+    if (saving) return
+    setConfirmingDisable(false)
+    setDraftKeepCopy(keepCopy)
   }
 
   return (
@@ -173,7 +193,7 @@ export function StoragePanel({
                     setDraftPatterns(next)
                     setPreview(null)
                     setError(null)
-                    void askPreview(next)
+                    void askPreview(withInput(next, patternInput))
                   }}
                 >
                   Remove
@@ -193,7 +213,7 @@ export function StoragePanel({
             setPatternInput(value)
             setError(null)
             setPreview(null)
-            void askPreview(value.trim() === '' ? draftPatterns : [...draftPatterns, value.trim()])
+            void askPreview(withInput(draftPatterns, value))
           }}
           onKeyDown={(event) => {
             if (event.key === 'Enter') {
@@ -205,18 +225,18 @@ export function StoragePanel({
         <div id="storage-pattern-help" className="text-micro text-rx-dim">Add one pattern at a time. Originals stay in their source folders.</div>
         {validation !== null ? <p className="text-micro text-bad" role="alert">{validation}</p> : null}
         {previewing ? <p className="text-micro text-rx-dim" aria-live="polite">calculating…</p> : null}
-        {preview !== null && preview.matchCount > 0 ? (
+        {previewed !== null && previewed.value.matchCount > 0 ? (
           <p className="text-micro text-rx-dim" data-testid="storage-preview" aria-live="polite">
-            {preview.matchCount.toLocaleString('en-US')} {preview.matchCount === 1 ? 'file' : 'files'} · {exactByteAmount(preview.matchBytes)} would be deleted
+            {previewed.value.matchCount.toLocaleString('en-US')} {previewed.value.matchCount === 1 ? 'file' : 'files'} · {exactByteAmount(previewed.value.matchBytes)} would be deleted
           </p>
         ) : null}
         <div className="flex items-center gap-3">
-          <Button disabled={busy || previewing || client === null || validation !== null || !changedPatterns} onClick={commitPatterns}>
+          <Button disabled={busy || previewing || client === null || validation !== null || !changedPatterns || previewed === null} onClick={commitPatterns}>
             Save never-copy list
           </Button>
-          {preview !== null && preview.matchCount > 0 && preview.matchBytes === 0 ? <span className="text-micro text-rx-dim">Matching stored copies will be removed.</span> : null}
+          {previewed !== null && previewed.value.matchCount > 0 && previewed.value.matchBytes === 0 ? <span className="text-micro text-rx-dim">Matching stored copies will be removed.</span> : null}
         </div>
-        {error !== null ? <p className="text-micro text-bad" role="alert">{error}</p> : null}
+        {error ?? copyError !== null ? <p className="text-micro text-bad" role="alert">{error ?? copyError}</p> : null}
       </div>
 
       <Modal
@@ -224,16 +244,16 @@ export function StoragePanel({
         title="Delete matching stored copies?"
         description="The matching copies in app storage will be deleted. The original logs stay in their folders."
         width="sm"
-        onOpenChange={setConfirmingPattern}
+        onOpenChange={(open) => { if (!open) setConfirmingPattern(false) }}
         footer={
           <>
             <Button variant="ghost" onClick={() => { setConfirmingPattern(false) }}>Cancel</Button>
-            <Button variant="danger" disabled={busy} loading={saving} onClick={() => void save(false)}>Delete copies and save</Button>
+            <Button variant="danger" disabled={busy || preview === null} loading={saving} onClick={() => { if (preview !== null) void save(false, preview.patterns) }}>Delete copies and save</Button>
           </>
         }
       >
         <p className="px-[var(--rx-space-lg)] pb-[var(--rx-space-lg)] font-mono text-data text-rx-fg">
-          {preview?.matchCount.toLocaleString('en-US') ?? 0} files · {exactByteAmount(preview?.matchBytes ?? 0)} would be deleted.
+          {preview?.value.matchCount.toLocaleString('en-US') ?? 0} files · {exactByteAmount(preview?.value.matchBytes ?? 0)} would be deleted.
         </p>
       </Modal>
 
@@ -242,10 +262,10 @@ export function StoragePanel({
         title="Stop keeping a copy?"
         description="You can keep the copies already stored, or delete them. The original logs stay in their folders."
         width="sm"
-        onOpenChange={setConfirmingDisable}
+        onOpenChange={(open) => { if (!open) cancelDisable() }}
         footer={
           <>
-            <Button variant="ghost" onClick={() => { setConfirmingDisable(false); setDraftKeepCopy(true) }}>Keep copy enabled</Button>
+            <Button variant="ghost" onClick={cancelDisable}>Keep copy enabled</Button>
             <Button variant="default" disabled={busy} loading={saving} onClick={() => void save(false, excludePatterns)}>Keep existing copies</Button>
             <Button variant="danger" disabled={busy} onClick={() => void save(true, excludePatterns)}>Delete stored copies</Button>
           </>
