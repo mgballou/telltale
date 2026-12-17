@@ -53,7 +53,7 @@ const SHORT_WALL_MS = 4 * 3_600_000
 const SHORT_STEPS = 300
 
 /** The three runs the check adds to the spec dataset, by their run number in the corpus's id scheme. */
-const PRICE_RUNS = { none: 0x3ffe, partial: 0x3ffd, unmeasured: 0x3ffc } as const
+export const PRICE_RUNS = { none: 0x3ffe, partial: 0x3ffd, unmeasured: 0x3ffc } as const
 const PRICE_SOURCE = 'price-check'
 const NO_PRICE_MODEL = 'fictional-model-9'
 /** The template's main model, which has a price. */
@@ -61,7 +61,7 @@ const PRICED_MODEL = 'claude-opus-5'
 /** The template's sub-agent whose log the partly unmeasured run cuts to its prompt. */
 const EMPTY_SUB_AGENT = 'agent-a0000000000000102.jsonl'
 const hex4 = (n: number): string => n.toString(16).padStart(4, '0')
-const priceRunId = (n: number): string => `claude_code:00000000-0000-${hex4(n)}-8000-000000000101`
+export const priceRunId = (n: number): string => `claude_code:00000000-0000-${hex4(n)}-8000-000000000101`
 
 /** True when a cost's reasons name something other than a model with no rate: a session with no token usage. */
 const hasUnmeasuredPart = (cost: Record<string, unknown>): boolean =>
@@ -73,7 +73,7 @@ const hasUnmeasuredPart = (cost: Record<string, unknown>): boolean =>
  * and one priced throughout but for a sub-agent whose log holds only its prompt, so that session
  * is unmeasured and the run reads `$X+ (1 unpriced)`.
  */
-function addPriceRuns(profile: string): void {
+export function addPriceRuns(profile: string): void {
   const root = join(profile, 'corpus', PRICE_SOURCE, ROOT_OF.claude_code)
   const template = templateOf('claude_code')
   const base = { runner: 'claude_code', source: PRICE_SOURCE, project: 'docs-site', model: NO_PRICE_MODEL, startedAt: Date.UTC(2026, 10, 19, 10), tokenScale: 1 } as const
@@ -496,8 +496,8 @@ async function run(ctx: CheckContext): Promise<void> {
       const header = `${page.fields['cost'] ?? ''}${page.fields['cost-note'] === undefined ? '' : ` ${page.fields['cost-note']}`}`
       const est = page.cells.find((c) => c.label === 'Est. $')
       const strip = `${est?.value ?? ''}${est?.note ? ` ${est.note}` : ''}`
-      const shape = label === 'no price' ? /^est\. — \((unpriced|unmeasured)\)$/ : /^est\. \$[\d,.]+\+ \(\d+ unpriced\)$/
-      const stripShape = label === 'no price' ? /^est\. — \((unpriced|unmeasured)\)$/ : /^\$[\d,.]+\+ \(\d+ unpriced\)$/
+      const shape = label === 'no price' ? /^Est\. — \((unpriced|unmeasured)\)$/ : /^Est\. \$[\d,.]+\+ \(\d+ unpriced\)$/
+      const stripShape = label === 'no price' ? /^Est\. — \((unpriced|unmeasured)\)$/ : /^\$[\d,.]+\+ \(\d+ unpriced\)$/
       const zero = /\$0(?![.,]\d*[1-9])/.test(`${header} ${strip}`)
       ctx.info(label, `cost kind ${cost.kind}; header reads ${label === 'no price' ? header : header.replace(/\d[\d,.]*/g, 'X').replace(/\(X /, '(N ')}; strip reads ${label === 'no price' ? strip : strip.replace(/\d[\d,.]*/g, 'X').replace(/\(X /, '(N ')}; $0 shown ${zero ? 'yes' : 'no'}`)
       if (!shape.test(header) || !stripShape.test(strip) || zero) throw new Error(`The ${label} run's est. $ reads wrong`)

@@ -337,6 +337,7 @@ interface Plan {
 const UNASSIGNED = projectId('unassigned')
 const RESUMABLE: ReadonlySet<RunnerKind> = new Set<RunnerKind>(['claude_code', 'codex'])
 const READ_CHUNK_BYTES = 1024 * 1024
+const OPEN_RUN_IO_CONCURRENCY = 16
 const PROGRESS_EVERY_MS = 100
 
 const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runner}:${session}`)
@@ -620,18 +621,28 @@ export class ScanIndex {
     if (entry === undefined || source === undefined || project === undefined) return { kind: 'not-found' }
     const paths = [entry.rootFilePath, ...entry.fileFingerprints.map((f) => f.path).filter((p) => p !== entry.rootFilePath)]
     const sizes = new Map<AbsPath, number>()
-    for (const path of paths) {
-      const info = await files.stat(path)
-      if (info === null || info.isDirectory) {
-        if (path === entry.rootFilePath) return { kind: 'missing', path }
-        continue
-      }
-      sizes.set(path, info.sizeBytes)
+    const stats: { readonly path: AbsPath; readonly sizeBytes: number; readonly isDirectory: boolean }[] = []
+    for (let i = 0; i < paths.length; i += OPEN_RUN_IO_CONCURRENCY) {
+      const batch = paths.slice(i, i + OPEN_RUN_IO_CONCURRENCY)
+      const got = await Promise.all(
+        batch.map(async (path) => {
+          const info = await files.stat(path)
+          return info === null ? null : { path, sizeBytes: info.sizeBytes, isDirectory: info.isDirectory }
+        }),
+      )
+      stats.push(...got.filter((info): info is (typeof stats)[number] => info !== null))
     }
+    for (const stat of stats) {
+      if (stat.isDirectory) continue
+      sizes.set(stat.path, stat.sizeBytes)
+    }
+    if (!sizes.has(entry.rootFilePath)) return { kind: 'missing', path: entry.rootFilePath }
     const total = [...sizes.values()].reduce((a, b) => a + b, 0)
     const root = source.rootPath
     const relativeOf = (path: AbsPath): string => path.slice(root.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
-    let agy: { rows: ReadonlyMap<string, AgySummaryRow>; history: ReadonlyMap<SessionId, AbsPath> } | null = null
+    interface AgyOpenData { rows: ReadonlyMap<string, AgySummaryRow>; history: ReadonlyMap<SessionId, AbsPath> }
+    let agy: AgyOpenData | null = null
+    let agyOpening: Promise<AgyOpenData> | null = null
     const headOf = async (path: AbsPath): Promise<SessionFile | null> => {
       switch (entry.runner) {
         case 'claude_code':
@@ -639,20 +650,27 @@ export class ScanIndex {
         case 'codex':
           return codexSessionFile(files, path, source.id, options.now)
         case 'agy': {
-          agy ??= { rows: agySummariesById(await host.agySummaries(root).catch(() => [])), history: await agyHistoryOf(files, root) }
+          agy ??= await (agyOpening ??= (async () => ({ rows: agySummariesById(await host.agySummaries(root).catch(() => [])), history: await agyHistoryOf(files, root) }))())
           return agySessionFile(files, path, agy.rows, agy.history, source.id, options.now)
         }
       }
     }
     const rootHead = await headOf(entry.rootFilePath)
     if (rootHead === null) return { kind: 'missing', path: entry.rootFilePath }
+    const heads = new Map<AbsPath, SessionFile>([[entry.rootFilePath, rootHead]])
+    const childPaths = paths.slice(1).filter((path) => sizes.has(path))
+    for (let i = 0; i < childPaths.length; i += OPEN_RUN_IO_CONCURRENCY) {
+      const batch = childPaths.slice(i, i + OPEN_RUN_IO_CONCURRENCY)
+      const got = await Promise.all(batch.map(async (path) => [path, await headOf(path)] as const))
+      for (const [path, head] of got) if (head !== null) heads.set(path, head)
+    }
     const assembler = new RunAssembler(rootHead, { sourceId: source.id, sourceLabel: source.label, project, keep: 'full' })
     const read: LogFile[] = []
     let done = 0
     for (const path of paths) {
       if (!sizes.has(path)) continue
-      const head = path === entry.rootFilePath ? rootHead : await headOf(path)
-      if (head === null) continue
+      const head = heads.get(path)
+      if (head === undefined) continue
       if (path !== entry.rootFilePath) {
         if (head.head.lineage.kind !== 'sub-agent') continue
         assembler.addSession(head)
