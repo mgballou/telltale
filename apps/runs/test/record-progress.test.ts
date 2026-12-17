@@ -120,7 +120,7 @@ async function launched(pad: number): Promise<{ readonly client: ReaderClient; r
     seen.push(event)
     for (const w of waiters.splice(0)) w()
   })
-  const service = runReaderWorker(port1 as unknown as Port)
+  const service = runReaderWorker(port1)
   port1.start()
   port2.start()
   while (!seen.some((e) => e.kind === 'scan-finished')) await new Promise<void>((r) => waiters.push(r))
