@@ -146,6 +146,29 @@ describe('getIndexView: ranges and local days', () => {
     expect(counted).toEqual(['2026-11-01 00:00'])
   })
 
+  it('keeps a late run visible in a brush spanning the Sydney fallback day', () => {
+    // Sydney's 2026 fallback day runs from 13:00Z Apr 4 to 14:00Z Apr 5.
+    const tz = 'Australia/Sydney'
+    const late = entry('2026-04-04T14:30:00Z') // 01:30 local after the clock moved back
+    const start = Date.parse('2026-04-04T13:00:00Z')
+    const end = Date.parse('2026-04-05T14:00:00Z')
+    const retained = view([late], {
+      range: 'all',
+      timeZone: tz,
+      asOf: instant(Date.parse('2026-04-05T12:00:00Z')),
+      brush: { start: instant(start), end: instant(end) },
+    })
+    expect(visibleCount(retained)).toBe(1)
+
+    const dropped = view([late], {
+      range: 'all',
+      timeZone: tz,
+      asOf: instant(Date.parse('2026-04-05T12:00:00Z')),
+      brush: { start: instant(start), end: instant(late.startedAt) },
+    })
+    expect(visibleCount(dropped)).toBe(0)
+  })
+
   it('steps over a date a zone skipped, and ends', () => {
     // Samoa skipped Friday, 30 Dec 2011, crossing the date line.
     const tz = 'Pacific/Apia'

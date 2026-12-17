@@ -1,11 +1,11 @@
 // `index-api`: `getIndexView` through the reader client in the built app, for each
-// range, timed. It drives the index readout on `#/readouts`, which marks every reply.
+// range, a valid brush and each source filter. It drives the index readout on `#/readouts`.
 //
 //   node scripts/app-check.mjs scan --cold --timeout 300      once, to leave your profile
 //   node scripts/app-check.mjs index-api --timeout 120        your logs, from that profile
 //   node scripts/app-check.mjs index-api --corpus --timeout 300   the 10,000-run corpus
 //
-// Per range: the reader's reply time at p50 and p95 over 20 requests that each miss the cache,
+// Per case: the reader's reply time at p50 and p95 over 20 requests that each miss the cache,
 // one that hits it, the reply's size as JSON, runs, visible runs, projects and strip days, and
 // the est. $ sum's kind, N and whether it holds dollars (never the figure). A range with tokens
 // must not sum to unmeasured, and a partial sum must count its visible runs.
@@ -17,11 +17,49 @@
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
-import { isRecord, marksFrom, noUnreachableWsl, num, openReadouts, seedWarmProfile, sleep, str, Stream } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, noUnreachableWsl, num, openReadouts, seedWarmProfile, sleep, SNAPSHOT, str, Stream } from '../app-check-m1/scan.ts'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+import type { Manifest } from './corpus.ts'
+import { MANIFEST } from './corpus.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
 
 const TIMES = 20
+const INDEX_BUDGET_MS = 250
+const SOURCE_FILTER_BUDGET_MS = 180
 const RANGES = ['24h', '7d', '30d', 'all'] as const
+
+function localParts(ms: number, timeZone: string): { readonly year: number; readonly month: number; readonly day: number; readonly hour: number; readonly minute: number; readonly second: number } {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(ms)
+  const value = (type: Intl.DateTimeFormatPartTypes): number => Number(parts.find((part) => part.type === type)?.value)
+  return { year: value('year'), month: value('month'), day: value('day'), hour: value('hour'), minute: value('minute'), second: value('second') }
+}
+
+/** Finds the same local calendar boundary used by the reader, including DST offsets. */
+function dayBoundary(ms: number, days: number, timeZone: string): number {
+  const p = localParts(ms, timeZone)
+  const target = new Date(Date.UTC(p.year, p.month - 1, p.day + days))
+  const targetWall = Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), target.getUTCDate())
+  let guess = targetWall
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const atGuess = localParts(guess, timeZone)
+    const localWall = Date.UTC(atGuess.year, atGuess.month - 1, atGuess.day, atGuess.hour, atGuess.minute, atGuess.second)
+    const correction = localWall - targetWall
+    if (correction === 0) return guess
+    guess -= correction
+  }
+  throw new Error('Could not resolve a local calendar boundary')
+}
+
+function rangeWindow(range: typeof RANGES[number], asOf: number, timeZone: string, earliest: number | null, latest: number | null): { readonly start: number; readonly end: number } {
+  if (range === '24h') return { start: asOf - 86_400_000, end: asOf + 1 }
+  if (range === 'all') {
+    const firstDay = earliest === null ? dayBoundary(asOf, 0, timeZone) : Math.min(dayBoundary(asOf, 0, timeZone), dayBoundary(earliest, 0, timeZone))
+    return { start: firstDay, end: dayBoundary(latest !== null && latest > asOf ? latest : asOf, 1, timeZone) }
+  }
+  return { start: dayBoundary(asOf, -(range === '7d' ? 6 : 29), timeZone), end: dayBoundary(asOf, 1, timeZone) }
+}
 
 function prepare(profile: string, args: readonly string[]): void {
   if (args.includes('--corpus')) prepareCorpusProfile(profile, [])
@@ -31,6 +69,113 @@ function prepare(profile: string, args: readonly string[]): void {
 const quantile = (xs: readonly number[], q: number): number => {
   const sorted = [...xs].sort((a, b) => a - b)
   return sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))] ?? 0
+}
+
+/** Rejects a timing batch if any uncached reader call failed or lacked a real elapsed time. */
+export function assertTimedReplies(marks: readonly Mark[], expected: number): void {
+  const built = marks.filter((m) => m.detail['cached'] !== true)
+  if (built.length !== expected) throw new Error(`Expected ${String(expected)} uncached replies, received ${String(built.length)}`)
+  const failed = built.find((m) => m.detail['ok'] !== true)
+  if (failed !== undefined) throw new Error(`A reply failed: ${JSON.stringify(failed.detail['error'])}`)
+  const untimed = built.find((m) => typeof m.detail['elapsed'] !== 'number' || !Number.isFinite(m.detail['elapsed']))
+  if (untimed !== undefined) throw new Error('An uncached reply had no finite reader timing')
+}
+
+/** A cached repeat is displayed as evidence too, so it must be a successful finite reply. */
+export function assertCachedReply(marks: readonly Mark[]): void {
+  const cached = marks.find((m) => m.detail['cached'] === true)
+  if (cached === undefined || cached.detail['ok'] !== true) throw new Error('The cached repeat failed')
+  if (typeof cached.detail['elapsed'] !== 'number' || !Number.isFinite(cached.detail['elapsed'])) {
+    throw new Error('The cached repeat had no finite reader timing')
+  }
+}
+
+/** Validates one named runner batch so failures identify the workload that lost evidence. */
+export function assertIndexReplyBatch(step: string, marks: readonly Mark[], expected: number, requireCached: boolean): void {
+  try {
+    assertTimedReplies(marks, expected)
+    if (requireCached) assertCachedReply(marks)
+  } catch (error) {
+    throw new Error(`${step}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
+/** Ensures a successful reply covers all corpus runs and source groups for its range. */
+export function assertRangeCoverage(
+  manifest: Manifest,
+  rows: readonly Record<string, unknown>[],
+  detail: Readonly<Record<string, unknown>>,
+  range: typeof RANGES[number],
+  asOf: number,
+  timeZone: string,
+): void {
+  if (detail['ok'] !== true) throw new Error(`The ${range} range request failed`)
+  const runs = num(detail['runs'])
+  const visible = num(detail['visibleRuns'])
+  if (range === 'all' && runs !== manifest.runs) throw new Error(`The all range holds ${String(runs)} runs; corpus has ${String(manifest.runs)}`)
+  if (range !== 'all' && visible <= 0) throw new Error(`The ${range} range is empty`)
+  const starts = rows.map((row) => num(row['startedAt'])).filter(Number.isFinite)
+  const earliest = starts.length === 0 ? null : Math.min(...starts)
+  const latest = starts.length === 0 ? null : Math.max(...starts)
+  const window = rangeWindow(range, asOf, timeZone, earliest, latest)
+  const expected = new Map<string, number>()
+  for (const row of rows) {
+    const startedAt = num(row['startedAt'])
+    if (startedAt < window.start || startedAt >= window.end) continue
+    const source = str(row['sourceLabel'])
+    expected.set(source, (expected.get(source) ?? 0) + 1)
+  }
+  const groups = groupsOf({ name: 'coverage', detail } as Mark)
+  const actual = new Map(groups.map((group) => [group.label, group.runCount]))
+  const expectedRuns = [...expected.values()].reduce((sum, count) => sum + count, 0)
+  if (runs !== expectedRuns || visible !== expectedRuns) {
+    throw new Error(`The ${range} range reports ${String(runs)} runs and ${String(visible)} visible; corpus expects ${String(expectedRuns)}`)
+  }
+  const labels = [...new Set([...expected.keys(), ...actual.keys()])]
+  for (const label of labels) if ((expected.get(label) ?? 0) !== (actual.get(label) ?? 0)) throw new Error(`Source group counts do not match the corpus (${String(labels.length)} groups)`)
+  const future = Array.isArray(detail['dailyDates']) ? detail['dailyDates'].filter((date): date is number => typeof date === 'number' && date > asOf) : []
+  if (future.length > 0) throw new Error('The index contains future daily starts')
+}
+
+/** Checks that the generated corpus was indexed completely before its latency results count. */
+export function assertCorpusMatches(manifest: Manifest, rows: readonly Record<string, unknown>[]): void {
+  if (rows.length !== manifest.runs) throw new Error(`The corpus wrote ${String(manifest.runs)} runs; the index holds ${String(rows.length)}`)
+  const expected = new Map<string, number>()
+  for (const root of manifest.roots) expected.set(root.source, (expected.get(root.source) ?? 0) + root.runs)
+  const actual = new Map<string, number>()
+  for (const row of rows) {
+    const label = str(row['sourceLabel'])
+    actual.set(label, (actual.get(label) ?? 0) + 1)
+  }
+  const labels = [...new Set([...expected.keys(), ...actual.keys()])].sort()
+  const different = labels.filter((label) => (expected.get(label) ?? 0) !== (actual.get(label) ?? 0))
+  if (different.length > 0) {
+    throw new Error(`Corpus runs by label differ: ${different.map((label) => `${label} wrote ${String(expected.get(label) ?? 0)}, indexed ${String(actual.get(label) ?? 0)}`).join('; ')}`)
+  }
+  const transcripts = rows.reduce((sum, row) => sum + (Array.isArray(row['fileFingerprints']) ? row['fileFingerprints'].length : 0), 0)
+  if (transcripts !== manifest.transcripts) throw new Error(`The corpus wrote ${String(manifest.transcripts)} transcripts; the index tracks ${String(transcripts)}`)
+}
+
+/** A first-day brush remains valid when the corpus has only one represented date. */
+export function brushForFirstDay(dates: readonly number[], asOf: number): { readonly start: number; readonly end: number } | null {
+  const start = dates[0]
+  if (start === undefined || !Number.isFinite(start)) return null
+  const day = new Date(start)
+  const endOfDay = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime()
+  const end = Math.min(endOfDay, asOf)
+  return end > start ? { start, end } : null
+}
+
+/** A successful brush must keep every corpus run that falls inside its half-open span. */
+export function assertBrushCoverage(rows: readonly Record<string, unknown>[], detail: Readonly<Record<string, unknown>>, brush: { readonly start: number; readonly end: number }): void {
+  if (detail['ok'] !== true || detail['brushRange'] === null) throw new Error('The valid brush was not applied')
+  const expected = rows.filter((row) => {
+    const startedAt = num(row['startedAt'])
+    return startedAt >= brush.start && startedAt < brush.end
+  }).length
+  if (num(detail['visibleRuns']) !== expected) {
+    throw new Error(`The brush shows ${String(num(detail['visibleRuns']))} runs; corpus expects ${String(expected)}`)
+  }
 }
 
 async function fill(ctx: CheckContext, fields: Readonly<Record<string, string>>): Promise<void> {
@@ -87,7 +232,7 @@ const groupsOf = (m: Mark): Group[] =>
     ? m.detail['groups'].filter(isRecord).map((g) => ({ label: str(g['label']), runCount: num(g['runCount']), enabled: g['enabled'] === true }))
     : []
 
-async function run(ctx: CheckContext): Promise<void> {
+export async function runIndexApi(ctx: CheckContext): Promise<void> {
   const corpus = ctx.args.includes('--corpus')
   ctx.info('data', corpus ? 'the 10,000-run corpus, written into the profile' : 'your logs, from the profile the last scan --cold left')
 
@@ -110,12 +255,25 @@ async function run(ctx: CheckContext): Promise<void> {
     await noUnreachableWsl(ctx)
   })
 
+  let corpusRows: Record<string, unknown>[] = []
+  let corpusManifest: Manifest | null = null
+  if (corpus) {
+    await ctx.step('the corpus is indexed completely before timing it', async () => {
+      const manifest = JSON.parse(readFileSync(join(ctx.profile, 'corpus', MANIFEST), 'utf8')) as Manifest
+      const raw: unknown = JSON.parse(readFileSync(join(ctx.profile, 'data', SNAPSHOT), 'utf8'))
+      const rows = isRecord(raw) && Array.isArray(raw['entries']) ? raw['entries'].filter(isRecord) : []
+      assertCorpusMatches(manifest, rows)
+      corpusRows = rows
+      corpusManifest = manifest
+      ctx.info('corpus index', `${String(rows.length)} runs and ${String(manifest.transcripts)} transcripts match the generated corpus`)
+    })
+  }
+
   const byRange = new Map<string, Mark>()
   for (const range of RANGES) {
     await ctx.step(`getIndexView ${range}: ${String(TIMES)} requests and a cached one`, async () => {
       const marks = await ask(ctx, { 'index-range': range }, TIMES)
-      const failed = marks.find((m) => m.detail['ok'] !== true)
-      if (failed !== undefined) throw new Error(`A reply failed: ${JSON.stringify(failed.detail['error'])}`)
+      assertIndexReplyBatch(`getIndexView ${range}`, marks, TIMES, true)
       const built = marks.filter((m) => m.detail['cached'] !== true)
       const reader = built.map((m) => num(m.detail['elapsed']))
       const page = built.map((m) => num(m.detail['wallMs']))
@@ -124,10 +282,16 @@ async function run(ctx: CheckContext): Promise<void> {
       if (last === undefined || cached === undefined) throw new Error('No replies')
       byRange.set(range, last)
       const d = last.detail
+      if (corpus) {
+        if (corpusManifest === null) throw new Error('The corpus manifest was not checked')
+        const timeZone = await ctx.page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
+        assertRangeCoverage(corpusManifest, corpusRows, d, range, num(d['asOf']), timeZone)
+      }
       ctx.info(
         `${range} reply`,
         `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${quantile(reader, 0.95).toFixed(0)} ms; page p50 ${quantile(page, 0.5).toFixed(0)} ms, p95 ${quantile(page, 0.95).toFixed(0)} ms; cached ${num(cached.detail['elapsed']).toFixed(0)} ms`,
       )
+      if (quantile(reader, 0.95) > INDEX_BUDGET_MS) throw new Error(`getIndexView ${range} p95 exceeds ${String(INDEX_BUDGET_MS)} ms`)
       ctx.info(
         `${range} figures`,
         `${(num(d['bytes']) / 1000).toFixed(0)} KB, ${String(num(d['runs']))} runs, ${String(num(d['visibleRuns']))} visible, ${String(num(d['projects']))} projects, ${String(num(d['days']))} days`,
@@ -135,6 +299,24 @@ async function run(ctx: CheckContext): Promise<void> {
       ctx.info(`${range} est. $`, costLineOf(d))
     })
   }
+
+  await ctx.step('a valid all-range brush stays inside the 250 ms budget', async () => {
+    const all = byRange.get('all')
+    const dates = all?.detail['dailyDates']
+    const brush = Array.isArray(dates) ? brushForFirstDay(dates.filter((d): d is number => typeof d === 'number'), Date.now()) : null
+    if (brush === null) throw new Error('The all-range reply has no valid represented day for a brush')
+    const brushText = `${String(brush.start)},${String(brush.end)}`
+    const marks = await ask(ctx, { 'index-range': 'all', 'index-brush': brushText }, TIMES)
+    assertIndexReplyBatch('all range brush', marks, TIMES, true)
+    const built = marks.filter((m) => m.detail['cached'] !== true)
+    const reader = built.map((m) => num(m.detail['elapsed']))
+    const p95 = quantile(reader, 0.95)
+    const last = built.at(-1)
+    if (last?.detail['ok'] !== true || last.detail['brushRange'] === null) throw new Error('The valid brush was not applied')
+    if (corpus) assertBrushCoverage(corpusRows, last.detail, brush)
+    ctx.info('all brush reply', `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(last.detail['visibleRuns']))} visible runs`)
+    if (p95 > INDEX_BUDGET_MS) throw new Error(`getIndexView all with brush p95 exceeds ${String(INDEX_BUDGET_MS)} ms`)
+  })
 
   await ctx.step('hiding the label with the most runs fades exactly its runs', async () => {
     const shown = byRange.get('all')
@@ -160,6 +342,23 @@ async function run(ctx: CheckContext): Promise<void> {
     const off = checks.filter(([, ok]) => !ok).map(([what]) => what)
     if (off.length > 0) throw new Error(`Hiding a label: ${off.join('; ')}`)
     ctx.info('hidden label', `label 1 of ${String(groups.length)} by runs: ${String(target.runCount)} of ${String(num(s['runs']))} runs faded; visible ${String(num(s['visibleRuns']))} to ${String(num(h['visibleRuns']))}`)
+  })
+
+  await ctx.step('every source filter stays inside the 180 ms fade budget', async () => {
+    const shown = byRange.get('all')
+    if (shown === undefined) throw new Error('No all-range reply')
+    const groups = groupsOf(shown)
+    for (const [i, group] of groups.entries()) {
+      const marks = await ask(ctx, { 'index-range': 'all', 'index-hidden': group.label }, TIMES)
+      assertIndexReplyBatch(`source filter ${String(i + 1)}`, marks, TIMES, true)
+      const built = marks.filter((m) => m.detail['cached'] !== true)
+      const elapsed = built.map((m) => num(m.detail['elapsed']))
+      const p95 = quantile(elapsed, 0.95)
+      const last = built.at(-1)
+      if (last?.detail['ok'] !== true) throw new Error(`Source filter ${String(i + 1)} failed`)
+      ctx.info(`source filter ${String(i + 1)} of ${String(groups.length)}`, `reader p50 ${quantile(elapsed, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(last.detail['visibleRuns']))} visible runs`)
+      if (p95 > SOURCE_FILTER_BUDGET_MS) throw new Error(`Source filter ${String(i + 1)} p95 exceeds ${String(SOURCE_FILTER_BUDGET_MS)} ms`)
+    }
   })
 
   await ctx.step('a brush outside the range and an unknown time zone are invalid requests', async () => {
@@ -194,8 +393,8 @@ async function run(ctx: CheckContext): Promise<void> {
 }
 
 export default defineCheck({
-  description: 'getIndexView through the reader client for each range, timed; a hidden label; two refusals. --corpus uses the 10,000-run corpus.',
+  description: 'getIndexView through the reader client for each range, a brush and every source filter, with 250 ms and 180 ms budget guards. --corpus uses the 10,000-run corpus.',
   flags: ['--corpus'],
   prepare,
-  run,
+  run: runIndexApi,
 })

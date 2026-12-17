@@ -1,5 +1,6 @@
 import { absPath, dollars, duration, instant, PRICES_VERSION, projectId, runId, sourceId } from 'agent-logs'
 import type { CostEstimate, Project, ScanIndexEntry, Source } from 'agent-logs'
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 import type { SearchRequest } from '../src/reader/api'
@@ -101,11 +102,28 @@ const runs = [
     filesTouched: [README, README],
     stepCount: 40,
   }),
-  entry('2026-11-13T10:00:00Z', { title: 'login retries', sourceId: sourceId('src-c'), sourceLabel: 'ci-vm-02' }),
+  entry('2026-11-13T10:00:00Z', { title: 'login retries', sourceId: sourceId('src-c'), sourceLabel: 'ci-vm-02', filesTouched: [absPath('/home/dev/projects/web-app/src/retry.ts')] }),
   entry('2026-09-01T10:00:00Z', { title: 'login long ago' }), // outside 30d
 ]
 
 describe('search', () => {
+  it('runs the configured workload through SearchIndex and confirms title, file and no-match controls', () => {
+    const runner = readFileSync(new URL('../../../scripts/app-check-m2/search-api.ts', import.meta.url), 'utf8')
+    const queries = [...runner.matchAll(/^\s*\{ what: '([^']+)', query: '([^']+)'(?:, expect: '(title|file|none)')? \},?$/gm)]
+      .map(([, what, query, outcome]) => ({ what, query, outcome }))
+    expect(queries).toHaveLength(10)
+    expect(new Set(queries.map(({ query }) => query)).size).toBe(10)
+    for (const { what, query, outcome } of queries) {
+      if (query === undefined) throw new Error(`Search query ${String(what)} has no value`)
+      const result = ask(runs, query)
+      const titleHit = result.runs.some((run) => run.title.toLowerCase().includes(query.toLowerCase()))
+      const fileHit = result.files.length > 0
+      if (outcome === 'title') expect(titleHit, what).toBe(true)
+      if (outcome === 'file') expect(fileHit, what).toBe(true)
+      if (outcome === 'none') expect(result.matchedRunIds, what).toHaveLength(0)
+    }
+  })
+
   it('ignores case, and ranks a title match over a project or model match, newest first', () => {
     const r = ask(runs, 'LOGIN')
     expect(r.matchedRunIds).toHaveLength(2)
