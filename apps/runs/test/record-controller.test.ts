@@ -189,6 +189,34 @@ describe('play', () => {
   })
 })
 
+describe('steps that arrive with a later page', () => {
+  const LATE = { id: 'late', sequenceIndex: 6, startedAt: at(15) }
+  const withLate = [...STEPS.slice(0, 2), LATE, ...STEPS.slice(2)]
+
+  it('move a selection the playhead made to the latest one it has reached', () => {
+    const { c } = made()
+    c.seekU(uOf(AXIS, at(16)))
+    expect(c.selection?.id).toBe('s2')
+    c.setSteps(withLate)
+    expect(c.selection?.id).toBe('late')
+  })
+
+  it('leave a step or a wait picked by hand, even one inside an idle break', () => {
+    const { c } = made()
+    c.select({ kind: 'step', id: 's4', at: at(41), sequenceIndex: 4 }, 'table')
+    c.setSteps(withLate)
+    expect(c.selection?.id).toBe('s4')
+    c.select({ kind: 'wait', id: 'w1', at: at(30) }, 'table')
+    c.setSteps(STEPS)
+    expect(c.selection?.id).toBe('w1')
+    c.play()
+    run(10)
+    expect(c.selection?.id).toBe('w1')
+    run(3000)
+    expect(c.selection?.id).toBe('s4')
+  })
+})
+
 describe('the view', () => {
   it('holds the river’s span and says who moved it', () => {
     const { c, changes } = made()

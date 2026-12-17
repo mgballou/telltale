@@ -6,8 +6,8 @@
 
 <p><strong>See what your coding agents did, and what each run cost.</strong></p>
 
-<p>Telltale is a desktop app for exploring coding-agent runs. Users will get it as a binary<br />
-that connects to a server. This repository holds the app source for contributors to build<br />and improve it.</p>
+<p>Telltale is a desktop app for exploring coding-agent runs. It reads the logs that Claude Code,<br />
+Codex and Antigravity write on your own machine. This repository holds the app source for<br />contributors to build and improve it.</p>
 
 </div>
 
@@ -27,9 +27,9 @@ folds long idle gaps. The step table is still in progress.
 
 ## The product
 
-Telltale helps people review coding-agent runs across projects. The desktop app is intended
-to ship as a binary and connect to a server. This repository contains the desktop app source for contributors. It does not define
-server behavior.
+Telltale helps people review coding-agent runs across projects. The desktop app reads the
+logs that Claude Code, Codex and Antigravity keep on your own machine, including logs inside
+WSL. This repository contains the desktop app source for contributors.
 
 This source repository is for contributors. You can build the app here, run its checks and
 help shape the product. It is not an end-user install guide; see [SETUP.md](SETUP.md) to set
