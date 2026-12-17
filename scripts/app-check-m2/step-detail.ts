@@ -23,10 +23,12 @@ function prepare(profile: string, args: readonly string[]): void {
 const panel = (d: Detail): string =>
   `${d.kind}: command ${d.command ? 'shown' : '—'}, ${String(d.outputLines)} output lines (${String(d.failLines)} red), file ${d.file ? 'shown' : '—'}, query ${d.query ? 'shown' : '—'}, diff +${String(d.diffAdds)} -${String(d.diffDels)}${d.lane ? ', sub-agent badge' : ''}${d.errorBadge ? ', ERROR badge' : ''}`
 
-/** Count waits from the frame mark for the run currently displayed. */
-export function drawnWaitCount(mark: Pick<Mark, 'detail'>, runId: string): number {
-  if (mark.detail['runId'] !== runId) throw new Error('The river frame belongs to a different run')
-  return records(mark.detail['waitGaps']).length + ((mark.detail['waitsInBreaks'] as unknown[]) ?? []).length
+/** The waits a frame mark drew, once it is the run on screen's and holds the wait just picked. */
+function drawnWaitCount(mark: Pick<Mark, 'detail'>, onScreen: string | null, waitId: string): number {
+  if (mark.detail['runId'] !== onScreen) throw new Error('The river frame belongs to a different run')
+  const drawn = [...records(mark.detail['waitGaps']).map((g) => g['id']), ...((mark.detail['waitsInBreaks'] as unknown[]) ?? [])]
+  if (!drawn.includes(waitId)) throw new Error('The river frame does not hold the picked wait')
+  return drawn.length
 }
 
 /** The river writes its state on the next frame, so wait for the selection to leave `before`. */
@@ -39,6 +41,21 @@ async function agree(ctx: CheckContext, label: string, from: number, before: str
   const row = (await tableRows(ctx)).find((r) => r.selected)
   ctx.info(label, `river ${id === d.step ? 'and detail agree' : 'and detail DIFFER'}; table ${row?.id === id ? 'agrees' : 'DIFFERS'}; detail ${d.kind} drawn within ${String(ms)} ms of the click`)
   if (row?.id !== id || d.step !== id) throw new Error(`${label}: the views disagree`)
+}
+
+/** A wait selects its gap and shows its length, span and prompt, on `runId` reopened for it. */
+export async function checkWait(ctx: CheckContext, runId: string): Promise<void> {
+  // The pricing check before this switched runs. Reopen this run so the row and its frame mark match.
+  const { mark: waitMark } = await openRiver(ctx, runId)
+  const row = await findRow(ctx, (r) => r.tone === 'wait')
+  if (row === null) throw new Error('This run has no wait')
+  await clickRow(ctx, row.id)
+  const d = await detailOf(ctx, row.id)
+  const s = await stateWhen(ctx, 'the river did not select the wait', (q) => q.selectedWait === row.id)
+  if (s.runId !== runId) throw new Error('The wait’s row belongs to a different run')
+  const drawnWaits = drawnWaitCount(waitMark, s.runId, row.id)
+  ctx.info('wait', `river selects it (${s.selectedWait === row.id ? 'same id' : 'other'}), ${String(drawnWaits)} waits drawn with no dot; table row dot: ${row.dot ? 'YES' : 'none'}; detail "${d.heading}", prompt ${d.prompt ? 'shown' : 'MISSING'}`)
+  if (row.dot || !d.heading.startsWith('Wait · ') || !d.prompt) throw new Error('The wait reads wrong')
 }
 
 async function run(ctx: CheckContext): Promise<void> {
@@ -106,18 +123,7 @@ async function run(ctx: CheckContext): Promise<void> {
     if (selected?.id !== row.id || d.step !== row.id || !d.heading.includes('Est. —')) throw new Error('The river, table and detail disagree on the unpriced step')
   })
 
-  await ctx.step('a wait selects its gap and shows its length, span and prompt', async () => {
-    // The pricing check above switched runs. Reopen this run so the row and its frame mark match.
-    const { mark: waitMark } = await openRiver(ctx, pick.runId)
-    const row = await findRow(ctx, (r) => r.tone === 'wait')
-    if (row === null) throw new Error('This run has no wait')
-    await clickRow(ctx, row.id)
-    const d = await detailOf(ctx, row.id)
-    const s = await stateWhen(ctx, 'the river did not select the wait', (q) => q.selectedWait === row.id)
-    const drawnWaits = drawnWaitCount(waitMark, pick.runId)
-    ctx.info('wait', `river selects it (${s.selectedWait === row.id ? 'same id' : 'other'}), ${String(drawnWaits)} wait gaps drawn with no dot; table row dot: ${row.dot ? 'YES' : 'none'}; detail "${d.heading}", prompt ${d.prompt ? 'shown' : 'MISSING'}`)
-    if (row.dot || !d.heading.startsWith('Wait · ') || !d.prompt) throw new Error('The wait reads wrong')
-  })
+  await ctx.step('a wait selects its gap and shows its length, span and prompt', () => checkWait(ctx, pick.runId))
 
   await ctx.step('playing selects each step as the playhead passes', async () => {
     await ctx.page.getByTestId('playback-slider').focus()
