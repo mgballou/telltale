@@ -437,6 +437,66 @@ describe('scanIndexSnapshotOf', () => {
 })
 
 describe('ScanIndex: repricing', () => {
+  it('keeps a pending Codex rescan across a partial upgrade and reload', async () => {
+    const files = tree()
+    const original = readFileSync(fixtureCodexRootFile, 'utf8')
+    files.put(codexRootFile, original
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => line.includes('"response_id":"resp-d1-2"')
+        ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+        : line)
+      .join('\n'))
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const saved = roundTrip(first.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((entry) => ({
+        ...entry,
+        tokensBySession: entry.tokensBySession.map((session) => session.map((part) => {
+          const unknown = part.tokens.cacheWriteUnknownTokens ?? 0
+          if (unknown === 0) return part
+          const tokens = { ...part.tokens, inputTokens: part.tokens.inputTokens + unknown }
+          delete tokens.cacheWriteUnknownTokens
+          return { ...part, tokens }
+        })),
+      })),
+    }
+    const upgraded = ScanIndex.fromSnapshot(stale)
+    const claude = SOURCES.filter((item) => item.runner === 'claude_code')
+    await upgraded.update(files, host(), claude, { now: T0, mode: 'incremental' })
+
+    const relaunched = ScanIndex.fromSnapshot(roundTrip(upgraded.snapshot()))
+    const mark = files.reads.length
+    await update(relaunched, files, host())
+    expect(readSince(files, mark)).toContain(codexRootFile)
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host(), { mode: 'full' })
+    expect(relaunched.entry(CODEX_RUN)?.tokensBySession).toEqual(fresh.entry(CODEX_RUN)?.tokensBySession)
+    expect(relaunched.entry(CODEX_RUN)?.costEstimate).toEqual(fresh.entry(CODEX_RUN)?.costEstimate)
+    expect(relaunched.entry(CODEX_RUN)?.costEstimate).toMatchObject({
+      kind: 'unpriced',
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
+  })
+
+  it('removes a Codex run whose root disappeared during its first upgrade scan', async () => {
+    const files = tree()
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const saved = roundTrip(first.snapshot())
+    const stale: ScanIndexSnapshot = { ...saved, pricesVersion: '2026-01-01' }
+    const upgraded = ScanIndex.fromSnapshot(stale)
+    files.remove(codexRootFile)
+
+    const result = await update(upgraded, files, host())
+    expect(result.removedRunIds).toContain(CODEX_RUN)
+    expect(upgraded.entry(CODEX_RUN)).toBeNull()
+    expect(upgraded.snapshot().entries.map((entry) => entry.runId)).not.toContain(CODEX_RUN)
+  })
+
   it('reprices stale entries and rereads Codex files for token-accounting migrations', async () => {
     const files = tree()
     const first = ScanIndex.fromSnapshot(null)

@@ -733,8 +733,14 @@ export class ScanIndex {
     }
     for (const wait of snapshot.waiting) {
       const log = logs.get(wait.path)
-      if (log === undefined || this.#files.has(wait.path)) continue
-      this.#files.set(wait.path, { log, run: wait.runId, isRoot: false, indexed: false })
+      if (log === undefined) continue
+      const existing = this.#files.get(wait.path)
+      this.#files.set(wait.path, {
+        log,
+        run: wait.runId ?? existing?.run ?? null,
+        isRoot: existing?.isRoot ?? false,
+        indexed: false,
+      })
     }
     for (const p of snapshot.projects) {
       this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
@@ -1174,12 +1180,13 @@ class SourceScan {
       if (state.log.sourceId !== this.source.id) continue
       if (this.#stats.has(path) || unreadable.has(path)) continue
       files.delete(path)
-      if (!state.indexed || state.run === null || !entries.has(state.run)) continue
-      if (state.isRoot) this.#removeRun(state.run)
-      else {
-        dirty.add(state.run)
-        cold.add(state.run)
+      if (state.isRoot && state.run !== null && entries.has(state.run)) {
+        this.#removeRun(state.run)
+        continue
       }
+      if (!state.indexed || state.run === null || !entries.has(state.run)) continue
+      dirty.add(state.run)
+      cold.add(state.run)
     }
 
     /* new files, and files still waiting for a root: read their heads */

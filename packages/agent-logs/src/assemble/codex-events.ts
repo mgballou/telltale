@@ -37,6 +37,24 @@ import type { RunSink, SessionState, StepFacts } from './run-assembler.js'
 
 const SUMMARY_CHARS = 160
 
+const maxUsage = (a: TokenSums, b: TokenSums): TokenSums => {
+  const write5m = Math.max(a.cacheWrite5mTokens, b.cacheWrite5mTokens)
+  const write1h = Math.max(a.cacheWrite1hTokens, b.cacheWrite1hTokens)
+  const writeUnknown = Math.max(a.cacheWriteUnknownTokens ?? 0, b.cacheWriteUnknownTokens ?? 0)
+  return {
+    inputTokens:
+      Math.max(
+        a.inputTokens + a.cacheWrite5mTokens + a.cacheWrite1hTokens + (a.cacheWriteUnknownTokens ?? 0),
+        b.inputTokens + b.cacheWrite5mTokens + b.cacheWrite1hTokens + (b.cacheWriteUnknownTokens ?? 0),
+      ) - write5m - write1h - writeUnknown,
+    outputTokens: Math.max(a.outputTokens, b.outputTokens),
+    cacheReadTokens: Math.max(a.cacheReadTokens, b.cacheReadTokens),
+    cacheWrite5mTokens: write5m,
+    cacheWrite1hTokens: write1h,
+    ...(writeUnknown > 0 ? { cacheWriteUnknownTokens: writeUnknown } : {}),
+  }
+}
+
 const oneLine = (text: string): string => {
   const flat = text.replace(/\s+/g, ' ').trim()
   return flat.length > SUMMARY_CHARS ? `${flat.slice(0, SUMMARY_CHARS - 1)}…` : flat
@@ -294,7 +312,16 @@ export class CodexFeed {
         if (st.sawUsageRecord || event.lastTokenUsage === null) return
         /* Codex writes the same count twice; a new total marks a new response. */
         const total = event.totalTokenUsage?.totalTokens ?? null
-        if (total !== null && total === st.lastTotal) return
+        if (total !== null && total === st.lastTotal) {
+          const held = st.held.at(-1)
+          if (held !== undefined) {
+            st.held[st.held.length - 1] = {
+              ...held,
+              record: { ...held.record, usage: maxUsage(held.record.usage, codexTokenSums(event.lastTokenUsage)) },
+            }
+          }
+          return
+        }
         st.lastTotal = total
         st.held.push({
           record: { callId: this.#openKey(session, st), model: st.model ?? 'unknown', usage: codexTokenSums(event.lastTokenUsage) },
