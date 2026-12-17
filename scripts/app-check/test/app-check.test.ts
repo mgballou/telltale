@@ -1,4 +1,5 @@
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -67,6 +68,36 @@ describe('disposable app-check profiles', () => {
       expect(() => prepareProfile(root, prepare)).toThrow(/not empty/)
       expect(prepare).not.toHaveBeenCalled()
       expect(readFileSync(marker, 'utf8')).toBe('existing data')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a nonempty profile through the driver entry point before launch and preserves its marker', () => {
+    const root = mkdtempSync(join(tmpdir(), 'runs-driver-profile-'))
+    const profile = join(root, 'profile')
+    const marker = join(profile, 'keep.txt')
+    const jobPath = join(root, 'job.json')
+    mkdirSync(profile)
+    writeFileSync(marker, 'existing data')
+    writeFileSync(jobPath, JSON.stringify({
+      check: 'smoke',
+      exe: join(root, 'missing-runs.exe'),
+      profile,
+      outDir: join(root, 'out'),
+      recordSeconds: null,
+      timeoutSeconds: 1,
+      keepProfile: false,
+      playwrightDir: join(root, 'missing-playwright'),
+    }))
+    try {
+      const driver = join(HERE, '..', 'driver.ts')
+      const child = spawnSync(process.execPath, ['--experimental-strip-types', driver, jobPath], { encoding: 'utf8', timeout: 15_000 })
+      expect(child.status).toBe(1)
+      const events = child.stdout.split('\n').filter(Boolean).map((line) => JSON.parse(line) as { kind: string; name?: string; error?: string })
+      expect(events).toContainEqual(expect.objectContaining({ kind: 'step', name: 'prepare the profile', error: expect.stringMatching(/not empty/) }))
+      expect(readFileSync(marker, 'utf8')).toBe('existing data')
+      expect(child.stdout).not.toContain('launch runs.exe')
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

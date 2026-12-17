@@ -29,7 +29,37 @@ const TIMES = 20
 const INDEX_BUDGET_MS = 250
 const SOURCE_FILTER_BUDGET_MS = 180
 const RANGES = ['24h', '7d', '30d', 'all'] as const
-const DAY_MS = 86_400_000
+
+function localParts(ms: number, timeZone: string): { readonly year: number; readonly month: number; readonly day: number; readonly hour: number; readonly minute: number; readonly second: number } {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(ms)
+  const value = (type: Intl.DateTimeFormatPartTypes): number => Number(parts.find((part) => part.type === type)?.value)
+  return { year: value('year'), month: value('month'), day: value('day'), hour: value('hour'), minute: value('minute'), second: value('second') }
+}
+
+/** Finds the same local calendar boundary used by the reader, including DST offsets. */
+function dayBoundary(ms: number, days: number, timeZone: string): number {
+  const p = localParts(ms, timeZone)
+  const target = new Date(Date.UTC(p.year, p.month - 1, p.day + days))
+  const targetWall = Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), target.getUTCDate())
+  let guess = targetWall
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    const atGuess = localParts(guess, timeZone)
+    const localWall = Date.UTC(atGuess.year, atGuess.month - 1, atGuess.day, atGuess.hour, atGuess.minute, atGuess.second)
+    const correction = localWall - targetWall
+    if (correction === 0) return guess
+    guess -= correction
+  }
+  throw new Error('Could not resolve a local calendar boundary')
+}
+
+function rangeWindow(range: typeof RANGES[number], asOf: number, timeZone: string, earliest: number | null, latest: number | null): { readonly start: number; readonly end: number } {
+  if (range === '24h') return { start: asOf - 86_400_000, end: asOf + 1 }
+  if (range === 'all') {
+    const firstDay = earliest === null ? dayBoundary(asOf, 0, timeZone) : Math.min(dayBoundary(asOf, 0, timeZone), dayBoundary(earliest, 0, timeZone))
+    return { start: firstDay, end: dayBoundary(latest !== null && latest > asOf ? latest : asOf, 1, timeZone) }
+  }
+  return { start: dayBoundary(asOf, -(range === '7d' ? 6 : 29), timeZone), end: dayBoundary(asOf, 1, timeZone) }
+}
 
 function prepare(profile: string, args: readonly string[]): void {
   if (args.includes('--corpus')) prepareCorpusProfile(profile, [])
@@ -60,23 +90,14 @@ export function assertCachedReply(marks: readonly Mark[]): void {
   }
 }
 
-function localParts(ms: number, timeZone: string): { readonly year: number; readonly month: number; readonly day: number; readonly hour: number; readonly minute: number; readonly second: number } {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(ms)
-  const value = (type: Intl.DateTimeFormatPartTypes): number => Number(parts.find((part) => part.type === type)?.value)
-  return { year: value('year'), month: value('month'), day: value('day'), hour: value('hour'), minute: value('minute'), second: value('second') }
-}
-
-function localMidnight(year: number, month: number, day: number, timeZone: string): number {
-  const utc = Date.UTC(year, month - 1, day)
-  const atUtc = localParts(utc, timeZone)
-  const offset = Date.UTC(atUtc.year, atUtc.month - 1, atUtc.day, atUtc.hour, atUtc.minute, atUtc.second) - utc
-  return utc - offset
-}
-
-function dayBoundary(ms: number, days: number, timeZone: string): number {
-  const p = localParts(ms, timeZone)
-  const target = new Date(Date.UTC(p.year, p.month - 1, p.day + days))
-  return localMidnight(target.getUTCFullYear(), target.getUTCMonth() + 1, target.getUTCDate(), timeZone)
+/** Validates one named runner batch so failures identify the workload that lost evidence. */
+export function assertIndexReplyBatch(step: string, marks: readonly Mark[], expected: number, requireCached: boolean): void {
+  try {
+    assertTimedReplies(marks, expected)
+    if (requireCached) assertCachedReply(marks)
+  } catch (error) {
+    throw new Error(`${step}: ${error instanceof Error ? error.message : String(error)}`)
+  }
 }
 
 /** Ensures a successful reply covers all corpus runs and source groups for its range. */
@@ -96,13 +117,7 @@ export function assertRangeCoverage(
   const starts = rows.map((row) => num(row['startedAt'])).filter(Number.isFinite)
   const earliest = starts.length === 0 ? null : Math.min(...starts)
   const latest = starts.length === 0 ? null : Math.max(...starts)
-  const today = dayBoundary(asOf, 0, timeZone)
-  const lastDay = latest !== null && latest > asOf ? dayBoundary(latest, 0, timeZone) : today
-  const window = range === '24h'
-    ? { start: asOf - DAY_MS, end: asOf + 1 }
-    : range === 'all'
-      ? { start: earliest === null ? today : Math.min(today, dayBoundary(earliest, 0, timeZone)), end: dayBoundary(lastDay, 1, timeZone) }
-      : { start: dayBoundary(asOf, -(range === '7d' ? 6 : 29), timeZone), end: dayBoundary(asOf, 1, timeZone) }
+  const window = rangeWindow(range, asOf, timeZone, earliest, latest)
   const expected = new Map<string, number>()
   for (const row of rows) {
     const startedAt = num(row['startedAt'])
@@ -112,6 +127,10 @@ export function assertRangeCoverage(
   }
   const groups = groupsOf({ name: 'coverage', detail } as Mark)
   const actual = new Map(groups.map((group) => [group.label, group.runCount]))
+  const expectedRuns = [...expected.values()].reduce((sum, count) => sum + count, 0)
+  if (runs !== expectedRuns || visible !== expectedRuns) {
+    throw new Error(`The ${range} range reports ${String(runs)} runs and ${String(visible)} visible; corpus expects ${String(expectedRuns)}`)
+  }
   const labels = [...new Set([...expected.keys(), ...actual.keys()])]
   for (const label of labels) if ((expected.get(label) ?? 0) !== (actual.get(label) ?? 0)) throw new Error(`Source group counts do not match the corpus (${String(labels.length)} groups)`)
   const future = Array.isArray(detail['dailyDates']) ? detail['dailyDates'].filter((date): date is number => typeof date === 'number' && date > asOf) : []
@@ -145,6 +164,18 @@ export function brushForFirstDay(dates: readonly number[], asOf: number): { read
   const endOfDay = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime()
   const end = Math.min(endOfDay, asOf)
   return end > start ? { start, end } : null
+}
+
+/** A successful brush must keep every corpus run that falls inside its half-open span. */
+export function assertBrushCoverage(rows: readonly Record<string, unknown>[], detail: Readonly<Record<string, unknown>>, brush: { readonly start: number; readonly end: number }): void {
+  if (detail['ok'] !== true || detail['brushRange'] === null) throw new Error('The valid brush was not applied')
+  const expected = rows.filter((row) => {
+    const startedAt = num(row['startedAt'])
+    return startedAt >= brush.start && startedAt < brush.end
+  }).length
+  if (num(detail['visibleRuns']) !== expected) {
+    throw new Error(`The brush shows ${String(num(detail['visibleRuns']))} runs; corpus expects ${String(expected)}`)
+  }
 }
 
 async function fill(ctx: CheckContext, fields: Readonly<Record<string, string>>): Promise<void> {
@@ -242,8 +273,7 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
   for (const range of RANGES) {
     await ctx.step(`getIndexView ${range}: ${String(TIMES)} requests and a cached one`, async () => {
       const marks = await ask(ctx, { 'index-range': range }, TIMES)
-      assertTimedReplies(marks, TIMES)
-      assertCachedReply(marks)
+      assertIndexReplyBatch(`getIndexView ${range}`, marks, TIMES, true)
       const built = marks.filter((m) => m.detail['cached'] !== true)
       const reader = built.map((m) => num(m.detail['elapsed']))
       const page = built.map((m) => num(m.detail['wallMs']))
@@ -255,7 +285,7 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
       if (corpus) {
         if (corpusManifest === null) throw new Error('The corpus manifest was not checked')
         const timeZone = await ctx.page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
-        assertRangeCoverage(corpusManifest, corpusRows, d, range, Date.now(), timeZone)
+        assertRangeCoverage(corpusManifest, corpusRows, d, range, num(d['asOf']), timeZone)
       }
       ctx.info(
         `${range} reply`,
@@ -277,13 +307,13 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     if (brush === null) throw new Error('The all-range reply has no valid represented day for a brush')
     const brushText = `${String(brush.start)},${String(brush.end)}`
     const marks = await ask(ctx, { 'index-range': 'all', 'index-brush': brushText }, TIMES)
-    assertTimedReplies(marks, TIMES)
-    assertCachedReply(marks)
+    assertIndexReplyBatch('all range brush', marks, TIMES, true)
     const built = marks.filter((m) => m.detail['cached'] !== true)
     const reader = built.map((m) => num(m.detail['elapsed']))
     const p95 = quantile(reader, 0.95)
     const last = built.at(-1)
     if (last?.detail['ok'] !== true || last.detail['brushRange'] === null) throw new Error('The valid brush was not applied')
+    if (corpus) assertBrushCoverage(corpusRows, last.detail, brush)
     ctx.info('all brush reply', `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(last.detail['visibleRuns']))} visible runs`)
     if (p95 > INDEX_BUDGET_MS) throw new Error(`getIndexView all with brush p95 exceeds ${String(INDEX_BUDGET_MS)} ms`)
   })
@@ -320,8 +350,7 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     const groups = groupsOf(shown)
     for (const [i, group] of groups.entries()) {
       const marks = await ask(ctx, { 'index-range': 'all', 'index-hidden': group.label }, TIMES)
-      assertTimedReplies(marks, TIMES)
-      assertCachedReply(marks)
+      assertIndexReplyBatch(`source filter ${String(i + 1)}`, marks, TIMES, true)
       const built = marks.filter((m) => m.detail['cached'] !== true)
       const elapsed = built.map((m) => num(m.detail['elapsed']))
       const p95 = quantile(elapsed, 0.95)

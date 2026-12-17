@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { Mark } from '../../app-check-m1/scan.ts'
 import type { Manifest } from '../../app-check-m2/corpus.ts'
-import { assertCachedReply, assertCorpusMatches, assertRangeCoverage, assertTimedReplies, brushForFirstDay } from '../../app-check-m2/index-api.ts'
+import { assertBrushCoverage, assertCorpusMatches, assertIndexReplyBatch, assertRangeCoverage, brushForFirstDay } from '../../app-check-m2/index-api.ts'
 
 const manifest: Manifest = {
   runs: 3,
@@ -38,15 +38,17 @@ describe('index API budget assertions', () => {
     expect(() => assertCorpusMatches(manifest, relabeled)).toThrow(/runs by label/)
   })
 
-  it.each(['range', 'source filter'])('rejects an earlier failed %s sample', (batch) => {
+  it.each([
+    ['getIndexView 7d', true],
+    ['source filter 1', true],
+  ] as const)('rejects an earlier failed sample in the %s runner batch', (step, cached) => {
     const marks = Array.from({ length: 20 }, (_, i) => mark({
       cached: false,
       ok: i === 4 ? false : true,
       elapsed: 12,
       error: i === 4 ? { kind: 'invalid-request' } : undefined,
     }))
-    expect(() => assertTimedReplies(marks, 20)).toThrow(/reply failed/)
-    expect(batch).toBeTruthy()
+    expect(() => assertIndexReplyBatch(step, marks, 20, cached)).toThrow(new RegExp(`${step}: A reply failed`))
   })
 
   it('accepts a one-day brush for a same-day profile', () => {
@@ -54,10 +56,9 @@ describe('index API budget assertions', () => {
     expect(brushForFirstDay([start], start + 12 * 60 * 60_000)).toEqual({ start, end: start + 12 * 60 * 60_000 })
   })
 
-  it('rejects a failed cached repeat after successful uncached samples', () => {
+  it('rejects a failed cached repeat in the range runner batch after successful uncached samples', () => {
     const marks = [...Array.from({ length: 20 }, () => mark({ cached: false, ok: true, elapsed: 12 })), mark({ cached: true, ok: false, elapsed: 0 })]
-    expect(() => assertTimedReplies(marks, 20)).not.toThrow()
-    expect(() => assertCachedReply(marks)).toThrow(/cached repeat failed/)
+    expect(() => assertIndexReplyBatch('getIndexView 7d', marks, 20, true)).toThrow(/getIndexView 7d: The cached repeat failed/)
   })
 
   it('checks measured all-range runs and every source group against the manifest', () => {
@@ -65,10 +66,23 @@ describe('index API budget assertions', () => {
     const complete = { ok: true, runs: 3, visibleRuns: 3, groups: manifest.roots.map((root) => ({ label: root.source, runCount: root.runs })), dailyDates: [] }
     expect(() => assertRangeCoverage(manifest, rows, complete, 'all', asOf, 'UTC')).not.toThrow()
     expect(() => assertRangeCoverage(manifest, rows, { ...complete, runs: 2 }, 'all', asOf, 'UTC')).toThrow(/all range/)
+    expect(() => assertRangeCoverage(manifest, rows, { ...complete, visibleRuns: 2 }, 'all', asOf, 'UTC')).toThrow(/all range.*runs and 2 visible/)
     expect(() => assertRangeCoverage(manifest, rows, { ...complete, groups: [{ label: 'host-a', runCount: 2 }] }, 'all', asOf, 'UTC')).toThrow(/Source group counts/)
     const recent = { ...complete, runs: 1, visibleRuns: 1, groups: [{ label: 'host-a', runCount: 1 }] }
     expect(() => assertRangeCoverage(manifest, rows, recent, '24h', asOf, 'UTC')).not.toThrow()
     expect(() => assertRangeCoverage(manifest, rows, { ...recent, visibleRuns: 0 }, '24h', asOf, 'UTC')).toThrow(/24h range is empty/)
+  })
+
+  it('validates full totals at the reader calendar boundary on the Sydney fallback date', () => {
+    const asOf = Date.parse('2026-04-05T12:00:00.000Z')
+    const lateLocalRun = Date.parse('2026-04-04T14:30:00.000Z') // 00:30 on the 25-hour day
+    const fallbackRows = [
+      { sourceLabel: 'host-a', startedAt: lateLocalRun },
+      { sourceLabel: 'host-a', startedAt: Date.parse('2026-04-04T14:45:00.000Z') },
+    ]
+    const fullReply = { ok: true, runs: 2, visibleRuns: 2, groups: [{ label: 'host-a', runCount: 2 }], dailyDates: [] }
+    expect(() => assertRangeCoverage({ ...manifest, runs: 2 }, fallbackRows, fullReply, '7d', asOf, 'Australia/Sydney')).not.toThrow()
+    expect(() => assertRangeCoverage({ ...manifest, runs: 2 }, fallbackRows, { ...fullReply, runs: 1, visibleRuns: 1, groups: [{ label: 'host-a', runCount: 1 }] }, '7d', asOf, 'Australia/Sydney')).toThrow(/7d range reports/)
   })
 
   it('uses local calendar midnight across the daylight-saving fallback', () => {
@@ -86,5 +100,14 @@ describe('index API budget assertions', () => {
       if (previous === undefined) delete process.env['TZ']
       else process.env['TZ'] = previous
     }
+  })
+
+  it('rejects a brush replay that drops a late run on the 25-hour fallback day', () => {
+    const start = Date.parse('2026-11-01T04:00:00.000Z')
+    const lateRun = Date.parse('2026-11-02T04:30:00.000Z')
+    const brush = { start, end: Date.parse('2026-11-02T05:00:00.000Z') }
+    const rows = [{ startedAt: lateRun }]
+    expect(() => assertBrushCoverage(rows, { ok: true, brushRange: brush, visibleRuns: 1 }, brush)).not.toThrow()
+    expect(() => assertBrushCoverage(rows, { ok: true, brushRange: brush, visibleRuns: 0 }, brush)).toThrow(/expects 1/)
   })
 })
