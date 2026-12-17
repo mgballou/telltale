@@ -14,7 +14,9 @@ import { Gallery } from './routes/gallery'
 import { SourcesScreen } from './routes/sources'
 import { TypeSheet } from './routes/type-sheet'
 import { ScanReadout } from './scan-readout'
+import { CompareReadout } from './compare-readout'
 import { IndexReadout } from './index-readout'
+import { ProjectReadout } from './project-readout'
 import { RecordReadout } from './record-readout'
 import { SearchReadout } from './search-readout'
 import { SourcesReadout } from './sources-readout'
@@ -69,7 +71,7 @@ function useProfile(): ProfileInfo | null {
 /**
  * The reader's plain readouts on `#/readouts`, which nothing links to: the profile the app runs in
  * (`app-check smoke` reads it), the scan readout (`app-check scan`) and the sources readout
- * (`app-check sources-api`, `files`) and the index, search and record readouts (`app-check index-api`, `search-api`, `record-api`).
+ * (`app-check sources-api`, `files`) and the index, search, record, compare and project readouts (`app-check index-api`, `search-api`, `record-api`, `compare-api`, `project-api`).
  */
 function Readouts({ profile, reader }: { readonly profile: ProfileInfo | null; readonly reader: StartedReader | null }) {
   return (
@@ -89,6 +91,8 @@ function Readouts({ profile, reader }: { readonly profile: ProfileInfo | null; r
         <IndexReadout reader={reader} />
         <SearchReadout reader={reader} />
         <RecordReadout reader={reader} />
+        <CompareReadout reader={reader} />
+        <ProjectReadout reader={reader} />
       </div>
     </div>
   )

@@ -210,7 +210,7 @@ function readTip(): TipRead {
   }
 }
 
-const LINE_1 = /^est\. (\$[\d,]+\.\d{2,3}\+?|<\$0\.001\+?|—)( \((\d+ unpriced|unmeasured|unpriced)\))? [\d.]+[KMB]? tok$/
+const LINE_1 = /^Est\. (\$[\d,]+\.\d{2,3}\+?|<\$0\.001\+?|—)( \((\d+ unpriced|unmeasured|unpriced)\))? [\d.]+[KMB]? tok$/
 const PARTS = ['title', 'project', 'model', 'date', 'wall', 'sub-agents', 'source']
 
 function checkTip(tip: TipRead): string[] {

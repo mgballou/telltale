@@ -269,6 +269,44 @@ describe('useSearch', () => {
     expect(s.pending).toHaveLength(2)
     expect(s.pending[0]?.signal?.aborted).toBe(true)
   })
+
+  it('reads as loading from the first render after index-changed or a scope change', async () => {
+    const s = searchClient()
+    const renders: { indexTick: number; range: SearchScope['range']; loading: boolean }[] = []
+    let indexTick = 0
+    const { rerender } = renderHook(
+      ({ scope }: { scope: SearchScope }) => {
+        const state = useSearch(s.client, true, 'retry', scope, 'UTC')
+        renders.push({ indexTick, range: scope.range, loading: state.loading })
+        return state
+      },
+      { initialProps: { scope: SCOPE } },
+    )
+    await act(() => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS))
+    await act(async () => {
+      s.pending[0]?.resolve(fullResult())
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(renders.at(-1)?.loading).toBe(false)
+
+    // Right after index-changed, the very first render (before effects run) must read loading.
+    indexTick = 1
+    act(() => {
+      s.emit({ kind: 'index-changed', indexVersion: 2, projectIds: 'all', runIds: 'all' })
+    })
+    expect(renders.find((r) => r.indexTick === 1)?.loading).toBe(true)
+
+    await act(() => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS))
+    await act(async () => {
+      s.pending[1]?.resolve(fullResult())
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(renders.at(-1)?.loading).toBe(false)
+
+    // Right after a scope change, the very first render (before effects run) must read loading.
+    rerender({ scope: { ...SCOPE, range: '7d' } })
+    expect(renders.find((r) => r.range === '7d')?.loading).toBe(true)
+  })
 })
 
 /* ------------------------------------------------------------ the palette -- */
@@ -340,6 +378,15 @@ describe('SearchPalette', () => {
     // The list still holds the last query's reply; the new one has not landed.
     const { picked } = renderPalette({ loading: true })
     await user.keyboard('{Enter}')
+    expect(picked).toEqual([])
+  })
+
+  it('picks nothing on click while a new query is still on its way', async () => {
+    const user = userEvent.setup()
+    const { picked } = renderPalette({ loading: true })
+    const first = screen.getAllByRole('option')[0]
+    if (first === undefined) throw new Error('Expected options')
+    await user.click(first)
     expect(picked).toEqual([])
   })
 

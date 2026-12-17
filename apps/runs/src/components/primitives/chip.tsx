@@ -12,9 +12,11 @@ export interface ChipProps {
   readonly title?: string | undefined
   readonly removable?: boolean
   readonly onRemove?: () => void
+  /** Makes the label a button: an action pill. */
+  readonly onClick?: () => void
 }
 
-export function Chip({ label, title, removable = false, onRemove }: ChipProps) {
+export function Chip({ label, title, removable = false, onRemove, onClick }: ChipProps) {
   const remove = removable && onRemove !== undefined ? onRemove : undefined
   const onKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
     if (remove !== undefined && (event.key === 'Backspace' || event.key === 'Delete')) {
@@ -28,7 +30,17 @@ export function Chip({ label, title, removable = false, onRemove }: ChipProps) {
       title={title}
       className="inline-flex h-[22px] max-w-[360px] shrink-0 items-center gap-1.5 rounded-sm border border-rx-border bg-rx-panel pl-2 font-mono text-micro whitespace-nowrap text-rx-fg"
     >
-      <span className={cn('truncate', remove === undefined && 'pr-2')}>{label}</span>
+      {onClick === undefined ? (
+        <span className={cn('truncate', remove === undefined && 'pr-2')}>{label}</span>
+      ) : (
+        <button
+          type="button"
+          className="h-full cursor-default truncate rounded-sm pr-2 hover:text-rx-focus focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-rx-focus"
+          onClick={onClick}
+        >
+          {label}
+        </button>
+      )}
       {remove !== undefined ? (
         <button
           type="button"

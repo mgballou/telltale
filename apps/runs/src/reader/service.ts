@@ -59,7 +59,10 @@ import {
   withoutSource,
   withSource,
 } from './sources'
+import { checkCompareViewRequest, compareViewOf } from './compare-view'
 import { checkIndexViewRequest, indexRowOf, indexViewKey, indexViewOf } from './index-view'
+import { checkProjectTrendsRequest, projectTrendsOf } from './project-trends'
+import { checkProjectViewRequest, projectViewOf } from './project-view'
 import { checkRecordStepsRequest, checkStepDetailRequest, filterKeyOf, hashOf, pageOf, readCursor, rowsIn, stepDetailOf } from './record-steps'
 import type { RowFilter } from './record-steps'
 import { checkRecordViewRequest, recordViewOf, rowsOf } from './record-view'
@@ -937,6 +940,21 @@ export class ReaderService {
         if (this.#views.size >= INDEX_VIEWS_KEPT) this.#views.delete(this.#views.keys().next().value ?? key)
         this.#views.set(key, view.value)
         return view
+      }
+      case 'getCompareView': {
+        const request = checkCompareViewRequest(params)
+        if (!request.ok) return request
+        return compareViewOf(request.value, { entries: this.#index.entries(), projects: this.#index.projects() })
+      }
+      case 'getProjectView': {
+        const request = checkProjectViewRequest(params)
+        if (!request.ok) return request
+        return projectViewOf(request.value, { entries: this.#index.entries(), projects: this.#index.projects() })
+      }
+      case 'getProjectTrends': {
+        const request = checkProjectTrendsRequest(params)
+        if (!request.ok) return request
+        return projectTrendsOf(request.value, { entries: this.#index.entries(), projects: this.#index.projects() })
       }
       case 'search': {
         const request = checkSearchRequest(params)

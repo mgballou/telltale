@@ -3,6 +3,9 @@
 // requestAnimationFrame, and the brush through the Index screen with a fake reader client. The
 // real check is `node scripts/app-check.mjs strip` against the built Windows app.
 
+import { readFileSync, readdirSync } from 'node:fs'
+import { resolve } from 'node:path'
+
 import { instant } from 'agent-logs'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -128,6 +131,20 @@ describe('strip layout', () => {
     expect(nudge({ first: 5, last: 5 }, 'start', 1, 30)).toEqual({ first: 5, last: 5 })
     expect(nudge({ first: 0, last: 29 }, 'end', 1, 30)).toEqual({ first: 0, last: 29 })
     expect(nudge({ first: 0, last: 29 }, 'end', -1, 30)).toEqual({ first: 0, last: 28 })
+  })
+
+  it('keeps strip modules free of reader internals', () => {
+    const stripDir = resolve(import.meta.dirname, '../src/strip')
+    for (const file of readdirSync(stripDir).filter((f) => f.endsWith('.ts') || f.endsWith('.tsx'))) {
+      const code = readFileSync(resolve(stripDir, file), 'utf8')
+      const imports = [...code.matchAll(/import\s+(type\s+)?[\s\S]*?\sfrom\s+['"]([^'"]+)['"]/g)]
+      for (const [, isType, target] of imports) {
+        if (target?.includes('reader/') === true) {
+          expect(target, `${file} should only import types from reader/api`).toBe('../reader/api')
+          expect(isType, `${file} reader/api import should be type-only`).toBe('type ')
+        }
+      }
+    }
   })
 })
 
@@ -376,7 +393,7 @@ describe('TimeStrip and the Index', () => {
     vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => fakeContext([], []))
   })
 
-  it('shows the caption, and its handles are sliders that Left, Right and Home move', async () => {
+  it('shows the caption, and its handles are sliders that Left, Right, Home and End move', async () => {
     const picks: unknown[] = []
     const days = strip30()
     const view = viewWith(days)
@@ -388,12 +405,15 @@ describe('TimeStrip and the Index', () => {
     expect([startHandle.getAttribute('aria-valuenow'), endHandle.getAttribute('aria-valuenow'), endHandle.getAttribute('aria-valuetext')]).toEqual(['0', '29', 'Nov 21, 2026'])
     fireEvent.keyDown(endHandle, { key: 'ArrowLeft' })
     expect(picks).toEqual([{ firstDay: OCT_23, lastDay: OCT_23 + 28 * DAY }])
-    // The reply comes back with that brush; Right then gives the whole range back, which is no brush.
+    // The reply comes back with that brush; Home and End give the whole range back, which is no brush.
     rerender(<TimeStrip view={viewWith(days, { start: instant(OCT_23), end: instant(OCT_23 + 29 * DAY) })} meta={{ ...meta, indexVersion: 2 }} timeZone={UTC} onPick={(p) => picks.push(p)} />)
     expect(endHandle.getAttribute('aria-valuenow')).toBe('28')
     fireEvent.keyDown(startHandle, { key: 'ArrowRight' })
     expect(picks.at(-1)).toEqual({ firstDay: OCT_23 + DAY, lastDay: OCT_23 + 28 * DAY })
     fireEvent.keyDown(startHandle, { key: 'Home' })
+    expect(picks.at(-1)).toBeNull()
+    rerender(<TimeStrip view={viewWith(days, { start: instant(OCT_23 + DAY), end: instant(OCT_23 + 29 * DAY) })} meta={{ ...meta, indexVersion: 3 }} timeZone={UTC} onPick={(p) => picks.push(p)} />)
+    fireEvent.keyDown(endHandle, { key: 'End' })
     expect(picks.at(-1)).toBeNull()
     await act(flush)
   })
@@ -444,7 +464,7 @@ describe('TimeStrip and the Index', () => {
     expect(screen.getByRole('alert')).toBeTruthy()
   })
 
-  it('drops a pick whose ask failed, so picking the same days again asks again', async () => {
+  it('drops a pick whose ask failed, keeps the error visible across the fallback re-ask, and clears it on the next good ask', async () => {
     let fail = true
     const f = fakeClient((r) => (r.brush !== null && fail ? { ok: false, error: { kind: 'internal', why: 'disk full' } as never } : ok(viewWith(strip30(), r.brush))))
     render(<IndexScreen client={f.client} range="all" onOpenSources={() => undefined} />)
@@ -459,10 +479,12 @@ describe('TimeStrip and the Index', () => {
     }
     await nudge()
     expect(f.requests.map((r) => r.brush === null)).toEqual([true, false, true])
+    expect(screen.getByRole('alert').textContent).toContain('internal')
     fail = false
     await nudge()
     expect(f.requests.map((r) => r.brush === null)).toEqual([true, false, true, false])
     expect(f.requests[3]?.brush).toEqual(f.requests[1]?.brush)
+    expect(screen.queryByRole('alert')).toBeNull()
   })
 
   it('drops a pick the reader refuses, and asks again without it', async () => {
