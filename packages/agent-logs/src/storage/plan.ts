@@ -15,6 +15,7 @@ import type { AbsPath, Instant, RunId, SourceId } from '../primitives.js'
 import type { RunnerKind } from '../runner.js'
 import type { ScanIndexSnapshot } from '../scan-index.js'
 import type { LogFile, Source } from '../types/source.js'
+import { claudeMetaPathOf } from '../claude-head.js'
 import type { StorageHome } from './layout.js'
 import { storedPathOf } from './layout.js'
 import { neverCopyMatcher } from './patterns.js'
@@ -34,6 +35,7 @@ export interface CopyFile {
   readonly mtimeMs: Instant
   /** Its meta file's bytes; 0 where there is none. */
   readonly metaBytes: number
+  readonly metaMtimeMs: Instant | null
 }
 
 export interface CopyTally {
@@ -93,7 +95,8 @@ export function copyPlanOf(
   const matched = new Set<string>()
   const unvouched = new Set<string>()
   for (const f of placed) {
-    if (matches(f.log.path) || f.log.cwds.some(matches)) matched.add(unitOf(f))
+    const metaMatches = f.log.runner === 'claude_code' && f.log.isSubAgentFile && f.log.metaBytes > 0 && matches(claudeMetaPathOf(f.log.path))
+    if (matches(f.log.path) || f.log.cwds.some(matches) || metaMatches) matched.add(unitOf(f))
     if (f.isRoot && !known(f)) unvouched.add(unitOf(f))
   }
 
@@ -124,6 +127,7 @@ export function copyPlanOf(
       sourceSizeBytes: log.sizeBytes,
       mtimeMs: log.mtimeMs,
       metaBytes: log.metaBytes,
+      metaMtimeMs: log.metaMtimeMs,
     })
   }
   files.sort((a, b) => (a.original < b.original ? -1 : a.original > b.original ? 1 : 0))

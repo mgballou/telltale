@@ -7,12 +7,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { nodeFileAccess } from '../../src/node/file-access-node.js'
 import { nodeStorageDisk } from '../../src/node/storage-disk.js'
-import { absPath, type AbsPath } from '../../src/primitives.js'
+import { absPath, instant, type AbsPath } from '../../src/primitives.js'
 import { ScanIndex } from '../../src/scan-index.js'
 import { StorageGuardError } from '../../src/storage/guard.js'
 import { copyPlanOf } from '../../src/storage/plan.js'
 import type { CopyProgress } from '../../src/storage/store.js'
 import { CopyStore, StorageError } from '../../src/storage/store.js'
+import { encodeManifest } from '../../src/storage/manifest.js'
 import { withStoredCopies } from '../../src/storage/stored-files.js'
 import {
   AGY_RUN,
@@ -106,6 +107,28 @@ describe('the estimate', () => {
 })
 
 describe('the copy', () => {
+  it('reopens a manifest larger than one native read through bounded reads', async () => {
+    const w = make()
+    const original = absPath(`/${'x'.repeat(17 * 1024 * 1024)}`)
+    const manifest = encodeManifest([{
+      stored: 'home/missing.jsonl', original, sourceId: w.sources[0]?.id ?? ('' as never),
+      runner: 'codex', runId: null, cwds: [], sizeBytes: 0, mtimeMs: instant(0), complete: true,
+    }])
+    expect(manifest.length).toBeGreaterThan(16 * 1024 * 1024)
+    await disk.makeRoot(w.storage)
+    await disk.create(absPath(join(w.storage, 'manifest.json')), manifest)
+    const capped: typeof disk = {
+      ...disk,
+      readRange: (path, offset, length) => {
+        if (length > 16 * 1024 * 1024) throw new Error('native read limit exceeded')
+        return disk.readRange(path, offset, length)
+      },
+    }
+    const reopened = await CopyStore.open(capped, w.storage)
+    expect(reopened.copies()).toHaveLength(1)
+    expect(reopened.copies()[0]?.original).toBe(original)
+  })
+
   it('mirrors the logs below $HOME, byte for byte', async () => {
     const w = make()
     const store = await copyAll(w, await w.scan())
@@ -165,6 +188,26 @@ describe('the copy', () => {
     expect(existsSync(join(w.storage, 'home', relative(w.home, main)))).toBe(false)
   })
 
+  it('excludes a run whose cwd changes in a same-size incremental rewrite', async () => {
+    const w = make()
+    const index = await w.scan()
+    const main = join(w.claude, SLUG, `${MAIN_ID}.jsonl`)
+    const before = readFileSync(main, 'utf8')
+    const after = before.replaceAll(REPO, '/home/dev/projects/private-app')
+    expect(Buffer.byteLength(after)).toBe(Buffer.byteLength(before))
+    const oldMtime = statSync(main).mtimeMs
+    writeFileSync(main, after)
+    utimesSync(main, new Date(oldMtime + 2000), new Date(oldMtime + 2000))
+
+    await w.scan(index)
+    const plan = planFor(w, index, ['private-app'])
+    expect(plan.files.filter((file) => file.runId === CLAUDE_MAIN)).toEqual([])
+
+    const store = await openStore(w)
+    await store.copy(files, plan)
+    expect(stored(w).filter((path) => path.includes(MAIN_ID))).toEqual([])
+  })
+
   it('skips a rewrite made after the initial progress event', async () => {
     const w = make()
     const index = await w.scan()
@@ -194,6 +237,56 @@ describe('the copy', () => {
     const result = await (await openStore(w)).copy(files, planFor(w, index))
     expect(result.skipped).toContainEqual({ original: sidecar, why: 'changed' })
     expect(existsSync(join(w.storage, 'home', relative(w.home, sidecar)))).toBe(false)
+  })
+
+  it('skips a same-size sidecar rewrite made after the scan', async () => {
+    const w = make()
+    const index = await w.scan()
+    const sidecar = filesUnder(w.claude).find((path) => path.endsWith('agent-a0000000000000101.meta.json'))
+    if (sidecar === undefined) throw new Error('fixture sidecar is missing')
+    const original = readFileSync(sidecar)
+    const oldMtime = statSync(sidecar).mtimeMs
+    writeFileSync(sidecar, Buffer.alloc(original.length, 0x78))
+    utimesSync(sidecar, new Date(oldMtime + 2000), new Date(oldMtime + 2000))
+
+    const result = await (await openStore(w)).copy(files, planFor(w, index))
+    expect(result.skipped).toContainEqual({ original: sidecar, why: 'changed' })
+    expect(existsSync(join(w.storage, 'home', relative(w.home, sidecar)))).toBe(false)
+  })
+
+  it('restores a missing stored sidecar when retrying a complete plan', async () => {
+    const w = make()
+    const index = await w.scan()
+    const sidecar = filesUnder(w.claude).find((path) => path.endsWith('agent-a0000000000000101.meta.json'))
+    if (sidecar === undefined) throw new Error('fixture sidecar is missing')
+    const expected = readFileSync(sidecar)
+    const plan = planFor(w, index)
+    const initial = await copyAll(w, index)
+    const copyPath = join(w.storage, 'home', relative(w.home, sidecar))
+    rmSync(copyPath)
+
+    const reopened = await openStore(w)
+    await reopened.copy(files, plan)
+
+    expect(readFileSync(copyPath)).toEqual(expected)
+    expect(reopened.copyOf(absPath(sidecar))).toMatchObject({ complete: true, sizeBytes: expected.length })
+    expect(reopened.storedCopyBytes).toBe(initial.storedCopyBytes)
+  })
+
+  it('excludes a run when its sidecar path matches a never-copy rule', async () => {
+    const w = make()
+    const index = await w.scan()
+    const sidecar = filesUnder(w.claude).find((path) => path.endsWith('agent-a0000000000000101.meta.json'))
+    if (sidecar === undefined) throw new Error('fixture sidecar is missing')
+    const pattern = 'agent-a0000000000000101.meta.json'
+    const plan = planFor(w, index, [pattern])
+    expect(plan.files.filter((file) => file.runId === CLAUDE_MAIN)).toEqual([])
+
+    const store = await openStore(w)
+    await store.copy(files, plan)
+    expect(store.matching([pattern], index.snapshot()).files).toBe(0)
+    expect(stored(w).some((path) => path.includes('agent-a0000000000000101'))).toBe(false)
+    expect(sidecar).toContain('agent-a0000000000000101.meta.json')
   })
 
   it('copies only through the last complete line scanned', async () => {
@@ -346,7 +439,9 @@ describe('what a stopped copy leaves', () => {
     const originalCopy = originalStore.copyOf(original)
     if (originalCopy === null) throw new Error('fixture copy is missing')
     const oldMtime = originalCopy.mtimeMs
-    const replacement = Buffer.alloc(statSync(original).size, 0x78)
+    const before = readFileSync(original, 'utf8')
+    const replacement = Buffer.from(before.replace('One more thing.', 'A fresh thought.'))
+    expect(replacement.length).toBe(statSync(original).size)
     writeFileSync(original, replacement)
     utimesSync(original, new Date(oldMtime + 2000), new Date(oldMtime + 2000))
     await w.scan(index)

@@ -38,6 +38,8 @@ export class StorageError extends CoreError {
 }
 
 export const COPY_CHUNK_BYTES = 4 * 1024 * 1024
+/** Native storage reads are capped at 16 MiB; keep manifest reads comfortably below that. */
+const MANIFEST_READ_CHUNK_BYTES = 4 * 1024 * 1024
 /** `copy-progress` comes at most ten times a second. */
 export const COPY_PROGRESS_MS = 100
 
@@ -119,7 +121,20 @@ export class CopyStore {
     const store = new CopyStore(disk, root)
     const list = await guardedPath(disk, root, MANIFEST_NAME)
     if (list.entry === null) return store
-    const rows = decodeManifest(await disk.readRange(list.path, 0, list.entry.sizeBytes))
+    const chunks: Uint8Array[] = []
+    for (let offset = 0; offset < list.entry.sizeBytes;) {
+      const chunk = await disk.readRange(list.path, offset, Math.min(MANIFEST_READ_CHUNK_BYTES, list.entry.sizeBytes - offset))
+      if (chunk.length === 0) break
+      chunks.push(chunk)
+      offset += chunk.length
+    }
+    const bytes = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.length, 0))
+    let offset = 0
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset)
+      offset += chunk.length
+    }
+    const rows = decodeManifest(bytes)
     if (rows === null) throw new StorageError(`The storage folder's ${MANIFEST_NAME} could not be read.`)
     for (const row of rows) storedParts(row.stored)
     for (const row of rows) {
@@ -307,7 +322,7 @@ export class CopyStore {
       await consider(file, file.original, file.stored, file)
       if (file.runner === 'claude_code' && SUB_AGENT.test(file.original)) {
         const meta = claudeMetaPathOf(file.original)
-        if (file.metaBytes > 0) await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, { sizeBytes: file.metaBytes, mtimeMs: null })
+        if (file.metaBytes > 0) await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, { sizeBytes: file.metaBytes, mtimeMs: file.metaMtimeMs })
       }
     }
     return jobs
