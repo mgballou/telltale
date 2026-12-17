@@ -120,7 +120,11 @@ async function run(ctx: CheckContext): Promise<void> {
     const tracked = entries.reduce((sum, e) => sum + (Array.isArray(e['fileFingerprints']) ? e['fileFingerprints'].length : 0), 0)
     if (tracked !== manifest.transcripts) throw new Error(`The generator wrote ${String(manifest.transcripts)} transcripts; the index tracks ${String(tracked)}`)
     const subAgents = entries.reduce((sum, e) => sum + num(e['subAgentCount']), 0)
-    ctx.info('indexed', `${String(entries.length)} runs, ${String(projects)} projects, ${String(byLabel.size)} labels, ${String(tracked)} transcripts (${String(manifest.subAgents)} of them sub-agents'); the runs start ${String(subAgents)} sub-agents`)
+    ctx.info(
+      'indexed',
+      `${String(entries.length)} runs, ${String(projects)} projects, ${String(byLabel.size)} labels, ${String(tracked)} transcripts ` +
+        `(${String(manifest.subAgents)} sub-agent transcripts); runs start ${String(subAgents)} sub-agents`,
+    )
     if (spec) {
       sameCounts('runs by project', new Map(Object.entries(SPEC_DATASET.projects)), count(entries.map((e) => str(e['projectName']))))
       sameCounts('runs by model', new Map(Object.entries(SPEC_DATASET.models)), count(entries.map((e) => str(e['primaryModel']))))
