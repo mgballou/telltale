@@ -338,7 +338,27 @@ const UNASSIGNED = projectId('unassigned')
 const RESUMABLE: ReadonlySet<RunnerKind> = new Set<RunnerKind>(['claude_code', 'codex'])
 const READ_CHUNK_BYTES = 1024 * 1024
 const OPEN_RUN_IO_CONCURRENCY = 16
+/** Bounded parallelism for independent file metadata and head reads during a first scan. */
+const SCAN_FILE_IO_CONCURRENCY = 16
+/** Bounded parallelism across independent runs; file order within each run stays serial. */
+const SCAN_RUN_IO_CONCURRENCY = 16
+/** Directory listings are independent within one discovery level. */
+const SCAN_DISCOVERY_IO_CONCURRENCY = 64
 const PROGRESS_EVERY_MS = 100
+
+async function mapInBatches<T, U>(values: readonly T[], size: number, work: (value: T) => Promise<U>): Promise<U[]> {
+  const result: U[] = []
+  for (let i = 0; i < values.length; i += size) {
+    const batch = values.slice(i, i + size)
+    const settled = await Promise.allSettled(batch.map(work))
+    const failed = settled.find((row): row is PromiseRejectedResult => row.status === 'rejected')
+    if (failed !== undefined) throw failed.reason
+    for (const row of settled) {
+      if (row.status === 'fulfilled') result.push(row.value)
+    }
+  }
+  return result
+}
 
 const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runner}:${session}`)
 
@@ -427,15 +447,29 @@ class Discovery {
   /** `<slug>/<session>.jsonl` and `<slug>/<session>/subagents/agent-<id>.jsonl` only; never `tool-results/`. */
   async #claude(): Promise<void> {
     const root = this.source.rootPath
-    for (const slug of (await this.list(root, true)) ?? []) {
-      if (!slug.isDirectory) continue
-      for (const entry of (await this.list(joinPath(root, slug.name), false)) ?? []) {
+    const slugs = (await this.list(root, true))?.filter((entry) => entry.isDirectory) ?? []
+    const slugRows = await mapInBatches(slugs, SCAN_DISCOVERY_IO_CONCURRENCY, async (slug) => ({
+      slug,
+      entries: (await this.list(joinPath(root, slug.name), false)) ?? [],
+    }))
+    const nested = slugRows.flatMap(({ slug, entries }) =>
+      entries
+        .filter((entry) => entry.isDirectory)
+        .map((entry) => ({ slug, entry, path: joinPath(root, slug.name, entry.name, 'subagents') })),
+    )
+    const subRows = await mapInBatches(nested, SCAN_DISCOVERY_IO_CONCURRENCY, async (target) => ({
+      target,
+      entries: (await this.list(target.path, false)) ?? [],
+    }))
+    const subsByPath = new Map(subRows.map(({ target, entries }) => [target.path, entries]))
+    for (const { slug, entries } of slugRows) {
+      for (const entry of entries) {
         if (!entry.isDirectory) {
           this.add(`${slug.name}/${entry.name}`)
           continue
         }
         const subagents = joinPath(root, slug.name, entry.name, 'subagents')
-        for (const sub of (await this.list(subagents, false)) ?? []) {
+        for (const sub of subsByPath.get(subagents) ?? []) {
           if (!sub.isDirectory) this.add(`${slug.name}/${entry.name}/subagents/${sub.name}`)
         }
       }
@@ -451,10 +485,21 @@ class Discovery {
   }
 
   async #walk(dir: AbsPath, prefix: string, isRoot: boolean): Promise<void> {
-    for (const entry of (await this.list(dir, isRoot)) ?? []) {
-      const relative = prefix.length === 0 ? entry.name : `${prefix}/${entry.name}`
-      if (entry.isDirectory) await this.#walk(joinPath(dir, entry.name), relative, false)
-      else this.add(relative)
+    let level = [{ dir, prefix, isRoot }]
+    while (level.length > 0) {
+      const rows = await mapInBatches(level, SCAN_DISCOVERY_IO_CONCURRENCY, async (current) => ({
+        current,
+        entries: (await this.list(current.dir, current.isRoot)) ?? [],
+      }))
+      const next: typeof level = []
+      for (const { current, entries } of rows) {
+        for (const entry of entries) {
+          const relative = current.prefix.length === 0 ? entry.name : `${current.prefix}/${entry.name}`
+          if (entry.isDirectory) next.push({ dir: joinPath(current.dir, entry.name), prefix: relative, isRoot: false })
+          else this.add(relative)
+        }
+      }
+      level = next
     }
   }
 }
@@ -1093,6 +1138,8 @@ interface Tallies {
 class SourceScan {
   readonly #stats = new Map<AbsPath, FileStat>()
   readonly #heads = new Map<AbsPath, SessionFile>()
+  readonly #completeHeadReads = new Map<AbsPath, Uint8Array>()
+  readonly #headFiles: FileAccess
   #found: ReadonlyMap<AbsPath, Found> = new Map()
   #agyRows: Promise<ReadonlyMap<string, AgySummaryRow>> | null = null
   #agyHistory: Promise<ReadonlyMap<SessionId, AbsPath>> | null = null
@@ -1127,6 +1174,22 @@ class SourceScan {
     this.options = options
     this.problems = problems
     this.tallies = tallies
+    this.#headFiles = {
+      stat: (path) => this.files.stat(path),
+      list: (path) => this.files.list(path),
+      readRange: async (path, offset, length) => {
+        const whole = this.#completeHeadReads.get(path)
+        if (whole !== undefined && offset === 0 && whole.length <= length) {
+          this.#completeHeadReads.delete(path)
+          return whole
+        }
+        const bytes = await this.files.readRange(path, offset, length)
+        if (offset === 0 && bytes.length > 0 && this.#stats.get(path)?.sizeBytes === bytes.length) {
+          this.#completeHeadReads.set(path, bytes)
+        }
+        return bytes
+      },
+    }
   }
 
   get #signal(): AbortSignal | undefined {
@@ -1139,15 +1202,21 @@ class SourceScan {
     this.#filesTotal = this.#found.size
 
     const unreadable = new Set<AbsPath>()
-    for (const found of this.#found.values()) {
+    const statResults = await mapInBatches([...this.#found.values()], SCAN_FILE_IO_CONCURRENCY, async (found) => {
       this.#signal?.throwIfAborted()
       try {
-        const info = await this.files.stat(found.path)
-        if (info !== null && !info.isDirectory) this.#stats.set(found.path, info)
+        return { found, info: await this.files.stat(found.path), error: null }
       } catch (thrown) {
         if (!(thrown instanceof FileAccessError)) throw thrown
+        return { found, info: null, error: thrown }
+      }
+    })
+    for (const { found, info, error } of statResults) {
+      if (error !== null) {
         unreadable.add(found.path)
-        this.#problem(found.path, { kind: 'unreadable', reason: thrown.reason })
+        this.#problem(found.path, { kind: 'unreadable', reason: error.reason })
+      } else if (info !== null && !info.isDirectory) {
+        this.#stats.set(found.path, info)
       }
     }
     this.#filesTotal = this.#stats.size
@@ -1193,9 +1262,12 @@ class SourceScan {
     }
 
     /* new files, and files still waiting for a root: read their heads */
-    for (const path of fresh) {
+    const heads = await mapInBatches(fresh, SCAN_FILE_IO_CONCURRENCY, async (path) => {
       this.#signal?.throwIfAborted()
-      const head = await this.#headOf(path)
+      return { path, head: await this.#headOf(path) }
+    })
+    for (const { path, head } of heads) {
+      this.#signal?.throwIfAborted()
       this.#filesDone += 1
       this.#emit(false)
       if (head === null) continue
@@ -1215,9 +1287,20 @@ class SourceScan {
     }
 
     /* the plans */
+    const pathsByRun = new Map<RunId, { root: AbsPath | null; subs: AbsPath[] }>()
+    for (const [path, state] of files) {
+      if (state.run === null || !dirty.has(state.run)) continue
+      let group = pathsByRun.get(state.run)
+      if (group === undefined) {
+        group = { root: null, subs: [] }
+        pathsByRun.set(state.run, group)
+      }
+      if (state.isRoot && group.root === null) group.root = path
+      else group.subs.push(path)
+    }
     const plans: Plan[] = []
     for (const run of dirty) {
-      const plan = this.#plan(run, cold.has(run))
+      const plan = this.#plan(run, cold.has(run), pathsByRun.get(run))
       if (plan !== null) plans.push(plan)
     }
 
@@ -1238,7 +1321,7 @@ class SourceScan {
     this.#bytesTotal = plans.reduce((n, p) => n + this.#bytesToRead(p), 0)
     this.#emit(true)
 
-    for (const plan of plans) {
+    await mapInBatches(plans, SCAN_RUN_IO_CONCURRENCY, async (plan) => {
       this.#signal?.throwIfAborted()
       try {
         if (plan.cold) await this.#assembleCold(plan)
@@ -1253,27 +1336,22 @@ class SourceScan {
           if (rootPath !== undefined) this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
         }
       }
-    }
+    })
     this.#emit(true)
   }
 
   /* ---------------------------------------------------------- planning -- */
 
-  #plan(run: RunId, cold: boolean): Plan | null {
+  #plan(run: RunId, cold: boolean, group: { root: AbsPath | null; subs: AbsPath[] } | undefined): Plan | null {
     const files = this.index._files
-    let root: AbsPath | null = null
-    const subs: AbsPath[] = []
-    for (const [path, state] of files) {
-      if (state.run !== run) continue
-      if (state.isRoot && root === null) root = path
-      else subs.push(path)
-    }
+    const root = group?.root ?? null
     if (root === null) {
       this.#removeRun(run)
       return null
     }
     const runner = files.get(root)?.log.runner
     if (runner === undefined) return null
+    const subs = group?.subs ?? []
     subs.sort()
     const warm = this.index._warm.get(run)
     const paths = [root, ...subs]
@@ -1322,13 +1400,13 @@ class SourceScan {
     let head: SessionFile | null
     switch (found.runner) {
       case 'claude_code':
-        head = await claudeSessionFile(this.files, this.source.rootPath, found.relative, id, now)
+        head = await claudeSessionFile(this.#headFiles, this.source.rootPath, found.relative, id, now)
         break
       case 'codex':
-        head = await codexSessionFile(this.files, path, id, now)
+        head = await codexSessionFile(this.#headFiles, path, id, now)
         break
       case 'agy':
-        head = await agySessionFile(this.files, path, await this.#rows(), await this.#history(), id, now)
+        head = await agySessionFile(this.#headFiles, path, await this.#rows(), await this.#history(), id, now)
         break
     }
     if (head === null) {
@@ -1436,7 +1514,7 @@ class SourceScan {
     from: number,
     lines: number,
   ): Promise<FedFile> {
-    return feedFile(this.files, assembler, runner, session, path, from, lines, this.#signal, (bytes) => {
+    return feedFile(this.#headFiles, assembler, runner, session, path, from, lines, this.#signal, (bytes) => {
       this.#bytesDone += bytes
       this.#emit(false)
     })
@@ -1489,8 +1567,28 @@ class SourceScan {
     this.tallies.changed.add(plan.run)
     this.tallies.projectsTouched.add(entry.projectId)
     this.tallies.newest.set(plan.run, fingerprints.reduce((n, f) => Math.max(n, f.mtimeMs), 0))
-    if (RESUMABLE.has(plan.runner)) this.index._warm.set(plan.run, { assembler, project, sessions })
-    else this.index._warm.delete(plan.run)
+    if (RESUMABLE.has(plan.runner)) {
+      this.index._warm.set(plan.run, { assembler, project, sessions })
+      this.#coolDownWarm()
+    } else this.index._warm.delete(plan.run)
+  }
+
+  /** Keep the warm assembler cache bounded while a large first scan is still running. */
+  #coolDownWarm(): void {
+    const warm = this.index._warm
+    if (warm.size <= WARM_RUNS) return
+    const entries = this.index._entries
+    let oldest: RunId | null = null
+    let oldestAt = Number.POSITIVE_INFINITY
+    for (const id of warm.keys()) {
+      const at = this.tallies.newest.get(id) ?? entries.get(id)?.endedAt ?? 0
+      // On ties, discard the later insertion, as the end-of-update stable sort does.
+      if (at <= oldestAt) {
+        oldest = id
+        oldestAt = at
+      }
+    }
+    if (oldest !== null) warm.delete(oldest)
   }
 
   #removeRun(run: RunId): void {

@@ -14,8 +14,9 @@ import type { AgySummaryRow } from '../src/agy-head.js'
 import type { AbsPath, Instant, RunId } from '../src/primitives.js'
 import { absPath, instant, runId, sourceId } from '../src/primitives.js'
 import { PRICES_VERSION } from '../src/pricing.js'
+import type { FileAccess } from '../src/file-access.js'
 import type { ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate } from '../src/scan-index.js'
-import { SCAN_INDEX_FORMAT, ScanIndex, scanIndexSnapshotOf } from '../src/scan-index.js'
+import { SCAN_INDEX_FORMAT, ScanIndex, WARM_RUNS, scanIndexSnapshotOf } from '../src/scan-index.js'
 import { readStepDetail } from '../src/assemble/step-detail.js'
 import type { Source } from '../src/types/source.js'
 import type { MemoryFileAccess } from './memory-file-access.js'
@@ -140,7 +141,7 @@ function host(): CountingHost {
 
 const update = (
   index: ScanIndex,
-  files: MemoryFileAccess,
+  files: FileAccess,
   h: ScanHost,
   extra: { mode?: 'incremental' | 'full'; signal?: AbortSignal; onProgress?: (p: ScanProgress) => void; clock?: () => number } = {},
 ): Promise<ScanUpdate> =>
@@ -194,6 +195,45 @@ async function freshEntry(files: MemoryFileAccess, id: RunId): Promise<unknown> 
 /* ------------------------------------------------------------------ tests -- */
 
 describe('ScanIndex: the first scan', () => {
+  it('stats independent files with bounded concurrency and keeps the same entries', async () => {
+    const base = tree()
+    let inFlight = 0
+    let peak = 0
+    let readsInFlight = 0
+    let readPeak = 0
+    const files: FileAccess = {
+      async stat(path) {
+        inFlight += 1
+        peak = Math.max(peak, inFlight)
+        try {
+          await Promise.resolve()
+          return await base.stat(path)
+        } finally {
+          inFlight -= 1
+        }
+      },
+      list: (path) => base.list(path),
+      async readRange(path, offset, length) {
+        readsInFlight += 1
+        readPeak = Math.max(readPeak, readsInFlight)
+        try {
+          await Promise.resolve()
+          return await base.readRange(path, offset, length)
+        } finally {
+          readsInFlight -= 1
+        }
+      },
+    }
+    const index = ScanIndex.fromSnapshot(null)
+    const result = await update(index, files, host())
+
+    expect(peak).toBeGreaterThan(1)
+    expect(readPeak).toBeGreaterThan(1)
+    expect(base.reads.filter((read) => read.path === claudeRootFile)).toHaveLength(1)
+    expect(index.entries().map((entry) => entry.runId).sort()).toEqual([AGY_RUN, CLAUDE_MAIN, CLAUDE_WT, CODEX_RUN].sort())
+    expect(result.problems).toEqual([])
+  })
+
   it('keeps one entry per run, with sub-agent files joined to their roots', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
@@ -215,6 +255,23 @@ describe('ScanIndex: the first scan', () => {
       expect(entry.tokensByModel.length).toBeGreaterThan(0)
       for (const fp of entry.fileFingerprints) expect(fp.byteOffset).toBe(fp.sizeBytes)
     }
+  })
+
+  it('bounds warm assemblers while a first scan commits many runs', async () => {
+    const files = tree()
+    const templatePath = join(FIXTURES, 'claude', SLUG, '00000000-0000-4000-8000-000000000101.jsonl')
+    const template = readFileSync(templatePath, 'utf8')
+    for (let i = 0; i < WARM_RUNS + 8; i += 1) {
+      const tail = String(1000 + i).padStart(12, '0')
+      const session = `00000000-0000-4000-8000-${tail}`
+      files.put(absPath(`${CLAUDE_ROOT}/${SLUG}/${session}.jsonl`), template.replaceAll('000000000101', tail))
+    }
+
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    expect(index.entries().filter((entry) => entry.runner === 'claude_code')).toHaveLength(WARM_RUNS + 10)
+    expect(index._warm.size).toBeLessThanOrEqual(WARM_RUNS)
   })
 
   it('folds a worktree into its repository and asks git once per distinct cwd', async () => {

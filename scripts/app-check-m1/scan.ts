@@ -17,12 +17,14 @@
 // It prints counts, sizes and timings only, never a path below a root.
 
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { defineCheck } from '../app-check/check-api.ts'
 import type { CheckContext } from '../app-check/check-api.ts'
+import { MANIFEST } from '../app-check-m2/corpus.ts'
+import { prepareCorpusProfile } from '../app-check-m2/corpus-check.ts'
 
 export type Runner = 'claude_code' | 'codex' | 'agy'
 export const RUNNERS: readonly Runner[] = ['claude_code', 'codex', 'agy']
@@ -350,16 +352,15 @@ export function reportScan(ctx: CheckContext, stream: Stream, startedAt: number,
   return finished
 }
 
-async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>>): Promise<void> {
+async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>> | null, corpus: boolean): Promise<void> {
   // The app opens on a screen (the Index) and its launch scan starts before the readouts
   // route mounts, and only the mounted readout marks reader events. Start the reader again
   // with the readout open, so the check sees the scan from its start. The in-app reader's
   // first launch has read for a second at most and saved no snapshot; the next step checks
-  // that. The WSL reader's first job does not stop at the reload: it runs on in Rust, the
-  // reloaded page's job waits its turn and reads only what grew since, and the wall time
-  // below, from the reload, covers that first job less the second or so before the reload.
+  // that. The WSL reader's first job does not stop at the reload: it runs in Rust, and the
+  // reloaded page's job waits its turn. The measured wall time spans the scan's start and
+  // finish events, not the time spent opening the readout.
   const memory = watchMemory(ctx.pid)
-  const addedAt = Date.now()
   await ctx.step('start the reader again with the readout open', async () => {
     await ctx.page.reload()
     await openReadouts(ctx, 'scan-readout')
@@ -371,8 +372,11 @@ async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>>):
     if (loaded.detail['state'] !== 'none') throw new Error(`The reader loaded a snapshot (${str(loaded.detail['state'])}) from a fresh profile`)
   })
 
-  // A fresh profile finds the three folders itself; adding them again is a no-op.
-  await ctx.step('add the three folders', () => addFolders(ctx, roots))
+  // The corpus check preloads a fictional source list into this fresh profile.
+  if (!corpus) {
+    if (roots === null) throw new Error('The cold scan has no source roots')
+    await ctx.step('add the three folders', () => addFolders(ctx, roots))
+  }
 
   // The launch asks for an incremental scan; over an empty index that reads every file.
   const started = await ctx.step('a first scan of every file starts', async () => {
@@ -387,15 +391,34 @@ async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>>):
   })
   const startIndex = stream.events.indexOf(started)
 
-  await ctx.step('the scan finishes, reporting progress', async () => {
-    const finished = await stream.until('scan-finished', () => stream.of('scan-finished', startIndex)[0])
-    if (finished.detail['outcome'] !== 'done') throw new Error(`The scan ended ${str(finished.detail['outcome'])}: ${JSON.stringify(finished.detail['error'] ?? null)}`)
+  const finished = await ctx.step('the scan finishes, reporting progress', async () => {
+    const result = await stream.until('scan-finished', () => stream.of('scan-finished', startIndex)[0])
+    if (result.detail['outcome'] !== 'done') throw new Error(`The scan ended ${str(result.detail['outcome'])}: ${JSON.stringify(result.detail['error'] ?? null)}`)
+    return result
   })
-  ctx.timing('cold scan: reader start to scan-finished (wall)', Date.now() - addedAt)
+  const wallMs = finished.at - started.at
+  ctx.timing('first scan: scan-started to scan-finished (wall)', wallMs)
   const peak = memory.stop()
 
   reportScan(ctx, stream, startIndex, 'cold scan')
   ctx.info('peak memory', `${mb(peak.sampledPeak)} largest sampled working set over ${String(peak.processes)} processes; ${mb(peak.processPeaks)} if every process peaked at once`)
+
+  if (corpus) {
+    await ctx.step('the 10,000-run first scan meets both targets', () => {
+      const failures: string[] = []
+      if (wallMs >= 30_000) failures.push(`time ${secs(wallMs)} is not under 30 s`)
+      else ctx.info('first scan: under 30 s', `yes (${secs(wallMs)})`)
+      if (peak.processes === 0 || peak.sampledPeak === 0) {
+        failures.push('Windows did not report the scan process working sets')
+      } else if (peak.sampledPeak >= 1_000_000_000) {
+        failures.push(`peak ${mb(peak.sampledPeak)} is not under 1 GB`)
+      } else {
+        ctx.info('peak memory: under 1 GB', `yes (${mb(peak.sampledPeak)} simultaneous sample across ${String(peak.processes)} processes)`)
+      }
+      if (failures.length > 0) throw new Error(failures.join('; '))
+      return Promise.resolve()
+    })
+  }
 
   await ctx.step('progress kept to ten a second', () => {
     const most = mostInASecond(stream.of('scan-progress', startIndex))
@@ -408,6 +431,15 @@ async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>>):
     const failed = stream.note('snapshot-failed')
     if (failed !== undefined) throw new Error(`The snapshot was not saved: ${str(failed.detail['why'])}`)
     const saved = stream.note('snapshot-saved')
+    if (corpus) {
+      const manifest: unknown = JSON.parse(readFileSync(join(ctx.profile, 'corpus', MANIFEST), 'utf8'))
+      const wanted = isRecord(manifest) ? num(manifest['runs']) : 0
+      const indexed = num(saved?.detail['runs'])
+      if (wanted !== 10_000 || indexed !== wanted) {
+        throw new Error(`The 10,000-run corpus wrote ${String(wanted)} runs; the snapshot saved ${String(indexed)}`)
+      }
+      ctx.info('fictional corpus indexed', `${String(indexed)} of ${String(wanted)} runs`)
+    }
     ctx.info('snapshot saved', `${mb(num(saved?.detail['bytes']))}, ${String(num(saved?.detail['runs']))} runs`)
     ctx.timing('snapshot write (worker to disk)', num(saved?.detail['ms']))
     const file = join(ctx.profile, 'data', SNAPSHOT)
@@ -537,21 +569,32 @@ async function warm(ctx: CheckContext): Promise<void> {
 }
 
 export default defineCheck({
-  description: 'Scan the three WSL sources in the reader: --cold, a full scan in a fresh profile; --warm, the index from the snapshot, a launch rescan and a cancel.',
-  flags: ['--cold', '--warm'],
+  description: 'Scan the three WSL sources in the reader: --cold, a full scan in a fresh profile; --warm, the index from the snapshot, a launch rescan and a cancel. Add --corpus to --cold to assert the 10,000-run time and memory targets.',
+  flags: ['--cold', '--warm', '--corpus'],
+  prepare(profile, args) {
+    if (args.includes('--corpus')) prepareCorpusProfile(profile, args)
+    else seedWarmProfile(profile, args)
+  },
   async run(ctx) {
     const mode = ctx.args.includes('--warm') ? 'warm' : ctx.args.includes('--cold') ? 'cold' : null
-    if (mode === null || ctx.args.length !== 1) throw new Error('Pass exactly one of --cold or --warm')
-    const place = await ctx.step('find the WSL sources', () => Promise.resolve(wslPlace()))
-    ctx.info('distro', place.distro)
-    ctx.info('sources', RUNNERS.map((r) => `~/${ROOT_OF[r].replace('\\', '/')}`).join(', '))
+    const corpus = ctx.args.includes('--corpus')
+    if (mode === null || ctx.args.length !== (corpus ? 2 : 1) || (corpus && mode !== 'cold')) {
+      throw new Error('Pass --cold --corpus for the fictional target check, or exactly one of --cold or --warm')
+    }
+    let roots: Readonly<Record<Runner, string>> | null = null
+    if (!corpus) {
+      const place = await ctx.step('find the WSL sources', () => Promise.resolve(wslPlace()))
+      ctx.info('distro', place.distro)
+      ctx.info('sources', RUNNERS.map((r) => `~/${ROOT_OF[r].replace('\\', '/')}`).join(', '))
+      roots = rootsOf(place)
+    } else {
+      ctx.info('data', '10,000-run fictional corpus')
+    }
     await ctx.step('the reader readout is up', async () => {
       // The readout is on the readouts route, not the Sources screen; a reload keeps it.
       await openReadouts(ctx, 'scan-readout')
     })
-    const roots = rootsOf(place)
-    if (mode === 'cold') await cold(ctx, roots)
+    if (mode === 'cold') await cold(ctx, roots, corpus)
     else await warm(ctx)
   },
-  prepare: seedWarmProfile,
 })
