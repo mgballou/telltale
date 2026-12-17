@@ -27,10 +27,10 @@
  * loaded at the next launch holds entries, not assemblers, so a run that grew
  * between launches is assembled again from its files.
  *
- * **Projects** fold worktrees: `ScanHost.gitCommonDir` is called once
- * per distinct `cwd`, in one batch per update, and a `cwd` the snapshot
- * already placed is never asked again. A run's project comes from its root's
- * `cwd`; a run with none goes to `unassigned`.
+ * **Projects** fold worktrees and group git-less folders under their parent:
+ * `ScanHost.gitCommonDir` is called once per distinct `cwd`, in one batch per
+ * update, and a `cwd` the snapshot already placed is never asked again. A run's
+ * project comes from its root's `cwd`; a run with none goes to `unassigned`.
  *
  * **Galaxy layout.** A project's `galaxyCenter` is set once, the first time the
  * index holds a run of it, and saved in the snapshot's `layout`; `galaxy-layout.ts` holds
@@ -73,7 +73,7 @@ import { readLines } from './file-access.js'
 import { readLineRanges } from './line-ranges.js'
 import { PRICES_VERSION } from './pricing.js'
 import type { AbsPath, Instant, ProjectId, RunId, SessionId, SourceId, StepId } from './primitives.js'
-import { joinPath, projectId, runId } from './primitives.js'
+import { absPath, joinPath, projectId, runId } from './primitives.js'
 import { costEstimateOf, sumCostEstimates } from './rollups.js'
 import type { RunnerKind } from './runner.js'
 import { projectRootOf } from './step-rules.js'
@@ -88,8 +88,10 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 2: entries gain `tokensBySession`, and a run's `costEstimate` sums its sessions, so
  *   an unmeasured session counts as unpriced. A format-1 entry holds the old cost, which a
  *   reprice cannot mend without the sessions, so the run is read again.
+ * - 3: git-less folders group under their parent, so old cwd-to-project mappings must be read again.
+ * - 4: failed Git lookups stay provisional and are retried after restoring a snapshot.
  */
-export const SCAN_INDEX_FORMAT = 2
+export const SCAN_INDEX_FORMAT = 4
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500
@@ -136,6 +138,8 @@ export interface ScanIndexSnapshot {
   readonly entries: readonly ScanIndexEntry[]
   /** Sub-agent files whose root is not indexed. */
   readonly waiting: readonly WaitingFile[]
+  /** Cwds grouped provisionally after Git lookup failed; these are retried after restore. */
+  readonly unresolvedCwds?: readonly AbsPath[]
   /**
    * Every galaxy center the index has given out, by project, including projects whose
    * runs have all gone, so their place stays theirs. Absent in older snapshots.
@@ -189,7 +193,7 @@ const isWaiting = (v: unknown): v is WaitingFile => isObject(v) && strings(v, 'p
  */
 export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
   if (!isObject(value)) return null
-  const { format, pricesVersion, files, projects, entries, waiting, layout } = value
+  const { format, pricesVersion, files, projects, entries, waiting, layout, unresolvedCwds } = value
   if (typeof format !== 'number' || typeof pricesVersion !== 'string') return null
   if (!Array.isArray(files) || !Array.isArray(projects) || !Array.isArray(entries) || !Array.isArray(waiting)) {
     return null
@@ -201,6 +205,7 @@ export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
     projects: projects.filter(isProject),
     entries: entries.filter(isEntry),
     waiting: waiting.filter(isWaiting),
+    ...(Array.isArray(unresolvedCwds) ? { unresolvedCwds: unresolvedCwds.filter((cwd): cwd is AbsPath => typeof cwd === 'string') } : {}),
     ...(Array.isArray(layout) ? { layout: layout.filter(isLayoutRow) } : {}),
   }
 }
@@ -344,6 +349,31 @@ const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runn
 
 const lastSegment = (path: string): string =>
   path.split(/[\\/]/).filter((part) => part.length > 0).at(-1) ?? path
+
+/** Parent directory as the grouping key for a git-less folder. */
+function parentFolderOf(path: AbsPath): AbsPath {
+  if (/^\\\\[^\\/]+[\\/][^\\/]+[\\/]?$/.test(path)) return path
+  const isRoot = path === '/' || /^[A-Za-z]:[\\/]$/.test(path)
+  const trimmed = isRoot ? path : path.replace(/[\\/]+$/, '')
+  const isPosix = path.startsWith('/')
+  const parentOf = (value: string): string | null => {
+    const separator = isPosix ? value.lastIndexOf('/') : Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'))
+    if (separator < 0) return null
+    if (separator === 0) return value.slice(0, 1)
+    const parent = value.slice(0, separator)
+    if (/^[A-Za-z]:$/.test(parent)) return `${parent}${value[separator] ?? '\\'}`
+    return parent
+  }
+  let candidate = parentOf(trimmed)
+  while (candidate !== null) {
+    try {
+      return absPath(candidate)
+    } catch {
+      candidate = parentOf(candidate)
+    }
+  }
+  return path
+}
 
 const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.message : String(thrown))
 
@@ -547,6 +577,7 @@ export class ScanIndex {
   readonly #warm = new Map<RunId, WarmRun>()
   readonly #projects = new Map<ProjectId, ProjectState>()
   readonly #cwdProject = new Map<AbsPath, ProjectId>()
+  readonly #unresolvedCwds = new Set<AbsPath>()
   /** Every center given out, kept for good. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
   #repriced = 0
@@ -705,6 +736,7 @@ export class ScanIndex {
       projects: this.projects(),
       entries: this.entries(),
       waiting,
+      unresolvedCwds: [...this.#unresolvedCwds].sort(),
       layout: [...this.#layout]
         .map(([projectId, slot]) => ({ projectId, x: slot.x, y: slot.y }))
         .sort((a, b) => (a.projectId < b.projectId ? -1 : a.projectId > b.projectId ? 1 : 0)),
@@ -748,7 +780,20 @@ export class ScanIndex {
     }
     for (const p of snapshot.projects) {
       this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
-      for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
+      for (const cwd of p.worktreePaths) {
+        if (!snapshot.unresolvedCwds?.includes(cwd)) this.#cwdProject.set(cwd, p.id)
+      }
+    }
+    for (const cwd of snapshot.unresolvedCwds ?? []) this.#unresolvedCwds.add(cwd)
+    if (this.#unresolvedCwds.size > 0) {
+      const projectIds = new Set(
+        snapshot.projects.filter((project) => project.worktreePaths.some((cwd) => this.#unresolvedCwds.has(cwd))).map((p) => p.id),
+      )
+      for (const state of this.#files.values()) {
+        if (state.run !== null && projectIds.has(this.#entries.get(state.run)?.projectId ?? UNASSIGNED)) {
+          this.#files.set(state.log.path, { ...state, indexed: false })
+        }
+      }
     }
     for (const row of snapshot.layout ?? []) this.#layout.set(row.projectId, { x: row.x, y: row.y })
   }
@@ -967,6 +1012,7 @@ export class ScanIndex {
       this.#warm.clear()
       this.#projects.clear()
       this.#cwdProject.clear()
+      this.#unresolvedCwds.clear()
       return
     }
     for (const [path, state] of [...this.#files]) if (ids.has(state.log.sourceId)) this.#files.delete(path)
@@ -1018,9 +1064,11 @@ export class ScanIndex {
   /** @internal Asks the host about every `cwd` not yet placed, all at once. */
   async _resolveCwds(host: ScanHost, cwds: Iterable<AbsPath>): Promise<void> {
     const unknown = [...new Set(cwds)].filter((cwd) => !this.#cwdProject.has(cwd))
-    const common = await Promise.all(unknown.map((cwd) => host.gitCommonDir(cwd).catch(() => null)))
+    const common = await Promise.all(unknown.map((cwd) => host.gitCommonDir(cwd).catch(() => undefined)))
     unknown.forEach((cwd, i) => {
-      const repoRoot = projectRootOf(cwd, common[i] ?? null)
+      const commonDir = common[i] ?? null
+      const inferredRoot = projectRootOf(cwd, commonDir)
+      const repoRoot = commonDir === null && inferredRoot === cwd ? parentFolderOf(cwd) : inferredRoot
       let id: ProjectId
       try {
         id = projectId(repoRoot)
@@ -1034,6 +1082,8 @@ export class ScanIndex {
       }
       project.cwds.add(cwd)
       this.#cwdProject.set(cwd, id)
+      if (common[i] === undefined) this.#unresolvedCwds.add(cwd)
+      else this.#unresolvedCwds.delete(cwd)
     })
   }
 
