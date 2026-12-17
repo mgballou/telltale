@@ -11,11 +11,11 @@
  *   its `RunId`, and a sub-agent joins `lineage.root`. A sub-agent whose root
  *   is not indexed waits until the root appears; while it waits it is a
  *   `FileProblem` of kind `no-root`, not a run.
- * - A file that grew is read from its `byteOffset`. When this index still
- *   holds the run's assembler from an earlier `update` (a "warm" run), only
- *   the new lines are fed to it. Otherwise the run is assembled again from
- *   every one of its files, since the summary of a run is not a sum of its
- *   files' summaries: turns, waits, idle gaps and sub-agent joins cross files.
+ * - A changed file is read from its `byteOffset` when its earlier bytes are
+ *   known to be intact. A growing Claude transcript is assembled again from
+ *   every file in its run because its earlier cwd records may have changed.
+ *   Otherwise, a warm run reads only its new lines; a cold run is assembled
+ *   from every file because turns, waits, idle gaps and sub-agent joins cross files.
  * - A file that shrank is read again from `0`, and its run assembled again.
  * - A deleted root takes its run out of the index; a deleted sub-agent file
  *   has its run assembled again without it.
@@ -59,6 +59,7 @@ import { agyHistoryCwds, agyLogPathOf, agySummariesById } from './agy-head.js'
 import { agyRunOf, agySessionFile } from './assemble/agy.js'
 import { claudeSessionFile } from './assemble/claude.js'
 import { codexRunOf, codexSessionFile } from './assemble/codex.js'
+import { claudeMetaPathOf } from './claude-head.js'
 import type { RunRecord, SessionFile, StepSource } from './assemble/run-assembler.js'
 import { RunAssembler } from './assemble/run-assembler.js'
 import { claudeLogPathOf } from './claude-head.js'
@@ -749,8 +750,8 @@ export class ScanIndex {
   }
 
   /**
-   * Brings the index up to date with `sources`. Reads only new, grown and
-   * shrunk files, and the other files of a run that must be assembled again.
+   * Brings the index up to date with `sources`. Reads changed files and, when
+   * needed, the other files of a run that must be assembled again.
    */
   async update(
     files: FileAccess,
@@ -1180,13 +1181,34 @@ class SourceScan {
         continue
       }
       if (same || state.run === null) {
+        if (same && state.run !== null && state.log.runner === 'claude_code' && state.log.isSubAgentFile) {
+          const meta = await this.files.stat(claudeMetaPathOf(path)).catch((thrown: unknown) => {
+            if (thrown instanceof FileAccessError) return undefined
+            throw thrown
+          })
+          if (meta !== undefined) {
+            const metaBytes = meta !== null && !meta.isDirectory ? meta.sizeBytes : 0
+            const metaMtimeMs = metaBytes > 0 ? meta?.mtimeMs ?? null : null
+            if (metaBytes !== state.log.metaBytes || metaMtimeMs !== state.log.metaMtimeMs) {
+              dirty.add(state.run)
+              cold.add(state.run)
+            }
+          }
+        }
         /* current, or waiting and unchanged: nothing to read */
         this.#filesDone += 1
         this.#emit(false)
         continue
       }
       dirty.add(state.run)
-      if (info.sizeBytes < state.log.byteOffset || (info.sizeBytes === state.log.sizeBytes && info.mtimeMs !== state.log.mtimeMs)) cold.add(state.run)
+      /* A growing Claude transcript may have an earlier prefix rewritten. */
+      if (
+        info.sizeBytes < state.log.byteOffset ||
+        (info.sizeBytes === state.log.sizeBytes && info.mtimeMs !== state.log.mtimeMs) ||
+        (state.log.runner === 'claude_code' && info.sizeBytes > state.log.sizeBytes && info.mtimeMs !== state.log.mtimeMs)
+      ) {
+        cold.add(state.run)
+      }
     }
 
     /* what is gone */

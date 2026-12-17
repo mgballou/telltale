@@ -286,12 +286,11 @@ describe('ScanIndex: a second scan', () => {
     expect(entry).toEqual(await freshEntry(files, CODEX_RUN))
   })
 
-  it('reads an appended Claude Code sub-agent file from its offset, and the entry matches a fresh scan', async () => {
+  it('reassembles a Claude run when a sub-agent file grows, and the entry matches a fresh scan', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
     const before = index.entry(CLAUDE_MAIN)
-    const offset = before?.fileFingerprints.find((f) => f.path === claudeSubFile)?.byteOffset ?? -1
 
     files.append(
       claudeSubFile,
@@ -301,8 +300,9 @@ describe('ScanIndex: a second scan', () => {
     const mark = files.reads.length
     await update(index, files, host())
 
-    expect(readSince(files, mark)).toEqual([claudeSubFile])
-    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    expect(readSince(files, mark)).toContain(claudeRootFile)
+    expect(readSince(files, mark)).toContain(claudeSubFile)
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBe(0)
     const after = index.entry(CLAUDE_MAIN)
     expect(after?.tokensTotal).toBeGreaterThan(before?.tokensTotal ?? 0)
     expect(after).toEqual(await freshEntry(files, CLAUDE_MAIN))

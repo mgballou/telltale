@@ -406,7 +406,12 @@ export class CopyStore {
       if (matches(row.original) || row.cwds.some(matches)) units.add(unitOf(row))
     }
     for (const log of snapshot?.files ?? []) {
-      if (!matches(log.path) && !log.cwds.some(matches)) continue
+      const metaMatches =
+        log.runner === 'claude_code' &&
+        log.isSubAgentFile &&
+        log.metaBytes > 0 &&
+        matches(claudeMetaPathOf(log.path))
+      if (!matches(log.path) && !log.cwds.some(matches) && !metaMatches) continue
       units.add(runs.get(log.path) ?? keyOf(log.path))
     }
     const found = [...this.#rows.values()].filter((row) => units.has(unitOf(row)))
