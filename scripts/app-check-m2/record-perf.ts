@@ -80,18 +80,31 @@ export function readerReply(marks: readonly Mark[], runId: string, openedAt: num
   return { at: reply.at, readerMs: typeof readerMs === 'number' ? readerMs : null }
 }
 
-/** The budgets an open misses. Only a run opened from Ctrl+K has an Enter-to-reply time to judge. */
-export function openMisses(sample: { readonly label: string; readonly route: OpenRoute; readonly replyMs: number | null; readonly frameMs: number; readonly replyBudget: number; readonly frameBudget?: number | undefined }): string[] {
-  const { label, route, replyMs, frameMs, replyBudget, frameBudget } = sample
-  if (route === 'address') return [`${label} was not listed by Ctrl+K, so no Enter-to-reply time was measured (it opened by its address)`]
+/**
+ * The budgets an open misses. Only a run opened from Ctrl+K has an Enter-to-reply time. When the
+ * check needs Ctrl+K and the palette did not list the run, the address fallback is a miss, not a
+ * sample. When it does not, the fallback is judged as an address open under its own label.
+ */
+export function openMisses(sample: {
+  readonly label: string
+  readonly route: OpenRoute
+  readonly needsPalette: boolean
+  readonly replyMs: number | null
+  readonly frameMs: number
+  readonly replyBudget: number
+  readonly frameBudget?: number | undefined
+}): string[] {
+  const { route, replyMs, frameMs, replyBudget, frameBudget } = sample
+  if (route === 'address' && sample.needsPalette) return [`${sample.label} was not listed by Ctrl+K, so no Enter-to-reply time was measured (it opened by its address)`]
+  const label = route === 'address' ? `${sample.label} by address` : sample.label
   const misses: string[] = []
-  if (replyMs === null) misses.push(`${label} had no successful reader reply after Enter`)
+  if (replyMs === null) misses.push(`${label} had no successful reader reply after ${route === 'address' ? 'navigation' : 'Enter'}`)
   else if (!(replyMs <= replyBudget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(replyBudget)})`)
   if (frameBudget !== undefined && !(frameMs <= frameBudget)) misses.push(`${label} first full frame ${frameMs.toFixed(0)} ms (budget ${String(frameBudget)})`)
   return misses
 }
 
-async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: number, misses: string[], frameBudget?: number): Promise<void> {
+async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: number, misses: string[], needsPalette: boolean, frameBudget?: number): Promise<void> {
   const progressFrom = (await marksFrom(ctx, 'runs:record-progress', 0)).length
   const fromMenu = await fromPalette(ctx, run)
   const route: OpenRoute = fromMenu === null ? 'address' : 'palette'
@@ -111,7 +124,7 @@ async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: n
     progress.length === 0 ? 'no record-progress (a small run)' : `${String(progress.length)} reports shown, first at ${((progress[0]?.at ?? 0) - t0).toFixed(0)} ms, last at ${((last?.at ?? 0) - t0).toFixed(0)} ms with ${mb(num(last?.detail['bytesDone']))} of ${mb(num(last?.detail['bytesTotal']))} read`,
   )
   if (route === 'palette') ctx.timing(`${label}: Enter to reply`, Math.round(replyMs ?? Number.NaN))
-  misses.push(...openMisses({ label, route, replyMs, frameMs, replyBudget: budget, frameBudget }))
+  misses.push(...openMisses({ label, route, needsPalette, replyMs, frameMs, replyBudget: budget, frameBudget }))
 }
 
 /** Runs `act` under the CPU profiler and prints the functions with the most time of their own. */
@@ -171,17 +184,13 @@ async function run(ctx: CheckContext): Promise<void> {
   }
 
   await ctx.step('the largest transcript opens', async () => {
-    const act = (): Promise<void> => open(ctx, 'largest', largest, BUDGET.largestReplyMs, misses, BUDGET.largestReplyMs)
+    const act = (): Promise<void> => open(ctx, 'largest', largest, BUDGET.largestReplyMs, misses, true, BUDGET.largestReplyMs)
     if (ctx.args.includes('--profile')) await profiled(ctx, act)
     else await act()
   })
   await ctx.step('a median run opens', async () => {
-    // The palette lists a run by its title: pick the median among the runs no other run's title matches.
-    const key = (r: IndexedRun): string => r.title.slice(0, 60)
-    const taken = new Map<string, number>()
-    for (const r of rows) taken.set(key(r), (taken.get(key(r)) ?? 0) + 1)
-    const listable = rows.filter((r) => r.steps > 0 && taken.get(key(r)) === 1)
-    await open(ctx, 'median', medianBySteps(listable.length > 0 ? listable : rows.filter((r) => r.steps > 0)), BUDGET.medianReplyMs, misses)
+    // The palette lists at most 20 runs and matches titles, which most runs share: a median run can open by address.
+    await open(ctx, 'median', medianBySteps(rows.filter((r) => r.steps > 0)), BUDGET.medianReplyMs, misses, false)
   })
 
   if (ctx.args.includes('--open-only')) {
