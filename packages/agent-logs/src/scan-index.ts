@@ -337,7 +337,7 @@ interface Plan {
 const UNASSIGNED = projectId('unassigned')
 const RESUMABLE: ReadonlySet<RunnerKind> = new Set<RunnerKind>(['claude_code', 'codex'])
 const READ_CHUNK_BYTES = 1024 * 1024
-const OPEN_RUN_IO_CONCURRENCY = 16
+const OPEN_RUN_IO_CONCURRENCY = 64
 const PROGRESS_EVERY_MS = 100
 
 const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runner}:${session}`)

@@ -16,11 +16,15 @@ import { statSync } from 'node:fs'
 
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
-import { marksFrom, num, sleep, Stream } from '../app-check-m1/scan.ts'
+import type { Mark } from '../app-check-m1/scan.ts'
+import { isRecord, marksFrom, num, sleep, Stream } from '../app-check-m1/scan.ts'
 import { gpuInfo } from './canvas-bench.ts'
 import { pickRange } from './index.ts'
-import type { IndexedRun, RiverState } from './record-ui.ts'
+import type { FrameTiming, IndexedRun, RiverState } from './record-ui.ts'
 import { calls, corpusRun, indexRows, isSpec, lastCall, medianBySteps, most, openRiver, page, percentile, prepareRecord, quiet, riverFrameOf, stateWhen, timed, timingText } from './record-ui.ts'
+
+/** Frames per second a phase must average, whatever its p95. */
+const MIN_FPS = 60
 
 const BUDGET = { largestReplyMs: 2000, medianReplyMs: 100, frameP95Ms: 17, stepsP95Ms: 100, detailP95Ms: 100, memoryBytes: 1e9 } as const
 
@@ -33,13 +37,35 @@ const sizeOf = (run: IndexedRun): number => {
   }
 }
 
+/** The frame budgets a phase misses: the p95 gap and the average rate are both gates. */
+export function frameMisses(name: string, t: Pick<FrameTiming, 'fps' | 'p95'>): string[] {
+  const misses: string[] = []
+  if (!(t.p95 <= BUDGET.frameP95Ms)) misses.push(`${name} frame p95 ${t.p95.toFixed(1)} ms (budget ${String(BUDGET.frameP95Ms)})`)
+  // Judged at the 0.1 fps the report prints, so 59.9999 reads and gates as 60.0.
+  if (!(Number(t.fps.toFixed(1)) >= MIN_FPS)) misses.push(`${name} averaged ${t.fps.toFixed(1)} fps (budget ${String(MIN_FPS)})`)
+  return misses
+}
+
 /** A pause is not completion: playback must stop at the axis end. */
 export function playbackReachedEnd(state: Pick<RiverState, 'playing' | 'playheadU'>): boolean {
   return !state.playing && state.playheadU !== null && state.playheadU >= 1
 }
 
-/** Opens a run through the palette, as a person does; false when its title does not list it. */
-async function fromPalette(ctx: CheckContext, run: IndexedRun): Promise<number | null> {
+/**
+ * `run` and every run of its shape: the same first 60 title characters (the palette query), steps
+ * and sub-agents. The palette lists only a few runs per query, so for a title many runs share it
+ * lists some of them; any of them stands for `run`.
+ */
+export function lookalikes(rows: readonly IndexedRun[], run: IndexedRun): IndexedRun[] {
+  const same = (r: IndexedRun): boolean => r.title.slice(0, 60) === run.title.slice(0, 60) && r.steps === run.steps && r.subAgents === run.subAgents
+  return [run, ...rows.filter((r) => r.runId !== run.runId && same(r))]
+}
+
+/**
+ * Opens a run through the palette, as a person does: types the title and presses Enter on the
+ * first of `candidates` it lists. Null when the palette lists none of them.
+ */
+async function fromPalette(ctx: CheckContext, run: IndexedRun, candidates: readonly IndexedRun[] = [run]): Promise<{ readonly at: number; readonly run: IndexedRun } | null> {
   await ctx.page.evaluate("window.location.hash = '#/'")
   await ctx.page.getByTestId('app-shell').waitFor()
   // The palette searches the range picked, and an old run is outside the last 30 days.
@@ -49,44 +75,85 @@ async function fromPalette(ctx: CheckContext, run: IndexedRun): Promise<number |
   const input = ctx.page.getByTestId('search-palette-input')
   await input.waitFor({ timeout: 10_000 })
   await input.fill(run.title.slice(0, 60))
-  const item = ctx.page.locator(`[data-testid="search-palette-item"][data-run-id="${run.runId}"]`)
-  try {
-    await item.waitFor({ timeout: 5000 })
-  } catch {
-    const listed = await ctx.page.locator('[data-testid="search-palette-item"][data-kind="run"]').count()
+  const items = ctx.page.locator('[data-testid="search-palette-item"][data-kind="run"]')
+  const deadline = Date.now() + 5000
+  let opened: IndexedRun | undefined
+  while (opened === undefined && Date.now() < deadline) {
+    const ids = await items.evaluateAll((els) => els.map((el) => (el as HTMLElement).dataset['runId'] ?? ''))
+    opened = candidates.find((c) => ids.includes(c.runId))
+    if (opened === undefined) await sleep(100)
+  }
+  if (opened === undefined) {
+    const listed = await items.count()
     const typed = (await input.inputValue()).length
     ctx.info('palette', `${String(listed)} runs listed for a ${String(typed)}-character title query, and not this one`)
     await ctx.page.keyboard.press('Escape')
     return null
   }
-  await item.hover()
-  const t0 = num(await ctx.page.evaluate('performance.now()'))
+  await ctx.page.locator(`[data-testid="search-palette-item"][data-run-id="${opened.runId}"]`).hover()
+  const at = num(await ctx.page.evaluate('performance.now()'))
   await ctx.page.keyboard.press('Enter')
-  return t0
+  return { at, run: opened }
 }
 
-async function open(ctx: CheckContext, label: string, run: IndexedRun, budget: number, misses: string[]): Promise<void> {
+/** How a run was opened: through the palette as a person does, or by its address after the palette did not list it. */
+export type OpenRoute = 'palette' | 'address'
+
+/**
+ * The reader's successful `getRecordView` reply for `runId` after `openedAt`, from the
+ * `runs:record-call` marks. A failed reply is not an answer, and a page mark is not a reply.
+ */
+export function readerReply(marks: readonly Mark[], runId: string, openedAt: number): { readonly at: number; readonly readerMs: number | null } | null {
+  const reply = marks.find((m) => m.detail['call'] === 'getRecordView' && m.detail['runId'] === runId && m.detail['ok'] === true && m.at >= openedAt)
+  if (reply === undefined) return null
+  const readerMs = reply.detail['readerMs']
+  return { at: reply.at, readerMs: typeof readerMs === 'number' ? readerMs : null }
+}
+
+/**
+ * The budgets an open misses. Only a run opened from Ctrl+K has an Enter-to-reply time. When the
+ * palette did not list the run, the address fallback is a miss, not a sample.
+ */
+export function openMisses(sample: {
+  readonly label: string
+  readonly route: OpenRoute
+  readonly replyMs: number | null
+  readonly frameMs: number
+  readonly replyBudget: number
+  readonly frameBudget?: number | undefined
+}): string[] {
+  const { route, replyMs, frameMs, replyBudget, frameBudget } = sample
+  if (route === 'address') return [`${sample.label} was not listed by Ctrl+K, so no Enter-to-reply time was measured (it opened by its address)`]
+  const label = sample.label
+  const misses: string[] = []
+  if (replyMs === null) misses.push(`${label} had no successful reader reply after Enter`)
+  else if (!(replyMs <= replyBudget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(replyBudget)})`)
+  if (frameBudget !== undefined && !(frameMs <= frameBudget)) misses.push(`${label} first full frame ${frameMs.toFixed(0)} ms (budget ${String(frameBudget)})`)
+  return misses
+}
+
+async function open(ctx: CheckContext, label: string, wanted: IndexedRun, candidates: readonly IndexedRun[], budget: number, misses: string[], frameBudget?: number): Promise<void> {
   const progressFrom = (await marksFrom(ctx, 'runs:record-progress', 0)).length
-  const since = await lastCall(ctx)
-  let t0 = await fromPalette(ctx, run)
-  const how = t0 === null ? 'by its address (its title did not list it in Ctrl+K)' : 'from Ctrl+K'
-  if (t0 === null) {
-    t0 = num(await ctx.page.evaluate(`(() => { const t = performance.now(); window.location.hash = ${JSON.stringify(`#/run/${encodeURIComponent(run.runId)}`)}; return t })()`))
-  }
+  const fromMenu = await fromPalette(ctx, wanted, candidates)
+  const run = fromMenu?.run ?? wanted
+  const route: OpenRoute = fromMenu === null ? 'address' : 'palette'
+  const how = route === 'address' ? 'by its address (its title did not list it in Ctrl+K)' : 'from Ctrl+K'
+  const t0 =
+    fromMenu?.at ?? num(await ctx.page.evaluate(`(() => { const t = performance.now(); window.location.hash = ${JSON.stringify(`#/run/${encodeURIComponent(run.runId)}`)}; return t })()`))
   const frame = await riverFrameOf(ctx, run.runId, t0)
-  const view = (await calls(ctx, since)).find((c) => c['call'] === 'getRecordView' && c['runId'] === run.runId)
-  const marks = await marksFrom(ctx, 'runs:record-call', 0)
-  const reply = marks.find((m) => m.detail['n'] === view?.['n'])
+  const reply = readerReply(await marksFrom(ctx, 'runs:record-call', 0), run.runId, t0)
   const progress = (await marksFrom(ctx, 'runs:record-progress', progressFrom)).filter((m) => m.detail['runId'] === run.runId)
-  const replyMs = (reply?.at ?? Number.NaN) - t0
+  const replyMs = reply === null ? null : reply.at - t0
+  const readerMs = reply?.readerMs == null ? 'not marked' : `${reply.readerMs.toFixed(0)} ms`
+  const frameMs = frame.at - t0
   const last = progress.at(-1)
-  ctx.info(`${label} open`, `${how}: ${mb(sizeOf(run))} root file, ${String(run.steps)} steps, ${String(run.subAgents)} sub-agents; reply ${replyMs.toFixed(0)} ms after Enter (reader ${num(view?.['readerMs']).toFixed(0)} ms); first full frame ${(frame.at - t0).toFixed(0)} ms`)
+  ctx.info(`${label} open`, `${how}: ${mb(sizeOf(run))} root file, ${String(run.steps)} steps, ${String(run.subAgents)} sub-agents; reply ${replyMs === null ? 'not marked' : `${replyMs.toFixed(0)} ms`} after ${route === 'palette' ? 'Enter' : 'navigation'} (target < ${String(budget)} ms; reader ${readerMs}); first full frame ${frameMs.toFixed(0)} ms${frameBudget === undefined ? '' : ` (target < ${String(frameBudget)} ms)`}`)
   ctx.info(
     `${label} progress`,
     progress.length === 0 ? 'no record-progress (a small run)' : `${String(progress.length)} reports shown, first at ${((progress[0]?.at ?? 0) - t0).toFixed(0)} ms, last at ${((last?.at ?? 0) - t0).toFixed(0)} ms with ${mb(num(last?.detail['bytesDone']))} of ${mb(num(last?.detail['bytesTotal']))} read`,
   )
-  ctx.timing(`${label}: Enter to reply`, Math.round(replyMs))
-  if (!(replyMs <= budget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(budget)})`)
+  if (route === 'palette') ctx.timing(`${label}: Enter to reply`, Math.round(replyMs ?? Number.NaN))
+  misses.push(...openMisses({ label, route, replyMs, frameMs, replyBudget: budget, frameBudget }))
 }
 
 /** Runs `act` under the CPU profiler and prints the functions with the most time of their own. */
@@ -105,14 +172,112 @@ async function profiled(ctx: CheckContext, act: () => Promise<void>): Promise<vo
   for (const t of top) ctx.info('profile', `${t.ms.toFixed(0)} ms own: ${t.name}`)
 }
 
-/** The largest working set the app's processes hold, and the reader worker's heap when it says. */
+/**
+ * The summed `usedSize` of the workers' `Runtime.getHeapUsage` replies. A reply that is an error,
+ * omits a numeric `usedSize` or is not a record leaves the heap unknown (null), never 0.
+ */
+export function heapUsed(responses: readonly (Record<string, unknown> | null)[]): number | null {
+  if (responses.length === 0) return null
+  let used = 0
+  for (const response of responses) {
+    const result = response?.['result']
+    const size = isRecord(result) ? result['usedSize'] : undefined
+    if (response === null || response['error'] !== undefined || typeof size !== 'number') return null
+    used += size
+  }
+  return used
+}
+
+/** The memory budget a heap reading misses; no reading is a miss. */
+export function heapMisses(heap: number | null, budget: number): string[] {
+  if (heap === null) return [`reader worker heap unavailable; cannot check the ${(budget / 1e6).toLocaleString('en-US')} MB target`]
+  return heap > budget ? [`reader worker heap ${mb(heap)} (budget ${(budget / 1e6).toLocaleString('en-US')} MB)`] : []
+}
+
+/**
+ * The reply-time lines and budget misses for the paging and step-detail calls. Paging may make no
+ * call, since a first page can hold every row; the step table actions always open a step, so
+ * `getStepDetail` with no successful reply is a miss.
+ */
+export function apiMisses(
+  got: readonly Record<string, unknown>[],
+  budgets: { readonly getRecordSteps: number; readonly getStepDetail: number },
+): { readonly lines: readonly (readonly [string, string])[]; readonly misses: string[] } {
+  const lines: [string, string][] = []
+  const misses: string[] = []
+  for (const call of ['getRecordSteps', 'getStepDetail'] as const) {
+    const budget = budgets[call]
+    const ofCall = got.filter((c) => c['call'] === call)
+    const times = ofCall.filter((c) => c['ok'] === true).map((c) => num(c['ms']))
+    if (times.length === 0) {
+      if (call === 'getStepDetail') {
+        lines.push([call, `no successful reply (${String(ofCall.length)} failed)`])
+        misses.push(`${call} had no successful reply (${String(ofCall.length)} failed)`)
+      } else lines.push([call, ofCall.length === 0 ? 'no call: the first page held every row' : `no successful reply (${String(ofCall.length)} failed)`])
+      continue
+    }
+    const p95 = percentile(times, 0.95)
+    lines.push([call, `${String(times.length)} calls, p95 ${p95.toFixed(1)} ms, slowest ${Math.max(...times).toFixed(1)} ms (budget ${String(budget)} ms)`])
+    if (p95 > budget) misses.push(`${call} p95 ${p95.toFixed(0)} ms (budget ${String(budget)})`)
+  }
+  return { lines, misses }
+}
+
+/** The reader worker's V8 heap, and the largest working set held by the app processes. */
 async function memory(ctx: CheckContext): Promise<{ readonly processes: number; readonly heap: number | null }> {
   const script = `$all = Get-CimInstance Win32_Process; $ids = @(${String(ctx.pid)}); do { $n = $ids.Count; $ids += $all | Where-Object { $ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId } | ForEach-Object { $_.ProcessId } } while ($ids.Count -gt $n); ($all | Where-Object { $ids -contains $_.ProcessId } | Measure-Object -Property PrivatePageCount -Maximum).Maximum`
   const processes = Number(execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' }).trim())
+  const workers = ctx.page.workers()
+  const workerUrls = new Set(workers.map((worker) => worker.url()))
   let heap: number | null = null
-  for (const worker of ctx.page.workers()) {
-    const used: unknown = await worker.evaluate('performance.memory?.usedJSHeapSize ?? null')
-    if (typeof used === 'number') heap = Math.max(heap ?? 0, used)
+  const browser = ctx.page.context().browser()
+  if (browser !== null && workerUrls.size > 0) {
+    const cdp = await browser.newBrowserCDPSession()
+    try {
+      const { targetInfos } = await cdp.send('Target.getTargets')
+      const targets = targetInfos.filter((target) => (target.type === 'worker' || target.type === 'shared_worker') && workerUrls.has(target.url))
+      const responses: (Record<string, unknown> | null)[] = []
+      for (const [index, target] of targets.entries()) {
+        const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: false })
+        try {
+          const messageId = index + 1
+          const response = await new Promise<Record<string, unknown> | null>((resolve, reject) => {
+            const timer = setTimeout(() => {
+              cdp.off('Target.receivedMessageFromTarget', onMessage)
+              reject(new Error('Reader worker heap query timed out'))
+            }, 3000)
+            const onMessage = (event: { readonly sessionId: string; readonly message: string }): void => {
+              if (event.sessionId !== sessionId) return
+              let response: unknown
+              try {
+                response = JSON.parse(event.message)
+              } catch {
+                return
+              }
+              if (!isRecord(response) || response['id'] !== messageId) return
+              clearTimeout(timer)
+              cdp.off('Target.receivedMessageFromTarget', onMessage)
+              resolve(response)
+            }
+            cdp.on('Target.receivedMessageFromTarget', onMessage)
+            void cdp.send('Target.sendMessageToTarget', {
+              sessionId,
+              message: JSON.stringify({ id: messageId, method: 'Runtime.getHeapUsage' }),
+            }).catch((error: unknown) => {
+              clearTimeout(timer)
+              cdp.off('Target.receivedMessageFromTarget', onMessage)
+              reject(error)
+            })
+          })
+          responses.push(response)
+        } finally {
+          await cdp.send('Target.detachFromTarget', { sessionId })
+        }
+      }
+      heap = heapUsed(responses)
+    } finally {
+      await cdp.detach()
+    }
   }
   return { processes, heap }
 }
@@ -134,23 +299,35 @@ async function run(ctx: CheckContext): Promise<void> {
     // A run whose title no other run shares, opened the way a person opens one.
     await ctx.step('a run opens from Ctrl+K or its address and its river draws', async () => {
       const short = corpusRun(ctx, rows, 'river-short')
-      const t0 = await fromPalette(ctx, short)
-      if (t0 === null) {
+      const opened = await fromPalette(ctx, short)
+      if (opened === null) {
         ctx.info('open route', 'Ctrl+K did not list this run; opened it by its address to continue the perf phases')
         await openRiver(ctx, short.runId)
         return
       }
-      const frame = await riverFrameOf(ctx, short.runId, t0)
-      ctx.info('from Ctrl+K', `Enter to the first full frame ${(frame.at - t0).toFixed(0)} ms`)
+      const frame = await riverFrameOf(ctx, short.runId, opened.at)
+      ctx.info('from Ctrl+K', `Enter to the first full frame ${(frame.at - opened.at).toFixed(0)} ms`)
     })
   }
 
   await ctx.step('the largest transcript opens', async () => {
-    await open(ctx, 'largest', largest, BUDGET.largestReplyMs, misses)
+    const act = (): Promise<void> => open(ctx, 'largest', largest, [largest], BUDGET.largestReplyMs, misses, BUDGET.largestReplyMs)
+    if (ctx.args.includes('--profile')) await profiled(ctx, act)
+    else await act()
   })
   await ctx.step('a median run opens', async () => {
-    await open(ctx, 'median', medianBySteps(rows.filter((r) => r.steps > 0)), BUDGET.medianReplyMs, misses)
+    // The palette lists a few runs per title query: it opens whichever run of the median's shape it lists.
+    const median = medianBySteps(rows.filter((r) => r.steps > 0))
+    await open(ctx, 'median', median, lookalikes(rows, median), BUDGET.medianReplyMs, misses)
   })
+
+  if (ctx.args.includes('--open-only')) {
+    await ctx.step('screenshot of the opened run', async () => {
+      await ctx.screenshot('record-perf-open-only')
+    })
+    if (misses.length > 0) throw new Error(`Over budget: ${misses.join('; ')}`)
+    return
+  }
 
   const busiest = most(rows, (r) => r.steps)
   // Every page asked for from here on counts: playing pages the table as it goes.
@@ -201,10 +378,7 @@ async function run(ctx: CheckContext): Promise<void> {
         }
       }],
     ]
-    // The display may refresh slower than 60 Hz: two idle seconds say what a frame can be here.
-    const idle = await timed(ctx, () => sleep(2000))
-    const allowed = Math.max(BUDGET.frameP95Ms, idle.p95 + 0.5)
-    ctx.info('idle', `${timingText(idle)}; a phase may take up to ${allowed.toFixed(1)} ms at p95`)
+    ctx.info('frame target', `at least 60 fps; frame p95 ≤ ${String(BUDGET.frameP95Ms)} ms`)
     for (const [name, act] of phases) {
       let t: Awaited<ReturnType<typeof timed>> | undefined
       const measure = async (): Promise<void> => {
@@ -213,8 +387,8 @@ async function run(ctx: CheckContext): Promise<void> {
       if (name === 'play at 8×' && ctx.args.includes('--profile')) await profiled(ctx, measure)
       else await measure()
       if (t === undefined) throw new Error(`${name}: nothing was timed`)
-      ctx.info(name, timingText(t))
-      if (!(t.p95 <= allowed)) misses.push(`${name} frame p95 ${t.p95.toFixed(1)} ms (budget ${allowed.toFixed(1)})`)
+      ctx.info(name, `${timingText(t)}; target at least 60 fps and frame p95 ≤ ${String(BUDGET.frameP95Ms)} ms`)
+      misses.push(...frameMisses(name, t))
     }
   })
 
@@ -238,16 +412,9 @@ async function run(ctx: CheckContext): Promise<void> {
       await sleep(120)
     }
     const got = [...(await calls(ctx, pagesSince)).filter((c) => c['call'] === 'getRecordSteps'), ...(await calls(ctx, since)).filter((c) => c['call'] === 'getStepDetail')]
-    for (const [call, budget] of [['getRecordSteps', BUDGET.stepsP95Ms], ['getStepDetail', BUDGET.detailP95Ms]] as const) {
-      const times = got.filter((c) => c['call'] === call && c['ok'] === true).map((c) => num(c['ms']))
-      if (times.length === 0) {
-        ctx.info(call, 'no call: the first page held every row')
-        continue
-      }
-      const p95 = percentile(times, 0.95)
-      ctx.info(call, `${String(times.length)} calls, p95 ${p95.toFixed(1)} ms, slowest ${Math.max(...times).toFixed(1)} ms (budget ${String(budget)} ms)`)
-      if (p95 > budget) misses.push(`${call} p95 ${p95.toFixed(0)} ms (budget ${String(budget)})`)
-    }
+    const api = apiMisses(got, { getRecordSteps: BUDGET.stepsP95Ms, getStepDetail: BUDGET.detailP95Ms })
+    for (const [call, line] of api.lines) ctx.info(call, line)
+    misses.push(...api.misses)
   })
 
   await ctx.step('memory after the four largest runs in a row', async () => {
@@ -256,9 +423,8 @@ async function run(ctx: CheckContext): Promise<void> {
     const note = await stream.until('records-held', () => stream.notes.filter((n) => n.detail['kind'] === 'records-held').at(-1))
     const held = Array.isArray(note.detail['runIds']) ? note.detail['runIds'].length : 0
     const m = await memory(ctx)
-    ctx.info('held', `${String(held)} runs held, ${mb(num(note.detail['bytes']))} of files; ${m.heap === null ? 'the worker reports no heap' : `reader worker heap ${mb(m.heap)}`}; largest app process ${mb(m.processes)} private`)
-    const judged = m.heap ?? m.processes
-    if (judged > BUDGET.memoryBytes) misses.push(`${m.heap === null ? 'largest process' : 'reader heap'} ${mb(judged)} (budget 1,000 MB)`)
+    ctx.info('held', `${String(held)} runs held, ${mb(num(note.detail['bytes']))} of files; ${m.heap === null ? 'reader worker heap unavailable' : `reader worker heap ${mb(m.heap)}`}; largest app process ${mb(m.processes)} private (reader heap target < ${mb(BUDGET.memoryBytes)})`)
+    misses.push(...heapMisses(m.heap, BUDGET.memoryBytes))
   })
 
   if (misses.length > 0) throw new Error(`Over budget: ${misses.join('; ')}`)
@@ -266,7 +432,7 @@ async function run(ctx: CheckContext): Promise<void> {
 
 export default defineCheck({
   description: 'The record page measured: open times with progress, frame times in five phases, reply times and memory after the four largest runs.',
-  flags: ['--spec-dataset', '--profile'],
+  flags: ['--spec-dataset', '--profile', '--open-only'],
   prepare: prepareRecord,
   run,
 })
