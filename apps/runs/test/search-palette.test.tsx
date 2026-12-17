@@ -645,7 +645,7 @@ function appClient(view: IndexView, answer: (request: SearchRequest) => SearchRe
   const searches: SearchRequest[] = []
   const recordRequests: string[] = []
   const ok = <T,>(value: T): Promise<Reply<T>> => Promise.resolve({ ok: true, value, meta: META })
-  const sources: SourcesView = { sourceLabelCount: 1, sources: [], storagePolicy: { keepCopy: false, excludePatterns: [], estimatedCopyBytes: 0, storedCopyBytes: 0 } }
+  const sources: SourcesView = { sourceLabelCount: 1, sources: [], storedCopyBytesBySource: {}, storagePolicy: { keepCopy: false, excludePatterns: [], estimatedCopyBytes: 0, storedCopyBytes: 0 } }
   const client = {
     getIndexView: (request: IndexViewRequest) => {
       indexRequests.push(request)

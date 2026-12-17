@@ -72,6 +72,7 @@ export function readerClient(transport: Transport): ReaderClient {
     rescanSources: (params, options) => request('rescanSources', params, options),
     cancelScan: (params, options) => request('cancelScan', params, options),
     getScanStatus: (params, options) => request('getScanStatus', params, options),
+    previewStoragePolicy: (params, options) => request('previewStoragePolicy', params, options),
     setStoragePolicy: (params, options) => request('setStoragePolicy', params, options),
     subscribe(handler) {
       subscribers.add(handler)

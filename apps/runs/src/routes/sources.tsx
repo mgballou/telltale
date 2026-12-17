@@ -14,6 +14,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { SourcesTable } from '@/components/SourcesTable'
+import { StoragePanel } from '@/components/storage/StoragePanel'
 
 import type { ApiError, ReaderClient, ReaderEvent, SourcesView } from '../reader/api'
 import { normalizedRoot } from '../reader/sources/id'
@@ -146,6 +147,8 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
   const [rescanAllAsked, setRescanAllAsked] = useState(false)
   const [rescanning, setRescanning] = useState<ReadonlySet<SourceId>>(new Set())
   const [adding, setAdding] = useState(false)
+  const [copyProgress, setCopyProgress] = useState<{ readonly bytesDone: number; readonly bytesTotal: number } | null>(null)
+  const [copyError, setCopyError] = useState<string | null>(null)
   const [now, setNow] = useState(clock)
   const rootErrors = useRootErrors(client)
   const [refreshKey, setRefreshKey] = useState(0)
@@ -208,6 +211,16 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
           return
         case 'sources-changed':
         case 'index-changed':
+          setCopyProgress(null)
+          refresh()
+          return
+        case 'copy-progress':
+          setCopyError(null)
+          setCopyProgress({ bytesDone: event.bytesDone, bytesTotal: event.bytesTotal })
+          return
+        case 'copy-failed':
+          setCopyProgress(null)
+          setCopyError(event.why)
           refresh()
           return
         default:
@@ -319,9 +332,25 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
           progress={scan.progress}
           rootErrors={rootErrors}
           rescanning={rescanning}
+          storedCopyBytesBySource={view?.storedCopyBytesBySource ?? {}}
           now={now}
         />
       </div>
+
+      <StoragePanel
+        // No write before the saved policy arrives: a write now would send the empty fallback list.
+        client={view === null ? null : client}
+        keepCopy={view?.storagePolicy.keepCopy ?? false}
+        excludePatterns={view?.storagePolicy.excludePatterns ?? []}
+        estimatedCopyBytes={view?.storagePolicy.estimatedCopyBytes ?? 0}
+        storedCopyBytes={view?.storagePolicy.storedCopyBytes ?? 0}
+        copyProgress={copyProgress}
+        copyError={copyError}
+        onSaved={() => {
+          setCopyError(null)
+          refresh()
+        }}
+      />
 
       <footer className="mt-auto px-1 pt-10 font-sans text-body text-rx-dim" data-testid="sources-footer">
         {SOURCES_FOOTER}
