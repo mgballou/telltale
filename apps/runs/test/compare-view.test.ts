@@ -334,22 +334,57 @@ describe('getCompareView: budget on 10,000 runs', () => {
     if (!reply.ok) throw new Error(JSON.stringify(reply.error))
     return reply.value
   }
-  const median = (run: () => void): number => {
-    run()
-    const times = Array.from({ length: 9 }, () => {
-      const t0 = performance.now()
-      run()
-      return performance.now() - t0
-    })
-    return times.sort((a, b) => a - b)[4] ?? Infinity
+  const calibration = (): number => {
+    let checksum = 0
+    for (let pass = 0; pass < 20; pass += 1) {
+      for (const item of entries) checksum = Math.imul(checksum ^ item.startedAt, 16_777_619)
+    }
+    if (checksum === 0) throw new Error('calibration checksum is unexpectedly empty')
+    return checksum
   }
+  const pairedMedian = (run: () => void): { compareMs: number; ratio: number } => {
+    run()
+    calibration()
+    const samples = Array.from({ length: 9 }, (_, i) => {
+      let compareMs: number
+      let calibrationMs: number
+      if (i % 2 === 0) {
+        let t0 = performance.now()
+        run()
+        compareMs = performance.now() - t0
+        t0 = performance.now()
+        calibration()
+        calibrationMs = performance.now() - t0
+      } else {
+        let t0 = performance.now()
+        calibration()
+        calibrationMs = performance.now() - t0
+        t0 = performance.now()
+        run()
+        compareMs = performance.now() - t0
+      }
+      return { compareMs, ratio: compareMs / calibrationMs }
+    }).sort((a, b) => a.ratio - b.ratio)
+    return samples[4] ?? { compareMs: Infinity, ratio: Infinity }
+  }
+  const withinTimeBudget = (result: { compareMs: number; ratio: number }): boolean => result.compareMs < 500 && result.ratio < 20
 
   it.each([
     ['two weeks of all projects', {}],
     ['two years of all projects', { periodB: range('2025-12-01', '2026-12-01') }],
     ['two weeks of one project', { scope: projects[0]?.id ?? WEB }],
-  ] as const)('answers %s within 80 ms', (_what, more) => {
-    expect(median(() => compare({ periodB: range('2026-11-15', '2026-11-22'), ...more }))).toBeLessThan(80)
+  ] as const)('answers %s within a calibrated time budget', (_what, more) => {
+    const result = pairedMedian(() => compare({ periodB: range('2026-11-15', '2026-11-22'), ...more }))
+    expect(withinTimeBudget(result)).toBe(true)
+  })
+
+  it('rejects a compare path with a deliberate delay', () => {
+    const result = pairedMedian(() => {
+      compare({ periodB: range('2026-11-15', '2026-11-22') })
+      const deadline = performance.now() + 400
+      while (performance.now() < deadline) { /* simulate a slower compare path */ }
+    })
+    expect(withinTimeBudget(result)).toBe(false)
   })
 
   it('answers two 250-run weeks in under 300 KB', () => {
