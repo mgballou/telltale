@@ -39,7 +39,7 @@ function checkedChunkBytes(value: number): number {
  * so multi-byte characters split across chunk boundaries never break.
  */
 export async function* readLineRanges(
-  files: FileAccess,
+  files: Pick<FileAccess, 'readRange'>,
   path: AbsPath,
   from: number,
   options: ReadLinesOptions | undefined,
