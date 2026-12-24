@@ -1613,6 +1613,43 @@ describe('ScanIndex: galaxy layout', () => {
   const putLive = (files: MemoryFileAccess): void => {
     newProjectRun(files, LIVE)
   }
+  it.each(
+    (['claude_code', 'codex', 'mixed'] as const).flatMap((runner) =>
+      (['incremental', 'full'] as const).map((mode) => ({ runner, mode })),
+    ),
+  )('holds slots after a failed $runner root listing during a scan in $mode mode even if the root returns', async ({ runner, mode }) => {
+    const files = tree()
+    const root = runner === 'codex' ? CODEX_ROOT : CLAUDE_ROOT
+    const affected = source('affected', runner, root)
+    const sources = runner === 'codex' ? [...CLAUDE, affected] : [affected]
+    anchorRun(files)
+    if (runner === 'codex') await newCodexProjectRun(files, LIVE, '00000000-0000-4000-8000-0000000009f1')
+    else putLive(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await index.update(files, host(), sources, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    const center = slotOf(index, LIVE)
+    expect(center).toBeDefined()
+    expect(center).not.toEqual(ORIGIN)
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+    files.remove(anchorFile)
+
+    // The listing saw a missing root. Later calls see the restored directory.
+    const interrupted = failing(files, { list: (path) => (path === root ? FileAccessError.notFound(path) : null) })
+    const result = await index.update(interrupted, host(), sources, { now: T0, mode, verifyCopyContents: false })
+    expect(result.problems).toContainEqual({
+      sourceId: affected.id,
+      path: root,
+      problem: { kind: 'unreadable', reason: 'not-found' },
+    })
+    expect(slotOf(index, LIVE)).toEqual(center)
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+
+    const reloaded = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    await reloaded.update(files, host(), sources, { now: T0, mode, verifyCopyContents: false })
+    expect(centers(reloaded)[LIVE]).toEqual(center)
+    expect(slotOf(reloaded, ANCHOR)).toBeUndefined()
+  })
+
   const AGY_PROJECT = '/home/dev/projects/agy-only'
   const agyHost = (): ScanHost => ({
     ...host(),

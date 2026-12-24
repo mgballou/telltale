@@ -491,7 +491,7 @@ class Discovery {
   readonly source: Source
   readonly problems: FileProblemReport[]
   readonly signal: AbortSignal | undefined
-  /** Folders that are there but could not be listed. */
+  /** Folder listings reported as failures, including a missing source root. */
   readonly unlisted: AbsPath[] = []
 
   /* Plain fields, not parameter properties: Node's type stripping, which app-check uses, refuses those. */
@@ -1682,6 +1682,8 @@ class SourceScan {
     }
     for (const path of this.#unreadable) await this.#holdBack(path)
     this.#emit(true)
+    // A root can be reachable again at the final stat even though discovery missed its logs.
+    if (discovery.unlisted.length > 0) return false
     if (this.#unreached.size > 0 || this.#misfiled || this.options.partial === true) return false
     if (this.#agyRead !== null && (await this.#agyRead).unread) return false
     return this.#hasRoot()
