@@ -2,13 +2,12 @@
  * The storage folder: copies log files into it, says which stored copies a never-copy pattern
  * matches, and deletes them. Every path goes through `guard.ts`.
  *
- * - A file is listed in the manifest before its first byte is written, so a delete can reach
- *   anything a stopped or crashed copy left behind.
- * - A file is written as `<name>.partial` and renamed when whole, so a half copy is never read
- *   or counted.
+ * - New paths are recorded for cleanup before the first byte is written. Replacements
+ *   use fresh paths, and a single manifest rename publishes the run.
+ * - A run is verified again after staging. Any failed check leaves its committed files alone.
  * - A copy takes the bytes the index has read, and no more: a line written since the last scan
  *   has not been checked against the never-copy patterns.
- * - Copies and deletes run one at a time.
+ * - Within one process, copies and deletes sharing a storage root run one at a time.
  *
  * Pure: the disk comes in as a `StorageDisk`, the logs as a `FileAccess`, the clock as an
  * option.
@@ -20,15 +19,16 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import { claudeMetaPathOf } from '../claude-head.js'
 import { CoreError } from '../errors.js'
 import type { DirEntry, FileAccess, FileStat } from '../file-access.js'
-import type { AbsPath, Instant, RunId } from '../primitives.js'
+import type { AbsPath, RunId } from '../primitives.js'
+import { instant } from '../primitives.js'
 import type { ScanIndexSnapshot } from '../scan-index.js'
 import type { StorageDisk } from './disk.js'
 import { guardedPath, removeStoredFile, StorageGuardError, storedParts } from './guard.js'
 import type { StoredCopy } from './manifest.js'
 import { decodeManifest, encodeManifest, MANIFEST_NAME, PARTIAL } from './manifest.js'
 import { neverCopyMatcher } from './patterns.js'
-import type { CopyFile, CopyPlan, CopyTally } from './plan.js'
-import { runsOf } from './plan.js'
+import type { CopyCheck, CopyFile, CopyPlan, CopyTally } from './plan.js'
+import { logMatches, runsOf } from './plan.js'
 
 /** The storage folder is full, unwritable, or holds a list this cannot read. */
 export class StorageError extends CoreError {
@@ -77,16 +77,23 @@ export interface MatchedCopies extends CopyTally {
 }
 
 interface Job {
-  readonly row: StoredCopy & { readonly copyDigest: string }
-  readonly sourceSizeBytes: number
-  /** The row as it was, when a whole copy is being replaced. */
-  readonly previous: StoredCopy | null
+  readonly row: StoredCopy
+  readonly check: CopyCheck
+  readonly write: boolean
+  readonly previous: StoredCopy | undefined
+}
+
+interface Group {
+  readonly jobs: Job[]
+  readonly checks: CopyCheck[]
 }
 
 /** A Claude Code sub-agent's transcript, which has a meta file beside it. */
 const SUB_AGENT = /[\\/]subagents[\\/]agent-[^\\/]+\.jsonl$/
 
 const keyOf = (path: string): string => path.replaceAll('\\', '/')
+
+const mutations = new Map<string, Promise<unknown>>()
 
 const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.message : String(thrown))
 
@@ -103,11 +110,13 @@ async function writing<T>(step: () => Promise<T>): Promise<T> {
 export class CopyStore {
   readonly #disk: StorageDisk
   readonly #root: AbsPath
-  /** By original path. */
-  readonly #rows = new Map<string, StoredCopy>()
+  /** Committed manifest rows, by original path. */
+  #rows = new Map<string, StoredCopy>()
+  /** Committed copies that failed this handle's disk check. */
+  #unavailable = new Set<StoredCopy>()
   /** Folders of the originals, rebuilt after a change. */
   #folders: ReadonlyMap<string, ReadonlyMap<string, boolean>> | null = null
-  #last: Promise<unknown> = Promise.resolve()
+  #cleanup: readonly string[] = []
 
   private constructor(disk: StorageDisk, root: AbsPath) {
     this.#disk = disk
@@ -122,28 +131,42 @@ export class CopyStore {
     const store = new CopyStore(disk, root)
     const list = await guardedPath(disk, root, MANIFEST_NAME)
     if (list.entry === null) return store
-    const rows = decodeManifest(await disk.readRange(list.path, 0, list.entry.sizeBytes))
-    if (rows === null) throw new StorageError(`The storage folder's ${MANIFEST_NAME} could not be read.`)
-    for (const row of rows) storedParts(row.stored)
-    for (const row of rows) {
+    const manifest = decodeManifest(await disk.readRange(list.path, 0, list.entry.sizeBytes))
+    if (manifest === null) throw new StorageError(`The storage folder's ${MANIFEST_NAME} could not be read.`)
+    const reserved = new Set([MANIFEST_NAME, ...manifest.copies.map((row) => row.stored)]
+      .flatMap((path) => [path, path + PARTIAL]).map((path) => keyOf(path).toLowerCase()))
+    for (const target of manifest.cleanup) {
+      storedParts(target)
+      if (reserved.has(keyOf(target).toLowerCase())) {
+        throw new StorageGuardError(target, 'which is still in use')
+      }
+    }
+    store.#cleanup = manifest.cleanup
+    for (const row of manifest.copies) storedParts(row.stored)
+    for (const row of manifest.copies) {
+      store.#rows.set(keyOf(row.original), row)
+      if (!row.complete) continue
       const found = await guardedPath(disk, root, row.stored).catch(() => null)
-      // A rename is whole or not at all, but a replacement is not committed until its new
-      // manifest row is saved. Keep an interrupted replacement incomplete on reopen.
-      const complete = row.complete && found?.entry?.kind === 'file' && found.entry.sizeBytes === row.sizeBytes
-      store.#rows.set(keyOf(row.original), { ...row, complete })
+      if (found?.entry?.kind !== 'file' || found.entry.sizeBytes !== row.sizeBytes) {
+        store.#unavailable.add(row)
+      }
     }
     return store
   }
 
+  #isAvailable(row: StoredCopy): boolean {
+    return row.complete && !this.#unavailable.has(row)
+  }
+
   /** Every file listed, whole or not. */
   copies(): readonly StoredCopy[] {
-    return [...this.#rows.values()]
+    return [...this.#rows.values()].map((row) => this.#unavailable.has(row) ? { ...row, complete: false } : row)
   }
 
   /** `StoragePolicy.storedCopyBytes`: the bytes of the whole copies. */
   get storedCopyBytes(): number {
     let bytes = 0
-    for (const row of this.#rows.values()) if (row.complete) bytes += row.sizeBytes
+    for (const row of this.#rows.values()) if (this.#isAvailable(row)) bytes += row.sizeBytes
     return bytes
   }
 
@@ -152,7 +175,7 @@ export class CopyStore {
   /** The whole copy of `original`, or `null`. */
   copyOf(original: AbsPath): StoredCopy | null {
     const row = this.#rows.get(keyOf(original))
-    return row?.complete === true ? row : null
+    return row !== undefined && this.#isAvailable(row) ? row : null
   }
 
   /** What the copies' originals held in `dir`, or `null` when none was under it. */
@@ -175,7 +198,7 @@ export class CopyStore {
   #foldersOf(): ReadonlyMap<string, ReadonlyMap<string, boolean>> {
     const folders = new Map<string, Map<string, boolean>>()
     for (const row of this.#rows.values()) {
-      if (!row.complete) continue
+      if (!this.#isAvailable(row)) continue
       const parts = keyOf(row.original).split('/')
       for (let i = parts.length - 1; i > 0; i -= 1) {
         const dir = parts.slice(0, i).join('/')
@@ -199,163 +222,173 @@ export class CopyStore {
   }
 
   async #copy(files: FileAccess, plan: CopyPlan, options: CopyOptions): Promise<CopyResult> {
-    const skipped: SkippedFile[] = []
-    const jobs = await this.#jobs(files, plan, skipped, options.signal)
-    // Listed before written.
-    for (const job of jobs) this.#set(job.row)
-    await this.#save()
-
-    const bytesTotal = jobs.reduce((n, j) => n + j.row.sizeBytes, 0)
+    const skipped: SkippedFile[] = (plan.unread ?? []).map((original) => ({ original, why: 'unreadable' }))
+    const groups = await this.#jobs(plan)
+    const bytesTotal = [...groups.values()].flatMap((group) => group.jobs).reduce((sum, job) => sum + (job.write ? job.row.sizeBytes : 0), 0)
     const progress = this.#progress(bytesTotal, options)
     progress.start()
     let copiedFiles = 0
     let copiedBytes = 0
     let done = 0
-    const landed = new Set<string>()
-    try {
-      for (const job of jobs) {
-        options.signal?.throwIfAborted()
-        const why = await this.#copyOne(files, job.row, options, (bytes) => {
-          progress.at(done + bytes)
-        }, () => landed.add(keyOf(job.row.original)), job.sourceSizeBytes)
-        done += job.row.sizeBytes
-        if (why === null) {
-          this.#set({ ...job.row, complete: true })
-          copiedFiles += 1
-          copiedBytes += job.row.sizeBytes
-        } else {
-          skipped.push({ original: job.row.original, why })
+    for (const { jobs, checks } of groups.values()) {
+      options.signal?.throwIfAborted()
+      const writes = jobs.filter((job) => job.write)
+      const rows = new Map(this.#rows)
+      if (writes.length > 0) {
+        await this.#save(this.#rows, writes.flatMap(({ row }) => [row.stored + PARTIAL, row.stored]))
+        try {
+          const failed = await this.#stageRun(files, checks, writes, options, (bytes) => {
+            progress.at(done + bytes)
+          })
+          if (failed === null) {
+            for (const job of jobs) rows.set(keyOf(job.row.original), job.row)
+            await this.#save(rows, writes.flatMap(({ previous }) => previous === undefined ? [] : [previous.stored]))
+            copiedFiles += writes.length
+            copiedBytes += writes.reduce((sum, job) => sum + job.row.sizeBytes, 0)
+          } else {
+            skipped.push(failed)
+            for (const { row } of writes) {
+              if (row.original !== failed.original) skipped.push({ original: row.original, why: 'changed' })
+            }
+          }
+        } catch (error) {
+          // If cleanup is also refused, the committed manifest still names those paths.
+          await this.#clearPending().catch(() => undefined)
+          throw error
         }
-        if (options.clock === undefined) progress.at(done)
+        await this.#clearPending()
+        done += writes.reduce((sum, job) => sum + job.row.sizeBytes, 0)
+        progress.at(done)
+      } else if (jobs.some(({ row, previous }) => previous !== undefined &&
+        (row.runId !== previous.runId || row.cwds.length !== previous.cwds.length))) {
+        for (const job of jobs) rows.set(keyOf(job.row.original), job.row)
+        await this.#save(rows, [])
       }
-    } finally {
-      // A new file that never landed leaves the list; a replacement stays listed as incomplete.
-      for (const job of jobs) {
-        if (job.previous !== null && !landed.has(keyOf(job.row.original))) {
-          this.#set(job.previous)
-          continue
-        }
-        if (job.previous !== null || this.copyOf(job.row.original) !== null) continue
-        // Anything already at its name stays listed, so a delete can still reach it.
-        const found = await guardedPath(this.#disk, this.#root, job.row.stored).catch(() => null)
-        if (found !== null && found.entry === null) this.#delete(job.row.original)
-      }
-      await this.#save()
     }
     await progress.end()
     return { copiedFiles, copiedBytes, skipped }
   }
 
-  /** The files to write: those missing or whose committed version differs from the plan. */
-  async #jobs(files: FileAccess, plan: CopyPlan, skipped: SkippedFile[], signal: AbortSignal | undefined): Promise<readonly Job[]> {
-    const taken = new Map([...this.#rows.values()].map((r) => [r.stored.toLowerCase(), keyOf(r.original)]))
-    /** Two originals that differ only by case would share one file on a Windows disk. */
-    const place = (original: AbsPath, wanted: string): string => {
-      const held = this.#rows.get(keyOf(original))
-      if (held !== undefined) return held.stored
+  async #jobs(plan: CopyPlan): Promise<Map<string, Group>> {
+    const groups = new Map<string, Group>()
+    const pathKey = (path: string): string => keyOf(path).toLowerCase()
+    const listed = [MANIFEST_NAME, ...[...this.#rows.values()].map((row) => row.stored)]
+    const taken = new Set(listed.flatMap((path) => [pathKey(path), pathKey(path + PARTIAL)]))
+    const free = async (stored: string): Promise<boolean> => {
+      for (const path of [stored, stored + PARTIAL]) {
+        if (taken.has(pathKey(path))) return false
+        const found = await writing(() => guardedPath(this.#disk, this.#root, path))
+        if (found.entry !== null) return false
+      }
+      return true
+    }
+    const place = async (wanted: string): Promise<string> => {
       let stored = wanted
-      for (let n = 2; (taken.get(stored.toLowerCase()) ?? keyOf(original)) !== keyOf(original); n += 1) {
+      for (let n = 2; !await free(stored); n += 1) {
         stored = wanted.replace(/(\.meta\.json|\.[^./]*)?$/, (ext) => `~${String(n)}${ext}`)
       }
-      taken.set(stored.toLowerCase(), keyOf(original))
+      taken.add(pathKey(stored))
+      taken.add(pathKey(stored + PARTIAL))
       return stored
     }
-
-    const jobs: Job[] = []
-    const consider = async (file: CopyFile, original: AbsPath, stored: string, indexed: { readonly sizeBytes: number; readonly sourceSizeBytes?: number; readonly mtimeMs: Instant | null; readonly copyDigest: string | null }): Promise<void> => {
-      signal?.throwIfAborted()
-      const held = this.#rows.get(keyOf(original))
-      // Folders only add up: a copy still holds what it held when the index knew more.
-      const cwds = [...new Set([...(held?.cwds ?? []), ...file.cwds])]
-      const about = { original, sourceId: file.sourceId, runner: file.runner, runId: file.runId ?? held?.runId ?? null, cwds }
-      if (indexed.copyDigest === null) {
-        skipped.push({ original, why: 'changed' })
-        return
+    const consider = async (group: Group, file: CopyFile, stored: string, check: CopyCheck): Promise<void> => {
+      const { original, sizeBytes, mtimeMs, copyDigest } = check
+      const previous = this.#rows.get(keyOf(original))
+      const cwds = [...new Set([...(previous?.cwds ?? []), ...file.cwds])]
+      const runId = file.runId ?? previous?.runId ?? null
+      const write = previous === undefined || !this.#isAvailable(previous) || previous.sizeBytes !== sizeBytes ||
+        previous.mtimeMs !== mtimeMs || previous.copyDigest !== copyDigest
+      const row: StoredCopy = {
+        original, sourceId: file.sourceId, runner: file.runner, runId, cwds, complete: true,
+        stored: write ? await place(stored) : previous.stored,
+        sizeBytes, mtimeMs: mtimeMs ?? instant(0), ...(copyDigest === null ? {} : { copyDigest }),
       }
-      if (held?.complete === true && held.sizeBytes === indexed.sizeBytes &&
-          held.mtimeMs === indexed.mtimeMs && held.copyDigest === indexed.copyDigest) {
-        this.#set({ ...held, ...about })
-        return
-      }
-      let info: FileStat | null
-      try {
-        info = await files.stat(original)
-      } catch {
-        skipped.push({ original, why: 'unreadable' })
-        return
-      }
-      if (info === null || info.isDirectory) {
-        skipped.push({ original, why: 'gone' })
-        return
-      }
-      const sourceSizeBytes = indexed.sourceSizeBytes ?? indexed.sizeBytes
-      if (info.sizeBytes !== sourceSizeBytes || (indexed.mtimeMs !== null && info.mtimeMs !== indexed.mtimeMs)) {
-        skipped.push({ original, why: 'changed' })
-        return
-      }
-      jobs.push({
-        row: {
-          ...about, stored: place(original, stored), sizeBytes: indexed.sizeBytes,
-          mtimeMs: indexed.mtimeMs ?? info.mtimeMs, copyDigest: indexed.copyDigest, complete: false,
-        },
-        sourceSizeBytes,
-        previous: held?.complete === true ? held : null,
-      })
+      group.jobs.push({ row, check, write, previous })
+      group.checks.push(check)
     }
-
     for (const file of plan.files) {
-      await consider(file, file.original, file.stored, file)
-      if (file.runner === 'claude_code' && SUB_AGENT.test(file.original)) {
-        const meta = claudeMetaPathOf(file.original)
-        if (file.metaBytes > 0) await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, { sizeBytes: file.metaBytes, mtimeMs: file.metaMtimeMs, copyDigest: file.metaDigest })
+      const key = file.runId ?? this.#rows.get(keyOf(file.original))?.runId ?? file.original
+      const group = groups.get(key) ?? { jobs: [], checks: [] }
+      groups.set(key, group)
+      await consider(group, file, file.stored, file)
+      if (file.runner === 'claude_code' && SUB_AGENT.test(file.original) && file.metaBytes > 0) {
+        await consider(group, file, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, {
+          original: claudeMetaPathOf(file.original),
+          sizeBytes: file.metaBytes, mtimeMs: file.metaMtimeMs, copyDigest: file.metaDigest,
+        })
       }
+      group.checks.push(...file.metadataChecks ?? [])
     }
-    return jobs
+    return groups
   }
 
-  /** Writes one file; says why it was passed over, or `null` when it landed. */
-  async #copyOne(files: FileAccess, row: Job['row'], options: CopyOptions, onBytes: (bytes: number) => void, onLanded: () => void, sourceSizeBytes: number): Promise<'changed' | 'unreadable' | null> {
-    const chunk = options.chunkBytes ?? COPY_CHUNK_BYTES
-    const partial = `${row.stored}${PARTIAL}`
-    const temp = await writing(() => guardedPath(this.#disk, this.#root, partial, true))
-    let landed = false
-    try {
-      await writing(async () => {
-        if (temp.entry !== null) await this.#disk.removeFile(temp.path)
-        await this.#disk.create(temp.path, new Uint8Array(0))
-      })
-      const initial = await files.stat(row.original).catch(() => null)
-      if (initial === null || initial.isDirectory || initial.sizeBytes !== sourceSizeBytes || initial.mtimeMs !== row.mtimeMs) return 'changed'
-      const hash = sha256.create()
-      let offset = 0
-      while (offset < row.sizeBytes) {
-        options.signal?.throwIfAborted()
-        let bytes: Uint8Array
-        try {
-          bytes = await files.readRange(row.original, offset, Math.min(chunk, row.sizeBytes - offset))
-        } catch {
-          return 'unreadable'
-        }
-        if (bytes.length === 0) return 'changed'
-        hash.update(bytes)
+  async #stageRun(files: FileAccess, checks: readonly CopyCheck[], writes: readonly Job[], options: CopyOptions, onBytes: (bytes: number) => void): Promise<SkippedFile | null> {
+    let done = 0
+    for (const job of writes) {
+      const temp = await writing(() => guardedPath(this.#disk, this.#root, job.row.stored + PARTIAL, true))
+      await writing(() => this.#disk.create(temp.path, new Uint8Array(0)))
+      const failure = await this.#verify(files, job.check, options, async (bytes, offset) => {
         await writing(() => this.#disk.append(temp.path, bytes))
-        offset += bytes.length
-        onBytes(offset)
-      }
-      options.signal?.throwIfAborted()
-      if (bytesToHex(hash.digest()) !== row.copyDigest) return 'changed'
-      const finalInfo = await files.stat(row.original).catch(() => null)
-      if (finalInfo === null || finalInfo.isDirectory || finalInfo.sizeBytes !== initial.sizeBytes || finalInfo.mtimeMs !== initial.mtimeMs) return 'changed'
+        onBytes(done + offset)
+      })
+      if (failure !== null) return failure
+      done += job.row.sizeBytes
       await writing(async () => {
-        const final = await guardedPath(this.#disk, this.#root, row.stored)
+        const final = await guardedPath(this.#disk, this.#root, job.row.stored)
         await this.#disk.rename(temp.path, final.path)
       })
-      landed = true
-      onLanded()
-      return null
-    } finally {
-      if (!landed) await this.#disk.removeFile(temp.path).catch(() => undefined)
     }
+    // Include siblings whose saved copies already match the plan, and check the sources
+    // again after staging the last sibling. The source filesystem supplies no snapshot.
+    for (const check of checks) {
+      const failure = await this.#verify(files, check, options)
+      if (failure !== null) return failure
+    }
+    for (const check of checks) {
+      const failure = await this.#checkStat(files, check)
+      if (failure !== null) return failure
+    }
+    options.signal?.throwIfAborted()
+    return null
+  }
+
+  async #checkStat(files: FileAccess, { original, sizeBytes, sourceSizeBytes, mtimeMs }: CopyCheck): Promise<SkippedFile | null> {
+    let info: FileStat | null
+    try {
+      info = await files.stat(original)
+    } catch {
+      return { original, why: 'unreadable' }
+    }
+    if (mtimeMs === null && sizeBytes === 0 && (info === null || info.isDirectory || info.sizeBytes === 0)) return null
+    if (info === null || info.isDirectory) return { original, why: 'gone' }
+    if (info.sizeBytes !== (sourceSizeBytes ?? sizeBytes) || (mtimeMs !== null && info.mtimeMs !== mtimeMs)) {
+      return { original, why: 'changed' }
+    }
+    return null
+  }
+
+  async #verify(files: FileAccess, check: CopyCheck, options: CopyOptions, append?: (bytes: Uint8Array, offset: number) => Promise<void>): Promise<SkippedFile | null> {
+    options.signal?.throwIfAborted()
+    const { original, sizeBytes, copyDigest } = check
+    const failure = await this.#checkStat(files, check)
+    if (failure !== null) return failure
+    const hash = sha256.create()
+    let offset = 0
+    while (offset < sizeBytes) {
+      options.signal?.throwIfAborted()
+      let bytes: Uint8Array
+      try {
+        bytes = await files.readRange(original, offset, Math.min(options.chunkBytes ?? COPY_CHUNK_BYTES, sizeBytes - offset))
+      } catch {
+        return { original, why: 'unreadable' }
+      }
+      if (bytes.length === 0 || bytes.length > sizeBytes - offset) return { original, why: 'changed' }
+      hash.update(bytes)
+      offset += bytes.length
+      await append?.(bytes, offset)
+    }
+    if (bytesToHex(hash.digest()) !== copyDigest) return { original, why: 'changed' }
+    return this.#checkStat(files, check)
   }
 
   #progress(bytesTotal: number, options: CopyOptions): { start(): void; at(bytesDone: number): void; end(): Promise<void> } {
@@ -409,16 +442,11 @@ export class CopyStore {
       if (matches(row.original) || row.cwds.some(matches)) units.add(unitOf(row))
     }
     for (const log of snapshot?.files ?? []) {
-      const metaMatches =
-        log.runner === 'claude_code' &&
-        log.isSubAgentFile &&
-        log.metaBytes > 0 &&
-        matches(claudeMetaPathOf(log.path))
-      if (!matches(log.path) && !log.cwds.some(matches) && !metaMatches) continue
+      if (!logMatches(log, matches)) continue
       units.add(runs.get(log.path) ?? keyOf(log.path))
     }
     const found = [...this.#rows.values()].filter((row) => units.has(unitOf(row)))
-    const whole = found.filter((row) => row.complete)
+    const whole = found.filter((row) => this.#isAvailable(row))
     return {
       stored: found.map((row) => row.stored).sort(),
       files: whole.length,
@@ -436,7 +464,6 @@ export class CopyStore {
       const rows: StoredCopy[] = []
       for (const target of new Set(stored)) {
         await guardedPath(this.#disk, this.#root, target)
-        await guardedPath(this.#disk, this.#root, `${target}${PARTIAL}`)
         const row = listed.get(target)
         if (row === undefined) throw new StorageGuardError(target, 'which is not a listed copy')
         rows.push(row)
@@ -444,10 +471,9 @@ export class CopyStore {
       const gone = { files: 0, bytes: 0 }
       try {
         for (const row of rows) {
-          await removeStoredFile(this.#disk, this.#root, `${row.stored}${PARTIAL}`)
           await removeStoredFile(this.#disk, this.#root, row.stored)
           this.#delete(row.original)
-          if (!row.complete) continue
+          if (!this.#isAvailable(row)) continue
           gone.files += 1
           gone.bytes += row.sizeBytes
         }
@@ -460,29 +486,54 @@ export class CopyStore {
 
   /* -------------------------------------------------------------- state -- */
 
-  #set(row: StoredCopy): void {
-    this.#rows.set(keyOf(row.original), row)
-    this.#folders = null
-  }
-
   #delete(original: AbsPath): void {
     this.#rows.delete(keyOf(original))
     this.#folders = null
   }
 
-  async #save(): Promise<void> {
+  async #save(rows = this.#rows, cleanup = this.#cleanup): Promise<void> {
     await writing(async () => {
       const temp = await guardedPath(this.#disk, this.#root, `${MANIFEST_NAME}${PARTIAL}`, true)
       const final = await guardedPath(this.#disk, this.#root, MANIFEST_NAME)
       if (temp.entry !== null) await this.#disk.removeFile(temp.path)
-      await this.#disk.create(temp.path, encodeManifest(this.#rows.values()))
-      await this.#disk.rename(temp.path, final.path)
+      await this.#disk.create(temp.path, encodeManifest(rows.values(), cleanup))
+      try {
+        await this.#disk.rename(temp.path, final.path)
+      } catch (error) {
+        await this.#disk.removeFile(temp.path).catch(() => undefined)
+        throw error
+      }
     })
+    this.#rows = rows
+    this.#cleanup = cleanup
+    this.#folders = null
+  }
+
+  async #clearPending(): Promise<void> {
+    if (this.#cleanup.length === 0) return
+    for (const target of this.#cleanup) {
+      await writing(() => removeStoredFile(this.#disk, this.#root, target))
+    }
+    await this.#save(this.#rows, [])
   }
 
   #serial<T>(step: () => Promise<T>): Promise<T> {
-    const next = this.#last.then(step, step)
-    this.#last = next.catch(() => undefined)
+    const key = keyOf(this.#root).replace(/\/+$/, '').toLowerCase()
+    const next = (mutations.get(key) ?? Promise.resolve()).then(async () => {
+      // Another handle may have committed since this one was opened.
+      const current = await CopyStore.open(this.#disk, this.#root)
+      this.#rows = current.#rows
+      this.#unavailable = current.#unavailable
+      this.#cleanup = current.#cleanup
+      this.#folders = null
+      await this.#clearPending()
+      return step()
+    })
+    const tail = next.catch(() => undefined)
+    mutations.set(key, tail)
+    void tail.then(() => {
+      if (mutations.get(key) === tail) mutations.delete(key)
+    })
     return next
   }
 }

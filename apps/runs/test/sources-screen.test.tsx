@@ -195,6 +195,7 @@ function scriptedClient(sources: readonly Source[]): Scripted {
       search: unbuilt,
       getProjectView: unbuilt,
       getProjectTrends: unbuilt,
+      getDeliveryView: unbuilt,
       getRecordView: unbuilt,
       getRecordSteps: unbuilt,
       getStepDetail: unbuilt,

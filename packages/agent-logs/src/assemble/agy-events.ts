@@ -174,6 +174,7 @@ export class AgyFeed {
           /* `agy` ids repeat across sessions; the run needs them apart */
           const callId = `${session.id}:${call.callId}`
           const category = toolCategoryOf('agy', call.name)
+          const folder = category === 'Command' ? textAt(call.args, 'Cwd') : null
           sink.toolCall(session, {
             callId,
             apiCallId,
@@ -182,6 +183,7 @@ export class AgyFeed {
             at,
             main,
             facts: agyStepFacts(call.name, category, call.args),
+            ...(folder === null ? {} : { folder }),
             ...(sink.wantsDiff === true && category === 'Edit' ? { diffText: agyDiffText(call.name, call.args) } : {}),
           })
           st.open.push({ callId, rawToolName: call.name })
@@ -193,12 +195,13 @@ export class AgyFeed {
         if (at === null) return
         const text = event.kind === 'generic' ? event.text : (event.text ?? event.error ?? '')
         const call = st.open.shift()
+        /* no call waiting: a result with no call, never a later call's */
+        const callId = call?.callId ?? `${session.id}:unpaired:${String(event.stepIndex)}`
         sink.toolResult(session, {
-          /* no call waiting: a result with no call, never a later call's */
-          callId: call?.callId ?? `${session.id}:unpaired:${String(event.stepIndex)}`,
+          callId,
           at,
           isError: event.kind === 'error_message' || event.isError,
-          output: sink.keep === 'full' ? text : null,
+          output: sink.keep === 'full' || sink.wantsOutput?.(callId) === true ? text : null,
           agentId: call?.rawToolName === 'invoke_subagent' ? childOf(text) : null,
         })
         if (main) sink.mainActivity(at)
