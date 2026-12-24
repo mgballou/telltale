@@ -1,8 +1,16 @@
-import { describe, expect, it } from 'vitest'
+import { setTimeout as delay } from 'node:timers/promises'
+import { runInNewContext } from 'node:vm'
+
+import { duration, runId as toRunId, stepId } from 'agent-logs'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import type { EventMessage, ReplyMessage } from '../../../apps/runs/src/reader/api.ts'
+import { CALL_MARK, markedTransport } from '../../../apps/runs/src/reader/call-marks.ts'
 
 import type { Mark } from '../../app-check-m1/scan.ts'
-import { apiMisses, frameMisses, heapMisses, heapUsed, openMisses, playbackReachedEnd, readerReply, lookalikes } from '../../app-check-m2/record-perf.ts'
+import { apiMisses, collectApiReplies, frameMisses, heapMisses, heapUsed, openMisses, playbackReachedEnd, readerReply, lookalikes, startApiSample } from '../../app-check-m2/record-perf.ts'
 import { frameTiming } from '../../app-check-m2/record-ui.ts'
+import type { CheckContext } from '../check-api.ts'
 
 describe('record-perf playback completion', () => {
   it('rejects a mid-run pause and accepts a completed play', () => {
@@ -34,6 +42,14 @@ describe('record-perf reader reply', () => {
   it('passes a fast successful reply and a frame inside its budget', () => {
     expect(openMisses({ label: 'largest', route: 'palette', replyMs: 1500, frameMs: 1900, replyBudget: 2000, frameBudget: 2000 })).toEqual([])
     expect(openMisses({ label: 'largest', route: 'palette', replyMs: 1500, frameMs: 2100, replyBudget: 2000, frameBudget: 2000 })).toEqual(['largest first full frame 2100 ms (budget 2000)'])
+  })
+
+  it('rejects equality with the strict open targets', () => {
+    expect(openMisses({ label: 'median', route: 'palette', replyMs: 100, frameMs: 120, replyBudget: 100 })).toEqual(['median reply 100 ms (budget 100)'])
+    expect(openMisses({ label: 'largest', route: 'palette', replyMs: 2000, frameMs: 2000, replyBudget: 2000, frameBudget: 2000 })).toEqual([
+      'largest reply 2000 ms (budget 2000)',
+      'largest first full frame 2000 ms (budget 2000)',
+    ])
   })
 
   it('never lets an open by address satisfy a budget, whatever its time', () => {
@@ -68,6 +84,7 @@ describe('record-perf reader heap', () => {
   it('fails the budget as heap unavailable rather than reporting 0 MB', () => {
     expect(heapMisses(heapUsed([{ error: { message: 'x' } }]), 1e9)).toEqual(['reader worker heap unavailable; cannot check the 1,000 MB target'])
     expect(heapMisses(0, 1e9)).toEqual([])
+    expect(heapMisses(1e9, 1e9)).toEqual(['reader worker heap 1000.0 MB (budget 1,000 MB)'])
     expect(heapMisses(2e9, 1e9)).toEqual(['reader worker heap 2000.0 MB (budget 1,000 MB)'])
   })
 })
@@ -128,9 +145,131 @@ describe('record-perf paging and step detail', () => {
     expect(apiMisses([call('getStepDetail', true)], budgets, 1000).misses).toEqual([])
   })
 
+  it.each([undefined, '20', Number.NaN, Infinity, -1])('rejects an invalid duration (%s) for either API', (ms) => {
+    const invalid = ['getRecordSteps', 'getStepDetail'].map((name) => ({ call: name, ok: true, ms }))
+    const { misses, lines } = apiMisses([...invalid, call('getStepDetail', true)], budgets, 2533)
+    expect(misses).toEqual([
+      'getRecordSteps had 1 successful reply without a valid duration',
+      'getStepDetail had 1 successful reply without a valid duration',
+    ])
+    expect(lines).toContainEqual(['getRecordSteps', '1 successful, 0 failed, no valid durations'])
+    expect(lines).toContainEqual(['getStepDetail', expect.stringContaining('1 without a valid duration, p95 20.0 ms')])
+  })
+
   it('fails a slow p95 over the successful replies', () => {
     const { misses } = apiMisses([call('getStepDetail', true, 150), call('getRecordSteps', true)], budgets, 2533)
     expect(misses).toEqual(['getStepDetail p95 150 ms (budget 100)'])
+  })
+})
+
+const trackedRun = toRunId('run-a')
+const apiCalls = ['getRecordSteps', 'getStepDetail'] as const
+
+function markedPage() {
+  let receive: (message: ReplyMessage | EventMessage) => void = () => {}
+  const transport = markedTransport({
+    send() {},
+    onMessage(handler) {
+      receive = handler
+      return () => {}
+    },
+  })
+  transport.onMessage(() => {})
+  let nextId = 0
+
+  function ask(call: (typeof apiCalls)[number], runId = trackedRun) {
+    const id = ++nextId
+    const params = call === 'getRecordSteps'
+      ? { runId, window: null, sessionIds: null, cursor: null, limit: 1 }
+      : { runId, stepId: stepId('step-a') }
+    transport.send({ id, call, params })
+    return {
+      fail: () => receive({ id, ok: false, error: { kind: 'internal', why: 'simulated read failure' } }),
+      succeed: () => receive({ id, ok: true, result: null, meta: { indexVersion: 1, scanning: false, elapsed: duration(0) } }),
+      cancel: () => transport.send({ id, cancel: true }),
+    }
+  }
+
+  const ctx = { page: { evaluate: async (source: string) => runInNewContext(source, { performance }) } } as unknown as CheckContext
+  return { ask, ctx }
+}
+
+describe('record-perf reply collection', () => {
+  const budgets = { getRecordSteps: 100, getStepDetail: 100 } as const
+
+  afterEach(() => {
+    performance.clearMarks()
+  })
+
+  it.each(apiCalls)('includes %s failures during playback and later table successes', async (call) => {
+    const { ask, ctx } = markedPage()
+    const start = await startApiSample(ctx)
+    ask('getRecordSteps').succeed()
+    ask(call).fail()
+    for (let i = 0; i < 40; i += 1) ask('getStepDetail').succeed()
+
+    const sample = await collectApiReplies(ctx, trackedRun, start, 1000)
+    expect(sample.misses).toEqual([])
+    expect(apiMisses(sample.replies, budgets, 2533).misses).toEqual([`${call} had 1 failed reply`])
+  })
+
+  it.each(apiCalls)('waits for a %s failure beyond the 120 ms action delay', async (call) => {
+    const { ask, ctx } = markedPage()
+    const start = await startApiSample(ctx)
+    ask('getRecordSteps').succeed()
+    for (let i = 0; i < 39; i += 1) ask('getStepDetail').succeed()
+    const late = ask(call)
+    const finish = delay(300).then(late.fail)
+    await delay(120)
+    const sample = await collectApiReplies(ctx, trackedRun, start, 1000)
+    await finish
+
+    expect(sample.misses).toEqual([])
+    expect(apiMisses(sample.replies, budgets, 2533).misses).toEqual([`${call} had 1 failed reply`])
+  })
+
+  it('names both missing measurements and keeps completed replies on timeout', async () => {
+    const { ask, ctx } = markedPage()
+    const start = await startApiSample(ctx)
+    ask('getRecordSteps').succeed()
+    ask('getStepDetail').fail()
+    for (const call of apiCalls) ask(call)
+
+    const sample = await collectApiReplies(ctx, trackedRun, start, 20)
+    expect(sample.replies).toHaveLength(2)
+    expect(sample.misses).toEqual([
+      'getRecordSteps measurement timed out after 20 ms (1 outstanding)',
+      'getStepDetail measurement timed out after 20 ms (1 outstanding)',
+    ])
+  })
+
+  it('excludes work from before the open or another run, and treats client cancellation as settled', async () => {
+    const { ask, ctx } = markedPage()
+    const previous = ask('getStepDetail')
+    ask('getRecordSteps')
+    const start = await startApiSample(ctx)
+    previous.fail()
+    ask('getStepDetail', toRunId('run-b')).fail()
+    ask('getRecordSteps', toRunId('run-b'))
+    const cancelled = ask('getStepDetail')
+    cancelled.cancel()
+    cancelled.fail()
+    ask('getStepDetail').succeed()
+
+    const sample = await collectApiReplies(ctx, trackedRun, start, 20)
+    expect(sample.misses).toEqual([])
+    expect(sample.replies).toMatchObject([{ call: 'getStepDetail', ok: true }])
+  })
+
+  it('fails closed when the reply timeline drops part of the sample', async () => {
+    const { ask, ctx } = markedPage()
+    const start = await startApiSample(ctx)
+    ask('getStepDetail').fail()
+    performance.clearMarks(CALL_MARK)
+    ask('getStepDetail').succeed()
+
+    const sample = await collectApiReplies(ctx, trackedRun, start, 20)
+    expect(sample.misses).toEqual(['paging and step-detail measurement incomplete: reply marks were dropped'])
   })
 })
 

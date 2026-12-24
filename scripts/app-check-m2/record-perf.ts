@@ -21,7 +21,7 @@ import { isRecord, marksFrom, num, sleep, Stream } from '../app-check-m1/scan.ts
 import { gpuInfo } from './canvas-bench.ts'
 import { pickRange } from './index.ts'
 import type { FrameTiming, IndexedRun, RiverState } from './record-ui.ts'
-import { calls, corpusRun, indexRows, isSpec, lastCall, medianBySteps, most, openRiver, page, percentile, prepareRecord, quiet, riverFrameOf, stateWhen, timed, timingText } from './record-ui.ts'
+import { corpusRun, indexRows, isSpec, medianBySteps, most, openRiver, page, percentile, prepareRecord, quiet, riverFrameOf, stateWhen, timed, timingText } from './record-ui.ts'
 
 /** Frames per second a phase must average, whatever its p95. */
 const MIN_FPS = 60
@@ -127,8 +127,8 @@ export function openMisses(sample: {
   const label = sample.label
   const misses: string[] = []
   if (replyMs === null) misses.push(`${label} had no successful reader reply after Enter`)
-  else if (!(replyMs <= replyBudget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(replyBudget)})`)
-  if (frameBudget !== undefined && !(frameMs <= frameBudget)) misses.push(`${label} first full frame ${frameMs.toFixed(0)} ms (budget ${String(frameBudget)})`)
+  else if (!(replyMs < replyBudget)) misses.push(`${label} reply ${replyMs.toFixed(0)} ms (budget ${String(replyBudget)})`)
+  if (frameBudget !== undefined && !(frameMs < frameBudget)) misses.push(`${label} first full frame ${frameMs.toFixed(0)} ms (budget ${String(frameBudget)})`)
   return misses
 }
 
@@ -191,13 +191,58 @@ export function heapUsed(responses: readonly (Record<string, unknown> | null)[])
 /** The memory budget a heap reading misses; no reading is a miss. */
 export function heapMisses(heap: number | null, budget: number): string[] {
   if (heap === null) return [`reader worker heap unavailable; cannot check the ${(budget / 1e6).toLocaleString('en-US')} MB target`]
-  return heap > budget ? [`reader worker heap ${mb(heap)} (budget ${(budget / 1e6).toLocaleString('en-US')} MB)`] : []
+  return !(heap < budget) ? [`reader worker heap ${mb(heap)} (budget ${(budget / 1e6).toLocaleString('en-US')} MB)`] : []
 }
 
 // Match FIRST_PAGE_STEPS in apps/runs/src/reader/record-view.ts.
 const FIRST_PAGE_STEPS = 1000
 
-/** Time successful replies only. Any failed reply or missing required call misses the budget. */
+const API_CALLS = ['getRecordSteps', 'getStepDetail'] as const
+
+/** Snapshot before opening the measured run, so replies from earlier visits are out of scope. */
+export async function startApiSample(ctx: CheckContext): Promise<{ at: number; replyNumber: number }> {
+  return ctx.page.evaluate(`({
+    at: performance.now(),
+    replyNumber: performance.getEntriesByName('runs:record-call', 'mark').at(-1)?.detail.n ?? 0,
+  })`)
+}
+
+/** Read pending requests and replies together so one cannot settle between the two reads. */
+export async function collectApiReplies(
+  ctx: CheckContext,
+  runId: string,
+  start: Awaited<ReturnType<typeof startApiSample>>,
+  timeoutMs: number,
+): Promise<{ replies: Record<string, unknown>[]; misses: string[] }> {
+  const deadline = performance.now() + timeoutMs
+  for (;;) {
+    const sample: { replies: Record<string, unknown>[]; pending: string[]; lostReplies: boolean } = await ctx.page.evaluate(`(() => {
+      const { at, replyNumber, runId, apiCalls } = ${JSON.stringify({ ...start, runId, apiCalls: API_CALLS })}
+      const matches = (d) => d.runId === runId && apiCalls.includes(d.call)
+      const replies = performance.getEntriesByName('runs:record-call', 'mark')
+        .map((e) => e.detail).filter((d) => d.n > replyNumber)
+      const pending = performance.getEntriesByType('mark')
+        .filter((e) => e.name.startsWith('runs:record-pending:') && e.startTime >= at && matches(e.detail))
+        .map((e) => e.detail.call)
+      return {
+        replies: replies.filter((d) => d.startedAt >= at && matches(d)),
+        pending,
+        lostReplies: replies.length > 0 && replies[0].n !== replyNumber + 1,
+      }
+    })()`)
+    if (sample.pending.length === 0 || performance.now() >= deadline) {
+      const misses = sample.lostReplies ? ['paging and step-detail measurement incomplete: reply marks were dropped'] : []
+      for (const call of API_CALLS) {
+        const count = sample.pending.filter((name) => name === call).length
+        if (count > 0) misses.push(`${call} measurement timed out after ${String(timeoutMs)} ms (${String(count)} outstanding)`)
+      }
+      return { replies: sample.replies, misses }
+    }
+    await sleep(Math.min(50, Math.max(0, deadline - performance.now())))
+  }
+}
+
+/** Time valid successful replies only. Fail on failed replies, missing timings or missing required calls. */
 export function apiMisses(
   got: readonly Record<string, unknown>[],
   budgets: { readonly getRecordSteps: number; readonly getStepDetail: number },
@@ -205,24 +250,31 @@ export function apiMisses(
 ): { readonly lines: readonly (readonly [string, string])[]; readonly misses: string[] } {
   const lines: [string, string][] = []
   const misses: string[] = []
-  for (const call of ['getRecordSteps', 'getStepDetail'] as const) {
+  for (const call of API_CALLS) {
     const budget = budgets[call]
     const ofCall = got.filter((c) => c['call'] === call)
-    const times = ofCall.filter((c) => c['ok'] === true).map((c) => num(c['ms']))
+    const successes = ofCall.filter((c) => c['ok'] === true)
+    const times = successes.map((c) => c['ms']).filter((ms): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0)
     if (call === 'getRecordSteps' && ofCall.length === 0 && steps <= FIRST_PAGE_STEPS) {
       lines.push([call, 'no call: the first page held every row'])
       continue
     }
-    const failed = ofCall.length - times.length
-    if (times.length === 0) {
+    const failed = ofCall.length - successes.length
+    if (successes.length === 0) {
       const reason = `no successful reply (${String(failed)} failed)`
       lines.push([call, reason])
       misses.push(`${call} had ${reason}`)
       continue
     }
     if (failed > 0) misses.push(`${call} had ${String(failed)} failed ${failed === 1 ? 'reply' : 'replies'}`)
+    const missing = successes.length - times.length
+    if (missing > 0) misses.push(`${call} had ${String(missing)} successful ${missing === 1 ? 'reply' : 'replies'} without a valid duration`)
+    if (times.length === 0) {
+      lines.push([call, `${String(successes.length)} successful, ${String(failed)} failed, no valid durations`])
+      continue
+    }
     const p95 = percentile(times, 0.95)
-    lines.push([call, `${String(times.length)} successful, ${String(failed)} failed, p95 ${p95.toFixed(1)} ms, slowest ${Math.max(...times).toFixed(1)} ms (budget ${String(budget)} ms)`])
+    lines.push([call, `${String(successes.length)} successful, ${String(failed)} failed, ${missing === 0 ? '' : `${String(missing)} without a valid duration, `}p95 ${p95.toFixed(1)} ms, slowest ${Math.max(...times).toFixed(1)} ms (budget ${String(budget)} ms)`])
     if (p95 > budget) misses.push(`${call} p95 ${p95.toFixed(0)} ms (budget ${String(budget)})`)
   }
   return { lines, misses }
@@ -335,10 +387,9 @@ async function run(ctx: CheckContext): Promise<void> {
   }
 
   const busiest = most(rows, (r) => r.steps)
-  // Every page asked for from here on counts: playing pages the table as it goes.
-  let pagesSince = 0
+  // Opening and playback can both request pages and step details.
+  const apiStart = await startApiSample(ctx)
   await ctx.step('frames while zooming, panning, playing and hovering on the run with the most steps', async () => {
-    pagesSince = await lastCall(ctx)
     await openRiver(ctx, busiest.runId)
     await sleep(1000)
     const s = await stateWhen(ctx, 'no state', (q) => q.complete, ctx.timeoutSeconds * 1000)
@@ -399,7 +450,6 @@ async function run(ctx: CheckContext): Promise<void> {
 
   await ctx.step('paging and step detail reply times', async () => {
     await quiet(ctx)
-    const since = await lastCall(ctx)
     const viewport = ctx.page.locator('[data-testid="step-table"] [data-slot="table-viewport"]')
     for (let i = 1; i <= 20; i += 1) {
       await viewport.evaluate((v, share) => {
@@ -416,10 +466,10 @@ async function run(ctx: CheckContext): Promise<void> {
       await ctx.page.keyboard.press('ArrowDown')
       await sleep(120)
     }
-    const got = [...(await calls(ctx, pagesSince)).filter((c) => c['call'] === 'getRecordSteps'), ...(await calls(ctx, since)).filter((c) => c['call'] === 'getStepDetail')]
-    const api = apiMisses(got, { getRecordSteps: BUDGET.stepsP95Ms, getStepDetail: BUDGET.detailP95Ms }, busiest.steps)
+    const sample = await collectApiReplies(ctx, busiest.runId, apiStart, Math.min(ctx.timeoutSeconds * 1000, 10_000))
+    const api = apiMisses(sample.replies, { getRecordSteps: BUDGET.stepsP95Ms, getStepDetail: BUDGET.detailP95Ms }, busiest.steps)
     for (const [call, line] of api.lines) ctx.info(call, line)
-    misses.push(...api.misses)
+    misses.push(...sample.misses, ...api.misses)
   })
 
   await ctx.step('memory after the four largest runs in a row', async () => {
