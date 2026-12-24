@@ -187,10 +187,14 @@ export function tauriServices(invoke: RawInvoke = tauriInvoke): ReaderHostServic
     },
     sourceDefaults: async (): Promise<SourceDefaults> => {
       const [name, distros] = await Promise.all([
-        invoke('machine_name').catch(() => null),
-        wslSources(invoke).catch((): readonly WslSource[] => []),
+        invoke('machine_name'),
+        wslSources(invoke),
       ])
-      return { machineName: typeof name === 'string' ? name : null, roots: defaultRootsOf(distros) }
+      if (name !== null && typeof name !== 'string') throw new Error('Invalid machine name reply')
+      if (distros.some((distro) => distro.running && distro.home === null)) {
+        throw new Error('Discovery could not read the home directory of a running WSL distro')
+      }
+      return { machineName: name, roots: defaultRootsOf(distros) }
     },
   }
 }

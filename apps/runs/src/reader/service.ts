@@ -356,18 +356,22 @@ export class ReaderService {
   readonly #lookups = new Map<RunId, StepLookup>()
   /** WSL-read sources opened to Rust for a record's files. */
   readonly #openedForRecords = new Set<SourceId>()
+  /** Native opens still pending, keyed by normalized root. */
+  readonly #openingForRecords = new Map<string, Promise<void>>()
   #config: SourcesConfig = EMPTY_CONFIG
   /** The saved sources as the scan takes them. */
   #sources: readonly Source[] = []
   #machineName: string | null = null
   /** Hosts of the WSL distros, from the default roots, for a folder added later. */
   #hosts: readonly SourceHost[] = []
-  /** The window's probe of the machine and its WSL distros; asked once, and not waited on at launch. */
-  #defaults: Promise<SourceDefaults> | null = null
+  /** The window's probe of the machine and its WSL distros; needed at first launch or to add a folder. */
+  #defaults: Promise<SourceDefaults | null> | null = null
   /** How each source's last finished scan went. */
   readonly #health = new Map<SourceId, SourceHealth>()
   /** Normalized roots an `addSource` is opening, so Rust's echo of them is not taken as a new folder. */
   readonly #opening = new Set<string>()
+  /** Roots removed from the config whose native folder is still closing. */
+  readonly #closing = new Set<string>()
   /** Writes of the config and the snapshot, one at a time. */
   #writes: Promise<void> = Promise.resolve()
   #scan: RunningScan | null = null
@@ -433,16 +437,16 @@ export class ReaderService {
     } catch {
       read = { state: 'unreadable' }
     }
-    // A saved list needs nothing from the probe to show, so a launch never waits on `wsl.exe` for it.
-    const probe = this.#probe()
-    const defaults: SourceDefaults = read.state === 'loaded' ? { machineName: null, roots: [] } : await probe
     let config = read.state === 'loaded' ? read.config : EMPTY_CONFIG
     let added = 0
-    if (read.state !== 'loaded') {
+    const defaults = read.state === 'none' ? await this.#probe() : null
+    if (defaults !== null) {
+      const distros = new Set(defaults.roots.flatMap(({ host }) => host?.kind === 'wsl' ? [host.distro] : []))
       for (const root of defaults.roots) {
+        const label = distros.size > 1 && root.host?.kind === 'wsl' ? root.host.distro : defaultLabelOf(root.path, defaults.machineName)
         const next = withSource(
           config,
-          { rootPath: absPath(root.path), runner: root.runner, label: defaultLabelOf(root.path, this.#machineName), host: root.host },
+          { rootPath: absPath(root.path), runner: root.runner, label, host: root.host },
           this.ports.now(),
         )
         if (!next.ok) continue
@@ -460,11 +464,13 @@ export class ReaderService {
     this.#setConfig(config)
     const held = await port.opened().catch((): readonly SourceFolder[] => [])
     const adopted = this.#adoptInto(held)
-    // A fresh profile whose probe found nothing saves nothing, so the next launch probes again.
+    // A saved list, even an empty one, records that discovery has already run.
     // A config this build cannot read is left on disk, not replaced by the defaults.
     this.#listUnread = read.state === 'unreadable'
-    const fresh = read.state === 'none' && added > 0
-    if (fresh || (adopted.length > 0 && !this.#listUnread) || (read.state === 'loaded' && read.dropped > 0)) {
+    const shouldSave = read.state === 'none'
+      ? defaults !== null
+      : read.state === 'loaded' && (adopted.length > 0 || read.dropped > 0)
+    if (shouldSave) {
       await this.#writeConfig().catch(() => undefined)
     }
 
@@ -492,17 +498,18 @@ export class ReaderService {
     if (this.#sources.length > 0) this.#request(this.#sources.map((s) => s.id), 'incremental')
   }
 
-  /** Asks the window for the machine's name and the default roots, once. */
-  #probe(): Promise<SourceDefaults> {
-    this.#defaults ??= this.ports.sources
-      .defaults()
-      .catch((): SourceDefaults => ({ machineName: null, roots: [] }))
+  /** Caches a successful discovery, including a successful empty result. */
+  #probe(): Promise<SourceDefaults | null> {
+    this.#defaults ??= Promise.resolve()
+      .then(() => this.ports.sources.defaults())
       .then((defaults) => {
         this.#machineName = defaults.machineName
         this.#hosts = defaults.roots.flatMap((r) => (r.host === null ? [] : [r.host]))
-        // A probe that failed is asked again next time.
-        if (defaults.roots.length === 0 && defaults.machineName === null) this.#defaults = null
         return defaults
+      })
+      .catch(() => {
+        this.#defaults = null
+        return null
       })
     return this.#defaults
   }
@@ -545,12 +552,18 @@ export class ReaderService {
     })
   }
 
+  #canAdopt(folder: SourceFolder): boolean {
+    const root = normalizedRoot(folder.path)
+    return !this.#opening.has(root) && !this.#closing.has(root) && !this.#openingForRecords.has(root)
+      && conflictOf(this.#config, folder.path) === null
+  }
+
   /** Adds each folder Rust holds that the config lacks, with a default label. Returns the new ids. */
   #adoptInto(folders: readonly SourceFolder[]): SourceId[] {
     let config = this.#config
     const ids: SourceId[] = []
     for (const f of folders) {
-      if (this.#opening.has(normalizedRoot(f.path)) || conflictOf(config, f.path) !== null) continue
+      if (!this.#canAdopt(f)) continue
       const next = withSource(
         config,
         { rootPath: absPath(f.path), runner: f.runner, label: defaultLabelOf(f.path, this.#machineName), host: this.#hostOf(f.path) },
@@ -566,8 +579,13 @@ export class ReaderService {
 
   /** A folder opened to the reader while it runs (an older check's `add_source_folder`) joins the sources. */
   async #adopt(folders: readonly SourceFolder[]): Promise<void> {
+    // Native events include every held folder. Ignore echoes before awaiting discovery,
+    // or a configured folder removed during the wait could look like a new one.
+    const candidates = new Set(folders.filter((folder) => this.#canAdopt(folder)).map((folder) => normalizedRoot(folder.path)))
+    if (candidates.size === 0) return
     await this.#probe()
-    const ids = this.#adoptInto(folders)
+    const held = await this.ports.sources.opened().catch((): readonly SourceFolder[] => [])
+    const ids = this.#adoptInto(held.filter((folder) => candidates.has(normalizedRoot(folder.path))))
     if (ids.length === 0) return
     await this.#writeConfig().catch(() => undefined)
     this.ports.emit({ kind: 'sources-changed' })
@@ -630,8 +648,16 @@ export class ReaderService {
     // Rust checks the folder off its main thread, so a hung WSL stalls this open, not the window.
     // A refusal is tried again on the next open; the read then fails as the folder is shut.
     if (source !== undefined && this.#readInWsl(source) && !this.#openedForRecords.has(source.id)) {
-      const opened = await this.ports.sources.openFolder(source.rootPath, source.runner).then(() => true, () => false)
-      if (opened) this.#openedForRecords.add(source.id)
+      const key = normalizedRoot(source.rootPath)
+      let opening = this.#openingForRecords.get(key)
+      if (opening === undefined) {
+        opening = this.ports.sources.openFolder(source.rootPath, source.runner).then(async () => {
+          if (this.#config.sources.some((entry) => entry.id === source.id)) this.#openedForRecords.add(source.id)
+          else await this.ports.sources.closeFolder(source.rootPath).catch(() => undefined)
+        }, () => undefined).finally(() => this.#openingForRecords.delete(key))
+        this.#openingForRecords.set(key, opening)
+      }
+      await opening
     }
     const controller = new AbortController()
     const files = await this.#files({ signal: controller.signal, mode: 'incremental' })
@@ -906,7 +932,9 @@ export class ReaderService {
     const before = conflictOf(this.#config, rootPath)
     if (before !== null) return { ok: false, error: before }
     const key = normalizedRoot(rootPath)
-    if (this.#opening.has(key)) return { ok: false, error: { kind: 'source-exists', sourceId: sourceIdOf(rootPath) } }
+    if (this.#opening.has(key) || this.#closing.has(key) || this.#openingForRecords.has(key)) {
+      return { ok: false, error: { kind: 'source-exists', sourceId: sourceIdOf(rootPath) } }
+    }
     const runner = runnerOfRoot(rootPath)
     const port = this.ports.sources
     this.#opening.add(key)
@@ -982,10 +1010,17 @@ export class ReaderService {
     }
     this.#queued.delete(id)
     this.#added.delete(id)
+    const key = normalizedRoot(entry.rootPath)
+    this.#closing.add(key)
     this.#setConfig(withoutSource(this.#config, id))
     this.#health.delete(id)
-    await this.#writeConfig()
-    await this.ports.sources.closeFolder(entry.rootPath).catch(() => undefined)
+    this.#openedForRecords.delete(id)
+    try {
+      await this.#writeConfig()
+      await this.ports.sources.closeFolder(entry.rootPath).catch(() => undefined)
+    } finally {
+      this.#closing.delete(key)
+    }
     const removal = this.#index.removeSource(id)
     const removedData = removal.removedRunIds.length > 0 || removal.removedFiles > 0
     if (removedData) this.#changed(removal.changedProjectIds, removal.removedRunIds)
