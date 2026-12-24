@@ -691,6 +691,51 @@ describe('the source calls', () => {
     },
   )
 
+  it('cancelling during the final source stat keeps the saved slot until a completed scan', async () => {
+    const { defaults } = home()
+    const source = defaults.find((candidate) => candidate.runner === 'claude_code')
+    if (source === undefined) throw new Error('No Claude Code fixture source')
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const base = services([source], disk)
+    let entered = (): void => undefined
+    let resume = (): void => undefined
+    const paused = new Promise<void>((resolve) => { entered = resolve })
+    const gate = new Promise<void>((resolve) => { resume = resolve })
+    let pause = false
+    const h = launch({
+      ...base,
+      async stat(path) {
+        if (pause && path === source.path) {
+          entered()
+          await gate
+        }
+        return base.stat(path)
+      },
+    })
+    const saved = () => scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    await h.service.idle()
+    const before = saved()?.layout
+    expect(before).toHaveLength(1)
+    for (const path of filesUnder(source.path)) rmSync(path)
+    pause = true
+    const scan = await h.client.rescanSources({ sourceIds: null, mode: 'full' })
+    if (!scan.ok) throw new Error(JSON.stringify(scan.error))
+    await paused
+    const cancelled = h.client.cancelScan({ scanId: scan.value.scanId })
+    // A reply to this later message confirms that the worker has handled the cancel request.
+    await h.client.getScanStatus({})
+    resume()
+    expect(await cancelled).toMatchObject({ ok: true, value: { cancelled: true } })
+    await h.service.idle()
+    expect(saved()?.entries).toHaveLength(0)
+    expect(saved()?.layout).toEqual(before)
+
+    pause = false
+    await h.client.rescanSources({ sourceIds: null, mode: 'full' })
+    await h.service.idle()
+    expect(saved()?.layout).toEqual([])
+  })
+
   it('a source list that cannot be read once moves no galaxy at the launch after', async () => {
     const { root, defaults } = home()
     const anchor = join(root, '.claude', 'projects', '-home-dev-projects-anchor', '00000000-0000-4000-8000-000000000301.jsonl')

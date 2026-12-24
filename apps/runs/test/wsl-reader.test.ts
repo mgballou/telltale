@@ -7,8 +7,8 @@
 // `wsl_reader_scan` is a stand-in that runs the same `runJob` in this process; the command
 // test runs the real bundle under Node.
 
-import { spawn } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -145,7 +145,44 @@ describe('wslHost', () => {
     await expect(wslHost().agySummaries(root)).rejects.toThrow('cannot read')
   })
 
-  it('takes git’s refusal, or no git at all, as no repository, and rejects when git never answers', async () => {
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('rejects inaccessible worktree metadata but accepts an ordinary folder', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runs-wsl-worktree-'))
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const repo = join(dir, 'repo')
+    const worktree = join(dir, 'worktree')
+    const ordinary = join(dir, 'ordinary')
+    mkdirSync(ordinary)
+    execFileSync('git', ['init', '-q', repo])
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Example', '-c', 'user.email=example@example.test', 'commit', '-qm', 'Fixture', '--allow-empty'])
+    execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '--detach', worktree])
+    const host = wslHost()
+    expect(await host.gitCommonDir(absPath(ordinary))).toBeNull()
+    expect(await host.gitCommonDir(absPath(worktree))).toBe(join(repo, '.git'))
+    const metadata = join(worktree, '.git')
+    chmodSync(metadata, 0)
+    try {
+      await expect(host.gitCommonDir(absPath(worktree))).rejects.toThrow(/permission denied/i)
+    } finally {
+      chmodSync(metadata, 0o644)
+    }
+    expect(await host.gitCommonDir(absPath(worktree))).toBe(join(repo, '.git'))
+
+    // Git can emit its ordinary no-repository diagnostic when it skips a .git directory.
+    const gitDir = join(repo, '.git')
+    const child = join(repo, 'child')
+    mkdirSync(child)
+    chmodSync(gitDir, 0)
+    try {
+      await expect(host.gitCommonDir(absPath(child))).rejects.toThrow('git did not answer')
+    } finally {
+      chmodSync(gitDir, 0o755)
+    }
+    expect(await host.gitCommonDir(absPath(child))).toBe(gitDir)
+  })
+
+  it('accepts a missing folder or missing git and rejects an unexplained exit or signal', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runs-wsl-git-'))
     const path = process.env['PATH']
     cleanups.push(() => {
@@ -155,7 +192,8 @@ describe('wslHost', () => {
     process.env['PATH'] = dir
     expect(await wslHost().gitCommonDir(absPath(REPO))).toBeNull()
     writeFileSync(join(dir, 'git'), '#!/bin/sh\nexit 128\n', { mode: 0o755 })
-    expect(await wslHost().gitCommonDir(absPath(REPO))).toBeNull()
+    expect(await wslHost().gitCommonDir(absPath(join(dir, 'missing')))).toBeNull()
+    await expect(wslHost().gitCommonDir(absPath(dir))).rejects.toThrow('git did not answer')
     // Git exits with the same code for a folder it cannot enter: here, a link to itself.
     const loop = join(dir, 'loop')
     symlinkSync(loop, loop)
@@ -658,6 +696,45 @@ describe('the app with the WSL reader', () => {
     }
     return { root, disk, reader, removedFile, localRun, windowOver, launchGated, localDone, firstCenters, centers, savedSlots }
   }
+
+  it('does not settle the layout when a completed WSL snapshot arrives after cancellation', async () => {
+    const { removedFile, reader, windowOver, firstCenters, centers, savedSlots } = split()
+    const before = await firstCenters()
+    let entered = (): void => undefined
+    let resume = (): void => undefined
+    const paused = new Promise<void>((resolve) => { entered = resolve })
+    const gate = new Promise<void>((resolve) => { resume = resolve })
+    let pause = false
+    const h = launch(windowOver({
+      scan: (...args) => reader.scan(...args),
+      stop: (distro) => reader.stop(distro),
+      async readIndex(distro) {
+        if (pause) {
+          entered()
+          await gate
+        }
+        return reader.readIndex(distro)
+      },
+    }))
+    await h.service.idle()
+    rmSync(removedFile)
+    pause = true
+    const scan = await h.client.rescanSources({ sourceIds: null, mode: 'full' })
+    if (!scan.ok) throw new Error(JSON.stringify(scan.error))
+    await paused
+    const cancelled = h.client.cancelScan({ scanId: scan.value.scanId })
+    await h.client.getScanStatus({})
+    resume()
+    expect(await cancelled).toMatchObject({ ok: true, value: { cancelled: true } })
+    await h.service.idle()
+    expect(savedSlots()).toContain(removed)
+    expect((await centers(h))[inWsl]).toEqual(before[inWsl])
+
+    pause = false
+    await h.client.rescanSources({ sourceIds: null, mode: 'full' })
+    await h.service.idle()
+    expect(savedSlots()).not.toContain(removed)
+  })
 
   it('after a format change, a local scan that ends before the WSL one moves no galaxy, and frees a removed one at the end', async () => {
     const { disk, removedFile, localRun, launchGated, localDone, firstCenters, centers, savedSlots } = split()

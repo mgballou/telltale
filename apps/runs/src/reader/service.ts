@@ -1302,7 +1302,9 @@ export class ReaderService {
       return await unreachable(`its index could not be read: ${reasonOf(thrown)}`)
     }
     if (snapshot === null) return unreachable('its index is not a snapshot')
-    const adopted = this.#index.adoptSources(snapshot, ids, { current: last.type !== 'busy', retain, round: scan.id })
+    // Cancellation can arrive while the window is reading a completed reader's snapshot.
+    const current = last.type === 'done' && !scan.controller.signal.aborted
+    const adopted = this.#index.adoptSources(snapshot, ids, { current, retain, round: scan.id })
     if (last.type === 'busy') {
       // Another reader holds the distro's index (an app opened twice): take what it last saved.
       note('busy', `pid ${String(last.pid)}`)

@@ -1082,6 +1082,7 @@ export class ScanIndex {
         }).run()
         if (whole) finished.push(source.id)
       }
+      options.signal?.throwIfAborted()
     } catch (thrown) {
       if (options.signal?.aborted === true) this.#forgetUnfinished()
       // A project first seen before the scan stopped keeps its runs, so it needs its center now,

@@ -9,8 +9,8 @@
 // takes the index in whole with `ScanIndex.adoptSources`.
 
 import { execFile } from 'node:child_process'
-import { stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { lstat, realpath, stat } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 
 import type { AbsPath, AgySummaryRow, FileAccess, FileProblemReport, ScanHost, ScanIndexSnapshot, ScanProgress } from 'agent-logs'
 import { absPath, FileAccessError, instant, ScanIndex, scanIndexSnapshotOf, sourceId } from 'agent-logs'
@@ -75,19 +75,36 @@ export function appFormAccess(files: FileAccess): FileAccess & { readonly counts
 /** At most this many `git` at once. Sixteen matched the app's batch loop. */
 const GIT_AT_ONCE = 16
 
-/**
- * Why `dir` cannot be entered, or null when it can be or is not there. A folder that is gone
- * looks the same as one on a drive that is not mounted, and deleted worktrees are common, so
- * a missing folder counts as an answer.
- */
-async function cannotEnter(dir: string): Promise<string | null> {
+const NO_REPOSITORY = 'fatal: not a git repository (or any of the parent directories): .git'
+const AT_FILESYSTEM_BOUNDARY = /^fatal: not a git repository \(or any parent up to mount point [^\n]+\)\nStopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.$/
+
+function ioCode(thrown: unknown): unknown {
+  return thrown instanceof Error && 'code' in thrown ? thrown.code : null
+}
+
+/** Verify Git's no-repository answer. Discovery can silently skip inaccessible metadata. */
+async function noRepository(dir: string, code: number, diagnostic: string): Promise<boolean> {
+  let device: number
   try {
-    // The trailing dot needs the right to enter `dir`, as git does; `join` would drop it.
-    await stat(`${dir}/.`)
-    return null
+    // The trailing dot requires permission to enter `dir`.
+    device = (await stat(`${dir}/.`)).dev
   } catch (thrown) {
-    const code = thrown instanceof Error && 'code' in thrown ? thrown.code : null
-    return code === 'ENOENT' || code === 'ENOTDIR' ? null : String(code ?? thrown)
+    // Deleted worktrees are common. A folder on an unmounted drive looks the same.
+    if (ioCode(thrown) === 'ENOENT' || ioCode(thrown) === 'ENOTDIR') return true
+    throw thrown
+  }
+  const boundary = AT_FILESYSTEM_BOUNDARY.test(diagnostic)
+  if (code !== 128 || (diagnostic !== NO_REPOSITORY && !boundary)) return false
+  let current = await realpath(dir)
+  for (;;) {
+    const marker = await lstat(join(current, '.git')).catch((thrown: unknown) => {
+      if (ioCode(thrown) === 'ENOENT') return null
+      throw thrown
+    })
+    if (marker !== null) return false
+    const parent = dirname(current)
+    if (parent === current || (boundary && (await stat(parent)).dev !== device)) return true
+    current = parent
   }
 }
 
@@ -117,21 +134,24 @@ export function wslHost(): ScanHost & { readonly calls: () => number } {
       calls += 1
       try {
         return await new Promise((resolve, reject) => {
-          execFile('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 10_000 }, (error, stdout) => {
-            const out = stdout.trim()
-            if (error === null) resolve(out.length > 0 ? absPath(out) : null)
-            // With no git installed there is no answer to wait for.
-            else if (error.code === 'ENOENT') resolve(null)
-            // An exit code is git's answer, unless git could not enter the folder.
-            else if (typeof error.code === 'number') {
-              cannotEnter(dir).then((why) => {
-                if (why === null) resolve(null)
-                else reject(new Error(`git could not enter the folder: ${why}`))
-              }, reject)
-            }
-            // Timed out, or could not start: git has not answered.
-            else reject(new Error(`git did not answer: ${error.message}`))
-          })
+          execFile(
+            'git',
+            ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            { timeout: 10_000, env: { ...process.env, LC_ALL: 'C' } },
+            (error, stdout, stderr) => {
+              const out = stdout.trim()
+              if (error === null) resolve(out.length > 0 ? absPath(out) : null)
+              // With no git installed there is no answer to wait for.
+              else if (error.code === 'ENOENT') resolve(null)
+              else if (typeof error.code === 'number') {
+                const diagnostic = stderr.trim()
+                noRepository(dir, error.code, diagnostic).then((absent) => {
+                  if (absent) resolve(null)
+                  else reject(new Error(`git did not answer: ${diagnostic || error.message}`))
+                }, reject)
+              } else reject(new Error(`git did not answer: ${error.message}`))
+            },
+          )
         })
       } finally {
         release()
