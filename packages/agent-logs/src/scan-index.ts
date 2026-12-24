@@ -1664,6 +1664,11 @@ class SourceScan {
     for (const [path, log] of logs) {
       files.set(path, { log, run: plan.run, isRoot: path === rootPath, indexed: sessions.has(path) })
     }
+    // A file whose head did not fit the run was left out of it: the next scan reads its head again.
+    for (const path of plan.paths) {
+      const state = files.get(path)
+      if (state !== undefined && !sessions.has(path)) state.indexed = false
+    }
     const fingerprints: FileFingerprint[] = []
     for (const path of plan.paths) {
       const log = files.get(path)?.log
