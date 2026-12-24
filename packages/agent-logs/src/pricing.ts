@@ -106,7 +106,7 @@ const ANTHROPIC_PAGE = 'https://platform.claude.com/docs/en/about-claude/pricing
 const HELM_CORE = 'helm-core pricing.ts (6d8a2d7, 2026-08-23)'
 const WICKMERE_TABLE =
   'wickmere model-orchestration-and-usage.md table, read 2026-09-14; wickmere_cost.py MODEL_RATES'
-/** Google's paid Standard tier, per million tokens, read 2026-11-27. */
+/** Google's paid Standard tier, per million tokens, read 2026-12-11. */
 const GOOGLE_PAGE = 'https://aistudio.google.com/docs/pricing (Standard tier), read 2026-12-11'
 
 /** OpenAI's Codex credit table runs 25 credits to the dollar: Astra's $10 input is 250 credits. */
