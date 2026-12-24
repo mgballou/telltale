@@ -97,7 +97,7 @@ export function ProjectScreen({ client, id, range, filters, navigate, onProject 
               ariaLabel={`${view?.project.name ?? 'Project'} · ${String(view?.totals.runCount ?? 0)} runs · Ctrl+K to search`}
               onHoverRun={onHoverRun}
               onClickRun={(row) => {
-                navigate({ screen: 'record', runId: row.runId })
+                navigate({ screen: 'record', runId: row.runId, returnProjectId: id })
               }}
             >
               {view === null || view.totals.runCount === 0 ? (

@@ -29,7 +29,7 @@ export const READOUTS_ROUTE = '#/readouts'
 export type Route =
   | { readonly screen: 'index' }
   | { readonly screen: 'project'; readonly projectId: string }
-  | { readonly screen: 'record'; readonly runId: string }
+  | { readonly screen: 'record'; readonly runId: string; readonly returnProjectId?: string }
   | { readonly screen: 'compare' }
   | { readonly screen: 'sources' }
   | { readonly screen: 'gallery' }
@@ -110,31 +110,46 @@ export function hashOf(route: Route): string {
 
 export type Navigate = (route: Route) => void
 
+function currentRoute(): Route {
+  const route = parseHash(window.location.hash)
+  const state: unknown = window.history.state
+  if (route.screen === 'record' && state !== null && typeof state === 'object' &&
+    'returnProjectId' in state && typeof state.returnProjectId === 'string') {
+    return { ...route, returnProjectId: state.returnProjectId }
+  }
+  return route
+}
+
 /** The route the window shows, and a way to change it. Back and Forward work through the hash. */
 export function useRoute(): readonly [Route, Navigate] {
-  const [hash, setHash] = useState(() => window.location.hash)
+  const [route, setRoute] = useState(currentRoute)
 
   useEffect(() => {
     // The first launch has no hash: show the start route's own hash, without a history entry.
     if (window.location.hash === '') {
       window.history.replaceState(null, '', hashOf(START_ROUTE))
-      setHash(window.location.hash)
+      setRoute(currentRoute())
     }
     const onChange = (): void => {
-      setHash(window.location.hash)
+      setRoute(currentRoute())
     }
+    window.addEventListener('popstate', onChange)
     window.addEventListener('hashchange', onChange)
     return () => {
+      window.removeEventListener('popstate', onChange)
       window.removeEventListener('hashchange', onChange)
     }
   }, [])
 
   const navigate = useCallback<Navigate>((route) => {
     const next = hashOf(route)
-    if (window.location.hash !== next) window.location.hash = next
+    if (window.location.hash === next) return
+    const returnProjectId = route.screen === 'record' ? route.returnProjectId : undefined
+    window.history.pushState(returnProjectId === undefined ? null : { returnProjectId }, '', next)
+    setRoute(currentRoute())
   }, [])
 
-  return [parseHash(hash), navigate] as const
+  return [route, navigate] as const
 }
 
 /** Range tabs are live on Index and Project and dimmed elsewhere. */

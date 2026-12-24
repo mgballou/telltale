@@ -6,16 +6,28 @@ import { duration } from 'agent-logs'
 import type { ScanIndexEntry } from 'agent-logs'
 import { userEvent } from '@testing-library/user-event'
 import { App } from '../src/App'
+import { TooltipCard } from '../src/components/primitives/tooltip'
+import * as field from '../src/galaxy/galaxy-field'
+import { runTooltipOf } from '../src/galaxy/run-tooltip'
+import { indexRowOf } from '../src/reader/index-view'
 import { StackedBar } from '../src/components/stacked-bar'
 import type { EventMessage, ReplyMessage } from '../src/reader/api'
 import { readerClient } from '../src/reader/client'
 import { checkProjectViewRequest, projectViewOf } from '../src/reader/project-view'
 import { DAY, entry, NO_RATE, PROJECTS, tools, unmeasured, WEB } from './project-fixtures'
 
-it('exposes a narrow segment on focus and hover', () => {
-  render(<StackedBar segments={[{ id: 'Web', value: 2, sharePercent: 0.5, color: '#2DD4BF', label: 'Web 0.5%' }]} />)
+it('sizes segments by their values and exposes a narrow segment on focus and hover', async () => {
+  const user = userEvent.setup()
+  render(<StackedBar segments={[
+    { id: 'Read', value: 398, sharePercent: 99.5, color: '#DD442B', label: 'Read 99.5%' },
+    { id: 'Web', value: 2, sharePercent: 0.5, color: '#2DD4BF', label: 'Web 0.5%' },
+  ]} />)
   const segment = screen.getByLabelText('Web: 0.5%')
-  fireEvent.focus(segment)
+  expect(screen.getAllByRole('listitem').map((el) => el.style.flexGrow)).toEqual(['398', '2'])
+  await user.tab()
+  expect(document.activeElement).toBe(screen.getByLabelText('Read: 99.5%'))
+  await user.tab()
+  expect(document.activeElement).toBe(segment)
   expect(screen.getByRole('tooltip').textContent).toBe('Web · 2 (0.5%)')
   fireEvent.keyDown(segment, { key: 'Escape' })
   expect(screen.queryByRole('tooltip')).toBeNull()
@@ -72,6 +84,7 @@ it('loads the project hash, keeps the galaxy across tabs and refreshes totals on
   screen.getByText('Read 75%')
   screen.getByText('Web 25%')
   const canvas = screen.getByTestId('galaxy-canvas')
+  expect(screen.getByTestId('galaxy-field').dataset['mode']).toBe('project')
   await user.click(screen.getByText('Trends'))
   expect(screen.queryByTestId('stat-strip')).toBeNull()
   expect(screen.getByTestId('galaxy-canvas')).toBe(canvas)
@@ -98,4 +111,49 @@ it('links back to the Index for an unknown project', async () => {
   openProject([], 'unknown')
   expect((await screen.findByRole('alert')).textContent).toContain('Project not found')
   expect(screen.getByRole('link').getAttribute('href')).toBe('#/')
+})
+
+it('distinguishes unmeasured galaxy usage from measured zero', () => {
+  const missing = unmeasured(Date.now())
+  const zero = entry(Date.now(), { tokensTotal: 0, costEstimate: missing.costEstimate })
+  const { rerender } = render(<TooltipCard content={runTooltipOf(indexRowOf(missing))} />)
+  screen.getByText('tokens unmeasured')
+  expect(screen.queryByText('0 tok')).toBeNull()
+  rerender(<TooltipCard content={runTooltipOf(indexRowOf(zero))} />)
+  screen.getByText('0 tok')
+})
+
+it('returns to the originating project after Back restores an earlier dot-opened run', async () => {
+  const user = userEvent.setup()
+  const first = entry(Date.now())
+  const entries = [first, entry(Date.now() - 1)]
+  vi.spyOn(field, 'GalaxyField').mockImplementation(({ view, onClickRun }) => (
+    <div>{view?.projectGalaxies.flatMap((galaxy) => galaxy.runs.map(({ row }, i) => (
+      <button key={row.runId} onClick={() => onClickRun?.(row)}>Run {i + 1}</button>
+    )))}</div>
+  ))
+  openProject(entries)
+  await user.click(await screen.findByRole('button', { name: 'Run 1' }))
+  await screen.findByTestId('route-record')
+  await user.keyboard('{Escape}')
+  await user.click(await screen.findByRole('button', { name: 'Run 2' }))
+  await screen.findByTestId('route-record')
+  const traverse = async (delta: number) => {
+    await act(async () => new Promise<void>((resolve) => {
+      window.addEventListener('popstate', () => {
+        resolve()
+      }, { once: true })
+      window.history.go(delta)
+    }))
+  }
+  await traverse(-1)
+  await screen.findByTestId('route-project')
+  await traverse(-1)
+  await screen.findByTestId('route-record')
+  await traverse(1)
+  await screen.findByTestId('route-project')
+  await traverse(-1)
+  expect(window.location.hash).toBe(`#/run/${first.runId}`)
+  await user.keyboard('{Escape}')
+  await screen.findByTestId('route-project')
 })

@@ -23,6 +23,7 @@ export const runTooltipOf = (row: IndexRow): RunTooltipData => ({
   kind: 'run',
   costEstimate: row.costEstimate,
   tokensTotal: row.tokensTotal,
+  tokensUnmeasured: row.unmeasuredTokens?.kind === 'unmeasured',
   title: row.title,
   projectName: row.projectName,
   primaryModel: row.primaryModel,

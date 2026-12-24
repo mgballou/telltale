@@ -171,7 +171,6 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const profile = useProfile()
   const [route, navigate] = useRoute()
   const [range, setRange] = useState<TimeRangeKey>('30d')
-  const [fromProject, setFromProject] = useState<{ projectId: string; runId: string } | null>(null)
   const [project, setProject] = useState<Project | null>(null)
   const [recordNames, setRecordNames] = useState<RecordNames | null>(null)
   const onRecordNames = useCallback((names: RecordNames | null) => {
@@ -219,12 +218,6 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
     }
   }, [paletteOpen, openSearch])
 
-  // Only a run opened from the project galaxy has a project to return to.
-  const navigateScreen = useCallback<Navigate>((next) => {
-    setFromProject(route.screen === 'project' && next.screen === 'record' ? { projectId: route.projectId, runId: next.runId } : null)
-    navigate(next)
-  }, [route, navigate])
-
   const addChip = (chip: FilterChip): void => {
     setChips((c) => withChip(c, chip))
     setPaletteOpen(false)
@@ -241,13 +234,13 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
       range={range}
       onRangeChange={setRange}
       projectName={route.screen === 'project' && project?.id === route.projectId ? project.name : undefined}
-      recordProjectId={route.screen === 'record' && fromProject?.runId === route.runId ? fromProject.projectId : null}
+      recordProjectId={route.screen === 'record' ? route.returnProjectId ?? null : null}
       recordNames={recordNames}
       onOpenSearch={openSearch}
     >
       <Screen
         route={route}
-        navigate={navigateScreen}
+        navigate={navigate}
         range={range}
         profile={profile}
         reader={reader}
@@ -269,7 +262,6 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         onQueryChange={setQuery}
         onSelectRun={(row) => {
           setPaletteOpen(false)
-          setFromProject(null)
           navigate({ screen: 'record', runId: row.runId })
         }}
         onSelectFile={(hit) => {
