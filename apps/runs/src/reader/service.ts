@@ -360,8 +360,8 @@ export class ReaderService {
   readonly #filtered = new WeakMap<OpenRecord, { readonly key: string; readonly rows: readonly RecordRow[] }>()
   /** Steps and their lines of the runs opened last, oldest first. */
   readonly #lookups = new Map<RunId, StepLookup>()
-  /** WSL-read sources opened to Rust for a record's files. */
-  readonly #openedForRecords = new Set<SourceId>()
+  /** WSL-read sources opened to Rust for records or copies. */
+  readonly #openedWslSources = new Set<SourceId>()
   #config: SourcesConfig = EMPTY_CONFIG
   /** The saved sources as the scan takes them. */
   #sources: readonly Source[] = []
@@ -621,6 +621,12 @@ export class ReaderService {
     return opening
   }
 
+  async #openWslSource(source: SourceEntry): Promise<void> {
+    if (!this.#readInWsl(source) || this.#openedWslSources.has(source.id)) return
+    const opened = await this.ports.sources.openFolder(source.rootPath, source.runner).then(() => true, () => false)
+    if (opened) this.#openedWslSources.add(source.id)
+  }
+
   async #readRecord(runId: RunId, stamp: string): Promise<OpenRecord | { readonly missing: AbsPath } | null> {
     // A source the WSL reader scans was never opened to Rust: opening it touches the share, which
     // hangs when WSL does, so launch leaves it shut (#launch). A record reads its files here,
@@ -628,10 +634,7 @@ export class ReaderService {
     const source = this.#config.sources.find((e) => e.id === this.#index.entry(runId)?.sourceId)
     // Rust checks the folder off its main thread, so a hung WSL stalls this open, not the window.
     // A refusal is tried again on the next open; the read then fails as the folder is shut.
-    if (source !== undefined && this.#readInWsl(source) && !this.#openedForRecords.has(source.id)) {
-      const opened = await this.ports.sources.openFolder(source.rootPath, source.runner).then(() => true, () => false)
-      if (opened) this.#openedForRecords.add(source.id)
-    }
+    if (source !== undefined) await this.#openWslSource(source)
     const controller = new AbortController()
     const files = await this.#files({ signal: controller.signal, mode: 'incremental' })
     let progress = { done: 0, total: 0 }
@@ -763,14 +766,12 @@ export class ReaderService {
       const policy = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
       if (!policy.keepCopy || policy.purgeStoredCopy) return
       const copies = await this.#requireCopies()
-      const wslSources = this.#config.sources.filter((source) => this.#readInWsl(source))
-      for (const source of wslSources) {
-        if (!this.#openedForRecords.has(source.id)) {
-          const opened = await this.ports.sources.openFolder(source.rootPath, source.runner).then(() => true, () => false)
-          if (opened) this.#openedForRecords.add(source.id)
-        }
-      }
       const plan = this.#copyPlan(policy.excludePatterns)
+      // Opening a share can hang. Leave roots with no eligible files untouched.
+      const candidates = new Set(plan.files.map((file) => file.sourceId))
+      for (const source of this.#config.sources) {
+        if (candidates.has(source.id)) await this.#openWslSource(source)
+      }
       const controller = new AbortController()
       const files = this.ports.files({ signal: controller.signal, mode: 'incremental' })
       try {
@@ -1109,6 +1110,7 @@ export class ReaderService {
     const freedBytes = sourceCopies.filter((row) => row.complete).reduce((n, row) => n + row.sizeBytes, 0)
     this.#queued.delete(id)
     this.#added.delete(id)
+    this.#openedWslSources.delete(id)
     this.#setConfig(withoutSource(this.#config, id))
     this.#health.delete(id)
     await this.#writeConfig()
