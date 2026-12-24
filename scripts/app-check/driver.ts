@@ -15,6 +15,7 @@ import type { Browser, CDPSession, Page } from 'playwright-core'
 import { isCheck } from './check-api.ts'
 import type { CheckContext } from './check-api.ts'
 import type { DriverEvent, FrameEntry, FrameManifest, Job } from './events.ts'
+import { prepareProfile } from './profile.ts'
 
 function emit(event: DriverEvent): void {
   process.stdout.write(`${JSON.stringify(event)}\n`)
@@ -173,16 +174,15 @@ async function main(): Promise<number> {
     return 1
   }
 
-  const chromium = loadChromium(job.playwrightDir)
-  mkdirSync(job.outDir, { recursive: true })
-  mkdirSync(job.profile, { recursive: true })
   try {
-    check.prepare?.(job.profile, args)
+    prepareProfile(job.profile, (profile) => check.prepare?.(profile, args))
   } catch (err) {
     emit({ kind: 'step', name: 'prepare the profile', ok: false, ms: 0, error: message(err) })
     emit({ kind: 'done', ok: false })
     return 1
   }
+  const chromium = loadChromium(job.playwrightDir)
+  mkdirSync(job.outDir, { recursive: true })
 
   const port = await freePort()
   let failedStep: string | null = null
