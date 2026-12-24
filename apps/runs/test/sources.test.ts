@@ -640,6 +640,57 @@ describe('the source calls', () => {
     },
   )
 
+  it.each(['its source is removed', 'its original is deleted'] as const)(
+    'a project whose log is also in a second source keeps its place when %s',
+    async (gone) => {
+      const { root, defaults } = home()
+      const main = readFileSync(join(FIXTURES, 'claude', '-home-dev-projects-example-app', '00000000-0000-4000-8000-000000000101.jsonl'), 'utf8')
+      const put = (folder: string, session: string, project: string, day: string): string => {
+        const path = join(root, folder, `-home-dev-projects-${project}`, `00000000-0000-4000-8000-000000000${session}.jsonl`)
+        mkdirSync(dirname(path), { recursive: true })
+        writeFileSync(path, main.replaceAll('000000000101', `000000000${session}`).replaceAll(JSON.stringify(REPO), JSON.stringify(`/home/dev/projects/${project}`)).replaceAll('2026-11-20', day))
+        return path
+      }
+      const anchor = put('.claude/projects', '301', 'anchor', '2026-11-18')
+      put('logs', '303', 'kept', '2026-11-19')
+      const original = put('logs', '302', 'live', '2026-11-20')
+      put('backup', '302', 'live', '2026-11-20')
+      const live = '/home/dev/projects/live'
+      const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+      const h = launch(services(defaults, disk))
+      await h.service.idle()
+      const add = async (folder: string): Promise<SourceId> => {
+        const added = await h.client.addSource({ rootPath: absPath(join(root, folder)), label: null })
+        if (!added.ok) throw new Error(JSON.stringify(added.error))
+        await h.service.idle()
+        return added.value.source.id
+      }
+      const logs = await add('logs')
+      await add('backup')
+      const centers = async (): Promise<Record<string, unknown>> => {
+        const reply = await h.client.getIndexView({ range: 'all', brush: null, asOf: instant(Date.parse('2026-12-03T12:00:00Z')), timeZone: 'UTC', hiddenSourceLabels: [], filters: [] })
+        if (!reply.ok) throw new Error(JSON.stringify(reply.error))
+        return Object.fromEntries(reply.value.projectGalaxies.map(({ project }) => [project.id, project.galaxyCenter]))
+      }
+      const before = await centers()
+      expect(before['/home/dev/projects/anchor']).toEqual({ x: 0, y: 0 })
+      expect(before[live]).toBeDefined()
+
+      rmSync(anchor)
+      if (gone === 'its source is removed') {
+        const removed = await h.client.removeSource({ sourceId: logs, deleteStoredCopy: false })
+        if (!removed.ok) throw new Error(JSON.stringify(removed.error))
+      } else rmSync(original)
+      for (const mode of ['incremental', 'full'] as const) {
+        await h.client.rescanSources({ sourceIds: null, mode })
+        await h.service.idle()
+        const after = await centers()
+        expect(after[live]).toEqual(before[live])
+        expect(after['/home/dev/projects/anchor']).toBeUndefined()
+      }
+    },
+  )
+
   it('a source list that cannot be read once moves no galaxy at the launch after', async () => {
     const { root, defaults } = home()
     const anchor = join(root, '.claude', 'projects', '-home-dev-projects-anchor', '00000000-0000-4000-8000-000000000301.jsonl')

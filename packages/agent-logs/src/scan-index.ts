@@ -43,6 +43,12 @@
  * filed while git or Antigravity's records could not be asked may be under the wrong project,
  * so its root file waits in the snapshot and the next scan reads it again.
  *
+ * **One run in two places.** A folder and a copy of it can both be sources, and one source can
+ * hold two copies of a log. A run has one entry, read from one root file; the other copies wait.
+ * When that entry goes, a waiting root is the run's only log, so the next scan of its source reads
+ * it though it has not changed. Until it is read into an entry, its source is unfinished. That
+ * holds for a root the assembler refused too: its project is there, only not in the index.
+ *
  * **Repricing.** A snapshot written under another `PRICES_VERSION` is
  * repriced on load or adoption from each entry's `tokensBySession`. Codex entries are
  * marked for a rescan because older token summaries do not record the cache
@@ -330,6 +336,8 @@ interface FileState {
   isRoot: boolean
   /** In its run's entry. A file not yet in one is placed but unread: it waits, or its run failed. */
   indexed: boolean
+  /** The assembler refused this root as it is now. Never saved: another build may accept it. */
+  refused?: boolean
 }
 
 interface WarmSession {
@@ -794,9 +802,11 @@ export class ScanIndex {
 
   /**
    * Gives a center to every project that holds a run and has none yet. With `settle`, and no
-   * source unfinished, it first frees the slots of projects that hold no run.
+   * source unfinished, it first frees the slots of projects that hold no run. A source with a
+   * root file that no entry was read from is unfinished, whatever its last scan said.
    */
   #place(settle: boolean): void {
+    if (settle) for (const state of this.#files.values()) if (this._lacksEntry(state)) this.#unfinished.add(state.log.sourceId)
     const runs = new Map<ProjectId, number>()
     const firstSeen = new Map<ProjectId, number>()
     for (const e of this.#entries.values()) {
@@ -855,7 +865,7 @@ export class ScanIndex {
       this.#files.set(wait.path, {
         log,
         run: wait.runId ?? existing?.run ?? null,
-        isRoot: existing?.isRoot ?? false,
+        isRoot: existing?.isRoot ?? !log.isSubAgentFile,
         indexed: false,
       })
     }
@@ -1143,6 +1153,8 @@ export class ScanIndex {
     for (const [path, state] of [...this.#files]) {
       if (state.isRoot && !state.indexed && (state.run === null || !this.#entries.has(state.run))) {
         this.#files.delete(path)
+        // It may be a source this update was not given, which then has a log to read again.
+        this.#unfinished.add(state.log.sourceId)
       }
     }
   }
@@ -1170,6 +1182,11 @@ export class ScanIndex {
   /** @internal */
   get _warm(): Map<RunId, WarmRun> {
     return this.#warm
+  }
+
+  /** @internal True for a root file whose run is not in the index: its log is there, but no entry says so. */
+  _lacksEntry(state: FileState): boolean {
+    return state.isRoot && state.run !== null && !this.#entries.has(state.run)
   }
 
   /** @internal Asks the host about every `cwd` not yet placed, all at once. */
@@ -1352,8 +1369,13 @@ class SourceScan {
       const same = state?.log.mtimeMs === info.mtimeMs && state.log.sizeBytes === info.sizeBytes
       const run = state?.run ?? null
       const inRun = run !== null && entries.has(run)
-      /* new; placed in a run but never read into it; or waiting and changed */
-      if (state === undefined || (inRun && !state.indexed) || (!inRun && !same)) {
+      /* new; placed in a run but never read into it; waiting and changed; or a root whose run lost its entry */
+      if (
+        state === undefined ||
+        (inRun && !state.indexed) ||
+        (!inRun && !same) ||
+        (this.index._lacksEntry(state) && state.refused !== true)
+      ) {
         fresh.push(path)
         continue
       }
@@ -1372,8 +1394,8 @@ class SourceScan {
       if (state.log.sourceId !== this.source.id) continue
       if (this.#stats.has(path) || unreadable.has(path)) continue
       files.delete(path)
-      if (state.isRoot && state.run !== null && entries.has(state.run)) {
-        this.#removeRun(state.run)
+      if (state.isRoot) {
+        this.#removeRunReadFrom(state.run, path)
         continue
       }
       if (!state.indexed || state.run === null || !entries.has(state.run)) continue
@@ -1394,7 +1416,7 @@ class SourceScan {
       if (info === undefined) continue
       // A sub-agent filed as a run of its own while its parent could not be looked up.
       const held = files.get(path)
-      if (held?.isRoot === true && held.run !== null && (held.run !== run || !isRoot)) this.#removeRun(held.run)
+      if (held?.isRoot === true && held.run !== null && (held.run !== run || !isRoot)) this.#removeRunReadFrom(held.run, path)
       files.set(path, {
         log: { ...head.file, sizeBytes: info.sizeBytes, mtimeMs: info.mtimeMs, byteOffset: 0 },
         run,
@@ -1443,7 +1465,10 @@ class SourceScan {
           this.#problem(thrown.path, { kind: 'unreadable', reason: thrown.reason })
         } else {
           const [rootPath] = plan.paths
-          if (rootPath !== undefined) this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
+          if (rootPath === undefined) continue
+          const state = files.get(rootPath)
+          if (state !== undefined && this.index._lacksEntry(state)) state.refused = true
+          this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
         }
       }
     }
@@ -1473,10 +1498,13 @@ class SourceScan {
 
   #plan(run: RunId, cold: boolean): Plan | null {
     const files = this.index._files
+    const hasEntry = this.index._entries.has(run)
     let root: AbsPath | null = null
     const subs: AbsPath[] = []
     for (const [path, state] of files) {
       if (state.run !== run) continue
+      // With no entry yet, the run is this source's to read: another source's copy cannot be read here.
+      if (!hasEntry && state.log.sourceId !== this.source.id) continue
       if (state.isRoot && root === null) root = path
       else subs.push(path)
     }
@@ -1715,6 +1743,11 @@ class SourceScan {
     this.tallies.newest.set(plan.run, fingerprints.reduce((n, f) => Math.max(n, f.mtimeMs), 0))
     if (RESUMABLE.has(plan.runner)) this.index._warm.set(plan.run, { assembler, project, sessions })
     else this.index._warm.delete(plan.run)
+  }
+
+  /** Removes `run` if its entry was read from the root file `path`. Another copy's entry stays. */
+  #removeRunReadFrom(run: RunId | null, path: AbsPath): void {
+    if (run !== null && this.index._entries.get(run)?.rootFilePath === path) this.#removeRun(run)
   }
 
   #removeRun(run: RunId): void {

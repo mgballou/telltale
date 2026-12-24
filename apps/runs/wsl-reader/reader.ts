@@ -75,6 +75,22 @@ export function appFormAccess(files: FileAccess): FileAccess & { readonly counts
 /** At most this many `git` at once. Sixteen matched the app's batch loop. */
 const GIT_AT_ONCE = 16
 
+/**
+ * Why `dir` cannot be entered, or null when it can be or is not there. A folder that is gone
+ * looks the same as one on a drive that is not mounted, and deleted worktrees are common, so
+ * a missing folder counts as an answer.
+ */
+async function cannotEnter(dir: string): Promise<string | null> {
+  try {
+    // The trailing dot needs the right to enter `dir`, as git does; `join` would drop it.
+    await stat(`${dir}/.`)
+    return null
+  } catch (thrown) {
+    const code = thrown instanceof Error && 'code' in thrown ? thrown.code : null
+    return code === 'ENOENT' || code === 'ENOTDIR' ? null : String(code ?? thrown)
+  }
+}
+
 /** git and the agy database, run directly inside the distro. */
 export function wslHost(): ScanHost & { readonly calls: () => number } {
   let calls = 0
@@ -104,8 +120,15 @@ export function wslHost(): ScanHost & { readonly calls: () => number } {
           execFile('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 10_000 }, (error, stdout) => {
             const out = stdout.trim()
             if (error === null) resolve(out.length > 0 ? absPath(out) : null)
-            // An exit code is git's answer, and with no git installed there is none to wait for.
-            else if (typeof error.code === 'number' || error.code === 'ENOENT') resolve(null)
+            // With no git installed there is no answer to wait for.
+            else if (error.code === 'ENOENT') resolve(null)
+            // An exit code is git's answer, unless git could not enter the folder.
+            else if (typeof error.code === 'number') {
+              cannotEnter(dir).then((why) => {
+                if (why === null) resolve(null)
+                else reject(new Error(`git could not enter the folder: ${why}`))
+              }, reject)
+            }
             // Timed out, or could not start: git has not answered.
             else reject(new Error(`git did not answer: ${error.message}`))
           })

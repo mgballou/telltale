@@ -8,7 +8,7 @@ import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgySummaryRow } from '../src/agy-head.js'
 import { FileAccessError } from '../src/errors.js'
@@ -18,6 +18,7 @@ import { absPath, dollars, instant, runId, sourceId } from '../src/primitives.js
 import { PRICES_VERSION } from '../src/pricing.js'
 import type { ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate } from '../src/scan-index.js'
 import { SCAN_INDEX_FORMAT, ScanIndex, scanIndexSnapshotOf } from '../src/scan-index.js'
+import { RunAssembler } from '../src/assemble/run-assembler.js'
 import { readStepDetail } from '../src/assemble/step-detail.js'
 import type { Source } from '../src/types/source.js'
 import type { MemoryFileAccess } from './memory-file-access.js'
@@ -1788,6 +1789,176 @@ describe('ScanIndex: galaxy layout', () => {
     await update(next, files, host())
     expect(centers(next)[LIVE]).toEqual(before[LIVE])
     expect(slotOf(next, ANCHOR)).toBeUndefined()
+  })
+
+  describe('a log that is in two places', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+    const COPY_ROOT = absPath('/srv/log-copy')
+    const COPY = source('claude-copy', 'claude_code', COPY_ROOT)
+    const copyFile = absPath(liveFile.replace(CLAUDE_ROOT, COPY_ROOT))
+    const LIVE_RUN = runId('claude_code:00000000-0000-4000-8000-0000000009f1')
+    const [ORIGINAL] = CLAUDE as readonly [Source]
+    const putCopy = async (files: MemoryFileAccess, to: AbsPath = copyFile): Promise<void> => {
+      files.put(to, await files.readRange(liveFile, 0, 100_000), later(6000))
+    }
+    const scan = (index: ScanIndex, files: FileAccess, sources: readonly Source[], mode: 'incremental' | 'full' = 'incremental'): Promise<ScanUpdate> =>
+      index.update(files, host(), sources, { now: T0, mode })
+    /** The anchor at the origin and the live project off it, its log read from the original and copied to a second source. */
+    const twoCopies = async (order: readonly Source[]): Promise<{ files: MemoryFileAccess; index: ScanIndex; center: { x: number; y: number } }> => {
+      const files = tree()
+      anchorRun(files)
+      putLive(files)
+      const index = ScanIndex.fromSnapshot(null)
+      await scan(index, files, CLAUDE)
+      await putCopy(files)
+      await scan(index, files, order)
+      expect(index.entry(LIVE_RUN)?.sourceId).toBe(ORIGINAL.id)
+      const center = centers(index)[LIVE]
+      if (center === undefined) throw new Error('the live project has no center')
+      expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+      expect(center).not.toEqual(ORIGIN)
+      return { files, index, center }
+    }
+    /** Nothing is held any more: the live project is where it was, and the origin is free. */
+    const settled = (index: ScanIndex, center: { x: number; y: number }): void => {
+      expect(centers(index)[LIVE]).toEqual(center)
+      expect(slotOf(index, ANCHOR)).toBeUndefined()
+      expect(index.snapshot().unfinished).toBeUndefined()
+    }
+
+    it.each(
+      (['its source is removed', 'its original is deleted'] as const).flatMap((gone) =>
+        (['original first', 'copy first'] as const).flatMap((order) =>
+          (['in memory', 'after a reload'] as const).flatMap((where) =>
+            (['incremental', 'full'] as const).map((retry) => ({ gone, order, where, retry })),
+          ),
+        ),
+      ),
+    )('keeps the project’s center when $gone, $order, $where, then a $retry rescan', async ({ gone, order, where, retry }) => {
+      const both = order === 'original first' ? [ORIGINAL, COPY] : [COPY, ORIGINAL]
+      const { files, index: first, center } = await twoCopies(both)
+      const sources = gone === 'its source is removed' ? [COPY] : both
+      const reloaded = (index: ScanIndex): ScanIndex => {
+        if (where === 'in memory') return index
+        const next = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+        next.expectSources(ids(sources))
+        return next
+      }
+      files.remove(anchorFile)
+      if (gone === 'its source is removed') first.removeSource(ORIGINAL.id)
+      else files.remove(liveFile)
+      const index = reloaded(first)
+      await scan(index, files, sources)
+      expect(slotOf(index, LIVE)).toEqual(center)
+
+      const next = reloaded(index)
+      await scan(next, files, sources, retry)
+      settled(next, center)
+      expect(next.entry(LIVE_RUN)?.sourceId).toBe(COPY.id)
+      expect(next.entry(LIVE_RUN)?.rootFilePath).toBe(copyFile)
+
+      const mark = files.reads.length
+      await scan(next, files, sources)
+      expect(files.reads.length - mark).toBe(0)
+    })
+
+    it.each(['another source', 'the same source'] as const)('deleting the copy, in %s, leaves the run read from the original', async (where) => {
+      const { files, index, center } = await twoCopies([ORIGINAL, COPY])
+      const second = where === 'another source' ? copyFile : absPath(`${CLAUDE_ROOT}/-home-dev-projects-moved/${liveFile.split('/').at(-1) ?? ''}`)
+      if (where === 'the same source') await putCopy(files, second)
+      await scan(index, files, [ORIGINAL, COPY])
+      files.remove(anchorFile)
+      files.remove(second)
+      const result = await scan(index, files, [ORIGINAL, COPY])
+      expect(result.removedRunIds).not.toContain(LIVE_RUN)
+      expect(index.entry(LIVE_RUN)?.rootFilePath).toBe(liveFile)
+      settled(index, center)
+    })
+
+    it('a run taken over by the WSL reader’s copy goes back to the local log when that source is removed', async () => {
+      const files = tree()
+      anchorRun(files)
+      putLive(files)
+      const index = ScanIndex.fromSnapshot(null)
+      await scan(index, files, CLAUDE)
+      const center = centers(index)[LIVE]
+      await putCopy(files)
+      const wsl = ScanIndex.fromSnapshot(null)
+      await scan(wsl, files, [COPY])
+      index.adoptSources(wsl.snapshot(), [COPY.id])
+      expect(index.entry(LIVE_RUN)?.sourceId).toBe(COPY.id)
+
+      files.remove(anchorFile)
+      index.removeSource(COPY.id)
+      expect(slotOf(index, LIVE)).toEqual(center)
+      await scan(index, files, CLAUDE)
+      expect(centers(index)[LIVE]).toEqual(center)
+      expect(index.entry(LIVE_RUN)?.rootFilePath).toBe(liveFile)
+      expect(slotOf(index, ANCHOR)).toBeUndefined()
+    })
+
+    it('of two copies left, a scan of either source alone reads its own', async () => {
+      const { files, index, center } = await twoCopies([ORIGINAL, COPY])
+      const third = source('claude-third', 'claude_code', absPath('/srv/log-third'))
+      await putCopy(files, absPath(liveFile.replace(CLAUDE_ROOT, third.rootPath)))
+      await scan(index, files, [ORIGINAL, COPY, third])
+      index.removeSource(ORIGINAL.id)
+      expect(slotOf(index, LIVE)).toEqual(center)
+      await scan(index, files, [third])
+      expect(index.entry(LIVE_RUN)?.sourceId).toBe(third.id)
+      expect(centers(index)[LIVE]).toEqual(center)
+    })
+
+    it('a scan cancelled after the original went still leaves the copy’s source to answer', async () => {
+      const { files, index, center } = await twoCopies([ORIGINAL, COPY])
+      files.remove(anchorFile)
+      files.remove(liveFile)
+      busyRuns(files, REPO, 1)
+      const stop = new AbortController()
+      const stopping: FileAccess = {
+        ...failing(files, {}),
+        readRange: (path, offset, length) => {
+          stop.abort()
+          return files.readRange(path, offset, length)
+        },
+      }
+      await expect(index.update(stopping, host(), CLAUDE, { now: T0, mode: 'incremental', signal: stop.signal })).rejects.toThrow()
+      await scan(index, files, CLAUDE)
+      expect(slotOf(index, LIVE)).toEqual(center)
+      await scan(index, files, [ORIGINAL, COPY])
+      settled(index, center)
+    })
+
+    it('a log the assembler refuses keeps its project’s slot, and is not read again until a launch', async () => {
+      const files = tree()
+      anchorRun(files)
+      putLive(files)
+      const index = ScanIndex.fromSnapshot(null)
+      await scan(index, files, CLAUDE)
+      const center = centers(index)[LIVE]
+      files.remove(anchorFile)
+      const finish = Object.getOwnPropertyDescriptor(RunAssembler.prototype, 'summarize')?.value as RunAssembler['summarize']
+      vi.spyOn(RunAssembler.prototype, 'summarize').mockImplementation(function (this: RunAssembler, fingerprints) {
+        if (this.runId === LIVE_RUN) throw new Error('events out of order')
+        return finish.call(this, fingerprints)
+      })
+      const result = await scan(index, files, CLAUDE, 'full')
+      expect(result.problems).toContainEqual({ sourceId: ORIGINAL.id, path: liveFile, problem: { kind: 'assembly-failed', why: 'events out of order' } })
+      expect(slotOf(index, LIVE)).toEqual(center)
+      const mark = files.reads.length
+      await scan(index, files, CLAUDE)
+      expect(files.reads.length - mark).toBe(0)
+      expect(slotOf(index, LIVE)).toEqual(center)
+
+      // The next build takes the log.
+      vi.restoreAllMocks()
+      const next = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+      await scan(next, files, CLAUDE)
+      if (center === undefined) throw new Error('the live project has no center')
+      settled(next, center)
+    })
   })
 
   it('releases a removed project’s slot without moving the others, and reuses the room', async () => {

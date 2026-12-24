@@ -8,7 +8,7 @@
 // test runs the real bundle under Node.
 
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -155,6 +155,10 @@ describe('wslHost', () => {
     expect(await wslHost().gitCommonDir(absPath(REPO))).toBeNull()
     writeFileSync(join(dir, 'git'), '#!/bin/sh\nexit 128\n', { mode: 0o755 })
     expect(await wslHost().gitCommonDir(absPath(REPO))).toBeNull()
+    // Git exits with the same code for a folder it cannot enter: here, a link to itself.
+    const loop = join(dir, 'loop')
+    symlinkSync(loop, loop)
+    await expect(wslHost().gitCommonDir(absPath(loop))).rejects.toThrow('ELOOP')
     // A signal ends it, as the ten-second limit does.
     writeFileSync(join(dir, 'git'), '#!/bin/sh\nkill -TERM $$\n', { mode: 0o755 })
     await expect(wslHost().gitCommonDir(absPath(REPO))).rejects.toThrow()
