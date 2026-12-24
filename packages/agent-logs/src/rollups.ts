@@ -95,13 +95,29 @@ function resolveTableVersion(parts: readonly CostEstimate[]): string {
 }
 
 const NO_RATE = 'no published rate for '
+const NO_RETENTION = 'cache-write retention window not recorded for '
 
 /** Explain why a model's usage could not be priced. */
 export function unpricedWhy(model: string, tokens: TokenSums): string {
   if (rateFor(model) === null) return `${NO_RATE}${model}`
   return (tokens.cacheWriteUnknownTokens ?? 0) > 0
-    ? `cache-write retention window not recorded for ${model}`
+    ? `${NO_RETENTION}${model}`
     : `${NO_RATE}${model}`
+}
+
+/** Repair the legacy reason on a stored estimate without changing its measured amounts. */
+export function refreshStoredCostReason(estimate: CostEstimate): CostEstimate {
+  if (estimate.kind !== 'unpriced' || !estimate.why.includes(NO_RETENTION)) return estimate
+  const reasons = estimate.why.split('; ')
+  let changed = false
+  for (const [index, reason] of reasons.entries()) {
+    if (!reason.startsWith(NO_RETENTION)) continue
+    const model = reason.slice(NO_RETENTION.length)
+    if (!estimate.unpricedModels.includes(model) || rateFor(model) !== null) continue
+    reasons[index] = `${NO_RATE}${model}`
+    changed = true
+  }
+  return changed ? { ...estimate, why: rollupWhy(estimate.unpricedModels, new Set(reasons)) } : estimate
 }
 
 /**
