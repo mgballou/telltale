@@ -25,12 +25,20 @@ export interface StoredCopy {
   readonly sizeBytes: number
   /** The original's time when copied. */
   readonly mtimeMs: Instant
+  /** The digest verified at publication, absent in older manifests. */
+  readonly copyDigest?: string
   /** False while the copy is being written, or when the file is not as listed. */
   readonly complete: boolean
 }
 
-export function encodeManifest(copies: Iterable<StoredCopy>): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify({ format: MANIFEST_FORMAT, copies: [...copies] }))
+interface Manifest {
+  readonly copies: readonly StoredCopy[]
+  /** Unpublished or superseded files to remove before the next mutation. */
+  readonly cleanup: readonly string[]
+}
+
+export function encodeManifest(copies: Iterable<StoredCopy>, cleanup: readonly string[]): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify({ format: MANIFEST_FORMAT, copies: [...copies], cleanup, exactCleanup: true }))
 }
 
 const isRow = (v: unknown): v is StoredCopy => {
@@ -43,12 +51,13 @@ const isRow = (v: unknown): v is StoredCopy => {
     cwds.every((c) => typeof c === 'string') &&
     typeof v['sizeBytes'] === 'number' &&
     typeof v['mtimeMs'] === 'number' &&
+    (v['copyDigest'] === undefined || typeof v['copyDigest'] === 'string') &&
     typeof v['complete'] === 'boolean'
   )
 }
 
 /** `null` when the bytes are not a manifest of this format. */
-export function decodeManifest(bytes: Uint8Array): readonly StoredCopy[] | null {
+export function decodeManifest(bytes: Uint8Array): Manifest | null {
   let parsed: unknown
   try {
     parsed = JSON.parse(new TextDecoder().decode(bytes))
@@ -57,5 +66,11 @@ export function decodeManifest(bytes: Uint8Array): readonly StoredCopy[] | null 
   }
   if (!isRecord(parsed)) return null
   const copies = parsed['copies']
-  return parsed['format'] === MANIFEST_FORMAT && Array.isArray(copies) && copies.every(isRow) ? copies : null
+  const cleanup = parsed['cleanup'] ?? []
+  if (parsed['format'] !== MANIFEST_FORMAT || !Array.isArray(copies) || !copies.every(isRow) ||
+      !Array.isArray(cleanup) || !cleanup.every((path): path is string => typeof path === 'string')) return null
+  // Older manifests record base names and implicitly include their staging paths.
+  const exactCleanup = parsed['exactCleanup']
+  if (exactCleanup !== undefined && exactCleanup !== true) return null
+  return { copies, cleanup: exactCleanup === true ? cleanup : cleanup.flatMap((path) => [path + PARTIAL, path]) }
 }

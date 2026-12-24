@@ -312,4 +312,20 @@ describe('heads read through the Tauri adapter match the Node adapter', () => {
       { name: 'real', isDirectory: true },
     ])
   })
+  it('says when a link could not be followed, but not when it leads nowhere, in both adapters', async () => {
+    const root = await tempRoot()
+    await symlink(join(root, 'gone'), join(root, 'broken'))
+    // A name too long to look up fails for a reason other than "nothing there", even for root.
+    await symlink('x'.repeat(300), join(root, 'unreached'))
+    const expected = [
+      { name: 'broken', isDirectory: false },
+      { name: 'unreached', isDirectory: false, unresolved: true },
+    ]
+    for (const files of [nodeFileAccess(), tauriFileAccess(fakeTauriFs({ scope: [root] }))]) {
+      const listed = await files.list(absPath(root))
+      expect([...listed].sort((a, b) => a.name.localeCompare(b.name))).toEqual(expected)
+    }
+    await symlink(join(root, 'loop'), join(root, 'loop'))
+    expect(await nodeFileAccess().list(absPath(root))).toContainEqual({ name: 'loop', isDirectory: false })
+  })
 })

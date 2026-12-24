@@ -8,17 +8,23 @@ import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { AgySummaryRow } from '../src/agy-head.js'
-import type { AbsPath, Instant, RunId } from '../src/primitives.js'
-import { absPath, instant, runId, sourceId } from '../src/primitives.js'
+import { FileAccessError } from '../src/errors.js'
+import type { FileAccess } from '../src/file-access.js'
+import type { AbsPath, Instant, RunId, SourceId } from '../src/primitives.js'
+import { absPath, dollars, instant, runId, sourceId } from '../src/primitives.js'
 import { PRICES_VERSION } from '../src/pricing.js'
 import type { ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate } from '../src/scan-index.js'
 import { SCAN_INDEX_FORMAT, ScanIndex, scanIndexSnapshotOf } from '../src/scan-index.js'
+import { RunAssembler } from '../src/assemble/run-assembler.js'
 import { readStepDetail } from '../src/assemble/step-detail.js'
 import type { Source } from '../src/types/source.js'
 import type { MemoryFileAccess } from './memory-file-access.js'
+import type { StoredCopies } from '../src/storage/stored-files.js'
+import { withStoredCopies } from '../src/storage/stored-files.js'
+import type { StoredCopy } from '../src/storage/manifest.js'
 import { memoryFileAccess } from './memory-file-access.js'
 
 const FIXTURES = fileURLToPath(new URL('../fixtures/runs', import.meta.url))
@@ -43,6 +49,7 @@ const claudeSubFile = absPath(
 const worktreeFile = absPath(`${CLAUDE_ROOT}/${WT_SLUG}/00000000-0000-4000-8000-000000000201.jsonl`)
 const codexDir = `${CODEX_ROOT}/2026/11/20`
 const codexRootFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-00-00000000-0000-4000-8000-0000000000d1.jsonl`)
+const fixtureCodexRootFile = join(FIXTURES, 'codex', '2026', '11', '20', 'rollout-2026-11-20T10-00-00-00000000-0000-4000-8000-0000000000d1.jsonl')
 const codexSubFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-07-00000000-0000-4000-8000-0000000000d2.jsonl`)
 
 const AGY_ROWS: readonly AgySummaryRow[] = [
@@ -142,9 +149,9 @@ const update = (
   index: ScanIndex,
   files: MemoryFileAccess,
   h: ScanHost,
-  extra: { mode?: 'incremental' | 'full'; signal?: AbortSignal; onProgress?: (p: ScanProgress) => void; clock?: () => number } = {},
+  extra: { mode?: 'incremental' | 'full'; verifyCopyContents?: boolean; signal?: AbortSignal; onProgress?: (p: ScanProgress) => void; clock?: () => number } = {},
 ): Promise<ScanUpdate> =>
-  index.update(files, h, SOURCES, { now: T0, mode: extra.mode ?? 'incremental', ...extra })
+  index.update(files, h, SOURCES, { now: T0, mode: extra.mode ?? 'incremental', verifyCopyContents: false, ...extra })
 
 /** Paths read since `mark`, each once. */
 const readSince = (files: MemoryFileAccess, mark: number): readonly string[] =>
@@ -245,7 +252,8 @@ describe('ScanIndex: a second scan', () => {
     expect(result.removedRunIds).toEqual([])
     expect(index.entries()).toEqual(before)
     expect(h.gitCalls).toHaveLength(2)
-    expect(h.agyCalls).toHaveLength(1)
+    // An agy session's folder is not in its transcript, so each scan asks for the rows.
+    expect(h.agyCalls).toHaveLength(2)
   })
 
   it('reads no file body when nothing changed, from a saved snapshot', async () => {
@@ -260,13 +268,52 @@ describe('ScanIndex: a second scan', () => {
     const result = await update(second, files, h)
     expect(files.reads.length - mark).toBe(0)
     expect(h.gitCalls).toEqual([])
-    expect(h.agyCalls).toEqual([])
+    expect(h.agyCalls).toHaveLength(1)
     expect(result.changedRunIds).toEqual([])
     expect(second.entries()).toEqual(first.entries())
     expect(second.projects()).toEqual(first.projects())
   })
 
-  it('reads an appended file from its offset, and the entry matches a fresh scan', async () => {
+  it('reads an appended file from its offset on a metadata-only scan, and the entry matches a fresh scan', async () => {
+    const files = tree()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const offset = index.entry(CODEX_RUN)?.fileFingerprints[0]?.byteOffset ?? -1
+    expect(offset).toBeGreaterThan(0)
+
+    // Twice, so the second resume goes on from the first.
+    for (const [i, at] of [later(1000), later(2000)].entries()) {
+      files.append(codexRootFile, CODEX_LINE, at)
+      const mark = files.reads.length
+      const result = await update(index, files, host())
+      expect(readSince(files, mark)).toEqual([codexRootFile])
+      for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset + i * CODEX_LINE.length)
+      expect(result.changedRunIds).toEqual([CODEX_RUN])
+    }
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host())
+    expect(index.entry(CODEX_RUN)).toEqual(fresh.entry(CODEX_RUN))
+    expect(index.logFilesOf(CODEX_RUN)).toEqual(fresh.logFilesOf(CODEX_RUN))
+  })
+
+  it('reads an appended Claude Code sub-agent file from its offset on a metadata-only scan', async () => {
+    const files = tree()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const offset = index.entry(CLAUDE_MAIN)?.fileFingerprints.find((f) => f.path === claudeSubFile)?.byteOffset ?? -1
+    files.append(
+      claudeSubFile,
+      claudeLine('00000000-0000-4000-8000-000000000101', '00000000-0000-4000-9000-000000000099', '2026-11-20T09:03:30.000Z'),
+      later(1000),
+    )
+    const mark = files.reads.length
+    await update(index, files, host())
+    expect(readSince(files, mark)).toEqual([claudeSubFile])
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    expect(index.entry(CLAUDE_MAIN)).toEqual(await freshEntry(files, CLAUDE_MAIN))
+  })
+
+  it('re-reads a run from the start when a file grew before a copy scan, and the entry matches a fresh scan', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
@@ -275,10 +322,15 @@ describe('ScanIndex: a second scan', () => {
 
     files.append(codexRootFile, CODEX_LINE, later(1000))
     const mark = files.reads.length
-    const result = await update(index, files, host())
+    const result = await update(index, files, host(), { verifyCopyContents: true })
 
-    expect(readSince(files, mark)).toEqual([codexRootFile])
-    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    // The copy scan reads every log to check it, so this names the run's own files.
+    expect(readSince(files, mark).filter((path) => path.startsWith(codexDir))).toEqual([
+      codexRootFile,
+      codexSubFile,
+      absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`),
+    ])
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBe(0)
     expect(result.changedRunIds).toEqual([CODEX_RUN])
     const entry = index.entry(CODEX_RUN)
     expect(entry?.fileFingerprints[0]?.byteOffset).toBe(offset + CODEX_LINE.length)
@@ -286,12 +338,37 @@ describe('ScanIndex: a second scan', () => {
     expect(entry).toEqual(await freshEntry(files, CODEX_RUN))
   })
 
-  it('reads an appended Claude Code sub-agent file from its offset, and the entry matches a fresh scan', async () => {
+  it('keeps cache writes from an equal-total legacy row appended after a warm scan', async () => {
+    const files = tree()
+    const legacyFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`)
+    const sourceText = readFileSync(join(FIXTURES, 'codex', '2026', '11', '20', legacyFile.split('/').at(-1) ?? ''), 'utf8')
+      .replaceAll('gpt-6-luna', 'gpt-5.6-sol')
+    const duplicate = sourceText.split('\n').find((line) => line.includes('"type":"token_count"') && line.includes('"total_tokens":6290'))
+    if (duplicate === undefined) throw new Error('missing legacy usage row')
+    files.put(legacyFile, sourceText.replace(duplicate, duplicate
+      .replaceAll('"cached_input_tokens":2000,', '')
+      .replaceAll('"cache_write_input_tokens":0,', '')), T0)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    const appended = duplicate
+      .replaceAll('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+      .replace('"timestamp":"2026-11-20T10:00:34.000Z"', '"timestamp":"2026-11-20T10:00:35.000Z"') + '\n'
+    files.append(legacyFile, appended, later(1000))
+
+    await update(index, files, host())
+    const incremental = index.entry(CODEX_RUN)
+    const fresh = await freshEntry(files, CODEX_RUN)
+    expect(incremental).toEqual(fresh)
+    expect(incremental?.tokensBySession.flat(1).some((part) => (part.tokens.cacheWriteUnknownTokens ?? 0) > 0)).toBe(true)
+    expect(incremental?.costEstimate).toMatchObject({ kind: 'unpriced', why: 'cache-write retention window not recorded for gpt-5.6-sol' })
+  })
+
+  it('reassembles a Claude run when a sub-agent file grew before a copy scan, and the entry matches a fresh scan', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
     const before = index.entry(CLAUDE_MAIN)
-    const offset = before?.fileFingerprints.find((f) => f.path === claudeSubFile)?.byteOffset ?? -1
 
     files.append(
       claudeSubFile,
@@ -299,10 +376,11 @@ describe('ScanIndex: a second scan', () => {
       later(1000),
     )
     const mark = files.reads.length
-    await update(index, files, host())
+    await update(index, files, host(), { verifyCopyContents: true })
 
-    expect(readSince(files, mark)).toEqual([claudeSubFile])
-    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    expect(readSince(files, mark)).toContain(claudeRootFile)
+    expect(readSince(files, mark)).toContain(claudeSubFile)
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBe(0)
     const after = index.entry(CLAUDE_MAIN)
     expect(after?.tokensTotal).toBeGreaterThan(before?.tokensTotal ?? 0)
     expect(after).toEqual(await freshEntry(files, CLAUDE_MAIN))
@@ -436,7 +514,110 @@ describe('scanIndexSnapshotOf', () => {
 })
 
 describe('ScanIndex: repricing', () => {
-  it('reprices every entry from tokensBySession when PRICES_VERSION changed, reading no file', async () => {
+  it.each(['restart', 'source adoption'] as const)('refreshes the stored missing-rate reason on %s without reading unchanged logs', async (path) => {
+    const files = tree()
+    files.put(codexRootFile, readFileSync(fixtureCodexRootFile, 'utf8')
+      .replace('"model":"gpt-6.2-sol"', '"model":"unknown-m"')
+      .split('\n')
+      .map((line) => line.includes('"response_id":"resp-d1-2"')
+        ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+        : line)
+      .join('\n'))
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host(), { mode: 'full' })
+    const saved = fresh.snapshot()
+    const expected = fresh.entry(CODEX_RUN)?.costEstimate
+    expect(expected).toMatchObject({ kind: 'unpriced', why: 'no published rate for unknown-m' })
+    const stale = roundTrip({
+      ...saved,
+      entries: saved.entries.map((entry) => entry.runId === CODEX_RUN && entry.costEstimate.kind === 'unpriced'
+        ? { ...entry, costEstimate: { ...entry.costEstimate, why: 'no published rate for unknown-m; cache-write retention window not recorded for unknown-m' } }
+        : entry),
+    })
+
+    const index = ScanIndex.fromSnapshot(path === 'restart' ? stale : null)
+    if (path === 'restart') {
+      expect(index.repricedOnLoad).toBe(1)
+    } else {
+      const adopted = index.adoptSources(stale, SOURCES.map((item) => item.id))
+      expect(adopted.changedRunIds).toContain(CODEX_RUN)
+    }
+    const mark = files.reads.length
+    await update(index, files, host())
+    expect(index.entry(CODEX_RUN)?.costEstimate).toEqual(expected)
+    expect(index.snapshot().entries).toEqual(saved.entries)
+    expect(ScanIndex.fromSnapshot(roundTrip(index.snapshot())).repricedOnLoad).toBe(0)
+    expect(readSince(files, mark)).toEqual([])
+  })
+
+  it.each(['priced', 'unpriced'] as const)('keeps a pending Codex rescan across a partial upgrade and reload with %s old cost', async (oldCostKind) => {
+    const files = tree()
+    const original = readFileSync(fixtureCodexRootFile, 'utf8')
+    files.put(codexRootFile, original
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => line.includes('"response_id":"resp-d1-2"')
+        ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+        : line)
+      .join('\n'))
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const saved = roundTrip(first.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((entry) => ({
+        ...entry,
+        ...(entry.runId === CODEX_RUN && oldCostKind === 'priced'
+          ? { costEstimate: { kind: 'priced' as const, dollars: dollars(0.01), priceTableVersion: '2026-01-01' } }
+          : {}),
+        tokensBySession: entry.tokensBySession.map((session) => session.map((part) => {
+          const unknown = part.tokens.cacheWriteUnknownTokens ?? 0
+          if (unknown === 0) return part
+          const tokens = { ...part.tokens, inputTokens: part.tokens.inputTokens + unknown }
+          delete tokens.cacheWriteUnknownTokens
+          return { ...part, tokens }
+        })),
+      })),
+    }
+    const upgraded = ScanIndex.fromSnapshot(stale)
+    const claude = SOURCES.filter((item) => item.runner === 'claude_code')
+    await upgraded.update(files, host(), claude, { now: T0, mode: 'incremental' })
+    expect(upgraded.entry(CODEX_RUN)?.costEstimate.kind).not.toBe('priced')
+    expect(upgraded.snapshot().entries.find((entry) => entry.runId === CODEX_RUN)?.costEstimate.kind).not.toBe('priced')
+
+    const relaunched = ScanIndex.fromSnapshot(roundTrip(upgraded.snapshot()))
+    const mark = files.reads.length
+    await update(relaunched, files, host())
+    expect(readSince(files, mark)).toContain(codexRootFile)
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host(), { mode: 'full' })
+    expect(relaunched.entry(CODEX_RUN)?.tokensBySession).toEqual(fresh.entry(CODEX_RUN)?.tokensBySession)
+    expect(relaunched.entry(CODEX_RUN)?.costEstimate).toEqual(fresh.entry(CODEX_RUN)?.costEstimate)
+    expect(relaunched.entry(CODEX_RUN)?.costEstimate).toMatchObject({
+      kind: 'unpriced',
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
+  })
+
+  it('removes a Codex run whose root disappeared during its first upgrade scan', async () => {
+    const files = tree()
+    files.remove(codexSubFile)
+    files.remove(absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`))
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const saved = roundTrip(first.snapshot())
+    const stale: ScanIndexSnapshot = { ...saved, pricesVersion: '2026-01-01' }
+    const upgraded = ScanIndex.fromSnapshot(stale)
+    files.remove(codexRootFile)
+
+    const result = await update(upgraded, files, host())
+    expect(result.removedRunIds).toContain(CODEX_RUN)
+    expect(upgraded.entry(CODEX_RUN)).toBeNull()
+    expect(upgraded.snapshot().entries.map((entry) => entry.runId)).not.toContain(CODEX_RUN)
+  })
+
+  it('reprices stale entries and rereads Codex files for token-accounting migrations', async () => {
     const files = tree()
     const first = ScanIndex.fromSnapshot(null)
     await update(first, files, host())
@@ -456,13 +637,61 @@ describe('ScanIndex: repricing', () => {
     for (const entry of second.entries()) {
       const was = first.entry(entry.runId)?.costEstimate
       const now = entry.costEstimate
-      expect(now.kind).toBe(was?.kind)
+      expect(now.kind).toBe(entry.runner === 'codex' ? 'unmeasured' : was?.kind)
       expect(now.priceTableVersion).toBe(PRICES_VERSION)
       if (now.kind === 'priced' && was?.kind === 'priced') expect(now.dollars).toBeCloseTo(was.dollars, 9)
     }
     await update(second, files, host())
-    expect(files.reads.length - mark).toBe(0)
+    const reread = readSince(files, mark)
+    expect(reread).toContain(codexRootFile)
+    expect(reread.every((path) => path.startsWith(codexDir))).toBe(true)
+    expect(second.entry(CODEX_RUN)?.costEstimate).toEqual(first.entry(CODEX_RUN)?.costEstimate)
     expect(ScanIndex.fromSnapshot(saved).repricedOnLoad).toBe(0)
+  })
+
+  it('re-reads legacy Codex entries whose index cannot record cache-write retention', async () => {
+    const files = tree()
+    const original = readFileSync(fixtureCodexRootFile, 'utf8')
+    const withWrites = original
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => {
+        if (!line.includes('"response_id":"resp-d1-2"')) return line
+        return line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+      })
+      .join('\n')
+    files.put(codexRootFile, withWrites)
+
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const saved = roundTrip(first.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((entry) => ({
+        ...entry,
+        tokensBySession: entry.tokensBySession.map((session) =>
+          session.map((part) => {
+            const unknown = part.tokens.cacheWriteUnknownTokens ?? 0
+            if (unknown === 0) return part
+            const tokens = { ...part.tokens, inputTokens: part.tokens.inputTokens + unknown }
+            delete tokens.cacheWriteUnknownTokens
+            return { ...part, tokens }
+          }),
+        ),
+      })),
+    }
+
+    const mark = files.reads.length
+    const incremental = ScanIndex.fromSnapshot(stale)
+    await update(incremental, files, host(), { mode: 'incremental' })
+    expect(readSince(files, mark)).toContain(codexRootFile)
+    expect(incremental.entry(CODEX_RUN)?.tokensBySession).toEqual(first.entry(CODEX_RUN)?.tokensBySession)
+    expect(incremental.entry(CODEX_RUN)?.costEstimate).toEqual(first.entry(CODEX_RUN)?.costEstimate)
+    expect(incremental.entry(CODEX_RUN)?.costEstimate).toMatchObject({
+      kind: 'unpriced',
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
   })
 })
 
@@ -556,13 +785,13 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     expect(loaded.snapshot().layout).toEqual(old.layout)
   })
 
-  it('keeps format-2 entries without rescanning them', async () => {
+  it('keeps current-format entries without rescanning them', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(4)
+    expect(SCAN_INDEX_FORMAT).toBe(10)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())
@@ -702,7 +931,7 @@ describe('ScanIndex: sources', () => {
 
     const rest = SOURCES.filter((s) => s.runner !== 'claude_code')
     const mark = files.reads.length
-    await index.update(files, host(), rest, { now: T0, mode: 'incremental' })
+    await index.update(files, host(), rest, { now: T0, mode: 'incremental', verifyCopyContents: false })
     expect(index.entries()).toHaveLength(2)
     expect(readSince(files, mark)).toEqual([])
     expect(index.removeSource(sourceId('claude-local')).removedRunIds).toEqual([])
@@ -735,7 +964,7 @@ describe('ScanIndex: adoptSources (the WSL reader)', () => {
     // The other reader's index: Claude Code only, where the worktree run has since gone.
     files.remove(worktreeFile)
     const other = ScanIndex.fromSnapshot(null)
-    await other.update(files, host(), SOURCES.filter((s) => s.id === CLAUDE), { now: T0, mode: 'incremental' })
+    await other.update(files, host(), SOURCES.filter((s) => s.id === CLAUDE), { now: T0, mode: 'incremental', verifyCopyContents: false })
 
     const adopted = app.adoptSources(roundTrip(other.snapshot()), [CLAUDE])
     expect(adopted.removedRunIds).toEqual([CLAUDE_WT])
@@ -780,6 +1009,91 @@ describe('ScanIndex: adoptSources (the WSL reader)', () => {
     expect(readSince(files, mark)).toEqual([])
     expect(after.changedRunIds).toEqual([])
   })
+
+  /** The fixture tree with a positive-write Sol root, and the index an older reader saved of it: writes inside input, run priced. */
+  async function olderReader(): Promise<{ readonly files: MemoryFileAccess; readonly stale: ScanIndexSnapshot }> {
+    const files = tree()
+    files.put(codexRootFile, readFileSync(fixtureCodexRootFile, 'utf8')
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => line.includes('"response_id":"resp-d1-2"')
+        ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+        : line)
+      .join('\n'))
+    const reader = ScanIndex.fromSnapshot(null)
+    await update(reader, files, host())
+    const saved = roundTrip(reader.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((entry) => ({
+        ...entry,
+        costEstimate: { kind: 'priced' as const, dollars: dollars(0.01), priceTableVersion: '2026-01-01' },
+        tokensBySession: entry.tokensBySession.map((session) => session.map((part) => {
+          const { cacheWriteUnknownTokens = 0, ...tokens } = part.tokens
+          return { ...part, tokens: { ...tokens, inputTokens: tokens.inputTokens + cacheWriteUnknownTokens } }
+        })),
+      })),
+    }
+    return { files, stale }
+  }
+
+  const PENDING = { kind: 'unmeasured', priceTableVersion: PRICES_VERSION, why: 'Codex usage rescan pending after pricing migration' }
+  const codexWaiting = (snapshot: ScanIndexSnapshot): number => snapshot.waiting.filter((w) => w.runId === CODEX_RUN).length
+
+  it.each(['an empty index', 'an entry already pending'] as const)('adopts an older Codex index over %s as pending, and the next update rereads it', async (over) => {
+    const { files, stale } = await olderReader()
+    const app = ScanIndex.fromSnapshot(over === 'an empty index' ? null : stale)
+    const adopted = app.adoptSources(roundTrip(stale), SOURCES.map((s) => s.id))
+    expect(adopted.changedRunIds.includes(CODEX_RUN)).toBe(over === 'an empty index')
+
+    // The same rule as loading that snapshot: Codex waits, every other runner is repriced.
+    expect(app.entry(CODEX_RUN)?.costEstimate).toEqual(PENDING)
+    expect(app.entries()).toEqual(ScanIndex.fromSnapshot(stale).entries())
+    expect(app.entry(CLAUDE_MAIN)?.costEstimate.kind).toBe('priced')
+    const saved = roundTrip(app.snapshot())
+    expect(saved.entries.find((e) => e.runId === CODEX_RUN)?.costEstimate).toEqual(PENDING)
+    expect(codexWaiting(saved)).toBe(3)
+
+    const fresh = await freshEntry(files, CODEX_RUN)
+    for (const index of [app, ScanIndex.fromSnapshot(saved)]) {
+      const mark = files.reads.length
+      await update(index, files, host())
+      const reread = readSince(files, mark)
+      expect(reread).toContain(codexRootFile)
+      expect(reread.every((path) => path.startsWith(codexDir))).toBe(true)
+      expect(index.entry(CODEX_RUN)).toEqual(fresh)
+      expect(index.entry(CODEX_RUN)?.costEstimate).toMatchObject({
+        kind: 'unpriced',
+        why: 'cache-write retention window not recorded for gpt-5.6-sol',
+      })
+      expect(codexWaiting(index.snapshot())).toBe(0)
+    }
+  })
+
+  it('keeps the pending markers of an adopted snapshot that was upgraded but not yet reread', async () => {
+    const { files, stale } = await olderReader()
+    // The other reader loaded the old index, was stopped before Codex, and saved at the current prices.
+    const upgraded = roundTrip(ScanIndex.fromSnapshot(stale).snapshot())
+    expect(upgraded.pricesVersion).toBe(PRICES_VERSION)
+
+    const app = ScanIndex.fromSnapshot(null)
+    app.adoptSources(upgraded, [CODEX])
+    expect(app.entry(CODEX_RUN)?.costEstimate).toEqual(PENDING)
+    expect(codexWaiting(app.snapshot())).toBe(3)
+    await update(app, files, host())
+    expect(app.entry(CODEX_RUN)).toEqual(await freshEntry(files, CODEX_RUN))
+  })
+
+  it('removes an adopted pending run whose root is gone by the next update', async () => {
+    const { files, stale } = await olderReader()
+    const app = ScanIndex.fromSnapshot(null)
+    app.adoptSources(stale, [CODEX])
+    files.remove(codexRootFile)
+    const result = await update(app, files, host())
+    expect(result.removedRunIds).toEqual([CODEX_RUN])
+    expect(app.snapshot().entries.map((e) => e.runId)).not.toContain(CODEX_RUN)
+  })
 })
 
 describe('ScanIndex: galaxy layout', () => {
@@ -787,13 +1101,89 @@ describe('ScanIndex: galaxy layout', () => {
     Object.fromEntries(index.projects().map((p) => [p.id, p.galaxyCenter]))
 
   /** A one-line Claude Code run in `cwd`, a project no other run shares. */
-  const newProjectRun = (files: MemoryFileAccess, cwd: string): void => {
-    const session = '00000000-0000-4000-8000-0000000009f1'
-    const line = claudeLine(session, '00000000-0000-4000-8000-0000000009f2', '2026-11-21T09:00:00.000Z').replace(
+  const newProjectRun = (
+    files: MemoryFileAccess,
+    cwd: string,
+    session = '00000000-0000-4000-8000-0000000009f1',
+    at = '2026-11-21T09:00:00.000Z',
+  ): void => {
+    const line = claudeLine(session, '00000000-0000-4000-8000-0000000009f2', at).replace(
       JSON.stringify(REPO),
       JSON.stringify(cwd),
     )
     files.put(absPath(`${CLAUDE_ROOT}/${cwd.replaceAll('/', '-')}/${session}.jsonl`), line, later(5000))
+  }
+
+  const newCodexProjectRun = async (files: MemoryFileAccess, cwd: string, session: string): Promise<void> => {
+    const original = new TextDecoder().decode(await files.readRange(codexRootFile, 0, 100_000))
+    const line = original
+      .replaceAll('00000000-0000-4000-8000-0000000000d1', session)
+      .replaceAll(JSON.stringify(REPO), JSON.stringify(cwd))
+    files.put(absPath(`${codexDir}/rollout-2026-11-20T10-00-00-${session}.jsonl`), line, later(8000))
+  }
+
+  /** `files` whose first read waits for `open`; `paused` settles when that read is reached. */
+  const gated = (files: MemoryFileAccess): { files: FileAccess; paused: Promise<void>; open: () => void } => {
+    let open: () => void = () => undefined
+    let reached: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => (open = resolve))
+    const paused = new Promise<void>((resolve) => (reached = resolve))
+    return {
+      paused,
+      open,
+      files: {
+        stat: files.stat.bind(files),
+        list: files.list.bind(files),
+        readRange: async (path, offset, length) => {
+          reached()
+          await gate
+          return files.readRange(path, offset, length)
+        },
+      },
+    }
+  }
+
+  const slotOf = (index: ScanIndex, id: string): { x: number; y: number } | undefined => {
+    const row = index.snapshot().layout?.find((r) => r.projectId === id)
+    return row === undefined ? undefined : { x: row.x, y: row.y }
+  }
+  /** World units between two projects' hulls; negative when they overlap. */
+  const gapOf = (index: ScanIndex, a: string, b: string): number => {
+    const [p, q] = [a, b].map((id) => index.projects().find((x) => x.id === id))
+    if (p === undefined || q === undefined) throw new Error(`no project ${a} or ${b}`)
+    return Math.hypot(p.galaxyCenter.x - q.galaxyCenter.x, p.galaxyCenter.y - q.galaxyCenter.y) - p.galaxyRadius - q.galaxyRadius
+  }
+
+  const ORIGIN = { x: 0, y: 0 }
+  const ANCHOR = '/home/dev/projects/layout-anchor'
+  const ANCHOR_SESSION = '00000000-0000-4000-8000-0000000000a1'
+  const anchorFile = absPath(`${CLAUDE_ROOT}/-home-dev-projects-layout-anchor/${ANCHOR_SESSION}.jsonl`)
+  /** The earliest project, so it takes the origin and every other project sits off it. */
+  const anchorRun = (files: MemoryFileAccess): void => {
+    newProjectRun(files, ANCHOR, ANCHOR_SESSION, '2026-11-19T09:00:00.000Z')
+  }
+  /** `count` more local runs of `cwd`. */
+  const busyRuns = (files: MemoryFileAccess, cwd: string, count: number): void => {
+    for (let i = 0; i < count; i += 1) {
+      newProjectRun(files, cwd, `00000000-0000-4000-8000-${(0x1000 + i).toString(16).padStart(12, '0')}`)
+    }
+  }
+  const only = (id: string): readonly Source[] => SOURCES.filter((s) => s.id === sourceId(id))
+  const CLAUDE = only('claude-local')
+  const CODEX = only('codex-local')
+  const ids = (sources: readonly Source[]): SourceId[] => sources.map((s) => s.id)
+  /** A full update of `sources` stopped at its first body read. */
+  const cancelFull = async (index: ScanIndex, files: FileAccess, sources: readonly Source[]): Promise<void> => {
+    const stop = new AbortController()
+    const stopping: FileAccess = {
+      stat: files.stat.bind(files),
+      list: files.list.bind(files),
+      readRange: (path, offset, length) => {
+        stop.abort()
+        return files.readRange(path, offset, length)
+      },
+    }
+    await expect(index.update(stopping, host(), sources, { now: T0, mode: 'full', verifyCopyContents: false, signal: stop.signal })).rejects.toThrow()
   }
 
   it('gives each project a center once, and a saved snapshot gives the same centers back', async () => {
@@ -821,6 +1211,211 @@ describe('ScanIndex: galaxy layout', () => {
     expect(centers(ScanIndex.fromSnapshot(old))).toEqual(centers(index))
   })
 
+  it('keeps saved centers when a cancelled full rescan is round-tripped and completed', async () => {
+    const files = tree()
+    anchorRun(files)
+    newProjectRun(files, '/home/dev/projects/billing-api')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const { [ANCHOR]: anchor, ...retained } = centers(index)
+    expect(anchor).toEqual(ORIGIN)
+    expect(Object.keys(retained)).toHaveLength(2)
+
+    // With the origin's project gone, placing the others again would move one of them there.
+    files.remove(anchorFile)
+    await cancelFull(index, files, SOURCES)
+    expect(index.entries()).toEqual([])
+
+    const reloaded = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    for (const [id, center] of Object.entries(retained)) expect(slotOf(reloaded, id)).toEqual(center)
+    await update(reloaded, files, host())
+    expect(centers(reloaded)).toEqual(retained)
+    expect(slotOf(reloaded, ANCHOR)).toBeUndefined()
+    expect(reloaded.snapshot().unfinished).toBeUndefined()
+  })
+
+  it.each(['in memory', 'after a reload'])('a cancelled full rescan holds slots and hulls until its own sources finish, %s', async (how) => {
+    const files = tree()
+    const busy = '/home/dev/projects/busy'
+    anchorRun(files)
+    busyRuns(files, busy, 100)
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const center = centers(first)[busy]
+    files.remove(anchorFile)
+    await cancelFull(first, files, CLAUDE)
+    const index = how === 'in memory' ? first : ScanIndex.fromSnapshot(roundTrip(first.snapshot()))
+
+    // Another source finishes first: that says nothing about the busy project, which has no run here now.
+    await newCodexProjectRun(files, '/home/dev/projects/newcomer', '00000000-0000-4000-8000-0000000009f5')
+    await index.update(files, host(), CODEX, { now: T0, mode: 'incremental', verifyCopyContents: false, round: 'all' })
+    expect(slotOf(index, busy)).toEqual(center)
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+
+    await index.update(files, host(), [...CLAUDE, ...only('agy-local')], { now: T0, mode: 'incremental', verifyCopyContents: false, round: 'all' })
+    expect(centers(index)[busy]).toEqual(center)
+    expect(gapOf(index, busy, '/home/dev/projects/newcomer')).toBeGreaterThan(0)
+    expect(slotOf(index, ANCHOR)).toBeUndefined()
+  })
+
+  it('releases an old-format slot once its only source finishes, and a newcomer takes it', async () => {
+    const files = memoryFileAccess(T0)
+    anchorRun(files)
+    const original = ScanIndex.fromSnapshot(null)
+    await original.update(files, host(), CLAUDE, { now: T0, mode: 'full', verifyCopyContents: false })
+    expect(centers(original)).toEqual({ [ANCHOR]: ORIGIN })
+    files.remove(anchorFile)
+
+    const index = ScanIndex.fromSnapshot({ ...roundTrip(original.snapshot()), format: SCAN_INDEX_FORMAT - 1 })
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+    await index.update(files, host(), CLAUDE, { now: T0, mode: 'full', verifyCopyContents: false })
+    expect(index.snapshot().layout).toEqual([])
+
+    newProjectRun(files, '/home/dev/projects/newcomer')
+    await index.update(files, host(), CLAUDE, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    expect(centers(index)).toEqual({ '/home/dev/projects/newcomer': ORIGIN })
+  })
+
+  it('holds old-format slots, at their old hull size, until every source has finished', async () => {
+    const files = tree()
+    const busy = '/home/dev/projects/busy'
+    anchorRun(files)
+    busyRuns(files, busy, 100)
+    const original = ScanIndex.fromSnapshot(null)
+    await update(original, files, host())
+    const center = centers(original)[busy]
+    files.remove(anchorFile)
+    await newCodexProjectRun(files, '/home/dev/projects/newcomer', '00000000-0000-4000-8000-0000000009f5')
+
+    const index = ScanIndex.fromSnapshot({ ...roundTrip(original.snapshot()), format: SCAN_INDEX_FORMAT - 1 })
+    await index.update(files, host(), SOURCES.slice(1), { now: T0, mode: 'full', verifyCopyContents: false })
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+    // The wait outlives the launch: this snapshot is of the current format.
+    const relaunched = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    await relaunched.update(files, host(), SOURCES.slice(1), { now: T0, mode: 'incremental', verifyCopyContents: false, round: 'all' })
+    expect(slotOf(relaunched, ANCHOR)).toEqual(ORIGIN)
+
+    await relaunched.update(files, host(), CLAUDE, { now: T0, mode: 'incremental', verifyCopyContents: false, round: 'all' })
+    expect(slotOf(relaunched, ANCHOR)).toBeUndefined()
+    expect(centers(relaunched)[busy]).toEqual(center)
+    expect(gapOf(relaunched, busy, '/home/dev/projects/newcomer')).toBeGreaterThan(0)
+  })
+
+  it.each(['an old format', 'a cancelled full rescan'])('a newcomer clears a busy hull still to be read again, after %s', async (cause) => {
+    const files = tree()
+    busyRuns(files, REPO, 100)
+    const original = ScanIndex.fromSnapshot(null)
+    await update(original, files, host())
+    expect(centers(original)).toEqual({ [REPO]: ORIGIN })
+    if (cause !== 'an old format') await cancelFull(original, files, CLAUDE)
+    const saved = roundTrip(original.snapshot())
+    const index = ScanIndex.fromSnapshot(cause === 'an old format' ? { ...saved, format: SCAN_INDEX_FORMAT - 1 } : saved)
+
+    const newcomer = '/home/dev/projects/newcomer'
+    await newCodexProjectRun(files, newcomer, '00000000-0000-4000-8000-0000000009f5')
+    await index.update(files, host(), SOURCES.slice(1), { now: T0, mode: 'incremental', verifyCopyContents: false })
+    expect(slotOf(index, newcomer)).toBeDefined()
+    await index.update(files, host(), CLAUDE, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    expect(centers(index)[REPO]).toEqual(ORIGIN)
+    expect(gapOf(index, REPO, newcomer)).toBeGreaterThan(0)
+  })
+
+  it('a snapshot with a slot but no run and no reason for it waits for the sources the caller names', async () => {
+    const files = tree()
+    anchorRun(files)
+    const original = ScanIndex.fromSnapshot(null)
+    await update(original, files, host())
+    // An earlier build, stopped at the first read of a full rescan, saved the centers and nothing else.
+    const bare: ScanIndexSnapshot = { ...roundTrip(original.snapshot()), files: [], entries: [], projects: [], waiting: [] }
+
+    const index = ScanIndex.fromSnapshot(bare)
+    index.expectSources(ids(SOURCES))
+    await index.update(files, host(), SOURCES.slice(1), { now: T0, mode: 'full', verifyCopyContents: false })
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+    await index.update(files, host(), CLAUDE, { now: T0, mode: 'full', verifyCopyContents: false })
+    expect(centers(index)).toEqual(centers(original))
+
+    // A source no longer saved has nothing left to answer.
+    const without = ScanIndex.fromSnapshot(bare)
+    without.expectSources(ids(SOURCES.slice(1)))
+    await without.update(files, host(), SOURCES.slice(1), { now: T0, mode: 'full', verifyCopyContents: false })
+    expect(slotOf(without, ANCHOR)).toBeUndefined()
+  })
+
+  it.each(['incremental', 'full'] as const)('keeps centers through a %s rescan that cannot list the source, then releases what is gone', async (mode) => {
+    const files = tree()
+    anchorRun(files)
+    newProjectRun(files, '/home/dev/projects/billing-api')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const { [ANCHOR]: anchor, ...retained } = centers(index)
+    expect(anchor).toEqual(ORIGIN)
+    files.remove(anchorFile)
+    const offline: FileAccess = {
+      stat: files.stat.bind(files),
+      readRange: files.readRange.bind(files),
+      list: (dir) => (dir === CLAUDE_ROOT ? Promise.reject(FileAccessError.of('io', dir)) : files.list(dir)),
+    }
+    await index.update(offline, host(), SOURCES, { now: T0, mode, verifyCopyContents: false })
+    expect(index.entries().some((e) => e.sourceId === sourceId('claude-local'))).toBe(false)
+
+    await update(index, files, host())
+    expect(centers(index)).toEqual(retained)
+    expect(slotOf(index, ANCHOR)).toBeUndefined()
+  })
+
+  it('keeps centers when the other reader was cancelled, or its file may be old, until it finishes', async () => {
+    const files = tree()
+    const kept = '/home/dev/projects/wsl-kept'
+    anchorRun(files)
+    await newCodexProjectRun(files, kept, '00000000-0000-4000-8000-0000000009f8')
+    const app = ScanIndex.fromSnapshot(null)
+    await update(app, files, host())
+    const center = centers(app)[kept]
+    files.remove(anchorFile)
+
+    const wsl = ScanIndex.fromSnapshot(null)
+    const empty = wsl.snapshot()
+    await cancelFull(wsl, files, CODEX)
+    app.adoptSources(roundTrip(wsl.snapshot()), ids(CODEX))
+    expect(centers(app)[kept]).toBeUndefined()
+    await app.update(files, host(), CLAUDE, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    expect(slotOf(app, kept)).toEqual(center)
+
+    app.adoptSources(empty, ids(CODEX), { current: false })
+    expect(slotOf(app, kept)).toEqual(center)
+
+    await wsl.update(files, host(), CODEX, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    await app.update(files, host(), SOURCES.filter((s) => s.runner !== 'codex'), { now: T0, mode: 'incremental', verifyCopyContents: false, round: 'all' })
+    app.adoptSources(wsl.snapshot(), ids(CODEX), { round: 'all' })
+    expect(centers(app)[kept]).toEqual(center)
+    expect(slotOf(app, ANCHOR)).toBeUndefined()
+  })
+
+  it('keeps an unchanged WSL center when a local launch scan finishes before WSL adoption', async () => {
+    const files = tree()
+    const wslProject = '/home/dev/projects/wsl-kept'
+    await newCodexProjectRun(files, wslProject, '00000000-0000-4000-8000-0000000009f8')
+    newProjectRun(files, '/home/dev/projects/local-kept', '00000000-0000-4000-8000-0000000009f9')
+    const original = ScanIndex.fromSnapshot(null)
+    await update(original, files, host())
+    const savedCenter = centers(original)[wslProject]
+    if (savedCenter === undefined || (savedCenter.x === 0 && savedCenter.y === 0)) {
+      throw new Error('the WSL fixture project needs a non-origin center')
+    }
+
+    const oldSnapshot: ScanIndexSnapshot = { ...roundTrip(original.snapshot()), format: SCAN_INDEX_FORMAT + 1 }
+    const launched = ScanIndex.fromSnapshot(oldSnapshot)
+    const wsl = ScanIndex.fromSnapshot(null)
+    const codex = SOURCES.filter((item) => item.id === sourceId('codex-local'))
+    const claude = SOURCES.filter((item) => item.id === sourceId('claude-local'))
+    await wsl.update(files, host(), codex, { now: T0, mode: 'full', verifyCopyContents: false })
+
+    await launched.update(files, host(), claude, { now: later(10_000), mode: 'full', verifyCopyContents: false })
+    launched.adoptSources(wsl.snapshot(), codex.map((item) => item.id))
+    expect(centers(launched)[wslProject]).toEqual(savedCenter)
+  })
+
   it('puts a project a rescan adds clear of the others, and moves none of them', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
@@ -842,16 +1437,855 @@ describe('ScanIndex: galaxy layout', () => {
     }
   })
 
-  it('keeps the slot of a project whose runs all left, so nothing closes in', async () => {
+  it('keeps the shared center and reuses a released slot when WSL removes its run during a gated full rescan', async () => {
+    const files = tree()
+    const app = ScanIndex.fromSnapshot(null)
+    await update(app, files, host())
+    const before = centers(app)
+    const sharedCenter = before[REPO]
+    if (sharedCenter === undefined) throw new Error('the shared fixture project has no center')
+
+    const removedId = '00000000-0000-4000-8000-0000000009f7'
+    newProjectRun(files, '/home/dev/projects/released-slot', removedId)
+    await update(app, files, host())
+    const releasedCenter = centers(app)['/home/dev/projects/released-slot']
+    if (releasedCenter === undefined) throw new Error('the removable fixture project has no center')
+    files.remove(absPath(`${CLAUDE_ROOT}/-home-dev-projects-released-slot/${removedId}.jsonl`))
+    await update(app, files, host())
+
+    files.remove(claudeRootFile)
+    newProjectRun(files, REPO, '00000000-0000-4000-8000-0000000009f6')
+    await newCodexProjectRun(files, '/home/dev/projects/wsl-new-project', '00000000-0000-4000-8000-0000000009f5')
+    const wsl = ScanIndex.fromSnapshot(null)
+    await wsl.update(files, host(), SOURCES.slice(1), { now: later(9_000), mode: 'incremental', verifyCopyContents: false })
+    const snapshot = wsl.snapshot()
+    const sharedRuns = snapshot.entries.filter((entry) => entry.projectId === REPO)
+    expect(sharedRuns.length).toBeGreaterThan(0)
+    const sharedFiles = new Set(sharedRuns.flatMap((entry) => entry.fileFingerprints.map((fp) => fp.path)))
+    const adopted = {
+      ...snapshot,
+      entries: snapshot.entries.filter((entry) => entry.projectId !== REPO),
+      files: snapshot.files.filter((file) => !sharedFiles.has(file.path)),
+    }
+
+    const { files: slowFiles, paused, open } = gated(files)
+    const claudeSource = SOURCES.find((s) => s.id === sourceId('claude-local'))
+    if (claudeSource === undefined) throw new Error('the local Claude fixture source is missing')
+    const rescanning = app.update(slowFiles, host(), [claudeSource], { now: later(10_000), mode: 'full', verifyCopyContents: false })
+    await paused
+    app.adoptSources(adopted, SOURCES.slice(1).map((s) => s.id))
+    open()
+    await rescanning
+
+    const after = centers(app)
+    expect(after[REPO]).toEqual(sharedCenter)
+    const newcomer = after['/home/dev/projects/wsl-new-project']
+    if (newcomer === undefined) throw new Error('the WSL newcomer has no center')
+    expect(newcomer).toEqual(releasedCenter)
+    const radii = new Map(app.projects().map((p) => [p.id, p.galaxyRadius]))
+    const gap = Math.hypot(newcomer.x - sharedCenter.x, newcomer.y - sharedCenter.y)
+      - (radii.get(REPO as never) ?? 0)
+      - (radii.get('/home/dev/projects/wsl-new-project' as never) ?? 0)
+    expect(gap).toBeGreaterThan(0)
+  })
+
+  it('keeps local centers and clear newcomers when WSL adoption overlaps a gated incremental rescan', async () => {
+    const files = tree()
+    newProjectRun(files, '/home/dev/projects/billing-api')
+    const app = ScanIndex.fromSnapshot(null)
+    await update(app, files, host())
+    const before = centers(app)
+    const localCenter = before['/home/dev/projects/billing-api']
+    if (localCenter === undefined || (localCenter.x === 0 && localCenter.y === 0)) {
+      throw new Error('the local fixture project needs a non-origin center')
+    }
+
+    const codexBytes = await files.readRange(codexRootFile, 0, 100_000)
+    const codexText = new TextDecoder().decode(codexBytes)
+    files.put(
+      codexRootFile,
+      codexText.replaceAll(JSON.stringify(REPO), JSON.stringify('/home/dev/projects/wsl-project')),
+      later(8_000),
+    )
+    const wsl = ScanIndex.fromSnapshot(null)
+    await wsl.update(files, host(), SOURCES.filter((s) => s.id !== sourceId('claude-local')), {
+      now: T0,
+      mode: 'incremental',
+    })
+
+    files.remove(
+      absPath(`${CLAUDE_ROOT}/-home-dev-projects-billing-api/00000000-0000-4000-8000-0000000009f1.jsonl`),
+    )
+    newProjectRun(files, '/home/dev/projects/billing-api', '00000000-0000-4000-8000-0000000009f3')
+    newProjectRun(files, '/home/dev/projects/new-project', '00000000-0000-4000-8000-0000000009f4')
+
+    const { files: slowFiles, paused, open } = gated(files)
+    const claudeSource = SOURCES.find((s) => s.id === sourceId('claude-local'))
+    if (claudeSource === undefined) throw new Error('the local Claude fixture source is missing')
+    const rescanning = app.update(slowFiles, host(), [claudeSource], { now: later(10_000), mode: 'incremental', verifyCopyContents: false })
+    await paused
+    const adopted = app.adoptSources(wsl.snapshot(), SOURCES.slice(1).map((s) => s.id))
+    expect(adopted.removedRunIds).toEqual([])
+    open()
+    await rescanning
+
+    const after = centers(app)
+    expect(after['/home/dev/projects/billing-api']).toEqual(localCenter)
+    const newcomers = Object.keys(after).filter((id) => !(id in before))
+    expect(newcomers.sort()).toEqual(['/home/dev/projects/new-project', '/home/dev/projects/wsl-project'])
+    const radii = new Map(app.projects().map((p) => [p.id, p.galaxyRadius]))
+    for (const newcomer of newcomers) {
+      const fresh = after[newcomer]
+      if (fresh === undefined) throw new Error(`the newcomer ${newcomer} has no center`)
+      for (const [id, center] of Object.entries(after)) {
+        if (id === newcomer) continue
+        const gap = Math.hypot(fresh.x - center.x, fresh.y - center.y) - (radii.get(id as never) ?? 0) - (radii.get(newcomer as never) ?? 0)
+        expect(gap).toBeGreaterThan(0)
+      }
+    }
+  })
+
+  it('keeps a busy hull clear when its WSL run survives a gated full rescan', async () => {
+    const files = tree()
+    busyRuns(files, REPO, 100)
+    const app = ScanIndex.fromSnapshot(null)
+    await update(app, files, host())
+    const localRuns = (): number => app.entries().filter((e) => e.projectId === REPO && e.sourceId === sourceId('claude-local')).length
+    expect(localRuns()).toBe(102)
+    const center = centers(app)[REPO]
+    const newcomer = '/home/dev/projects/wsl-new-project'
+    await newCodexProjectRun(files, newcomer, '00000000-0000-4000-8000-0000000009f5')
+    const wsl = ScanIndex.fromSnapshot(null)
+    await wsl.update(files, host(), SOURCES.slice(1), { now: T0, mode: 'incremental', verifyCopyContents: false })
+
+    const { files: slowFiles, paused, open } = gated(files)
+    const rescanning = app.update(slowFiles, host(), CLAUDE, { now: T0, mode: 'full', verifyCopyContents: false })
+    await paused
+    expect(localRuns()).toBe(0)
+    expect(app.entry(CODEX_RUN)).not.toBeNull()
+    app.adoptSources(wsl.snapshot(), ids(SOURCES.slice(1)))
+    open()
+    await rescanning
+
+    expect(localRuns()).toBe(102)
+    expect(centers(app)[REPO]).toEqual(center)
+    expect(gapOf(app, REPO, newcomer)).toBeGreaterThan(0)
+  })
+
+  it('keeps a shared center when WSL removes its run during a gated incremental replacement', async () => {
+    const files = tree()
+    const shared = '/home/dev/projects/wsl-shared'
+    const oldSession = '00000000-0000-4000-8000-0000000000a2'
+    const newSession = '00000000-0000-4000-8000-0000000009f3'
+    anchorRun(files)
+    newProjectRun(files, shared, oldSession)
+    const codexText = new TextDecoder().decode(await files.readRange(codexRootFile, 0, 100_000))
+    files.put(codexRootFile, codexText.replaceAll(JSON.stringify(REPO), JSON.stringify(shared)), later(8_000))
+    const app = ScanIndex.fromSnapshot(null)
+    await update(app, files, host())
+    const center = centers(app)[shared]
+    if (center === undefined) throw new Error('the shared fixture project has no center')
+    expect(center).not.toEqual(ORIGIN)
+    // Free the origin, so a lost center could not come back to the same place.
+    files.remove(anchorFile)
+    await update(app, files, host())
+    expect(slotOf(app, ANCHOR)).toBeUndefined()
+
+    files.remove(absPath(`${CLAUDE_ROOT}/-home-dev-projects-wsl-shared/${oldSession}.jsonl`))
+    newProjectRun(files, shared, newSession)
+    const wslFiles = tree()
+    wslFiles.remove(codexRootFile)
+    const wsl = ScanIndex.fromSnapshot(null)
+    await wsl.update(wslFiles, host(), SOURCES.slice(1), { now: T0, mode: 'incremental', verifyCopyContents: false })
+
+    const { files: slowFiles, paused, open } = gated(files)
+    const rescanning = app.update(slowFiles, host(), CLAUDE, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    await paused
+    expect(app.entry(runId(`claude_code:${oldSession}`))).toBeNull()
+    expect(app.entry(CODEX_RUN)).not.toBeNull()
+    expect(app.adoptSources(wsl.snapshot(), ids(SOURCES.slice(1))).removedRunIds).toContain(CODEX_RUN)
+    expect(app.entries().some((e) => e.projectId === shared)).toBe(false)
+    expect(slotOf(app, shared)).toEqual(center)
+    open()
+    await rescanning
+
+    expect(app.entry(runId(`claude_code:${newSession}`))).not.toBeNull()
+    expect(centers(app)[shared]).toEqual(center)
+  })
+
+  /** `files` with some calls answered by a failure instead. */
+  const failing = (files: FileAccess, over: { [K in keyof FileAccess]?: (path: AbsPath) => FileAccessError | null }): FileAccess => ({
+    stat: (path) => {
+      const error = over.stat?.(path) ?? null
+      return error === null ? files.stat(path) : Promise.reject(error)
+    },
+    list: (dir) => {
+      const error = over.list?.(dir) ?? null
+      return error === null ? files.list(dir) : Promise.reject(error)
+    },
+    readRange: (path, offset, length) => {
+      const error = over.readRange?.(path) ?? null
+      return error === null ? files.readRange(path, offset, length) : Promise.reject(error)
+    },
+  })
+  const io = (path: AbsPath): FileAccessError => FileAccessError.of('io', path)
+
+  /**
+   * One failed scan of a project that still exists. The project sits off the origin, whose own
+   * project is gone, so freeing its slot and placing it again would move it there.
+   */
+  interface Fault {
+    readonly name: string
+    readonly project: string
+    /** Puts the project's one log in place. */
+    readonly put: (files: MemoryFileAccess) => void | Promise<void>
+    readonly files?: (files: MemoryFileAccess) => FileAccess
+    readonly host?: () => ScanHost
+    /** The scan stops with an error. */
+    readonly throws?: boolean
+  }
+  const LIVE = '/home/dev/projects/billing-api'
+  const liveFile = absPath(`${CLAUDE_ROOT}/-home-dev-projects-billing-api/00000000-0000-4000-8000-0000000009f1.jsonl`)
+  const putLive = (files: MemoryFileAccess): void => {
+    newProjectRun(files, LIVE)
+  }
+  it.each(
+    (['claude_code', 'codex', 'mixed'] as const).flatMap((runner) =>
+      (['incremental', 'full'] as const).map((mode) => ({ runner, mode })),
+    ),
+  )('holds slots after a failed $runner root listing during a scan in $mode mode even if the root returns', async ({ runner, mode }) => {
+    const files = tree()
+    const root = runner === 'codex' ? CODEX_ROOT : CLAUDE_ROOT
+    const affected = source('affected', runner, root)
+    const sources = runner === 'codex' ? [...CLAUDE, affected] : [affected]
+    anchorRun(files)
+    if (runner === 'codex') await newCodexProjectRun(files, LIVE, '00000000-0000-4000-8000-0000000009f1')
+    else putLive(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await index.update(files, host(), sources, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    const center = slotOf(index, LIVE)
+    expect(center).toBeDefined()
+    expect(center).not.toEqual(ORIGIN)
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+    files.remove(anchorFile)
+
+    // The listing saw a missing root. Later calls see the restored directory.
+    const interrupted = failing(files, { list: (path) => (path === root ? FileAccessError.notFound(path) : null) })
+    const result = await index.update(interrupted, host(), sources, { now: T0, mode, verifyCopyContents: false })
+    expect(result.problems).toContainEqual({
+      sourceId: affected.id,
+      path: root,
+      problem: { kind: 'unreadable', reason: 'not-found' },
+    })
+    expect(slotOf(index, LIVE)).toEqual(center)
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+
+    const reloaded = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    await reloaded.update(files, host(), sources, { now: T0, mode, verifyCopyContents: false })
+    expect(centers(reloaded)[LIVE]).toEqual(center)
+    expect(slotOf(reloaded, ANCHOR)).toBeUndefined()
+  })
+
+  const AGY_PROJECT = '/home/dev/projects/agy-only'
+  const agyHost = (): ScanHost => ({
+    ...host(),
+    agySummaries: () => Promise.resolve(AGY_ROWS.map((r) => ({ ...r, workspaceUris: [`file://${AGY_PROJECT}`] }))),
+  })
+  const WT_ONLY = '/home/dev/projects/tree-only'
+  const treeHost = (): ScanHost => ({
+    ...agyHost(),
+    gitCommonDir: (cwd) => (cwd === `${WT_ONLY}-wt` ? Promise.resolve(absPath(`${WT_ONLY}/.git`)) : host().gitCommonDir(cwd)),
+  })
+  const FAULTS: readonly Fault[] = [
+    {
+      name: 'its header cannot be read',
+      project: LIVE,
+      put: putLive,
+      files: (files) => failing(files, { readRange: (p) => (p === liveFile ? io(p) : null) }),
+    },
+    {
+      name: 'its body cannot be read, though its header can',
+      project: LIVE,
+      put: putLive,
+      files: (files) => {
+        let reads = 0
+        return failing(files, { readRange: (p) => (p === liveFile && (reads += 1) > 1 ? io(p) : null) })
+      },
+    },
+    {
+      name: 'its stat fails',
+      project: LIVE,
+      put: putLive,
+      files: (files) => failing(files, { stat: (p) => (p === liveFile ? io(p) : null) }),
+    },
+    {
+      name: 'its folder cannot be listed',
+      project: LIVE,
+      put: putLive,
+      files: (files) => failing(files, { list: (p) => (liveFile.startsWith(`${p}/`) && p !== CLAUDE_ROOT ? io(p) : null) }),
+    },
+    {
+      name: 'a link to its folder cannot be followed',
+      project: LIVE,
+      put: putLive,
+      files: (files) => ({
+        ...failing(files, {}),
+        list: async (dir) =>
+          (await files.list(dir)).map((e) =>
+            dir === CLAUDE_ROOT && e.name.endsWith('billing-api') ? { name: e.name, isDirectory: false, unresolved: true as const } : e,
+          ),
+      }),
+    },
+    {
+      name: 'its source’s root is missing',
+      project: LIVE,
+      put: putLive,
+      files: (files) => ({
+        ...failing(files, { list: (p) => (p.startsWith(CLAUDE_ROOT) ? FileAccessError.notFound(p) : null) }),
+        stat: (p) => (p.startsWith(CLAUDE_ROOT) ? Promise.resolve(null) : files.stat(p)),
+      }),
+    },
+    {
+      name: 'its source’s root goes missing after it was listed',
+      project: LIVE,
+      put: putLive,
+      files: (files) => ({
+        ...failing(files, { list: (p) => (p.startsWith(`${CLAUDE_ROOT}/`) ? FileAccessError.notFound(p) : null) }),
+        stat: (p) => (p.startsWith(CLAUDE_ROOT) ? Promise.resolve(null) : files.stat(p)),
+      }),
+    },
+    {
+      name: 'the scan fails outright after placing its file',
+      project: LIVE,
+      put: putLive,
+      files: (files) => ({
+        ...failing(files, {}),
+        list: (p) => (p === CODEX_ROOT ? Promise.reject(new Error('the window is gone')) : files.list(p)),
+        readRange: (p, offset, length) => files.readRange(p, offset, length),
+      }),
+      throws: true,
+    },
+    {
+      name: 'the Antigravity rows cannot be read',
+      project: AGY_PROJECT,
+      put: () => undefined,
+      host: () => ({ ...agyHost(), agySummaries: () => Promise.reject(new Error('the database is locked')) }),
+    },
+    {
+      name: 'the Antigravity history cannot be read',
+      project: '/home/dev/projects/agy-history',
+      put: (files) => {
+        const cid = '00000000-0000-4000-8000-0000000000e7'
+        files.put(
+          absPath(`${AGY_ROOT}/brain/${cid}/.system_generated/logs/transcript_full.jsonl`),
+          readFileSync(join(FIXTURES, 'agy', 'brain', '00000000-0000-4000-8000-0000000000e1', '.system_generated', 'logs', 'transcript_full.jsonl')),
+        )
+        files.put(absPath(`${AGY_ROOT}/history.jsonl`), `${JSON.stringify({ conversationId: cid, workspace: '/home/dev/projects/agy-history' })}\n`)
+      },
+      files: (files) => failing(files, { readRange: (p) => (p.endsWith('history.jsonl') ? io(p) : null) }),
+    },
+    {
+      name: 'git cannot be asked about its worktree',
+      project: WT_ONLY,
+      put: (files) => {
+        newProjectRun(files, `${WT_ONLY}-wt`)
+      },
+      host: () => ({ ...treeHost(), gitCommonDir: () => Promise.reject(new Error('git timed out')) }),
+    },
+  ]
+
+  it.each(
+    FAULTS.flatMap((fault) =>
+      (['a full rescan', 'an old-format load'] as const).flatMap((when) =>
+        (['incremental', 'full'] as const).map((retry) => ({ fault, name: fault.name, when, retry })),
+      ),
+    ),
+  )('keeps a live project’s center when $name in $when, through a reload and a later $retry rescan', async ({ fault, when, retry }) => {
+    const files = tree()
+    anchorRun(files)
+    await fault.put(files)
+    const original = ScanIndex.fromSnapshot(null)
+    await update(original, files, treeHost())
+    const before = centers(original)
+    const center = before[fault.project]
+    expect(before[ANCHOR]).toEqual(ORIGIN)
+    expect(center).toBeDefined()
+    files.remove(anchorFile)
+
+    const saved = roundTrip(original.snapshot())
+    const index = when === 'a full rescan' ? original : ScanIndex.fromSnapshot({ ...saved, format: SCAN_INDEX_FORMAT - 1 })
+    const scan = index.update(fault.files?.(files) ?? files, fault.host?.() ?? treeHost(), SOURCES, { now: T0, mode: 'full', verifyCopyContents: false })
+    if (fault.throws === true) await expect(scan).rejects.toThrow('the window is gone')
+    else await scan
+    expect(slotOf(index, fault.project)).toEqual(center)
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+
+    // The next scan has nothing wrong with it: it finds the project, and only then is the origin free.
+    const next = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    await update(next, files, treeHost(), { mode: retry })
+    const { [ANCHOR]: gone, ...live } = before
+    expect(gone).toEqual(ORIGIN)
+    expect(centers(next)).toEqual(live)
+    expect(slotOf(next, ANCHOR)).toBeUndefined()
+    expect(next.snapshot().unfinished).toBeUndefined()
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, treeHost())
+    const byRun = (i: ScanIndex): unknown => [...i.entries()].sort((a, b) => (a.runId < b.runId ? -1 : 1))
+    expect(byRun(next)).toEqual(byRun(fresh))
+
+    // Settled: nothing is read again, but for the Antigravity history, which every scan compares.
+    const mark = files.reads.length
+    await update(next, files, treeHost())
+    expect(readSince(files, mark).filter((path) => !path.endsWith('history.jsonl'))).toEqual([])
+  })
+
+  it('a log deleted while the scan runs is gone, not unread: its slot is freed', async () => {
+    const files = tree()
+    anchorRun(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const racing: FileAccess = failing(files, { readRange: (p) => (p === anchorFile ? FileAccessError.notFound(p) : null) })
+    await index.update(racing, host(), SOURCES, { now: T0, mode: 'full', verifyCopyContents: false })
+    expect(slotOf(index, ANCHOR)).toBeUndefined()
+    expect(index.snapshot().unfinished).toBeUndefined()
+  })
+
+  it('an incremental scan that cannot place a grown run keeps its project’s slot, and the next scan puts it back', async () => {
+    const files = tree()
+    anchorRun(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, agyHost())
+    const center = centers(index)[AGY_PROJECT]
+    expect(center).toBeDefined()
+    files.remove(anchorFile)
+    const transcript = absPath(`${AGY_ROOT}/brain/00000000-0000-4000-8000-0000000000e1/.system_generated/logs/transcript_full.jsonl`)
+    files.append(transcript, '\n', later(9000))
+    const result = await update(index, files, { ...agyHost(), agySummaries: () => Promise.reject(new Error('the database is locked')) })
+    expect(result.problems).toContainEqual({
+      sourceId: sourceId('agy-local'),
+      path: absPath(`${AGY_ROOT}/conversation_summaries.db`),
+      problem: { kind: 'unreadable', reason: 'io' },
+    })
+    expect(slotOf(index, AGY_PROJECT)).toEqual(center)
+
+    await update(index, files, agyHost())
+    expect(centers(index)[AGY_PROJECT]).toEqual(center)
+    expect(index.entry(AGY_RUN)?.fileFingerprints).toHaveLength(2)
+  })
+
+  it('a run that grew while its Antigravity database was gone stays in its project', async () => {
+    const files = tree()
+    anchorRun(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, agyHost())
+    const center = centers(index)[AGY_PROJECT]
+    expect(center).toBeDefined()
+    files.remove(anchorFile)
+    files.append(absPath(`${AGY_ROOT}/brain/00000000-0000-4000-8000-0000000000e1/.system_generated/logs/transcript_full.jsonl`), '\n', later(9000))
+    await update(index, files, { ...agyHost(), agySummaries: () => Promise.resolve([]) })
+    expect(centers(index)[AGY_PROJECT]).toEqual(center)
+    await update(index, files, agyHost())
+    expect(centers(index)[AGY_PROJECT]).toEqual(center)
+  })
+
+  it('a folder git could not be asked about here is settled once the other reader’s index names its project', async () => {
+    const files = tree()
+    anchorRun(files)
+    newProjectRun(files, `${WT_ONLY}-wt`)
+    await newCodexProjectRun(files, `${WT_ONLY}-wt`, '00000000-0000-4000-8000-0000000009f5')
+    const index = ScanIndex.fromSnapshot(null)
+    const options = { now: T0, mode: 'incremental', verifyCopyContents: false } as const
+    await index.update(files, { ...treeHost(), gitCommonDir: () => Promise.reject(new Error('git timed out')) }, CLAUDE, options)
+    const wsl = ScanIndex.fromSnapshot(null)
+    await wsl.update(files, treeHost(), CODEX, options)
+    index.adoptSources(wsl.snapshot(), ids(CODEX))
+
+    await index.update(files, treeHost(), CLAUDE, options)
+    expect(index.projects().map((p) => String(p.id))).not.toContain(`${WT_ONLY}-wt`)
+    const mark = files.reads.length
+    await index.update(files, treeHost(), CLAUDE, { ...options, round: 'all' })
+    index.adoptSources(wsl.snapshot(), ids(CODEX), { round: 'all' })
+    expect(files.reads.length - mark).toBe(0)
+    expect(index.snapshot().unfinished).toBeUndefined()
+    expect(slotOf(index, `${WT_ONLY}-wt`)).toBeUndefined()
+  })
+
+  it('keeps a retained run only when the other reader did not file its log under another run', async () => {
+    const files = tree()
+    const wsl = ScanIndex.fromSnapshot(null)
+    await update(wsl, files, host())
+    const snapshot = roundTrip(wsl.snapshot())
+    const index = ScanIndex.fromSnapshot(snapshot)
+    const renamed = runId('claude_code:00000000-0000-4000-8000-0000000009f7')
+    const theirs = snapshot.entries.flatMap((e) => (e.runId === CLAUDE_MAIN ? [{ ...e, runId: renamed }] : e.runId === CLAUDE_WT ? [] : [e]))
+    index.adoptSources({ ...snapshot, entries: theirs }, ids(CLAUDE), { retain: () => true })
+    expect(index.entry(renamed)).not.toBeNull()
+    expect(index.entry(CLAUDE_MAIN)).toBeNull()
+    expect(index.entry(CLAUDE_WT)).not.toBeNull()
+  })
+
+  it('a scan whose files may lack stored copies frees no slot', async () => {
+    const files = tree()
+    anchorRun(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    files.remove(anchorFile)
+    await index.update(files, host(), SOURCES, { now: T0, mode: 'incremental', verifyCopyContents: false, partial: true })
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+    await update(index, files, host())
+    expect(slotOf(index, ANCHOR)).toBeUndefined()
+  })
+
+  it('a source folder that is gone, but for the stored copies of some of its logs, frees no slot', async () => {
+    const files = tree()
+    anchorRun(files)
+    putLive(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const { [LIVE]: center } = centers(index)
+    const gone: FileAccess = {
+      stat: (p) => (p.startsWith(CLAUDE_ROOT) ? Promise.resolve(null) : files.stat(p)),
+      list: (p) => (p.startsWith(CLAUDE_ROOT) ? Promise.reject(FileAccessError.notFound(p)) : files.list(p)),
+      readRange: (p, offset, length) => (p.startsWith(CLAUDE_ROOT) ? Promise.reject(FileAccessError.notFound(p)) : files.readRange(p, offset, length)),
+    }
+    // Only the anchor was copied; the live project matched a never-copy pattern, say.
+    const copied = { original: anchorFile } as StoredCopy
+    const info = await files.stat(anchorFile)
+    const copies: StoredCopies = {
+      copyOf: (p) => (p === anchorFile ? copied : null),
+      statCopyOf: (p) => (p === anchorFile ? info : null),
+      entriesIn: (dir) => {
+        if (!anchorFile.startsWith(`${dir}/`)) return null
+        const [name = '', ...rest] = anchorFile.slice(dir.length + 1).split('/')
+        return [{ name, isDirectory: rest.length > 0 }]
+      },
+      readCopy: (_, offset, length) => files.readRange(anchorFile, offset, length),
+    }
+    await index.update(withStoredCopies(gone, copies), host(), SOURCES, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    expect(centers(index)[ANCHOR]).toEqual(ORIGIN)
+    expect(centers(index)[LIVE]).toBeUndefined()
+    expect(slotOf(index, LIVE)).toEqual(center)
+  })
+
+  it('a run held back for a folder in one source is let go by that source’s next scan, whichever source holds its entry', async () => {
+    const files = tree()
+    const second = source('claude-copy', 'claude_code', absPath('/srv/log-copy'))
+    const at = (path: AbsPath): AbsPath => absPath(path.replace(CLAUDE_ROOT, second.rootPath))
+    files.put(at(claudeRootFile), await files.readRange(claudeRootFile, 0, 1_000_000))
+    files.put(at(claudeSubFile), await files.readRange(claudeSubFile, 0, 1_000_000))
+    const index = ScanIndex.fromSnapshot(null)
+    const options = { now: T0, mode: 'incremental', verifyCopyContents: false } as const
+    await index.update(files, host(), [...CLAUDE, second], options)
+    expect(index.entry(CLAUDE_MAIN)?.sourceId).toBe(sourceId('claude-local'))
+    const folder = at(claudeSubFile).slice(0, at(claudeSubFile).lastIndexOf('/'))
+    await index.update(failing(files, { list: (p) => (p === folder ? io(p) : null) }), host(), [second], options)
+    expect(index.snapshot().files.some((f) => f.path === folder && f.hasUnreadCwd)).toBe(true)
+    await index.update(files, host(), [second], options)
+    expect(index.snapshot().files.some((f) => f.path === folder)).toBe(false)
+  })
+
+  it('after a launch, a grown run whose header cannot be read keeps its project until the next scan', async () => {
+    const files = tree()
+    anchorRun(files)
+    putLive(files)
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const center = centers(first)[LIVE]
+    files.remove(anchorFile)
+    files.append(liveFile, claudeLine('00000000-0000-4000-8000-0000000009f1', '00000000-0000-4000-8000-0000000009f6', '2026-11-21T09:01:00.000Z').replace(JSON.stringify(REPO), JSON.stringify(LIVE)), later(9000))
+    const index = ScanIndex.fromSnapshot(roundTrip(first.snapshot()))
+    // Only the first read fails: a second try in the same scan must not file the run with no project.
+    let reads = 0
+    await index.update(failing(files, { readRange: (p) => (p === liveFile && (reads += 1) === 1 ? io(p) : null) }), host(), SOURCES, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    expect(centers(index)[LIVE]).toEqual(center)
+
+    await update(index, files, host())
+    expect(centers(index)[LIVE]).toEqual(center)
+    expect(index.entry(runId('claude_code:00000000-0000-4000-8000-0000000009f1'))?.turnCount).toBeDefined()
+    expect(slotOf(index, ANCHOR)).toBeUndefined()
+  })
+
+  it('removing a source holds its slots when asked to, until the sources are named again', async () => {
+    const files = tree()
+    anchorRun(files)
+    putLive(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const before = centers(index)
+    index.removeSource(sourceId('claude-local'), { keepSlots: true })
+    await index.update(files, host(), SOURCES.slice(1), { now: T0, mode: 'incremental', verifyCopyContents: false })
+    expect(slotOf(index, LIVE)).toEqual(before[LIVE])
+
+    const next = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    next.expectSources(ids(SOURCES))
+    files.remove(anchorFile)
+    await update(next, files, host())
+    expect(centers(next)[LIVE]).toEqual(before[LIVE])
+    expect(slotOf(next, ANCHOR)).toBeUndefined()
+  })
+
+  describe('a log that is in two places', () => {
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+    const COPY_ROOT = absPath('/srv/log-copy')
+    const COPY = source('claude-copy', 'claude_code', COPY_ROOT)
+    const copyFile = absPath(liveFile.replace(CLAUDE_ROOT, COPY_ROOT))
+    const LIVE_RUN = runId('claude_code:00000000-0000-4000-8000-0000000009f1')
+    const [ORIGINAL] = CLAUDE as readonly [Source]
+    const putCopy = async (files: MemoryFileAccess, to: AbsPath = copyFile): Promise<void> => {
+      files.put(to, await files.readRange(liveFile, 0, 100_000), later(6000))
+    }
+    const scan = (index: ScanIndex, files: FileAccess, sources: readonly Source[], mode: 'incremental' | 'full' = 'incremental'): Promise<ScanUpdate> =>
+      index.update(files, host(), sources, { now: T0, mode, verifyCopyContents: false })
+    /** The anchor at the origin and the live project off it, its log read from the original and copied to a second source. */
+    const twoCopies = async (order: readonly Source[]): Promise<{ files: MemoryFileAccess; index: ScanIndex; center: { x: number; y: number } }> => {
+      const files = tree()
+      anchorRun(files)
+      putLive(files)
+      const index = ScanIndex.fromSnapshot(null)
+      await scan(index, files, CLAUDE)
+      await putCopy(files)
+      await scan(index, files, order)
+      expect(index.entry(LIVE_RUN)?.sourceId).toBe(ORIGINAL.id)
+      const center = centers(index)[LIVE]
+      if (center === undefined) throw new Error('the live project has no center')
+      expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+      expect(center).not.toEqual(ORIGIN)
+      return { files, index, center }
+    }
+    /** Nothing is held any more: the live project is where it was, and the origin is free. */
+    const settled = (index: ScanIndex, center: { x: number; y: number }): void => {
+      expect(centers(index)[LIVE]).toEqual(center)
+      expect(slotOf(index, ANCHOR)).toBeUndefined()
+      expect(index.snapshot().unfinished).toBeUndefined()
+    }
+
+    it.each(
+      (['its source is removed', 'its original is deleted'] as const).flatMap((gone) =>
+        (['original first', 'copy first'] as const).flatMap((order) =>
+          (['in memory', 'after a reload'] as const).flatMap((where) =>
+            (['incremental', 'full'] as const).map((retry) => ({ gone, order, where, retry })),
+          ),
+        ),
+      ),
+    )('keeps the project’s center when $gone, $order, $where, then a $retry rescan', async ({ gone, order, where, retry }) => {
+      const both = order === 'original first' ? [ORIGINAL, COPY] : [COPY, ORIGINAL]
+      const { files, index: first, center } = await twoCopies(both)
+      const sources = gone === 'its source is removed' ? [COPY] : both
+      const reloaded = (index: ScanIndex): ScanIndex => {
+        if (where === 'in memory') return index
+        const next = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+        next.expectSources(ids(sources))
+        return next
+      }
+      files.remove(anchorFile)
+      if (gone === 'its source is removed') first.removeSource(ORIGINAL.id)
+      else files.remove(liveFile)
+      const index = reloaded(first)
+      await scan(index, files, sources)
+      expect(slotOf(index, LIVE)).toEqual(center)
+
+      const next = reloaded(index)
+      await scan(next, files, sources, retry)
+      settled(next, center)
+      expect(next.entry(LIVE_RUN)?.sourceId).toBe(COPY.id)
+      expect(next.entry(LIVE_RUN)?.rootFilePath).toBe(copyFile)
+
+      const mark = files.reads.length
+      await scan(next, files, sources)
+      expect(files.reads.length - mark).toBe(0)
+    })
+
+    it.each(['another source', 'the same source'] as const)('deleting the copy, in %s, leaves the run read from the original', async (where) => {
+      const { files, index, center } = await twoCopies([ORIGINAL, COPY])
+      const second = where === 'another source' ? copyFile : absPath(`${CLAUDE_ROOT}/-home-dev-projects-moved/${liveFile.split('/').at(-1) ?? ''}`)
+      if (where === 'the same source') await putCopy(files, second)
+      await scan(index, files, [ORIGINAL, COPY])
+      files.remove(anchorFile)
+      files.remove(second)
+      const result = await scan(index, files, [ORIGINAL, COPY])
+      expect(result.removedRunIds).not.toContain(LIVE_RUN)
+      expect(index.entry(LIVE_RUN)?.rootFilePath).toBe(liveFile)
+      settled(index, center)
+    })
+
+    it('a run taken over by the WSL reader’s copy goes back to the local log when that source is removed', async () => {
+      const files = tree()
+      anchorRun(files)
+      putLive(files)
+      const index = ScanIndex.fromSnapshot(null)
+      await scan(index, files, CLAUDE)
+      const center = centers(index)[LIVE]
+      await putCopy(files)
+      const wsl = ScanIndex.fromSnapshot(null)
+      await scan(wsl, files, [COPY])
+      index.adoptSources(wsl.snapshot(), [COPY.id])
+      expect(index.entry(LIVE_RUN)?.sourceId).toBe(COPY.id)
+
+      files.remove(anchorFile)
+      index.removeSource(COPY.id)
+      expect(slotOf(index, LIVE)).toEqual(center)
+      await scan(index, files, CLAUDE)
+      expect(centers(index)[LIVE]).toEqual(center)
+      expect(index.entry(LIVE_RUN)?.rootFilePath).toBe(liveFile)
+      expect(slotOf(index, ANCHOR)).toBeUndefined()
+    })
+
+    it('of two copies left, a scan of either source alone reads its own', async () => {
+      const { files, index, center } = await twoCopies([ORIGINAL, COPY])
+      const third = source('claude-third', 'claude_code', absPath('/srv/log-third'))
+      await putCopy(files, absPath(liveFile.replace(CLAUDE_ROOT, third.rootPath)))
+      await scan(index, files, [ORIGINAL, COPY, third])
+      index.removeSource(ORIGINAL.id)
+      expect(slotOf(index, LIVE)).toEqual(center)
+      await scan(index, files, [third])
+      expect(index.entry(LIVE_RUN)?.sourceId).toBe(third.id)
+      expect(centers(index)[LIVE]).toEqual(center)
+    })
+
+    it('a scan cancelled after the original went still leaves the copy’s source to answer', async () => {
+      const { files, index, center } = await twoCopies([ORIGINAL, COPY])
+      files.remove(anchorFile)
+      files.remove(liveFile)
+      busyRuns(files, REPO, 1)
+      const stop = new AbortController()
+      const stopping: FileAccess = {
+        ...failing(files, {}),
+        readRange: (path, offset, length) => {
+          stop.abort()
+          return files.readRange(path, offset, length)
+        },
+      }
+      await expect(index.update(stopping, host(), CLAUDE, { now: T0, mode: 'incremental', verifyCopyContents: false, signal: stop.signal })).rejects.toThrow()
+      await scan(index, files, CLAUDE)
+      expect(slotOf(index, LIVE)).toEqual(center)
+      await scan(index, files, [ORIGINAL, COPY])
+      settled(index, center)
+    })
+
+    it.each(['once', 'there and back'] as const)('a log moved to another source %s, each source scanned alone, keeps its project’s center', async (times) => {
+      const files = tree()
+      anchorRun(files)
+      putLive(files)
+      const index = ScanIndex.fromSnapshot(null)
+      await scan(index, files, [ORIGINAL, COPY])
+      files.mkdir(COPY_ROOT)
+      await scan(index, files, [ORIGINAL, COPY])
+      const center = centers(index)[LIVE]
+      if (center === undefined) throw new Error('the live project has no center')
+      files.remove(anchorFile)
+
+      await putCopy(files)
+      files.remove(liveFile)
+      await scan(index, files, [ORIGINAL])
+      expect(slotOf(index, LIVE)).toEqual(center)
+      if (times === 'there and back') {
+        putLive(files)
+        files.remove(copyFile)
+      }
+      await scan(index, files, [COPY])
+      expect(slotOf(index, LIVE)).toEqual(center)
+      await scan(index, files, [ORIGINAL, COPY])
+      settled(index, center)
+    })
+
+    it('a log moved to another source keeps its project’s center when the first source is removed', async () => {
+      const files = tree()
+      anchorRun(files)
+      putLive(files)
+      files.mkdir(COPY_ROOT)
+      const index = ScanIndex.fromSnapshot(null)
+      await scan(index, files, [ORIGINAL, COPY])
+      const center = centers(index)[LIVE]
+      if (center === undefined) throw new Error('the live project has no center')
+      await putCopy(files)
+      files.remove(liveFile)
+      index.removeSource(ORIGINAL.id)
+      await scan(index, files, [COPY])
+      settled(index, center)
+    })
+
+    it.each(['said to be old', 'of a reader that did not finish'] as const)('a snapshot %s does not free the slot of a log that has moved to its source', async (why) => {
+      const files = tree()
+      anchorRun(files)
+      putLive(files)
+      files.mkdir(COPY_ROOT)
+      const index = ScanIndex.fromSnapshot(null)
+      await scan(index, files, [ORIGINAL, COPY])
+      const center = centers(index)[LIVE]
+      if (center === undefined) throw new Error('the live project has no center')
+      const reader = ScanIndex.fromSnapshot(null)
+      await scan(reader, files, [COPY])
+      const before = reader.snapshot()
+      await putCopy(files)
+      files.remove(liveFile)
+      const local = { now: T0, mode: 'incremental', verifyCopyContents: false, round: 'all' } as const
+      await index.update(files, host(), [ORIGINAL], local)
+      if (why === 'said to be old') index.adoptSources(before, [COPY.id], { current: false, round: 'all' })
+      else index.adoptSources({ ...before, unfinished: { sources: [COPY.id], runs: [] } }, [COPY.id], { round: 'all' })
+      expect(slotOf(index, LIVE)).toEqual(center)
+    })
+
+    it('an entry adopted over a local one leaves the local log waiting in the snapshot', async () => {
+      const { files, index } = await twoCopies([ORIGINAL, COPY])
+      const wsl = ScanIndex.fromSnapshot(null)
+      await scan(wsl, files, [COPY])
+      index.adoptSources(wsl.snapshot(), [COPY.id])
+      expect(index.entry(LIVE_RUN)?.sourceId).toBe(COPY.id)
+      expect(index.snapshot().waiting.map((w) => w.path)).toContain(liveFile)
+    })
+
+    it('a log the assembler refuses keeps its project’s slot, and is not read again until a launch', async () => {
+      const files = tree()
+      anchorRun(files)
+      putLive(files)
+      const index = ScanIndex.fromSnapshot(null)
+      await scan(index, files, CLAUDE)
+      const center = centers(index)[LIVE]
+      files.remove(anchorFile)
+      const finish = Object.getOwnPropertyDescriptor(RunAssembler.prototype, 'summarize')?.value as RunAssembler['summarize']
+      vi.spyOn(RunAssembler.prototype, 'summarize').mockImplementation(function (this: RunAssembler, fingerprints) {
+        if (this.runId === LIVE_RUN) throw new Error('events out of order')
+        return finish.call(this, fingerprints)
+      })
+      const result = await scan(index, files, CLAUDE, 'full')
+      expect(result.problems).toContainEqual({ sourceId: ORIGINAL.id, path: liveFile, problem: { kind: 'assembly-failed', why: 'events out of order' } })
+      expect(slotOf(index, LIVE)).toEqual(center)
+      const mark = files.reads.length
+      await scan(index, files, CLAUDE)
+      expect(files.reads.length - mark).toBe(0)
+      expect(slotOf(index, LIVE)).toEqual(center)
+
+      // The next build takes the log.
+      vi.restoreAllMocks()
+      const next = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+      await scan(next, files, CLAUDE)
+      if (center === undefined) throw new Error('the live project has no center')
+      settled(next, center)
+    })
+  })
+
+  it('releases a removed project’s slot without moving the others, and reuses the room', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     newProjectRun(files, '/home/dev/projects/billing-api')
     await update(index, files, host())
     const before = index.snapshot().layout ?? []
+    const removed = before.find((row) => row.projectId.includes('billing-api'))
+    if (removed === undefined) throw new Error('the fixture project has no layout slot')
+    const retained = centers(index)
     files.remove(absPath(`${CLAUDE_ROOT}/-home-dev-projects-billing-api/00000000-0000-4000-8000-0000000009f1.jsonl`))
     await update(index, files, host())
     expect(index.projects().length).toBe(before.length - 1)
-    expect(index.snapshot().layout).toEqual(before)
+    expect(index.snapshot().layout?.some((row) => row.projectId === removed.projectId)).toBe(false)
+    for (const [id, center] of Object.entries(retained)) {
+      if (id !== removed.projectId) expect(centers(index)[id]).toEqual(center)
+    }
+
+    newProjectRun(files, '/home/dev/projects/new-project')
+    await update(index, files, host())
+    expect(centers(index)['/home/dev/projects/new-project']).toEqual({ x: removed.x, y: removed.y })
   })
 })
 
@@ -880,6 +2314,39 @@ describe('openRun', () => {
       expect(seen.at(-1), id).toBe(1)
       expect(opened.bytes, id).toBe(opened.files.reduce((n, f) => n + f.sizeBytes, 0))
     }
+  })
+
+  it.each([CLAUDE_MAIN, CODEX_RUN, AGY_RUN])('reads multiple transcripts in flight for %s', async (id) => {
+    const files = tree()
+    if (id === CLAUDE_MAIN) {
+      const child = new TextDecoder().decode(await files.readRange(claudeSubFile, 0, 1024 * 1024))
+      for (let i = 0; i < 20; i += 1) {
+        const agent = `a000000000000${String(200 + i)}`
+        files.put(absPath(claudeSubFile.replace('a0000000000000101', agent)), child.replaceAll('a0000000000000101', agent))
+      }
+    }
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const expected = await index.openRun(files, host(), id, SOURCES, { now: T0 })
+    let active = 0
+    let peak = 0
+    const opened = await index.openRun({
+      ...files,
+      async readRange(path, offset, length) {
+        if (length !== 1024 * 1024) return files.readRange(path, offset, length)
+        active += 1
+        peak = Math.max(peak, active)
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 1))
+          return await files.readRange(path, offset, length)
+        } finally {
+          active -= 1
+        }
+      },
+    }, host(), id, SOURCES, { now: T0 })
+    expect(opened).toEqual(expected)
+    expect(peak).toBeGreaterThan(1)
+    expect(peak).toBeLessThanOrEqual(16)
   })
 
   it('says missing when the root file is gone, and not-found for an unknown run', async () => {

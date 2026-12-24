@@ -1,4 +1,4 @@
-// `GalaxyField`, `mode='index'` only so far. It mounts a GalaxyScene from
+// `GalaxyField` for Index and Project. It mounts a GalaxyScene from
 // an effect and hands it each new view; the scene keeps the camera, fades and hover outside React.
 // What the field drew goes straight to `data-state` on its box, as JSON
 // counts, not through React state.
@@ -23,8 +23,8 @@ export const GALAXY_FIELD_TEST_ID = 'galaxy-field'
 const BADGE_MARGIN_PX = 8
 
 export interface GalaxyFieldProps {
-  readonly mode: 'index'
-  readonly view: IndexView | null
+  readonly mode: 'index' | 'project'
+  readonly view: Pick<IndexView, 'projectGalaxies'> | null
   readonly meta: ViewMeta
   /** Changes when the camera should go back to the full view: a new range. */
   readonly fitKey: string
@@ -34,7 +34,7 @@ export interface GalaxyFieldProps {
   readonly onHoverRun?: (run: IndexRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
   /** Project mode opens Record. The Index passes none: a click on the full index opens nothing. */
   readonly onClickRun?: (run: IndexRow) => void
-  /** F or double-click picked a project; the camera snaps to it either way (opening the Project screen is not built yet). */
+  /** F or double-click picked a project; the camera snaps to it either way. */
   readonly onSnapProject?: (project: ProjectGalaxy['project']) => void
   /** Overlays over the canvas: the loading and empty prompts, the error banner, the key hint. */
   readonly children?: ReactNode
@@ -77,6 +77,7 @@ export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, search = null
     const canvas = canvasRef.current
     if (canvas === null) return
     const scene = new GalaxyScene(canvas, {
+      projectMode: mode === 'project',
       palette: readPalette(document.documentElement),
       onHoverRun: (run, anchor) => {
         hoverRef.current?.(run, anchor)
@@ -102,7 +103,7 @@ export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, search = null
       sceneRef.current = null
       scene.destroy()
     }
-  }, [])
+  }, [mode])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -110,11 +111,11 @@ export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, search = null
     const refit = fitKeyRef.current !== fitKey
     fitKeyRef.current = fitKey
     scene.setView(view, meta, refit)
-  }, [view, meta, fitKey])
+  }, [view, meta, fitKey, mode])
 
   useEffect(() => {
     sceneRef.current?.setSearch(search)
-  }, [search])
+  }, [search, mode])
 
   // A badge that has just appeared, or whose name changed width, goes where the last frame asked.
   useLayoutEffect(() => {

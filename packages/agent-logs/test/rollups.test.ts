@@ -125,17 +125,38 @@ describe('costEstimateOf', () => {
   it('keeps partialDollars when mixing priced and unpriced models', () => {
     const est = costEstimateOf([
       { model: 'claude-sonnet-5-5', tokens: usage({ inputTokens: MILLION }) },
-      { model: 'claude-fable-5-2', tokens: usage({ inputTokens: MILLION }) },
-      { model: 'claude-fable-5-2', tokens: usage({ outputTokens: MILLION }) },
+      { model: 'gemini-4-hydrogen-tiered-high', tokens: usage({ inputTokens: MILLION }) },
+      { model: 'gemini-4-hydrogen-tiered-high', tokens: usage({ outputTokens: MILLION }) },
     ])
     expect(est).toEqual({
       kind: 'unpriced',
       priceTableVersion: PRICES_VERSION,
-      unpricedModels: ['claude-fable-5-2'],
-      why: 'no published rate for claude-fable-5-2',
+      unpricedModels: ['gemini-4-hydrogen-tiered-high'],
+      why: 'no published rate for gemini-4-hydrogen-tiered-high',
       partialDollars: dollars(2),
       pricedRunCount: 0,
       totalRunCount: 1,
+    })
+  })
+
+  it('reports a missing rate even when cache-write retention is unknown', () => {
+    expect(
+      costEstimateOf([
+        { model: 'unknown-m', tokens: usage({ cacheWriteUnknownTokens: 56 }), at: AFTER_ARGON_CHANGE },
+      ]),
+    ).toMatchObject({ kind: 'unpriced', why: 'no published rate for unknown-m' })
+  })
+
+  it('reports unknown cache-write retention instead of claiming the model has no rate', () => {
+    expect(
+      costEstimateOf([
+        { model: 'gpt-5.6-sol', tokens: usage({ cacheWriteUnknownTokens: 56 }) },
+      ]),
+    ).toEqual({
+      kind: 'unpriced',
+      priceTableVersion: PRICES_VERSION,
+      unpricedModels: ['gpt-5.6-sol'],
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
     })
   })
 })

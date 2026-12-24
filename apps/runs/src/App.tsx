@@ -1,14 +1,17 @@
+import type { Project } from 'agent-logs'
 import { invoke } from '@tauri-apps/api/core'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { APP_NAME } from './app-name'
-import type { IndexView } from './reader/api'
+import type { CompareView, IndexView } from './reader/api'
 import type { StartedReader } from './reader/start-reader'
-import { ComingScreen, useRoute } from './routes'
+import { useRoute } from './routes'
 import type { Navigate, RecordNames, Route } from './routes'
+import { CompareScreen } from './routes/compare-screen'
 import { CanvasBench } from './routes/canvas-bench'
 import { IndexScreen } from './routes/index-screen'
 import type { IndexSearch } from './routes/index-screen'
+import { ProjectScreen } from './routes/project-screen'
 import { RecordScreen } from './routes/record-screen'
 import { Gallery } from './routes/gallery'
 import { SourcesScreen } from './routes/sources'
@@ -104,6 +107,8 @@ interface ScreenProps {
   readonly range: TimeRangeKey
   readonly profile: ProfileInfo | null
   readonly reader: StartedReader | null
+  readonly onProject: (project: Project | null) => void
+  readonly onCompareProject: (project: CompareView['scopeProject']) => void
   readonly onRecordNames: (names: RecordNames | null) => void
   readonly chips: readonly FilterChip[]
   readonly onChips: (update: (chips: readonly FilterChip[]) => readonly FilterChip[]) => void
@@ -111,11 +116,10 @@ interface ScreenProps {
   readonly onView: (view: IndexView) => void
 }
 
-const NO_HIDDEN_LABELS: readonly string[] = []
 const NO_CHIPS: readonly FilterChip[] = []
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
-function Screen({ route, navigate, range, profile, reader, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
+function Screen({ route, navigate, range, profile, reader, onProject, onCompareProject, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
   const filters = useMemo(() => filtersOf(chips), [chips])
   const barChips = useMemo(() => chips.map((c) => ({ id: c.id, label: c.label, title: c.filter.value })), [chips])
   switch (route.screen) {
@@ -146,14 +150,18 @@ function Screen({ route, navigate, range, profile, reader, onRecordNames, chips,
             onChips(() => NO_CHIPS)
           }}
           search={search}
+          onOpenProject={(projectId) => {
+            navigate({ screen: 'project', projectId })
+          }}
           onView={onView}
         />
       )
     case 'record':
       return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} />
     case 'project':
+      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} navigate={navigate} onProject={onProject} />
     case 'compare':
-      return <ComingScreen screen={route.screen} />
+      return <CompareScreen client={reader?.client ?? null} route={route} navigate={navigate} onProject={onCompareProject} />
   }
 }
 
@@ -164,12 +172,14 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const profile = useProfile()
   const [route, navigate] = useRoute()
   const [range, setRange] = useState<TimeRangeKey>('30d')
-  // The Record screen names its project and title for the breadcrumb once getRecordView answers.
+  const [project, setProject] = useState<Project | null>(null)
   const [recordNames, setRecordNames] = useState<RecordNames | null>(null)
   const onRecordNames = useCallback((names: RecordNames | null) => {
     setRecordNames(names)
   }, [])
 
+  const [scopeProject, setScopeProject] = useState<CompareView['scopeProject']>(null)
+  const compareProject = route.screen === 'compare' && scopeProject?.id === route.projectId ? scopeProject?.name : undefined
   const client = reader?.client ?? null
 
   // The search palette and the filter chips its picks add.
@@ -180,7 +190,9 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const [heldView, setHeldView] = useState<IndexView | null>(null)
   const zone = useMemo(timeZone, [])
   const filters = useMemo(() => filtersOf(chips), [chips])
-  const searchScope = useMemo(() => ({ range, filters, hiddenSourceLabels: NO_HIDDEN_LABELS }), [range, filters])
+  const searchScope = useMemo(() => ({
+    range, filters, hiddenSourceLabels: heldView?.sourceGroups.filter((group) => !group.enabled).map((group) => group.label) ?? [],
+  }), [range, filters, heldView])
   const searched = useSearch(client, paletteOpen, query, searchScope, zone)
   const recent = useMemo(() => recentRuns(heldView), [heldView])
   const hasQuery = query.trim() !== ''
@@ -219,13 +231,27 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   }
 
   return (
-    <AppShell appName={APP_NAME} route={route} navigate={navigate} client={client} range={range} onRangeChange={setRange} recordNames={recordNames} onOpenSearch={openSearch}>
+    <AppShell
+      appName={APP_NAME}
+      route={route}
+      navigate={navigate}
+      client={client}
+      range={range}
+      onRangeChange={setRange}
+      projectName={route.screen === 'project' && project?.id === route.projectId ? project.name : undefined}
+      recordProjectId={route.screen === 'record' ? route.returnProjectId ?? null : null}
+      compareProject={compareProject}
+      recordNames={recordNames}
+      onOpenSearch={openSearch}
+    >
       <Screen
         route={route}
         navigate={navigate}
         range={range}
         profile={profile}
         reader={reader}
+        onProject={setProject}
+        onCompareProject={setScopeProject}
         onRecordNames={onRecordNames}
         chips={chips}
         onChips={setChips}
@@ -243,7 +269,6 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         onQueryChange={setQuery}
         onSelectRun={(row) => {
           setPaletteOpen(false)
-          // The only jump from anywhere straight to a run.
           navigate({ screen: 'record', runId: row.runId })
         }}
         onSelectFile={(hit) => {

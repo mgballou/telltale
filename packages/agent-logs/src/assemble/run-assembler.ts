@@ -19,6 +19,7 @@
  * Pure: no Node built-ins, no clock reads.
  */
 
+import { DeliveryTrace } from '../delivery/marks.js'
 import { RunAssemblyError } from '../errors.js'
 import type { AgyLogEvent } from '../events/agy.js'
 import type { ClaudeLogEvent } from '../events/claude.js'
@@ -28,7 +29,7 @@ import { NO_USAGE, PRICES_VERSION, plusUsage, priceUsageAt } from '../pricing.js
 import type { AbsPath, Duration, Instant, RunId, SessionId, StepId } from '../primitives.js'
 import { dollars, duration, instant, runId, stepId } from '../primitives.js'
 import type { ModelCostPart } from '../rollups.js'
-import { costEstimateOf, sumCostEstimates } from '../rollups.js'
+import { costEstimateOf, sumCostEstimates, unpricedWhy } from '../rollups.js'
 import type { RunnerKind } from '../runner.js'
 import { idleThreshold, shareCallTokens } from '../step-rules.js'
 import type { AssistantRecord } from '../transcript.js'
@@ -41,7 +42,7 @@ import type { CostEstimate, ModelCount, ModelTokens, UsageMeasurement } from '..
 import type { SessionHead } from '../head.js'
 import { AgyFeed } from './agy-events.js'
 import { feedClaudeEvent } from './claude-events.js'
-import { CodexFeed } from './codex-events.js'
+import { CodexFeed, mergeCodexUsage } from './codex-events.js'
 import type { Span, SubAgentGroup } from './spans.js'
 import { ActivitySpans, groupByHour, overlapWith, packLanes, splitIdle } from './spans.js'
 
@@ -57,6 +58,9 @@ export interface RunAssemblerOptions {
   /** 'summary' keeps counts and totals only, for the scan. 'full' keeps every Step, for the record. */
   readonly keep: 'summary' | 'full'
 }
+
+/** Stands for the mtime of a file that could not be read: no file has it, so the next scan reads it again. */
+export const UNREAD_MTIME: Instant = instant(0)
 
 export interface SessionFile {
   readonly head: SessionHead
@@ -131,6 +135,8 @@ export interface ToolCallInput {
   /** On the root's main stream: not a sidechain record, not a sub-agent file. */
   readonly main: boolean
   readonly facts: StepFacts
+  /** The folder a command starts in, when its arguments name one. */
+  readonly folder?: string
   /** For a spawn step, the key its sub-agent's `spawnKey` matches. */
   readonly spawnKey?: string
   /** An edit's change as diff text, set only when the sink `wantsDiff` (a step's detail). */
@@ -151,6 +157,8 @@ export interface RunSink {
   readonly keep: 'summary' | 'full'
   /** Asks the adapters for `ToolCallInput.diffText`; only `readStepDetail` sets it. */
   readonly wantsDiff?: boolean
+  /** Whether a result's output is read in summary mode too, for the call it answers. */
+  wantsOutput?(callId: string): boolean
   /** Any timestamped record of the session. */
   clock(session: SessionState, at: Instant): void
   /** One assistant record's usage. Records of one call merge by each column's max. */
@@ -285,14 +293,20 @@ const oneLine = (text: string, cap: number): string => {
 }
 
 const totalOf = (t: TokenSums): number =>
-  t.inputTokens + t.outputTokens + t.cacheReadTokens + t.cacheWrite5mTokens + t.cacheWrite1hTokens
+  t.inputTokens +
+  t.outputTokens +
+  t.cacheReadTokens +
+  t.cacheWrite5mTokens +
+  t.cacheWrite1hTokens +
+  (t.cacheWriteUnknownTokens ?? 0)
 
 const sameUsage = (a: TokenSums, b: TokenSums): boolean =>
   a.inputTokens === b.inputTokens &&
   a.outputTokens === b.outputTokens &&
   a.cacheReadTokens === b.cacheReadTokens &&
   a.cacheWrite5mTokens === b.cacheWrite5mTokens &&
-  a.cacheWrite1hTokens === b.cacheWrite1hTokens
+  a.cacheWrite1hTokens === b.cacheWrite1hTokens &&
+  (a.cacheWriteUnknownTokens ?? 0) === (b.cacheWriteUnknownTokens ?? 0)
 
 const measured = (t: TokenSums, calls: number): UsageMeasurement =>
   calls > 0 ? { kind: 'measured', tokens: t } : { kind: 'unmeasured', why: 'no token usage in log' }
@@ -377,6 +391,7 @@ export class RunAssembler implements RunSink {
   readonly #toolCounts = emptyToolCounts()
   readonly #files = new Set<AbsPath>()
   readonly #tools = new Set<string>()
+  readonly #delivery: DeliveryTrace
   #stepCount = 0
   #duplicateToolCalls = 0
   #orphanResults = 0
@@ -396,6 +411,7 @@ export class RunAssembler implements RunSink {
     this.#options = options
     this.keep = options.keep
     this.runner = root.file.runner
+    this.#delivery = new DeliveryTrace(this.runner)
     this.runId = runId(`${root.file.runner}:${root.head.sessionId}`)
     this.#root = newSessionState(root, true, null, null, 0)
     this.#sessions.set(this.#root.id, this.#root)
@@ -430,7 +446,11 @@ export class RunAssembler implements RunSink {
 
   /** One Claude Code event of `session`. */
   addEvent(session: SessionId, event: ClaudeLogEvent): void {
-    feedClaudeEvent(this, this.#state(session, 'claude_code'), event)
+    const state = this.#state(session, 'claude_code')
+    feedClaudeEvent(this, state, event)
+    if (!state.isRoot || event.isSidechain) return
+    if (event.kind === 'assistant') this.#delivery.turn(event.stopReason === 'end_turn' ? event.timestamp : null)
+    else if (event.kind === 'user') this.#delivery.turn(null)
   }
 
   /** One Codex event of `session`, in file order. Call `endFile` after each file. */
@@ -438,6 +458,9 @@ export class RunAssembler implements RunSink {
     const state = this.#state(session, 'codex')
     this.#codex ??= new CodexFeed()
     this.#codex.feed(this, state, event)
+    if (!state.isRoot) return
+    if (event.kind === 'task_complete') this.#delivery.turn(event.limitExceeded ? null : event.timestamp)
+    else if (event.kind === 'task_started' || event.kind === 'tool_call') this.#delivery.turn(null)
   }
 
   /** One Antigravity event of `session`, in file order. Call `endFile` after each file. */
@@ -468,7 +491,7 @@ export class RunAssembler implements RunSink {
   }
 
   apiCall(session: SessionState, record: AssistantRecord, at: Instant | null): void {
-    this.#ledger.add(record)
+    this.#ledger.add(record, this.runner === 'codex' ? mergeCodexUsage : undefined)
     if (!this.#calls.has(record.callId)) {
       this.#calls.set(record.callId, { session, at, toolCalls: 0 })
     }
@@ -493,6 +516,8 @@ export class RunAssembler implements RunSink {
     this.#toolCounts[call.category] += 1
     this.#tools.add(call.rawToolName)
     for (const file of call.facts.filesTouched) this.#files.add(file)
+
+    if (call.facts.command !== null) this.#delivery.call(session.id, call.callId, call.facts.command, call.at, call.folder ?? null)
 
     const draft: StepDraft = {
       callId: call.callId,
@@ -519,6 +544,10 @@ export class RunAssembler implements RunSink {
     if (call.category === 'Agent') this.#spawns.push(draft)
   }
 
+  wantsOutput(callId: string): boolean {
+    return this.keep === 'full' || this.#delivery.wants(callId)
+  }
+
   toolResult(_session: SessionState, result: ToolResultInput): void {
     const draft = this.#pending.get(result.callId)
     if (draft === undefined) {
@@ -527,6 +556,7 @@ export class RunAssembler implements RunSink {
       return
     }
     this.#pending.delete(result.callId)
+    this.#delivery.result(result.callId, result.isError, result.output, result.at)
     draft.endedAt = result.at
     draft.isError = result.isError
     draft.agentId = result.agentId
@@ -745,6 +775,7 @@ export class RunAssembler implements RunSink {
       costEstimate: run.costEstimate,
       filesTouched: run.filesTouched,
       toolsUsed: [...this.#tools].sort(),
+      delivery: this.#delivery.delivery(),
     }
   }
 
@@ -1072,7 +1103,7 @@ export class RunAssembler implements RunSink {
               kind: 'unpriced',
               priceTableVersion: PRICES_VERSION,
               unpricedModels: [priced.model],
-              why: `no published rate for ${priced.model}`,
+              why: unpricedWhy(priced.model, call.usage),
             }
       return { share: split[j] ?? NO_USAGE, cost }
     }

@@ -26,6 +26,10 @@ export interface AppShellProps {
   /** The range in force. The App owns it, since the Index reads it; left out, the shell keeps its own. */
   readonly range?: TimeRangeKey
   readonly onRangeChange?: (range: TimeRangeKey) => void
+  /** Escape returns to this project when a dot opened the current record. */
+  readonly recordProjectId?: string | null
+  readonly projectName?: string | undefined
+  readonly compareProject?: string | undefined
   /** The Record screen's project and title for the breadcrumb; null until its call answers. */
   readonly recordNames?: RecordNames | null
   /** The top bar's search trigger. */
@@ -35,7 +39,7 @@ export interface AppShellProps {
 
 const NOTHING = (): void => undefined
 
-export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, recordNames = null, onOpenSearch = NOTHING, children }: AppShellProps) {
+export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, recordProjectId = null, projectName, compareProject, recordNames = null, onOpenSearch = NOTHING, children }: AppShellProps) {
   // ui.range feeds getIndexView and getProjectView.
   const [ownRange, setOwnRange] = useState<TimeRangeKey>('30d')
   const range = rangeProp ?? ownRange
@@ -43,28 +47,30 @@ export function AppShell({ appName, route, navigate, client, range: rangeProp, o
   const sources = useSourcesSummary(client)
   const onProject = route.screen === 'project'
 
-  // Esc returns from Project to Index. A field or an open dialog keeps its own Esc.
+  const backProject = route.screen === 'record' ? recordProjectId : null
+
+  // Esc returns from a dot to Project, then to Index. A field or an open dialog keeps its own Esc.
   useEffect(() => {
-    if (!onProject) return
+    if (!onProject && backProject === null) return
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"]') !== null) return
       const target = event.target
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, [role="dialog"]') !== null)) {
         return
       }
-      navigate({ screen: 'index' })
+      navigate(backProject === null ? { screen: 'index' } : { screen: 'project', projectId: backProject })
     }
     window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('keydown', onKey)
     }
-  }, [onProject, navigate])
+  }, [onProject, backProject, navigate])
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-rx-bar text-rx-fg" data-testid="app-shell" data-screen={route.screen}>
       <TopBar
         appName={appName}
-        breadcrumbs={breadcrumbsFor(route, navigate, recordNames)}
+        breadcrumbs={breadcrumbsFor(route, navigate, recordNames, projectName, compareProject)}
         showEscProjectButton={onProject}
         range={range}
         rangeTabsActive={rangeTabsActive(route)}

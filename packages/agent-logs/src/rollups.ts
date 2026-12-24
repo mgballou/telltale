@@ -7,7 +7,7 @@
  */
 
 import type { TokenSums } from './pricing.js'
-import { PRICES_VERSION, priceUsage, priceUsageAt } from './pricing.js'
+import { PRICES_VERSION, priceUsage, priceUsageAt, rateFor } from './pricing.js'
 import type { Instant } from './primitives.js'
 import { dollars } from './primitives.js'
 import type { CostEstimate } from './types/usage.js'
@@ -39,6 +39,7 @@ export function costEstimateOf(byModel: readonly ModelCostPart[]): CostEstimate 
   let pricedSum = 0
   let hasPriced = false
   const unpricedSet = new Set<string>()
+  const unpricedReasons = new Set<string>()
 
   for (const part of byModel) {
     const priced =
@@ -50,6 +51,7 @@ export function costEstimateOf(byModel: readonly ModelCostPart[]): CostEstimate 
       hasPriced = true
     } else {
       unpricedSet.add(priced.model)
+      unpricedReasons.add(unpricedWhy(priced.model, part.tokens))
     }
   }
 
@@ -62,7 +64,7 @@ export function costEstimateOf(byModel: readonly ModelCostPart[]): CostEstimate 
   }
 
   const unpricedModels = [...unpricedSet]
-  const why = `no published rate for ${unpricedModels.join(', ')}`
+  const why = rollupWhy(unpricedModels, unpricedReasons)
   if (!hasPriced) {
     return {
       kind: 'unpriced',
@@ -93,6 +95,30 @@ function resolveTableVersion(parts: readonly CostEstimate[]): string {
 }
 
 const NO_RATE = 'no published rate for '
+const NO_RETENTION = 'cache-write retention window not recorded for '
+
+/** Explain why a model's usage could not be priced. */
+export function unpricedWhy(model: string, tokens: TokenSums): string {
+  if (rateFor(model) === null) return `${NO_RATE}${model}`
+  return (tokens.cacheWriteUnknownTokens ?? 0) > 0
+    ? `${NO_RETENTION}${model}`
+    : `${NO_RATE}${model}`
+}
+
+/** Repair the legacy reason on a stored estimate without changing its measured amounts. */
+export function refreshStoredCostReason(estimate: CostEstimate): CostEstimate {
+  if (estimate.kind !== 'unpriced' || !estimate.why.includes(NO_RETENTION)) return estimate
+  const reasons = estimate.why.split('; ')
+  let changed = false
+  for (const [index, reason] of reasons.entries()) {
+    if (!reason.startsWith(NO_RETENTION)) continue
+    const model = reason.slice(NO_RETENTION.length)
+    if (!estimate.unpricedModels.includes(model) || rateFor(model) !== null) continue
+    reasons[index] = `${NO_RATE}${model}`
+    changed = true
+  }
+  return changed ? { ...estimate, why: rollupWhy(estimate.unpricedModels, new Set(reasons)) } : estimate
+}
 
 /**
  * One `why` for a rollup that is not fully priced: the models with no published rate, then
@@ -100,7 +126,14 @@ const NO_RATE = 'no published rate for '
  */
 function rollupWhy(models: readonly string[], whys: ReadonlySet<string>): string {
   const reasons = new Set<string>()
-  if (models.length > 0) reasons.add(`${NO_RATE}${models.join(', ')}`)
+  const rateReasons = [...whys].flatMap((why) => why.split('; ')).filter((why) => why.startsWith(NO_RATE))
+  const withoutRates = models.filter((model) => {
+    const hasRateReason = rateReasons.some(
+      (why) => why.slice(NO_RATE.length).split(', ').includes(model),
+    )
+    return hasRateReason
+  })
+  if (withoutRates.length > 0) reasons.add(`${NO_RATE}${withoutRates.join(', ')}`)
   for (const why of whys) {
     for (const reason of why.split('; ')) if (reason !== '' && !reason.startsWith(NO_RATE)) reasons.add(reason)
   }

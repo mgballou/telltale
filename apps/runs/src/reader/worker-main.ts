@@ -20,12 +20,15 @@ export interface WorkerClocks {
 
 const defaultClocks: WorkerClocks = { clock: () => performance.now(), now: () => Date.now() }
 
-/** `copies` reads the logs kept in app storage; the app's worker passes none until it writes any. */
+/** Tests can supply a copy store; the app opens its own through the bridge. */
 export function runReaderWorker(port: Port, clocks: WorkerClocks = defaultClocks, copies?: ReaderPorts['copies']): ReaderService {
   const bridge = workerBridge(port)
   let copyStore: ReturnType<NonNullable<ReaderPorts['copies']>> | null = null
   const appCopies: NonNullable<ReaderPorts['copies']> = copies ?? (() => {
-    copyStore ??= bridge.storageRoot().then((root) => CopyStore.open(bridge.storageDisk, root))
+    copyStore ??= bridge.storageRoot().then((root) => CopyStore.open(bridge.storageDisk, root)).catch((error: unknown) => {
+      copyStore = null
+      throw error
+    })
     return copyStore
   })
   const service = new ReaderService({

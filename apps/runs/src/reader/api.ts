@@ -30,11 +30,14 @@ import type {
   Wait,
 } from 'agent-logs'
 
+import type { DeliveryView, DeliveryViewRequest } from './delivery-types.js'
+
 export interface ReaderCalls {
   getIndexView:     { params: IndexViewRequest;     result: IndexView }
   search:           { params: SearchRequest;        result: SearchResult }
   getProjectView:   { params: ProjectViewRequest;   result: ProjectView }
   getProjectTrends: { params: ProjectTrendsRequest; result: ProjectTrends }
+  getDeliveryView:  { params: DeliveryViewRequest;  result: DeliveryView }
   getRecordView:    { params: RecordViewRequest;    result: RecordView }
   getRecordSteps:   { params: RecordStepsRequest;   result: StepPage }
   getStepDetail:    { params: StepDetailRequest;    result: Step }
@@ -108,8 +111,14 @@ export interface IndexFilter {
 
 /** One run as the index screens need it: a ScanIndexEntry without the per-file
  *  and per-tool lists, which would make a 10,000-run reply tens of megabytes, and
- *  without the per-session tokens only a reprice reads. */
-export type IndexRow = Omit<ScanIndexEntry, 'fileFingerprints' | 'filesTouched' | 'toolsUsed' | 'tokens' | 'models' | 'tokensBySession'>
+ *  without the per-session tokens only a reprice reads. Carry the unmeasured reason
+ *  so the galaxy can distinguish missing tokens from a measured zero. */
+export type IndexRow = Omit<ScanIndexEntry, 'fileFingerprints' | 'filesTouched' | 'toolsUsed' | 'tokens' | 'models' | 'tokensBySession'> & {
+  readonly unmeasuredTokens?: Extract<ScanIndexEntry['tokens'], { kind: 'unmeasured' }>
+}
+
+/** A run `search` lists, without the log path or the galaxy tooltip's usage reason. */
+export type SearchRow = Omit<IndexRow, 'rootFilePath' | 'unmeasuredTokens'>
 
 /** A run on a galaxy, shown or faded. Hidden runs ship too, so a filter fades them in place. */
 export interface GalaxyRun { readonly row: IndexRow; readonly visible: boolean }
@@ -173,7 +182,7 @@ export interface SearchRequest extends QueryScope {
 
 export interface SearchResult {
   readonly query: string
-  readonly runs: readonly IndexRow[]             // best `limit` matches: title, project name, model
+  readonly runs: readonly SearchRow[]            // best `limit` matches: title, project name, model
   readonly matchedRunIds: readonly RunId[]       // every match, for galaxy rings
   readonly matchedByDay: readonly { readonly date: Instant; readonly count: number }[]  // for TimeStrip rings
   readonly files: readonly SearchFileHit[]       // against ScanIndexEntry.filesTouched

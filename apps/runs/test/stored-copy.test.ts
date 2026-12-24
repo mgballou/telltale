@@ -2,7 +2,7 @@
 // runs it: the worker, the bridge and `readerClient` over the fictional fixture runs in a temp
 // folder, with a real copy store on disk beside them.
 
-import { cpSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { open, readdir, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -90,7 +90,8 @@ async function app(excludePatterns: readonly string[]) {
   windowSide.addEventListener('message', (e) => wire.push(e.data))
   serveBridge(windowSide, services(folders, snapshot), () => undefined)
   const client: ReaderClient = readerClient(workerTransport(windowSide))
-  const service = runReaderWorker(port1, undefined, () => Promise.resolve(store))
+  const storageState = { down: false }
+  const service = runReaderWorker(port1, undefined, () => (storageState.down ? Promise.reject(new Error('the storage folder is locked')) : Promise.resolve(store)))
   port1.start()
   port2.start()
   await service.idle()
@@ -105,7 +106,8 @@ async function app(excludePatterns: readonly string[]) {
     if (!view.ok) throw new Error('no sources')
     await store.copy(nodeFileAccess(), copyPlanOf(index, view.value.sources, [], excludePatterns))
   }
-  return { client, service, logs, storage, store, wire, rescan, copy }
+  const slots = (): readonly unknown[] => scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(snapshot.bytes)))?.layout ?? []
+  return { client, service, logs, storage, storageState, store, wire, rescan, copy, slots }
 }
 
 const stepsOf = async (client: ReaderClient, id: RunId) => {
@@ -128,6 +130,26 @@ describe('a run whose original is gone', () => {
       expect(detail.ok).toBe(true)
     }
     expect(JSON.stringify(a.wire)).not.toContain('app-storage')
+  })
+
+  it('keeps its project’s place while the storage folder cannot be read, and comes back after', async () => {
+    const a = await app([])
+    await a.copy()
+    const before = a.slots()
+    expect(before).toHaveLength(1)
+    // Emptied, not removed: a source folder that is gone holds every place by itself.
+    for (const folder of ['claude', 'codex']) {
+      rmSync(join(a.logs, folder), { recursive: true })
+      mkdirSync(join(a.logs, folder))
+    }
+    a.storageState.down = true
+    await a.rescan()
+    expect(a.service.runCount).toBe(0)
+    expect(a.slots()).toEqual(before)
+    a.storageState.down = false
+    await a.rescan()
+    expect(a.service.runCount).toBe(2)
+    expect(a.slots()).toEqual(before)
   })
 
   it('is a missing log when there is no copy of it', async () => {

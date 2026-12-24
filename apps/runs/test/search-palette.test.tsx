@@ -659,7 +659,7 @@ function appClient(view: IndexView, answer: (request: SearchRequest) => SearchRe
     getSourcesView: () => ok(sources),
     getRecordView: (request: { runId: string }) => {
       recordRequests.push(request.runId)
-      const found = answer({} as SearchRequest).runs.find((r) => r.runId === request.runId) ?? row(0)
+      const found = row(0, answer({} as SearchRequest).runs.find((r) => r.runId === request.runId))
       return Promise.resolve({ ok: false, error: { kind: 'log-file-missing', runId: found.runId, path: found.rootFilePath, row: found } })
     },
     subscribe: () => () => undefined,

@@ -57,8 +57,7 @@ export const swatchColorOf = (family: string): string => `var(${SWATCH_TOKEN[mod
 
 /**
  * The rail's items from a reply. A family is `modelFamilyOf(primaryModel)`, as the dots and the
- * day strip group them. `unchecked` holds the labels the person has
- * unchecked here; they are not yet sent to `getIndexView` as `hiddenSourceLabels`.
+ * day strip group them. Reflect unchecked labels while the next reply is in flight.
  */
 export function railItemsOf(view: IndexView, unchecked: ReadonlySet<string>): { readonly models: ModelBucketItem[]; readonly sources: SourceGroupItem[] } {
   return {
