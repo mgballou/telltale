@@ -24,6 +24,8 @@ import {
 } from './paths.ts'
 import { encode } from './record.ts'
 import { assertDisposableProfile } from './profile.ts'
+import { enterDesktopSession, windowsDesktop } from './session.ts'
+import type { DesktopDeps } from './session.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(HERE, '..', '..')
@@ -183,7 +185,7 @@ function resolveExe(options: Options): string {
   return isWindowsPath(options.exe) ? options.exe : toWindowsPath(options.exe)
 }
 
-export async function main(argv: readonly string[]): Promise<number> {
+export async function main(argv: readonly string[], desktopDeps: DesktopDeps = windowsDesktop): Promise<number> {
   let options: Options
   try {
     options = parseArgs(argv)
@@ -215,6 +217,13 @@ export async function main(argv: readonly string[]): Promise<number> {
     console.error(`Refusing to write into the repository: ${outRoot}. Pass --out <folder outside the repo>.`)
     return 2
   }
+  // Before the build and the lock: with no desktop, nothing after this can work.
+  const desktop = await enterDesktopSession(desktopDeps, process.env)
+  if (!desktop.ok) {
+    console.error(`FAILED at step "desktop session": ${desktop.error}`)
+    return 1
+  }
+  if (desktop.note !== null) console.log(desktop.note)
   const outDir = join(outRoot, `${timestamp()}-${check}`)
   mkdirSync(outDir, { recursive: true })
 
@@ -259,6 +268,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     keepProfile: options.keepProfile,
     playwrightDir,
     checkArgs: options.checkArgs,
+    session: desktop.session,
   }
   const jobFile = join(outDir, 'job.json')
   writeFileSync(jobFile, JSON.stringify(job, null, 2))
@@ -320,7 +330,8 @@ export async function main(argv: readonly string[]): Promise<number> {
     process.removeListener('SIGINT', onSignal)
     process.removeListener('SIGTERM', onSignal)
   }
-  if (result.code !== 0 && appPid !== null) killApp(appPid)
+  // A driver that reported done has stopped the app itself, and Windows may reuse the pid.
+  if (result.code !== 0 && (done as boolean | null) === null && appPid !== null) killApp(appPid)
   if (result.code === LOCK_BUSY && options.lock) {
     console.error(
       `FAILED at step "shared lock": ${LOCK_PATH} stayed held for ${String(options.lockSeconds)} s. Another agent is using the browser or a build. Try again, raise --lock-timeout, or pass --no-lock.`,
