@@ -6,6 +6,7 @@
 //   #/run/<id>         Record
 //   #/compare[/<id>]   Compare, optionally with ?a=start,end&b=start,end
 //   #/sources          Sources
+//   #/delivery/<id>    Did it ship? For the goal the run <id> belongs to; opened from Record
 //
 // `#/gallery`, `#/type-sheet` and `#/canvas-bench` are for checks, not users; nothing in the top
 // bar links to them.
@@ -31,7 +32,8 @@ export const READOUTS_ROUTE = '#/readouts'
 export type Route =
   | { readonly screen: 'index' }
   | { readonly screen: 'project'; readonly projectId: string }
-  | { readonly screen: 'record'; readonly runId: string; readonly returnProjectId?: string }
+  | { readonly screen: 'record'; readonly runId: string; readonly returnProjectId?: string; readonly returnDeliveryId?: string }
+  | { readonly screen: 'delivery'; readonly runId: string }
   | { readonly screen: 'compare'; readonly projectId?: string; readonly periods?: Periods }
   | { readonly screen: 'sources' }
   | { readonly screen: 'gallery' }
@@ -88,6 +90,10 @@ export function parseHash(hash: string): Route {
       const runId = segment(id)
       return runId === null ? START_ROUTE : { screen: 'record', runId }
     }
+    case 'delivery': {
+      const runId = segment(id)
+      return runId === null ? START_ROUTE : { screen: 'delivery', runId }
+    }
     default:
       return START_ROUTE
   }
@@ -101,6 +107,8 @@ export function hashOf(route: Route): string {
       return `#/project/${encodeURIComponent(route.projectId)}`
     case 'record':
       return `#/run/${encodeURIComponent(route.runId)}`
+    case 'delivery':
+      return `#/delivery/${encodeURIComponent(route.runId)}`
     case 'compare':
       return '#/compare' + (route.projectId ? '/' + encodeURIComponent(route.projectId) : '') + periodQuery(route.periods)
     case 'sources':
@@ -121,11 +129,12 @@ export type Navigate = (route: Route) => void
 function currentRoute(): Route {
   const route = parseHash(window.location.hash)
   const state: unknown = window.history.state
-  if (route.screen === 'record' && state !== null && typeof state === 'object' &&
-    'returnProjectId' in state && typeof state.returnProjectId === 'string') {
-    return { ...route, returnProjectId: state.returnProjectId }
+  if (route.screen !== 'record' || state === null || typeof state !== 'object') return route
+  return {
+    ...route,
+    ...('returnProjectId' in state && typeof state.returnProjectId === 'string' ? { returnProjectId: state.returnProjectId } : {}),
+    ...('returnDeliveryId' in state && typeof state.returnDeliveryId === 'string' ? { returnDeliveryId: state.returnDeliveryId } : {}),
   }
-  return route
 }
 
 /** The route the window shows, and a way to change it. Back and Forward work through the hash. */
@@ -152,8 +161,8 @@ export function useRoute(): readonly [Route, Navigate] {
   const navigate = useCallback<Navigate>((route) => {
     const next = hashOf(route)
     if (window.location.hash === next) return
-    const returnProjectId = route.screen === 'record' ? route.returnProjectId : undefined
-    window.history.pushState(returnProjectId === undefined ? null : { returnProjectId }, '', next)
+    const { returnProjectId, returnDeliveryId } = route.screen === 'record' ? route : {}
+    window.history.pushState(returnProjectId === undefined && returnDeliveryId === undefined ? null : { returnProjectId, returnDeliveryId }, '', next)
     setRoute(currentRoute())
   }, [])
 
@@ -188,7 +197,15 @@ export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordN
       return [{ label: 'All projects' }]
     case 'project':
       return [allProjects, { label: projectName ?? 'Project' }]
+    case 'delivery': {
+      const { runId } = route
+      return [allProjects, { label: 'Run', onClick: () => { navigate({ screen: 'record', runId }) } }, { label: 'Did it ship?' }]
+    }
     case 'record':
+      if (route.returnDeliveryId !== undefined) {
+        const runId = route.returnDeliveryId
+        return [allProjects, { label: 'Did it ship?', onClick: () => { navigate({ screen: 'delivery', runId }) } }, { label: record?.runId === route.runId ? record.title : 'Run' }]
+      }
       return record !== null && record.runId === route.runId
         ? [allProjects, { label: record.project, onClick: toIndex }, { label: record.title }]
         : [allProjects, { label: 'Project' }, { label: 'Run' }]
