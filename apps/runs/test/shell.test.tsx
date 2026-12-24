@@ -45,7 +45,7 @@ describe('routes', () => {
 
   it('open the Index on an empty or unknown hash', () => {
     expect(START_ROUTE).toEqual({ screen: 'index' })
-    for (const hash of ['', '#', '#/nope', '#/project/', '#/run', '#/compare/x', '#/project/a/b', 'sources']) {
+    for (const hash of ['', '#', '#/nope', '#/project/', '#/run', '#/compare/x/y', '#/project/a/b', 'sources']) {
       expect(parseHash(hash)).toEqual(START_ROUTE)
     }
     expect(parseHash('#/gallery')).toEqual({ screen: 'gallery' })

@@ -11,6 +11,7 @@ import {
   wslSources,
 } from '../src/reader/host'
 import type { Invoke, SourceHost, WslSource } from '../src/reader/host'
+import { RoutedScanHost } from '../src/reader/tauri-services'
 
 // Fictional paths only.
 const ORCHARD = absPath('/home/ada/projects/orchard')
@@ -66,18 +67,58 @@ describe('AppScanHost.gitCommonDir', () => {
     expect(calls).toHaveLength(1)
   })
 
-  it('answers null when the host fails, and asks again next time', async () => {
+  it('rejects when the host fails, and asks again next time', async () => {
     const failing = fakeInvoke({}, true)
     const host = new AppScanHost(WSL, failing.invoke)
-    expect(await host.gitCommonDir(ORCHARD)).toBeNull()
-    expect(await host.gitCommonDir(ORCHARD)).toBeNull()
+    await expect(host.gitCommonDir(ORCHARD)).rejects.toThrow('wsl.exe could not start')
+    await expect(host.gitCommonDir(ORCHARD)).rejects.toThrow('wsl.exe could not start')
     expect(failing.calls).toHaveLength(2)
   })
 
-  it('answers null for a reply with the wrong number of answers', async () => {
+  it('answers null when git is not installed: no later scan would learn more', async () => {
+    const invoke: Invoke = () => Promise.reject(new Error('git is not installed or not on PATH: could not start git'))
+    expect(await new AppScanHost({ kind: 'windows' }, invoke).gitCommonDir(ORCHARD)).toBeNull()
+  })
+
+  it('rejects a reply with the wrong number of answers', async () => {
     const invoke: Invoke = () => Promise.resolve({ dirs: [ORCHARD_GIT, ORCHARD_GIT], elapsedMs: 1 })
     const host = new AppScanHost(WSL, invoke)
-    expect(await host.gitCommonDir(ORCHARD)).toBeNull()
+    await expect(host.gitCommonDir(ORCHARD)).rejects.toThrow(HostReplyError)
+  })
+})
+
+describe('RoutedScanHost', () => {
+  const SHARE = '\\\\wsl.localhost\\Ubuntu\\home\\ada\\.codex\\sessions'
+  const WINDOWS_DIR = absPath('C:\\Users\\ada\\orchard')
+  /** Rust with git on both sides, `distros` as `wsl_sources` gives them, and `reader_stat` finding `there`. */
+  const rust = (distros: () => unknown, database = 'read', there: unknown = null): Invoke => (command, args) => {
+    if (command === 'wsl_sources') return Promise.resolve().then(distros)
+    if (command === 'agy_summaries') return Promise.resolve({ ...agyReply, database, rows: [] })
+    if (command === 'reader_stat') return Promise.resolve(there)
+    const cwds = args?.['cwds']
+    return Promise.resolve({ dirs: Array.isArray(cwds) ? cwds.map((c: unknown) => `${String(c)}/.git`) : [], elapsedMs: 1 })
+  }
+
+  it('tells a WSL folder nobody could be asked about from one with no repository, and still answers for Windows', async () => {
+    let distros: unknown = [{ ...wslReply[0], home: null, running: false }]
+    const host = new RoutedScanHost(() => [SHARE], rust(() => distros))
+    const [posix, windows] = [absPath(`${ORCHARD}/.git`), absPath(`${WINDOWS_DIR}/.git`)]
+    expect(await host.gitCommonDirs([ORCHARD, WINDOWS_DIR])).toEqual([false, windows])
+    // The distro is up by the next scan.
+    distros = wslReply
+    expect(await host.gitCommonDirs([ORCHARD, WINDOWS_DIR])).toEqual([posix, windows])
+
+    const broken = new RoutedScanHost(() => [SHARE], rust(() => { throw new Error('wsl.exe hung') }))
+    expect(await broken.gitCommonDirs([ORCHARD])).toEqual([false])
+    // With no source in WSL there is nobody to ask, now or later.
+    expect(await new RoutedScanHost(() => ['C:\\logs'], rust(() => wslReply)).gitCommonDirs([ORCHARD])).toEqual([null])
+  })
+
+  it('takes a missing Antigravity database as no rows only when the file is not there', async () => {
+    const root = absPath('C:\\Users\\ada\\.gemini\\antigravity-cli')
+    expect(await new RoutedScanHost(() => [], rust(() => [], 'missing')).agySummaries(root)).toEqual([])
+    const there = { sizeBytes: 4096, mtimeMs: 1, isDirectory: false }
+    await expect(new RoutedScanHost(() => [], rust(() => [], 'missing', there)).agySummaries(root)).rejects.toThrow('could not be read')
   })
 })
 
@@ -125,14 +166,18 @@ describe('AppScanHost.agySummaries', () => {
     expect(host.lastAgyRead).toMatchObject({ database: 'read', copyMs: 40, copiedBytes: 4096, skippedRows: 2 })
   })
 
-  it('returns [] for a missing database, and rejects when one could not be read', async () => {
+  it('returns [] for a missing database, and rejects for an unreadable one or a failed command', async () => {
     const missing = new AppScanHost(WSL, () =>
       Promise.resolve({ ...agyReply, database: 'missing', rows: [], copiedBytes: 0 }),
     )
     expect(await missing.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).toEqual([])
     expect(missing.lastAgyRead?.database).toBe('missing')
 
+    const unreadable = new AppScanHost(WSL, () => Promise.resolve({ ...agyReply, database: 'unreadable', rows: [], reason: 'could not copy the database' }))
+    await expect(unreadable.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).rejects.toThrow('could not copy the database')
+
     const failed = new AppScanHost(WSL, () => Promise.reject(new Error('boom')))
+    await expect(failed.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).rejects.toThrow('no usable reply')
     await expect(failed.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).rejects.toThrow('could not be read')
     expect(failed.lastAgyRead).toBeNull()
 

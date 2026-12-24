@@ -4,8 +4,9 @@
 // `wsl_sources` finds the WSL distros and their default roots.
 //
 // Every reply is checked here before it is trusted; a reply of the wrong shape reads as
-// a failure. `gitCommonDir` gives null when the host cannot answer. `agySummaries` rejects, so
-// that never-copy does not take an unread database for an empty one.
+// a failure. A failure rejects: null and [] are answers, and a scan that took one for the
+// other would file runs under the wrong project, free the right one's place in the galaxy and
+// let never-copy take an unread database for an empty one.
 
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { absPath, isAbsolutePath } from 'agent-logs'
@@ -36,11 +37,14 @@ export interface AgySummaryRow {
 
 /** `ScanHost`, the host side of a scan. */
 export interface ScanHost {
-  /** Runs `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; null when it fails. */
+  /** Runs `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; null when git gives none. Rejects when git could not be asked. */
   gitCommonDir(cwd: AbsPath): Promise<AbsPath | null>
   /** agy only: rows of conversation_summaries.db under the source root; [] when there is none. Rejects when it cannot be read. */
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
 }
+
+/** One `cwd`'s answer where many travel together: git's folder, null for none, false when git could not be asked. */
+export type GitAnswer = AbsPath | null | false
 
 export interface GitBatch {
   /** git's answer for each `cwd`, in the order asked; null where git said no. */
@@ -228,12 +232,18 @@ export function hostOfRoot(root: AbsPath, sources: readonly WslSource[]): Source
 interface Waiting {
   readonly cwd: AbsPath
   readonly resolve: (dir: AbsPath | null) => void
+  readonly reject: (why: Error) => void
 }
+
+/** What `git.rs` says when `git.exe` would not start. With no git, no folder has a repository to name. */
+const NO_GIT = 'git is not installed or not on PATH'
+
+const errorOf = (thrown: unknown): Error => (thrown instanceof Error ? thrown : new Error(String(thrown)))
 
 /**
  * The app's `ScanHost` for one source. `gitCommonDir` calls made in the same turn of the
  * event loop go to Rust as one batch, which is one `wsl.exe` start for a WSL source, and
- * each `cwd` is asked once. A failed batch answers null and is not remembered, so a later
+ * each `cwd` is asked once. A failed batch rejects and is not remembered, so a later
  * call asks again.
  */
 export class AppScanHost implements ScanHost {
@@ -253,8 +263,8 @@ export class AppScanHost implements ScanHost {
   gitCommonDir(cwd: AbsPath): Promise<AbsPath | null> {
     const known = this.known.get(cwd)
     if (known !== undefined) return Promise.resolve(known)
-    return new Promise((resolve) => {
-      this.waiting.push({ cwd, resolve })
+    return new Promise((resolve, reject) => {
+      this.waiting.push({ cwd, resolve, reject })
       if (!this.flushQueued) {
         this.flushQueued = true
         this.later(() => {
@@ -264,7 +274,7 @@ export class AppScanHost implements ScanHost {
     })
   }
 
-  /** Asks for many `cwd`s at once; answers in the same order. */
+  /** Asks for many `cwd`s at once; answers in the same order, and rejects when any could not be asked. */
   gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly (AbsPath | null)[]> {
     return Promise.all(cwds.map((cwd) => this.gitCommonDir(cwd)))
   }
@@ -274,23 +284,27 @@ export class AppScanHost implements ScanHost {
     this.waiting = []
     this.flushQueued = false
     const cwds = [...new Set(batch.map((w) => w.cwd))]
-    const answers = new Map<string, AbsPath | null>()
     try {
       const reply = decodeGitBatch(await this.invoke('git_common_dirs', { source: this.source, cwds }), cwds.length)
       cwds.forEach((cwd, i) => {
-        const dir = reply.dirs[i] ?? null
-        answers.set(cwd, dir)
-        this.known.set(cwd, dir)
+        this.known.set(cwd, reply.dirs[i] ?? null)
       })
-    } catch {
-      // The contract: null when it fails. Nothing is remembered, so a later call retries.
+    } catch (thrown) {
+      // Nothing is remembered, so a later call retries.
+      const why = errorOf(thrown)
+      for (const w of batch) {
+        if (why.message.includes(NO_GIT)) w.resolve(null)
+        else w.reject(why)
+      }
+      return
     }
-    for (const w of batch) w.resolve(answers.get(w.cwd) ?? null)
+    for (const w of batch) w.resolve(this.known.get(w.cwd) ?? null)
   }
 
   async agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
     const read = await this.readAgy(root)
-    if (read === null || read.database === 'unreadable') throw new Error('agy_summaries: the database could not be read')
+    if (read === null) throw new Error('agy_summaries gave no usable reply: the database could not be read')
+    if (read.database === 'unreadable') throw new Error(`agy_summaries: the database could not be read: ${read.reason ?? 'no reason given'}`)
     return read.rows
   }
 
