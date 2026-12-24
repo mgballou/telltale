@@ -317,6 +317,13 @@ describe('shareCallTokens', () => {
     ])
   })
 
+  it('splits unknown-retention cache writes across tool steps', () => {
+    expect(shareCallTokens({ ...NO_USAGE, cacheWriteUnknownTokens: 56 }, 2)).toEqual([
+      { ...NO_USAGE, cacheWriteUnknownTokens: 28 },
+      { ...NO_USAGE, cacheWriteUnknownTokens: 28 },
+    ])
+  })
+
   it('conserves every token column across k >= 1 tool calls', () => {
     fc.assert(
       fc.property(anyUsage, fc.integer({ min: 1, max: 64 }), (usage, toolCalls) => {
