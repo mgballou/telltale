@@ -143,9 +143,9 @@ const update = (
   index: ScanIndex,
   files: MemoryFileAccess,
   h: ScanHost,
-  extra: { mode?: 'incremental' | 'full'; signal?: AbortSignal; onProgress?: (p: ScanProgress) => void; clock?: () => number } = {},
+  extra: { mode?: 'incremental' | 'full'; verifyCopyContents?: boolean; signal?: AbortSignal; onProgress?: (p: ScanProgress) => void; clock?: () => number } = {},
 ): Promise<ScanUpdate> =>
-  index.update(files, h, SOURCES, { now: T0, mode: extra.mode ?? 'incremental', ...extra })
+  index.update(files, h, SOURCES, { now: T0, mode: extra.mode ?? 'incremental', verifyCopyContents: false, ...extra })
 
 /** Paths read since `mark`, each once. */
 const readSince = (files: MemoryFileAccess, mark: number): readonly string[] =>
@@ -246,7 +246,8 @@ describe('ScanIndex: a second scan', () => {
     expect(result.removedRunIds).toEqual([])
     expect(index.entries()).toEqual(before)
     expect(h.gitCalls).toHaveLength(2)
-    expect(h.agyCalls).toHaveLength(1)
+    // An agy session's folder is not in its transcript, so each scan asks for the rows.
+    expect(h.agyCalls).toHaveLength(2)
   })
 
   it('reads no file body when nothing changed, from a saved snapshot', async () => {
@@ -261,13 +262,52 @@ describe('ScanIndex: a second scan', () => {
     const result = await update(second, files, h)
     expect(files.reads.length - mark).toBe(0)
     expect(h.gitCalls).toEqual([])
-    expect(h.agyCalls).toEqual([])
+    expect(h.agyCalls).toHaveLength(1)
     expect(result.changedRunIds).toEqual([])
     expect(second.entries()).toEqual(first.entries())
     expect(second.projects()).toEqual(first.projects())
   })
 
-  it('reads an appended file from its offset, and the entry matches a fresh scan', async () => {
+  it('reads an appended file from its offset on a metadata-only scan, and the entry matches a fresh scan', async () => {
+    const files = tree()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const offset = index.entry(CODEX_RUN)?.fileFingerprints[0]?.byteOffset ?? -1
+    expect(offset).toBeGreaterThan(0)
+
+    // Twice, so the second resume goes on from the first.
+    for (const [i, at] of [later(1000), later(2000)].entries()) {
+      files.append(codexRootFile, CODEX_LINE, at)
+      const mark = files.reads.length
+      const result = await update(index, files, host())
+      expect(readSince(files, mark)).toEqual([codexRootFile])
+      for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset + i * CODEX_LINE.length)
+      expect(result.changedRunIds).toEqual([CODEX_RUN])
+    }
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host())
+    expect(index.entry(CODEX_RUN)).toEqual(fresh.entry(CODEX_RUN))
+    expect(index.logFilesOf(CODEX_RUN)).toEqual(fresh.logFilesOf(CODEX_RUN))
+  })
+
+  it('reads an appended Claude Code sub-agent file from its offset on a metadata-only scan', async () => {
+    const files = tree()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const offset = index.entry(CLAUDE_MAIN)?.fileFingerprints.find((f) => f.path === claudeSubFile)?.byteOffset ?? -1
+    files.append(
+      claudeSubFile,
+      claudeLine('00000000-0000-4000-8000-000000000101', '00000000-0000-4000-9000-000000000099', '2026-11-20T09:03:30.000Z'),
+      later(1000),
+    )
+    const mark = files.reads.length
+    await update(index, files, host())
+    expect(readSince(files, mark)).toEqual([claudeSubFile])
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    expect(index.entry(CLAUDE_MAIN)).toEqual(await freshEntry(files, CLAUDE_MAIN))
+  })
+
+  it('re-reads a run from the start when a file grew before a copy scan, and the entry matches a fresh scan', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
@@ -276,10 +316,15 @@ describe('ScanIndex: a second scan', () => {
 
     files.append(codexRootFile, CODEX_LINE, later(1000))
     const mark = files.reads.length
-    const result = await update(index, files, host())
+    const result = await update(index, files, host(), { verifyCopyContents: true })
 
-    expect(readSince(files, mark)).toEqual([codexRootFile])
-    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    // The copy scan reads every log to check it, so this names the run's own files.
+    expect(readSince(files, mark).filter((path) => path.startsWith(codexDir))).toEqual([
+      codexRootFile,
+      codexSubFile,
+      absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`),
+    ])
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBe(0)
     expect(result.changedRunIds).toEqual([CODEX_RUN])
     const entry = index.entry(CODEX_RUN)
     expect(entry?.fileFingerprints[0]?.byteOffset).toBe(offset + CODEX_LINE.length)
@@ -313,12 +358,11 @@ describe('ScanIndex: a second scan', () => {
     expect(incremental?.costEstimate).toMatchObject({ kind: 'unpriced', why: 'cache-write retention window not recorded for gpt-5.6-sol' })
   })
 
-  it('reads an appended Claude Code sub-agent file from its offset, and the entry matches a fresh scan', async () => {
+  it('reassembles a Claude run when a sub-agent file grew before a copy scan, and the entry matches a fresh scan', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
     const before = index.entry(CLAUDE_MAIN)
-    const offset = before?.fileFingerprints.find((f) => f.path === claudeSubFile)?.byteOffset ?? -1
 
     files.append(
       claudeSubFile,
@@ -326,10 +370,11 @@ describe('ScanIndex: a second scan', () => {
       later(1000),
     )
     const mark = files.reads.length
-    await update(index, files, host())
+    await update(index, files, host(), { verifyCopyContents: true })
 
-    expect(readSince(files, mark)).toEqual([claudeSubFile])
-    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    expect(readSince(files, mark)).toContain(claudeRootFile)
+    expect(readSince(files, mark)).toContain(claudeSubFile)
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBe(0)
     const after = index.entry(CLAUDE_MAIN)
     expect(after?.tokensTotal).toBeGreaterThan(before?.tokensTotal ?? 0)
     expect(after).toEqual(await freshEntry(files, CLAUDE_MAIN))
@@ -698,13 +743,13 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     expect(loaded.snapshot().layout).toEqual(old.layout)
   })
 
-  it('keeps format-2 entries without rescanning them', async () => {
+  it('keeps current-format entries without rescanning them', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(2)
+    expect(SCAN_INDEX_FORMAT).toBe(7)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())
@@ -844,7 +889,7 @@ describe('ScanIndex: sources', () => {
 
     const rest = SOURCES.filter((s) => s.runner !== 'claude_code')
     const mark = files.reads.length
-    await index.update(files, host(), rest, { now: T0, mode: 'incremental' })
+    await index.update(files, host(), rest, { now: T0, mode: 'incremental', verifyCopyContents: false })
     expect(index.entries()).toHaveLength(2)
     expect(readSince(files, mark)).toEqual([])
     expect(index.removeSource(sourceId('claude-local')).removedRunIds).toEqual([])
@@ -877,7 +922,7 @@ describe('ScanIndex: adoptSources (the WSL reader)', () => {
     // The other reader's index: Claude Code only, where the worktree run has since gone.
     files.remove(worktreeFile)
     const other = ScanIndex.fromSnapshot(null)
-    await other.update(files, host(), SOURCES.filter((s) => s.id === CLAUDE), { now: T0, mode: 'incremental' })
+    await other.update(files, host(), SOURCES.filter((s) => s.id === CLAUDE), { now: T0, mode: 'incremental', verifyCopyContents: false })
 
     const adopted = app.adoptSources(roundTrip(other.snapshot()), [CLAUDE])
     expect(adopted.removedRunIds).toEqual([CLAUDE_WT])

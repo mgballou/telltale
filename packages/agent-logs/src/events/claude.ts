@@ -225,6 +225,7 @@ export function parseClaudeLine(
   line: string,
   lineNumber: number,
   tally?: EventTally,
+  onRecord?: (record: JsonRecord) => void,
 ): LineOutcome<ClaudeLogEvent> {
   const env = parseJsonLineEnvelope(line, lineNumber)
   if (env.kind === 'blank') {
@@ -237,6 +238,7 @@ export function parseClaudeLine(
   }
 
   const { type, record } = env
+  onRecord?.(record)
   if (!CLAUDE_KNOWN_TYPES.has(type)) {
     tally?.recordUnknownType(type)
     return { kind: 'unknown', type }

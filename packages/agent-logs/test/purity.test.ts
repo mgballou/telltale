@@ -52,7 +52,7 @@ const importsIn = (text: string): readonly string[] =>
 
 const BUILTINS = new Set([...builtinModules, ...builtinModules.map((m) => `node:${m}`)])
 
-const PACKAGES_ALLOWED: ReadonlySet<string> = new Set(['zod'])
+const PACKAGES_ALLOWED: ReadonlySet<string> = new Set(['zod', '@noble/hashes/sha2.js', '@noble/hashes/utils.js'])
 
 const isRelative = (spec: string): boolean => spec.startsWith('./') || spec.startsWith('../')
 

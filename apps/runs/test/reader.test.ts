@@ -313,7 +313,8 @@ describe('the reader', () => {
     expect(services.counted.reads).toBe(0)
     // Every file's stat came from its folder listing, except the two agy transcripts: the walk
     // finds each at a fixed path inside its conversation folder and stats it without a listing.
-    expect(services.counted.stats).toBe(2)
+    // The third is agy's history.jsonl, asked for because a session's folders can change there.
+    expect(services.counted.stats).toBe(3)
     expect(h.service.runCount).toBe(3 + EXTRA_RUNS)
     expect(snapshot.bytes).toBe(saved)
     await sleep(10)
