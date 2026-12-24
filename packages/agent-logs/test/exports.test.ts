@@ -28,13 +28,14 @@ describe('package exports and identity', () => {
   it('keeps PACKAGE_NAME aligned with package.json name', () => {
     const manifest = readManifest()
     expect(PACKAGE_NAME).toBe(manifest.name)
-    expect(Object.keys(manifest.exports)).toEqual(['.', './node', './tauri'])
+    expect(Object.keys(manifest.exports)).toEqual(['./package.json', '.', './node', './tauri'])
   })
 
-  it('resolves the three public entry points and rejects deep imports', async () => {
+  it('resolves the public entry points and rejects deep imports', async () => {
     expect(() => import.meta.resolve(PACKAGE_NAME)).not.toThrow()
     expect(() => import.meta.resolve(`${PACKAGE_NAME}/node`)).not.toThrow()
     expect(() => import.meta.resolve(`${PACKAGE_NAME}/tauri`)).not.toThrow()
+    expect(() => import.meta.resolve(`${PACKAGE_NAME}/package.json`)).not.toThrow()
     expect(() => import.meta.resolve(`${PACKAGE_NAME}/src/head.js`)).toThrow(
       /not defined by "exports"|ERR_PACKAGE_PATH_NOT_EXPORTED/i,
     )
