@@ -4,7 +4,7 @@
  *
  * - A file is listed in the manifest before its first byte is written, so a delete can reach
  *   anything a stopped or crashed copy left behind.
- * - A file is written as `<name>.partial` and renamed when whole, so a half copy is never read
+ * - A run is verified in full before any replacement lands. Each file is written as `<name>.partial` and renamed when whole, so a half copy is never read
  *   or counted.
  * - A copy takes the bytes the index has read, and no more: a line written since the last scan
  *   has not been checked against the never-copy patterns.
@@ -200,7 +200,7 @@ export class CopyStore {
 
   async #copy(files: FileAccess, plan: CopyPlan, options: CopyOptions): Promise<CopyResult> {
     const skipped: SkippedFile[] = []
-    const jobs = await this.#jobs(files, plan, skipped, options.signal)
+    const { jobs, changed } = await this.#jobs(files, plan, skipped, options.signal)
     // Listed before written.
     for (const job of jobs) this.#set(job.row)
     await this.#save()
@@ -212,21 +212,46 @@ export class CopyStore {
     let copiedBytes = 0
     let done = 0
     const landed = new Set<string>()
+    const groups = new Map<string, Job[]>()
+    for (const job of jobs) {
+      const key = job.row.runId ?? job.row.original
+      const group = groups.get(key) ?? []
+      group.push(job)
+      groups.set(key, group)
+    }
     try {
-      for (const job of jobs) {
-        options.signal?.throwIfAborted()
-        const why = await this.#copyOne(files, job.row, options, (bytes) => {
-          progress.at(done + bytes)
-        }, () => landed.add(keyOf(job.row.original)), job.sourceSizeBytes)
-        done += job.row.sizeBytes
-        if (why === null) {
-          this.#set({ ...job.row, complete: true })
-          copiedFiles += 1
-          copiedBytes += job.row.sizeBytes
-        } else {
-          skipped.push({ original: job.row.original, why })
+      for (const [key, group] of groups) {
+        const staged = new Map<Job, AbsPath>()
+        try {
+          for (const job of group) {
+            options.signal?.throwIfAborted()
+            const why = changed.has(key) ? 'changed' : await this.#stage(files, job, options, (bytes) => {
+              progress.at(done + bytes)
+            }, staged)
+            done += job.row.sizeBytes
+            if (why !== null) skipped.push({ original: job.row.original, why })
+            if (why === 'changed') changed.add(key)
+            if (options.clock === undefined) progress.at(done)
+          }
+          for (const [job, temp] of staged) {
+            if (changed.has(key)) {
+              skipped.push({ original: job.row.original, why: 'changed' })
+              continue
+            }
+            options.signal?.throwIfAborted()
+            await writing(async () => {
+              const final = await guardedPath(this.#disk, this.#root, job.row.stored)
+              await this.#disk.rename(temp, final.path)
+            })
+            staged.delete(job)
+            landed.add(keyOf(job.row.original))
+            this.#set({ ...job.row, complete: true })
+            copiedFiles += 1
+            copiedBytes += job.row.sizeBytes
+          }
+        } finally {
+          for (const temp of staged.values()) await this.#disk.removeFile(temp).catch(() => undefined)
         }
-        if (options.clock === undefined) progress.at(done)
       }
     } finally {
       // A new file that never landed leaves the list; a replacement stays listed as incomplete.
@@ -247,7 +272,8 @@ export class CopyStore {
   }
 
   /** The files to write: those missing or whose committed version differs from the plan. */
-  async #jobs(files: FileAccess, plan: CopyPlan, skipped: SkippedFile[], signal: AbortSignal | undefined): Promise<readonly Job[]> {
+  async #jobs(files: FileAccess, plan: CopyPlan, skipped: SkippedFile[], signal: AbortSignal | undefined): Promise<{ jobs: Job[]; changed: Set<string> }> {
+    const changed = new Set<string>()
     const taken = new Map([...this.#rows.values()].map((r) => [r.stored.toLowerCase(), keyOf(r.original)]))
     /** Two originals that differ only by case would share one file on a Windows disk. */
     const place = (original: AbsPath, wanted: string): string => {
@@ -269,6 +295,7 @@ export class CopyStore {
       const cwds = [...new Set([...(held?.cwds ?? []), ...file.cwds])]
       const about = { original, sourceId: file.sourceId, runner: file.runner, runId: file.runId ?? held?.runId ?? null, cwds }
       if (indexed.copyDigest === null) {
+        changed.add(about.runId ?? original)
         skipped.push({ original, why: 'changed' })
         return
       }
@@ -290,6 +317,7 @@ export class CopyStore {
       }
       const sourceSizeBytes = indexed.sourceSizeBytes ?? indexed.sizeBytes
       if (info.sizeBytes !== sourceSizeBytes || (indexed.mtimeMs !== null && info.mtimeMs !== indexed.mtimeMs)) {
+        changed.add(about.runId ?? original)
         skipped.push({ original, why: 'changed' })
         return
       }
@@ -310,20 +338,21 @@ export class CopyStore {
         if (file.metaBytes > 0) await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, { sizeBytes: file.metaBytes, mtimeMs: file.metaMtimeMs, copyDigest: file.metaDigest })
       }
     }
-    return jobs
+    return { jobs, changed }
   }
 
-  /** Writes one file; says why it was passed over, or `null` when it landed. */
-  async #copyOne(files: FileAccess, row: Job['row'], options: CopyOptions, onBytes: (bytes: number) => void, onLanded: () => void, sourceSizeBytes: number): Promise<'changed' | 'unreadable' | null> {
+  /** Leave verified bytes in a partial file until the rest of the run has been checked. */
+  async #stage(files: FileAccess, job: Job, options: CopyOptions, onBytes: (bytes: number) => void, staged: Map<Job, AbsPath>): Promise<'changed' | 'unreadable' | null> {
+    const { row, sourceSizeBytes } = job
     const chunk = options.chunkBytes ?? COPY_CHUNK_BYTES
     const partial = `${row.stored}${PARTIAL}`
     const temp = await writing(() => guardedPath(this.#disk, this.#root, partial, true))
-    let landed = false
+    await writing(async () => {
+      if (temp.entry !== null) await this.#disk.removeFile(temp.path)
+      await this.#disk.create(temp.path, new Uint8Array(0))
+    })
+    let verified = false
     try {
-      await writing(async () => {
-        if (temp.entry !== null) await this.#disk.removeFile(temp.path)
-        await this.#disk.create(temp.path, new Uint8Array(0))
-      })
       const initial = await files.stat(row.original).catch(() => null)
       if (initial === null || initial.isDirectory || initial.sizeBytes !== sourceSizeBytes || initial.mtimeMs !== row.mtimeMs) return 'changed'
       const hash = sha256.create()
@@ -346,15 +375,11 @@ export class CopyStore {
       if (bytesToHex(hash.digest()) !== row.copyDigest) return 'changed'
       const finalInfo = await files.stat(row.original).catch(() => null)
       if (finalInfo === null || finalInfo.isDirectory || finalInfo.sizeBytes !== initial.sizeBytes || finalInfo.mtimeMs !== initial.mtimeMs) return 'changed'
-      await writing(async () => {
-        const final = await guardedPath(this.#disk, this.#root, row.stored)
-        await this.#disk.rename(temp.path, final.path)
-      })
-      landed = true
-      onLanded()
+      staged.set(job, temp.path)
+      verified = true
       return null
     } finally {
-      if (!landed) await this.#disk.removeFile(temp.path).catch(() => undefined)
+      if (!verified) await this.#disk.removeFile(temp.path).catch(() => undefined)
     }
   }
 

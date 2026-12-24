@@ -317,6 +317,25 @@ describe('a metadata-only scan', () => {
     expect(await landed(w, plan, MAIN_ID)).toEqual([])
   })
 
+  it.each(['append', 'rewrite'])('skips the whole run when a late sidecar fails verification after %s', async (change) => {
+    const w = make()
+    const plan = planOf(w, await w.scan())
+    const meta = filesUnder(w.claude).find((p) => p.endsWith('agent-a0000000000000103.meta.json'))
+    if (meta === undefined) throw new Error('fixture sidecar is missing')
+    if (change === 'append') appendFileSync(meta, ' ')
+    else {
+      const mtime = new Date(Math.round(statSync(meta).mtimeMs))
+      writeFileSync(meta, readFileSync(meta, 'utf8').replace('fixture', 'sampled'))
+      utimesSync(meta, mtime, mtime)
+      expect((await files.stat(absPath(meta)))?.mtimeMs).toBe(mtime.getTime())
+    }
+    const store = await CopyStore.open(nodeStorageDisk(), w.storage)
+    const result = await store.copy(files, plan)
+    expect(result.skipped).toContainEqual({ original: meta, why: 'changed' })
+    expect(filesUnder(w.storage).filter((path) => path.includes(MAIN_ID))).toEqual([])
+    expect(store.copies().some((row) => row.runId === CODEX_RUN && row.complete)).toBe(true)
+  })
+
   it('never lets a rewritten start land, and the next copy scan excludes it', async () => {
     const w = make()
     const main = claudeLog(w)
@@ -326,7 +345,7 @@ describe('a metadata-only scan', () => {
     utimesSync(main, new Date(mtime + 2000), new Date(mtime + 2000))
 
     await w.scan(index, { verifyCopyContents: false })
-    expect(await landed(w, planOf(w, index), `${MAIN_ID}.jsonl`)).toEqual([])
+    expect(await landed(w, planOf(w, index), MAIN_ID)).toEqual([])
     rmSync(w.storage, { recursive: true, force: true })
     await w.scan(index)
     const plan = planOf(w, index)
