@@ -1,7 +1,7 @@
 // The run tooltip over the galaxy field.
 //
-// React hears only when the hovered run changes: the scene calls
-// `onHoverRun` once per change, and the pointer's place lives in a ref. The card shows at the
+// The scene calls `onHoverRun` when the hovered dot changes, including after a view refresh.
+// The pointer's place lives in a ref. The card shows at the
 // pointer, +14 px, and stays put while the pointer stays on the same dot. It hides while the
 // field pans (the scene drops the hover), on a wheel zoom, and on Esc, F and a double-click (the
 // camera's eases), and shows again at the pointer on its next move if a run is still under it.
@@ -23,6 +23,7 @@ export const runTooltipOf = (row: IndexRow): RunTooltipData => ({
   kind: 'run',
   costEstimate: row.costEstimate,
   tokensTotal: row.tokensTotal,
+  tokensUnmeasured: row.unmeasuredTokens?.kind === 'unmeasured',
   title: row.title,
   projectName: row.projectName,
   primaryModel: row.primaryModel,
@@ -71,7 +72,10 @@ export function useRunTooltip(): RunTooltip {
       }
       const hidden = suppressedRef.current
       const s = shownRef.current
-      if (s?.row.runId === run.runId && s.hidden === hidden) return
+      if (s?.row.runId === run.runId && s.hidden === hidden) {
+        if (s.row !== run) commit({ ...s, row: run })
+        return
+      }
       commit({ row: run, anchor: pointerRef.current ?? dotAnchor, hidden })
     },
     [commit],

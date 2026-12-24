@@ -25,12 +25,13 @@ import type { Port, ReaderHostServices, SourceFolder } from '../src/reader/bridg
 import { serveBridge, workerBridge } from '../src/reader/bridge'
 import { readerClient } from '../src/reader/client'
 import type { ReaderNote, ReaderService, WslReaderPort } from '../src/reader/service'
+import { NO_NODE_EXIT } from '../src/reader/service'
 import type { DefaultRoot } from '../src/reader/sources'
 import { readSourcesConfig, sourceIdOf } from '../src/reader/sources'
 import { runReaderWorker } from '../src/reader/worker-main'
 import { workerTransport } from '../src/reader/worker-transport'
 import type { WslJob, WslLine } from '../src/reader/wsl-job'
-import { EXIT, lineOf } from '../src/reader/wsl-job'
+import { EXIT, lineOf, NO_WSL_READER } from '../src/reader/wsl-job'
 import { appFormAccess, linuxPathOf, runJob, wslHost } from '../wsl-reader/reader'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -660,6 +661,77 @@ describe('the app with the WSL reader', () => {
     expect(reopened.copies()).toEqual([])
   })
 
+  it('closes a WSL record folder that finishes opening after its source was removed', async () => {
+    const { root, roots } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const host = services(() => Promise.resolve(defaultsOf(root, roots)), disk, inProcessWsl(join(root, 'wsl-index.json')))
+    let announce: (folders: readonly SourceFolder[]) => void = () => undefined
+    let release = (): void => undefined
+    let opening = (): void => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const started = new Promise<void>((resolve) => { opening = resolve })
+    const h = launch({
+      ...host,
+      onSources: (handler) => {
+        announce = handler
+        return () => undefined
+      },
+      openFolder: async (path, runner) => {
+        opening()
+        await gate
+        const folders = await host.openFolder(path, runner)
+        announce(folders)
+        return folders
+      },
+    })
+    await h.service.idle()
+    const saved = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    const run = saved?.entries[0]
+    if (run === undefined) throw new Error('missing WSL run')
+    const record = h.client.getRecordView({ runId: run.runId })
+    await started
+    expect(await h.client.removeSource({ sourceId: run.sourceId, deleteStoredCopy: false })).toMatchObject({ ok: true })
+    release()
+    await record
+    expect(await host.sources()).toEqual([])
+    expect((await view(h)).sources.map((source) => source.id)).not.toContain(run.sourceId)
+    expect((await view(launch(host))).sources.map((source) => source.id)).not.toContain(run.sourceId)
+  })
+
+  it.each(['missing reader', 'missing Node'])('skips discovery on saved WSL scan fallback opens (%s)', async (reason) => {
+    const { root, roots } = home()
+    const defaults = defaultsOf(root, roots)
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    await launch(services(() => Promise.resolve(defaults), disk, downWsl)).service.idle()
+
+    let probes = 0
+    const host = services(() => {
+      probes += 1
+      return Promise.resolve(defaults)
+    }, disk, {
+      ...downWsl,
+      scan: () => reason === 'missing reader'
+        ? Promise.reject(new Error(NO_WSL_READER))
+        : Promise.resolve({ code: NO_NODE_EXIT, last: null, stderr: '', elapsedMs: 0 }),
+    })
+    let announce: (folders: readonly SourceFolder[]) => void = () => undefined
+    const h = launch({
+      ...host,
+      onSources: (handler) => {
+        announce = handler
+        return () => undefined
+      },
+      openFolder: async (path, runner) => {
+        const folders = await host.openFolder(path, runner)
+        announce(folders)
+        return folders
+      },
+    })
+    await h.service.idle()
+    expect(await host.sources()).toHaveLength(3)
+    expect(probes).toBe(0)
+  })
+
   it('a rescan of one WSL source keeps the others in the reader\'s index, so a rescan of all reads nothing', async () => {
     const { root, roots } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
@@ -1092,13 +1164,16 @@ describe('the app with the WSL reader', () => {
     expect(savedCodex().why).toContain('cache-write retention window not recorded for gpt-5.6-sol')
   })
 
-  it('a fresh profile whose probe finds nothing saves no source list, so the next launch probes again', async () => {
+  it('a fresh profile saves an empty list when no WSL roots exist', async () => {
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
     const h = launch(services(() => Promise.resolve([]), disk, downWsl))
     await h.service.idle()
     expect((await view(h)).sources).toEqual([])
-    expect(disk.config.length).toBe(0)
-    expect(readSourcesConfig(disk.config)).toEqual({ state: 'none' })
+    expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { sources: [] } })
+    const { root, roots } = home()
+    const again = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, downWsl))
+    await again.service.idle()
+    expect((await view(again)).sources).toEqual([])
   })
 
   it('without a WSL reader in the window, it reads the share itself', async () => {
