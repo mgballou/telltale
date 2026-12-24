@@ -106,7 +106,7 @@ export function IndexReadout({ reader }: { readonly reader: StartedReader | null
       const reply = await reader.client.getIndexView(request)
       const wallMs = performance.now() - t0
       const detail = reply.ok
-        ? { range: key, i, cached: i === count, ok: true, indexVersion: reply.meta.indexVersion, elapsed: reply.meta.elapsed, wallMs, bytes: JSON.stringify(reply.value).length, ...countsOf(reply.value) }
+        ? { range: key, asOf: Number(request.asOf), i, cached: i === count, ok: true, indexVersion: reply.meta.indexVersion, elapsed: reply.meta.elapsed, wallMs, bytes: JSON.stringify(reply.value).length, ...countsOf(reply.value) }
         : { range: key, i, cached: i === count, ok: false, error: reply.error, wallMs }
       performance.mark('runs:index-reply', { detail })
       last = reply.ok ? `${key}: ${String(countsOf(reply.value).runs)} runs, ${String(countsOf(reply.value).visibleRuns)} visible` : `${key}: ${reply.error.kind}`

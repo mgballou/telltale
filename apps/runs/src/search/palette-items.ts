@@ -5,10 +5,10 @@
 // FILTER, each left out when empty. With no query: the newest runs of the Index reply already
 // held, so opening the palette asks the reader for nothing.
 
-import type { IndexRow, IndexView, SearchFileHit, SearchFilterSuggestion, SearchResult, SearchToolHit } from '../reader/api'
+import type { IndexView, SearchFileHit, SearchFilterSuggestion, SearchResult, SearchRow, SearchToolHit } from '../reader/api'
 
 export type PaletteItem =
-  | { readonly kind: 'run'; readonly key: string; readonly row: IndexRow }
+  | { readonly kind: 'run'; readonly key: string; readonly row: SearchRow }
   | { readonly kind: 'file'; readonly key: string; readonly hit: SearchFileHit }
   | { readonly kind: 'tool'; readonly key: string; readonly hit: SearchToolHit }
   | { readonly kind: 'filter'; readonly key: string; readonly suggestion: SearchFilterSuggestion }
@@ -24,17 +24,17 @@ export interface PaletteSection {
 /** Rows the empty palette lists. */
 export const RECENT_RUNS = 5
 
-const runItem = (row: IndexRow): PaletteItem => ({ kind: 'run', key: `run:${row.runId}`, row })
+const runItem = (row: SearchRow): PaletteItem => ({ kind: 'run', key: `run:${row.runId}`, row })
 
 /** The newest `n` runs the view shows (a filter's hidden runs left out), newest first. */
-export function recentRuns(view: IndexView | null, n = RECENT_RUNS): readonly IndexRow[] {
+export function recentRuns(view: IndexView | null, n = RECENT_RUNS): readonly SearchRow[] {
   if (view === null) return []
-  const rows: IndexRow[] = []
+  const rows: SearchRow[] = []
   for (const g of view.projectGalaxies) for (const r of g.runs) if (r.visible) rows.push(r.row)
   return rows.sort((a, b) => Number(b.startedAt) - Number(a.startedAt)).slice(0, n)
 }
 
-export function sectionsOf(result: SearchResult | null, recent: readonly IndexRow[]): readonly PaletteSection[] {
+export function sectionsOf(result: SearchResult | null, recent: readonly SearchRow[]): readonly PaletteSection[] {
   if (result === null) {
     return recent.length === 0 ? [] : [{ id: 'recent', title: 'RECENT RUNS', count: null, items: recent.map(runItem) }]
   }
