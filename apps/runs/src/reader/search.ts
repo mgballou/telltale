@@ -68,7 +68,7 @@ export class SearchIndex {
     const files = new Map<AbsPath, number[]>()
     const tools = new Map<string, { runner: RunnerKind; runs: number[] }>()
     this.entries.forEach((e, i) => {
-      for (const path of new Set(e.filesTouched)) {
+      for (const path of new Set([...e.filesTouched, e.rootFilePath])) {
         const runs = files.get(path)
         if (runs === undefined) files.set(path, [i])
         else runs.push(i)

@@ -1,7 +1,13 @@
 import { absPath, dollars, duration, instant, PRICES_VERSION, projectId, runId, sourceId } from 'agent-logs'
-import type { CostEstimate, Project, ScanIndexEntry, Source } from 'agent-logs'
-import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { ScanIndex } from 'agent-logs'
+import type { AbsPath, CostEstimate, Project, ScanHost, ScanIndexEntry, Source } from 'agent-logs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { nodeFileAccess } from 'agent-logs/node'
+
+import { teamPlan, writeCorpus } from '../../../scripts/app-check-m2/corpus.ts'
 
 import type { SearchRequest } from '../src/reader/api'
 import { checkSearchRequest, SEARCH_HITS_MAX, SearchIndex } from '../src/reader/search'
@@ -92,6 +98,7 @@ function ask(entries: readonly ScanIndexEntry[], query: string, more: Partial<Se
 
 const README = absPath('/home/dev/projects/billing-api/README.md')
 const runs = [
+  entry('2026-11-09T10:00:00Z', { title: 'Plan the deployment', rootFilePath: absPath('/home/dev/projects/plan.jsonl'), filesTouched: [absPath('/home/dev/projects/plan.jsonl')] }),
   entry('2026-11-10T10:00:00Z', { title: 'Fix the Login form', toolsUsed: ['Read', 'Edit'], filesTouched: [README] }),
   entry('2026-11-11T10:00:00Z', { title: 'Tidy styles', sourceId: sourceId('src-b'), sourceLabel: 'ci-vm-02', primaryModel: 'gpt-6-luna', toolsUsed: ['shell'] }),
   entry('2026-11-12T10:00:00Z', {
@@ -106,7 +113,47 @@ const runs = [
   entry('2026-09-01T10:00:00Z', { title: 'login long ago' }), // outside 30d
 ]
 
+const generated: string[] = []
+afterEach(() => {
+  for (const dir of generated.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
 describe('search', () => {
+  it('applies the configured search positives to the scanned generated 10,000-run corpus', async () => {
+    const asOf = Date.now()
+    const dir = mkdtempSync(join(tmpdir(), 'search-corpus-'))
+    generated.push(dir)
+    const manifest = writeCorpus(dir, teamPlan(10_000, 10_000, asOf))
+    const sources: Source[] = manifest.roots.map((root, i) => ({
+      id: sourceId(`generated-${String(i)}`), label: root.source, runner: root.runner,
+      rootPath: absPath(join(dir, root.path)), fileCount: 0, totalBytes: 0,
+      minStartedAt: null, maxEndedAt: null, lastScannedAt: null,
+      malformedLineCount: 0, unreadableFileCount: 0, unknownEventCount: 0,
+      hasRecoveredHistory: false, status: 'ok', hasPlanWindow: false,
+    }))
+    const host: ScanHost = {
+      gitCommonDir: (cwd: AbsPath) => Promise.resolve(absPath(`${cwd}/.git`)),
+      agySummaries: () => Promise.resolve([]),
+    }
+    const index = ScanIndex.fromSnapshot(null)
+    const scanned = await index.update(nodeFileAccess(), host, sources, { now: instant(asOf), mode: 'full' })
+    expect(scanned.problems).toEqual([])
+    expect(index.entries()).toHaveLength(10_000)
+
+    const runner = readFileSync(new URL('../../../scripts/app-check-m2/search-api.ts', import.meta.url), 'utf8')
+    const queries = [...runner.matchAll(/^\s*\{ what: '([^']+)', query: '([^']+)'(?:, expect: '(title|file|none)')? \},?$/gm)]
+      .map(([, what, query, outcome]) => ({ what, query, outcome }))
+    expect(queries).toHaveLength(10)
+    const search = new SearchIndex({ entries: index.entries(), projects: index.projects(), sources })
+    for (const { what, query, outcome } of queries) {
+      if (query === undefined || outcome === undefined) continue
+      const result = search.search({ query, limit: 5, range: 'all', asOf: instant(asOf), timeZone: 'UTC', hiddenSourceLabels: [], filters: [] })
+      if (outcome === 'title') expect(result.runs.some((run) => run.title.toLowerCase().includes(query)), what).toBe(true)
+      if (outcome === 'file') expect(result.files.length, what).toBeGreaterThan(0)
+      if (outcome === 'none') expect(result.matchedRunIds, what).toHaveLength(0)
+    }
+  }, 300_000)
+
   it('runs the configured workload through SearchIndex and confirms title, file and no-match controls', () => {
     const runner = readFileSync(new URL('../../../scripts/app-check-m2/search-api.ts', import.meta.url), 'utf8')
     const queries = [...runner.matchAll(/^\s*\{ what: '([^']+)', query: '([^']+)'(?:, expect: '(title|file|none)')? \},?$/gm)]
@@ -153,10 +200,16 @@ describe('search', () => {
     expect(r.matchedRunIds).toHaveLength(2)
   })
 
+  it('counts a run once when its root log is also listed as a touched file', () => {
+    const log = absPath('/home/dev/projects/web-app/run.jsonl')
+    const result = ask([entry('2026-11-10T10:00:00Z', { rootFilePath: log, filesTouched: [log] })], '.jsonl')
+    expect(result.files).toEqual([{ path: log, runCount: 1 }])
+  })
+
   it('lists tools with their category and run count', () => {
     const r = ask(runs, 'read')
-    // Three runs in range use Read: two here, and the factory's default for the last.
-    expect(r.tools).toEqual([{ rawToolName: 'Read', category: 'Read', runCount: 3 }])
+    // Four runs in range use Read: two here, and the factory's default for the other two.
+    expect(r.tools).toEqual([{ rawToolName: 'Read', category: 'Read', runCount: 4 }])
   })
 
   it('narrows to unhidden labels and active filters', () => {

@@ -41,15 +41,31 @@ function dayBoundary(ms: number, days: number, timeZone: string): number {
   const p = localParts(ms, timeZone)
   const target = new Date(Date.UTC(p.year, p.month - 1, p.day + days))
   const targetWall = Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), target.getUTCDate())
-  let guess = targetWall
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    const atGuess = localParts(guess, timeZone)
-    const localWall = Date.UTC(atGuess.year, atGuess.month - 1, atGuess.day, atGuess.hour, atGuess.minute, atGuess.second)
-    const correction = localWall - targetWall
-    if (correction === 0) return guess
-    guess -= correction
+  const dayOf = (at: number): number => {
+    const local = localParts(at, timeZone)
+    return Date.UTC(local.year, local.month - 1, local.day)
   }
-  throw new Error('Could not resolve a local calendar boundary')
+  let start = Infinity
+  for (const probe of [targetWall - 16 * 3_600_000, targetWall + 16 * 3_600_000]) {
+    const local = localParts(probe, timeZone)
+    const offset = Date.UTC(local.year, local.month - 1, local.day, local.hour, local.minute, local.second) - Math.floor(probe / 1000) * 1000
+    const candidate = targetWall - offset
+    const atCandidate = localParts(candidate, timeZone)
+    if (Date.UTC(atCandidate.year, atCandidate.month - 1, atCandidate.day, atCandidate.hour, atCandidate.minute, atCandidate.second) === targetWall) {
+      start = Math.min(start, candidate)
+    }
+  }
+  if (start === Infinity || dayOf(start - 1000) >= targetWall) {
+    let low = Math.floor((targetWall - 26 * 3_600_000) / 1000)
+    let high = start === Infinity ? Math.ceil((targetWall + 26 * 3_600_000) / 1000) : start / 1000
+    while (high - low > 1) {
+      const mid = Math.floor((low + high) / 2)
+      if (dayOf(mid * 1000) >= targetWall) high = mid
+      else low = mid
+    }
+    start = high * 1000
+  }
+  return start
 }
 
 function rangeWindow(range: typeof RANGES[number], asOf: number, timeZone: string, earliest: number | null, latest: number | null): { readonly start: number; readonly end: number } {
@@ -161,7 +177,7 @@ export function brushForFirstDay(dates: readonly number[], asOf: number): { read
   const start = dates[0]
   if (start === undefined || !Number.isFinite(start)) return null
   const day = new Date(start)
-  const endOfDay = new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime()
+  const endOfDay = dates[1] ?? new Date(day.getFullYear(), day.getMonth(), day.getDate() + 1).getTime()
   const end = Math.min(endOfDay, asOf)
   return end > start ? { start, end } : null
 }
@@ -269,11 +285,21 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     })
   }
 
+  const rawSnapshot: unknown = JSON.parse(readFileSync(join(ctx.profile, 'data', SNAPSHOT), 'utf8'))
+  const indexedRows = isRecord(rawSnapshot) && Array.isArray(rawSnapshot['entries']) ? rawSnapshot['entries'].filter(isRecord) : []
+
   const byRange = new Map<string, Mark>()
   for (const range of RANGES) {
     await ctx.step(`getIndexView ${range}: ${String(TIMES)} requests and a cached one`, async () => {
       const marks = await ask(ctx, { 'index-range': range }, TIMES)
       assertIndexReplyBatch(`getIndexView ${range}`, marks, TIMES, true)
+      if (corpus) {
+        if (corpusManifest === null) throw new Error('The corpus manifest was not checked')
+        const timeZone = await ctx.page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
+        for (const mark of marks.filter((m) => m.detail['cached'] !== true)) {
+          assertRangeCoverage(corpusManifest, corpusRows, mark.detail, range, num(mark.detail['asOf']), timeZone)
+        }
+      }
       const built = marks.filter((m) => m.detail['cached'] !== true)
       const reader = built.map((m) => num(m.detail['elapsed']))
       const page = built.map((m) => num(m.detail['wallMs']))
@@ -313,7 +339,7 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     const p95 = quantile(reader, 0.95)
     const last = built.at(-1)
     if (last?.detail['ok'] !== true || last.detail['brushRange'] === null) throw new Error('The valid brush was not applied')
-    if (corpus) assertBrushCoverage(corpusRows, last.detail, brush)
+    assertBrushCoverage(indexedRows, last.detail, brush)
     ctx.info('all brush reply', `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(last.detail['visibleRuns']))} visible runs`)
     if (p95 > INDEX_BUDGET_MS) throw new Error(`getIndexView all with brush p95 exceeds ${String(INDEX_BUDGET_MS)} ms`)
   })

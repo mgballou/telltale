@@ -25,8 +25,8 @@ describe('search API positive and negative match assertions', () => {
 
   it('uses ten distinct queries with positive title and file controls', () => {
     expect(new Set(SEARCH_QUERIES.map((item) => item.query)).size).toBe(10)
-    expect(SEARCH_QUERIES.filter((item) => item.expect === 'title')).toHaveLength(1)
-    expect(SEARCH_QUERIES.filter((item) => item.expect === 'file')).toHaveLength(1)
+    expect(SEARCH_QUERIES.filter((item) => item.expect === 'title')).toHaveLength(2)
+    expect(SEARCH_QUERIES.filter((item) => item.expect === 'file')).toHaveLength(2)
     expect(SEARCH_QUERIES.filter((item) => item.expect === 'none')).toHaveLength(1)
   })
 

@@ -173,7 +173,7 @@ export function teamPlan(runs: number, seed = 10_000, asOf = Date.now()): RunPla
   const today = Math.floor(asOf / day) * day
   const anchor = Math.floor(asOf / 3_600_000) * 3_600_000
   const from = today - 364 * day
-  const plan = Array.from({ length: runs }, (_, i) => {
+  const plan: RunPlan[] = Array.from({ length: runs }, (_, i) => {
     const roll = next()
     // One real profile's split: Claude Code 50%, Codex 41%, Antigravity 9%.
     const runner: Runner = roll < 0.5 ? 'claude_code' : roll < 0.91 ? 'codex' : 'agy'
@@ -190,6 +190,10 @@ export function teamPlan(runs: number, seed = 10_000, asOf = Date.now()): RunPla
       subAgents: runner === 'claude_code' && next() < 0.2,
     }
   })
+  // One generated run has a stable searchable title and file fixture for the search workload.
+  const searchable = plan.findIndex((run) => run.runner === 'claude_code')
+  const fixture = plan[searchable]
+  if (fixture !== undefined) plan[searchable] = { ...fixture, shape: 'river-short' }
   return plan
 }
 
