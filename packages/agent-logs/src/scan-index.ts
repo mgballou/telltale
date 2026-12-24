@@ -368,7 +368,8 @@ interface Plan {
 const UNASSIGNED = projectId('unassigned')
 const RESUMABLE: ReadonlySet<RunnerKind> = new Set<RunnerKind>(['claude_code', 'codex'])
 const READ_CHUNK_BYTES = 1024 * 1024
-const OPEN_RUN_IO_CONCURRENCY = 16
+const OPEN_RUN_IO_CONCURRENCY = 64
+const OPEN_RUN_TRANSCRIPT_BATCH = 16
 const PROGRESS_EVERY_MS = 100
 
 const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runner}:${session}`)
@@ -555,7 +556,7 @@ interface FedFile {
  * the hash of the lines up to `from`, so the digests always cover the file from its start.
  */
 async function feedFile(
-  files: FileAccess,
+  files: Pick<FileAccess, 'readRange'>,
   assembler: RunAssembler,
   runner: RunnerKind,
   session: SessionId,
@@ -763,21 +764,34 @@ export class ScanIndex {
       for (const [path, head] of got) if (head !== null) heads.set(path, head)
     }
     const assembler = new RunAssembler(rootHead, { sourceId: source.id, sourceLabel: source.label, project, keep: 'full' })
+    const transcripts = paths.flatMap((path) => {
+      const head = heads.get(path)
+      if (!sizes.has(path) || head === undefined) return []
+      if (path !== entry.rootFilePath && head.head.lineage.kind !== 'sub-agent') return []
+      return [{ path, head }]
+    })
     const read: LogFile[] = []
     let done = 0
-    for (const path of paths) {
-      if (!sizes.has(path)) continue
-      const head = heads.get(path)
-      if (head === undefined) continue
-      if (path !== entry.rootFilePath) {
-        if (head.head.lineage.kind !== 'sub-agent') continue
-        assembler.addSession(head)
-      }
-      const fed = await feedFile(files, assembler, entry.runner, head.head.sessionId, path, 0, 0, options.signal, (bytes) => {
-        done += bytes
-        options.onBytes?.(done, total)
+    // Keep one chunk per transcript ahead. Feed the shared assembler in path order,
+    // with the rest of any large transcript streamed as before.
+    for (let i = 0; i < transcripts.length; i += OPEN_RUN_TRANSCRIPT_BATCH) {
+      options.signal?.throwIfAborted()
+      const batch = transcripts.slice(i, i + OPEN_RUN_TRANSCRIPT_BATCH).map(({ path, head }) => {
+        const first = files.readRange(path, 0, READ_CHUNK_BYTES)
+        // Surface read errors when their transcript is fed, even if a later read fails first.
+        void first.catch(() => undefined)
+        return { path, head, first }
       })
-      read.push({ ...head.file, ...foldersAfter(head.file, fed), byteOffset: fed.offset, copyDigest: fed.copyDigest, scanDigest: fed.scanDigest, malformedLineCount: fed.malformed, unknownEventCount: fed.unknown })
+      for (const { path, head, first } of batch) {
+        if (path !== entry.rootFilePath) assembler.addSession(head)
+        const fed = await feedFile({
+          readRange: (file, offset, length) => offset === 0 ? first : files.readRange(file, offset, length),
+        }, assembler, entry.runner, head.head.sessionId, path, 0, 0, options.signal, (bytes) => {
+          done += bytes
+          options.onBytes?.(done, total)
+        })
+        read.push({ ...head.file, ...foldersAfter(head.file, fed), byteOffset: fed.offset, copyDigest: fed.copyDigest, scanDigest: fed.scanDigest, malformedLineCount: fed.malformed, unknownEventCount: fed.unknown })
+      }
     }
     return { kind: 'open', record: assembler.finish(), files: read, bytes: total, sources: assembler.stepSources() }
   }
