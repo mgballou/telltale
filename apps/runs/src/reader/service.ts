@@ -331,18 +331,27 @@ class Pacer {
   }
 }
 
-/** Changes whenever a run lands, leaves or grows. Cheap: one pass over the entries. */
+/** Changes whenever a run lands, leaves, grows or gets another cost. Cheap: one pass over the entries. */
 function stampOf(index: ScanIndex): string {
   let ended = 0
   let steps = 0
   let tokens = 0
+  let priced = 0
+  let unpriced = 0
+  // In whole millionths of a dollar, so the order of the entries cannot change the sum.
+  let cost = 0
   const entries = index.entries()
   for (const e of entries) {
     ended += e.endedAt % 1_000_000_007
     steps += e.stepCount
     tokens += e.tokensTotal
+    const estimate = e.costEstimate
+    if (estimate.kind === 'priced') priced += 1
+    if (estimate.kind === 'unpriced') unpriced += 1
+    const known = estimate.kind === 'priced' ? estimate.dollars : estimate.kind === 'unpriced' ? (estimate.partialDollars ?? 0) : 0
+    cost += Math.round(known * 1_000_000)
   }
-  return `${String(entries.length)}:${String(ended)}:${String(steps)}:${String(tokens)}`
+  return [entries.length, ended, steps, tokens, priced, unpriced, cost].join(':')
 }
 
 export class ReaderService {
