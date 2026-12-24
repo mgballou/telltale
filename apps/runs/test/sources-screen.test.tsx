@@ -201,6 +201,7 @@ function scriptedClient(sources: readonly Source[]): Scripted {
       getStepDetail: unbuilt,
       getCompareView: unbuilt,
       cancelScan: unbuilt,
+      previewStoragePolicy: unbuilt,
       setStoragePolicy: unbuilt,
     },
   }

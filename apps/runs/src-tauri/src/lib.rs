@@ -1,6 +1,7 @@
 mod host;
 mod reader;
 mod sources;
+mod storage;
 mod wsl_reader;
 
 use std::fs;
@@ -130,6 +131,17 @@ pub fn run() {
             reader::reader_read,
             reader::reader_snapshot_read,
             reader::reader_snapshot_write,
+            storage::storage_root,
+            storage::storage_entry,
+            storage::storage_names,
+            storage::storage_make_root,
+            storage::storage_make_dir,
+            storage::storage_create,
+            storage::storage_append,
+            storage::storage_read_range,
+            storage::storage_rename,
+            storage::storage_remove_file,
+            storage::storage_remove_empty_dir,
             wsl_reader::wsl_reader_scan,
             wsl_reader::wsl_reader_stop,
             wsl_reader::wsl_index_read

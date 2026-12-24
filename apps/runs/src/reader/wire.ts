@@ -37,6 +37,7 @@ export const CALL_NAMES: readonly CallName[] = [
   'rescanSources',
   'cancelScan',
   'getScanStatus',
+  'previewStoragePolicy',
   'setStoragePolicy',
 ]
 
