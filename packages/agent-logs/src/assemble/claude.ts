@@ -20,6 +20,7 @@ import type { FileAccess } from '../file-access.js'
 import { readLines } from '../file-access.js'
 import type { AbsPath, Instant, SourceId } from '../primitives.js'
 import { joinPath } from '../primitives.js'
+import { UNREAD_MTIME } from './run-assembler.js'
 import type { RunAssemblerOptions, SessionFile } from './run-assembler.js'
 import { RunAssembler } from './run-assembler.js'
 
@@ -47,14 +48,21 @@ export async function claudeSessionFile(
   let metaBytes = 0
   let metaMtimeMs: Instant | null = null
   let metaDigest: string | null = null
-  // The meta file is copied with the transcript, so a folder it names counts too.
+  // The meta file is copied with the transcript, so a folder it names counts too. One that is
+  // there stays `unread` until its whole text has been read.
   let metaFolders: NamedFolders = { cwds: [], unread: false }
   const watched: FileAccess = {
     async stat(asked) {
-      const found = await files.stat(asked)
-      if (asked === metaPath && found !== null && !found.isDirectory) {
+      if (asked !== metaPath) return files.stat(asked)
+      const found = await files.stat(asked).catch((thrown: unknown) => {
+        metaFolders = { cwds: [], unread: true }
+        metaMtimeMs = UNREAD_MTIME
+        throw thrown
+      })
+      if (found !== null && !found.isDirectory) {
         metaBytes = found.sizeBytes
         metaMtimeMs = found.mtimeMs
+        metaFolders = { cwds: [], unread: true }
       }
       return found
     },

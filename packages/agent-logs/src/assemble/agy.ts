@@ -2,8 +2,8 @@
  * Assembles one Antigravity (`agy`) run from its transcripts.
  *
  * An `agy` run is a top-level conversation and the sub-agents whose
- * `conversation_summaries.db` row names it as parent (all at depth 1 on this
- * PC; `agy-head.ts`). `agySessionFile` reads one transcript's head from its
+ * `conversation_summaries.db` row names it as parent, or names one of those
+ * (all at depth 1 on this PC; `agy-head.ts`). `agySessionFile` reads one transcript's head from its
  * row and first lines, and `assembleAgyRun` streams the root and then each
  * sub-agent, a line at a time, into a `RunAssembler`.
  *

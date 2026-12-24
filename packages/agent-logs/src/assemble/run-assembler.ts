@@ -58,6 +58,9 @@ export interface RunAssemblerOptions {
   readonly keep: 'summary' | 'full'
 }
 
+/** Stands for the mtime of a file that could not be read: no file has it, so the next scan reads it again. */
+export const UNREAD_MTIME: Instant = instant(0)
+
 export interface SessionFile {
   readonly head: SessionHead
   readonly file: LogFile

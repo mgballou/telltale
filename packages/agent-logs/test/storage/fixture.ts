@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import type { AgySummaryRow } from '../../src/agy-head.js'
+import type { FileAccess } from '../../src/file-access.js'
 import { nodeFileAccess } from '../../src/node/file-access-node.js'
 import type { AbsPath, RunId } from '../../src/primitives.js'
 import { absPath, instant, runId, sourceId } from '../../src/primitives.js'
@@ -91,7 +92,7 @@ export interface World {
   readonly codex: string
   readonly agy: string
   readonly sources: readonly Source[]
-  scan(index?: ScanIndex, options?: { readonly host?: ScanHost; readonly verifyCopyContents?: boolean }): Promise<ScanIndex>
+  scan(index?: ScanIndex, options?: { readonly host?: ScanHost; readonly verifyCopyContents?: boolean; readonly files?: FileAccess }): Promise<ScanIndex>
   dispose(): void
 }
 
@@ -117,8 +118,8 @@ export function world(): World {
     codex,
     agy,
     sources,
-    async scan(index = ScanIndex.fromSnapshot(null), { host: scanHost = host, verifyCopyContents = true } = {}) {
-      await index.update(nodeFileAccess(), scanHost, sources, { now: NOW, mode: 'incremental', verifyCopyContents })
+    async scan(index = ScanIndex.fromSnapshot(null), { host: scanHost = host, verifyCopyContents = true, files = nodeFileAccess() } = {}) {
+      await index.update(files, scanHost, sources, { now: NOW, mode: 'incremental', verifyCopyContents })
       return index
     },
     dispose() {

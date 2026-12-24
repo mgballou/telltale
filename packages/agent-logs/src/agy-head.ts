@@ -83,6 +83,22 @@ export const agySummariesById = (
   rows: readonly AgySummaryRow[],
 ): ReadonlyMap<string, AgySummaryRow> => new Map(rows.map((row) => [row.conversationId, row]))
 
+/**
+ * The top-level session of the run `id` belongs to: up its row's parents to a session whose row
+ * names none, or that has no row. `null` for parents that go round in a circle.
+ */
+function agyRootOf(rows: ReadonlyMap<string, AgySummaryRow>, id: SessionId): SessionId | null {
+  const seen = new Set<string>()
+  let at = id
+  while (!seen.has(at)) {
+    seen.add(at)
+    const parent = sessionIdOrNull(rows.get(at)?.parentConversationId)
+    if (parent === null) return at
+    at = parent
+  }
+  return null
+}
+
 const WINDOWS_DRIVE = /^\/([A-Za-z]):(?:\/|$)/
 
 /**
@@ -219,7 +235,8 @@ export function agyLogPathOf(path: string): AgyLogPath | null {
 
 /** Where the head's `cwd` and lineage come from. */
 export type AgyHeadSource =
-  | { readonly kind: 'row'; readonly row: AgySummaryRow }
+  /** `rows` is every row, to follow a deeper sub-agent's parents up to its root. */
+  | { readonly kind: 'row'; readonly row: AgySummaryRow; readonly rows: ReadonlyMap<string, AgySummaryRow> }
   /** No row; `cwd` from `history.jsonl` when it names this session. */
   | { readonly kind: 'no-row'; readonly historyCwd: AbsPath | null }
 
@@ -313,15 +330,16 @@ export class AgyHeadReader implements HeadReader {
       if (path === null) tally.skip('workspace_uris[0]: not a file:// URI of an absolute path')
       else cwd = readFact(path)
     }
-    return { cwd, lineage: this.#lineageOf(row) }
+    return { cwd, lineage: this.#lineageOf(row, source.rows) }
   }
 
   /**
    * Root when the row names no parent at depth 0. A sub-agent at depth 1 was
-   * spawned by the run's top-level session, so its parent is also its root.
+   * spawned by the run's top-level session, so its parent is also its root; a deeper one's
+   * root is found through its parents' rows, and is absent when those rows are not here.
    * On 30 Nov 2026 every sub-agent was at depth 1.
    */
-  #lineageOf(row: AgySummaryRow): Lineage {
+  #lineageOf(row: AgySummaryRow, rows: ReadonlyMap<string, AgySummaryRow>): Lineage {
     const tally = this.#tally
     const depth = row.nestingDepth
     const parent = row.parentConversationId === '' ? null : sessionIdOrNull(row.parentConversationId)
@@ -333,10 +351,11 @@ export class AgyHeadReader implements HeadReader {
 
     const validDepth = Number.isInteger(depth) && depth >= 1
     if (!validDepth) tally.skip('nesting_depth: not 1 or more for a sub-agent')
+    const above = parent !== null && rows.has(parent) ? agyRootOf(rows, parent) : depth === 1 ? parent : null
     return {
       kind: 'sub-agent',
       parent: parent === null ? ABSENT : readFact(parent),
-      root: parent !== null && depth === 1 ? readFact(parent) : ABSENT,
+      root: above === null || above === this.#session ? ABSENT : readFact(above),
       agentType: row.agentName.length > 0 ? readFact(row.agentName) : ABSENT,
       depth: validDepth ? readFact(depth) : ABSENT,
     }
@@ -351,21 +370,22 @@ export class AgyHeadReader implements HeadReader {
   }
 }
 
-const sourceOf = (row: AgySummaryRow | null, historyCwd: AbsPath | null): AgyHeadSource =>
-  row === null ? { kind: 'no-row', historyCwd } : { kind: 'row', row }
+const sourceOf = (row: AgySummaryRow | null, historyCwd: AbsPath | null, rows: ReadonlyMap<string, AgySummaryRow>): AgyHeadSource =>
+  row === null ? { kind: 'no-row', historyCwd } : { kind: 'row', row, rows }
 
 /**
  * The head of an `agy` session from its database row and its transcript's
  * first lines. Reads at most `HEAD_LINES` lines. `historyCwd` is used only
- * when `row` is `null`.
+ * when `row` is `null`. `rows`, every row by id, places a sub-agent below depth 1.
  */
 export function readAgyHead(
   row: AgySummaryRow | null,
   lines: Iterable<string>,
   conversationId: SessionId,
   historyCwd: AbsPath | null = null,
+  rows: ReadonlyMap<string, AgySummaryRow> = new Map(),
 ): SessionHead {
-  return readHeadLines(lines, new AgyHeadReader(conversationId, sourceOf(row, historyCwd)))
+  return readHeadLines(lines, new AgyHeadReader(conversationId, sourceOf(row, historyCwd, rows)))
 }
 
 /**
@@ -383,7 +403,7 @@ export async function readAgyHeadFile(
   const at = agyLogPathOf(path)
   if (at === null) return { kind: 'unread', why: `${path} is not named as an agy transcript is` }
   const row = rows.get(at.session) ?? null
-  const source = sourceOf(row, history.get(at.session) ?? null)
+  const source = sourceOf(row, history.get(at.session) ?? null, rows)
   return readHeadFile(files, path, new AgyHeadReader(at.session, source), budget)
 }
 

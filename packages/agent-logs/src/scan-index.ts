@@ -17,6 +17,9 @@
  *   changed since, `CopyStore` refuses the copy. A file that did not grow is read from `0`.
  * - An `agy` session's folders and parent are in the summaries and `history.jsonl`, not in its
  *   transcript, so every update compares them.
+ * - A log or folder that cannot be read may name a folder, so never-copy holds back the run it
+ *   belongs to (`#holdBack`). A new Codex log says which run that is only in its text, so one
+ *   that cannot be read holds nothing back; it is reported as a problem.
  * - A deleted root takes its run out of the index; a deleted sub-agent file
  *   has its run assembled again without it.
  *
@@ -66,7 +69,7 @@ import { claudeSessionFile } from './assemble/claude.js'
 import { codexRunOf, codexSessionFile } from './assemble/codex.js'
 import { claudeMetaPathOf } from './claude-head.js'
 import type { RunRecord, SessionFile, StepSource } from './assemble/run-assembler.js'
-import { RunAssembler } from './assemble/run-assembler.js'
+import { RunAssembler, UNREAD_MTIME } from './assemble/run-assembler.js'
 import { claudeLogPathOf } from './claude-head.js'
 import { codexLogPathOf } from './codex-head.js'
 import type { FileAccessReason } from './errors.js'
@@ -82,7 +85,7 @@ import { readLines } from './file-access.js'
 import { readLineRanges } from './line-ranges.js'
 import { PRICES_VERSION } from './pricing.js'
 import type { AbsPath, Instant, ProjectId, RunId, SessionId, SourceId, StepId } from './primitives.js'
-import { instant, joinPath, projectId, runId } from './primitives.js'
+import { joinPath, projectId, runId } from './primitives.js'
 import { costEstimateOf, sumCostEstimates } from './rollups.js'
 import type { RunnerKind } from './runner.js'
 import { projectRootOf } from './step-rules.js'
@@ -102,8 +105,10 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 5: files gain content digests for incremental verification and copy validation.
  * - 6: files gain `hasUnreadCwd`, and `cwds` holds every folder an `agy` session names and
  *   those on lines the parser refuses. A format-5 `cwds` can lack one.
+ * - 7: `cwds` holds the folders at any depth of an accepted record, and `hasUnreadCwd` is set
+ *   for a log or meta file that could not be read. A format-6 file can lack either.
  */
-export const SCAN_INDEX_FORMAT = 6
+export const SCAN_INDEX_FORMAT = 7
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500
@@ -258,7 +263,7 @@ export interface ScanUpdate {
 export interface ScanHost {
   /** `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; `null` when it fails. */
   gitCommonDir(cwd: AbsPath): Promise<AbsPath | null>
-  /** `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when it cannot be read. */
+  /** `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when there is none. Rejects when it cannot be read, so its sessions are held back. */
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
 }
 
@@ -399,6 +404,8 @@ class Discovery {
   readonly source: Source
   readonly problems: FileProblemReport[]
   readonly signal: AbortSignal | undefined
+  /** Folders that are there but could not be listed. */
+  readonly unlisted: AbsPath[] = []
 
   /* Plain fields, not parameter properties: Node's type stripping, which app-check uses, refuses those. */
   constructor(files: FileAccess, source: Source, problems: FileProblemReport[], signal: AbortSignal | undefined) {
@@ -417,6 +424,7 @@ class Discovery {
       if (!(thrown instanceof FileAccessError)) throw thrown
       const quiet = !isRoot && (thrown.reason === 'not-found' || thrown.reason === 'not-a-directory')
       if (!quiet) {
+        this.unlisted.push(dir)
         this.problems.push({
           sourceId: this.source.id,
           path: dir,
@@ -503,8 +511,18 @@ async function agyIndexOf(files: FileAccess, host: ScanHost, root: AbsPath): Pro
   const lines: string[] = []
   try {
     // Each port reports a missing file its own way, so a stat says whether there is one.
-    if ((await files.stat(path)) !== null) {
-      for await (const chunk of readLines(files, path, 0)) for (const line of chunk.lines) lines.push(line)
+    const info = await files.stat(path)
+    if (info !== null) {
+      let end = 0
+      for await (const chunk of readLines(files, path, 0)) {
+        for (const line of chunk.lines) lines.push(line)
+        end = chunk.endOffset
+      }
+      // The last line counts before its newline is written: it may already name a folder.
+      if (info.sizeBytes > end) {
+        const rest = await files.readRange(path, end, info.sizeBytes - end)
+        lines.push(...new TextDecoder('utf-8').decode(rest).split('\n'))
+      }
     }
   } catch {
     unread = true
@@ -1215,6 +1233,8 @@ interface Tallies {
 class SourceScan {
   readonly #stats = new Map<AbsPath, FileStat>()
   readonly #heads = new Map<AbsPath, SessionFile>()
+  /** Logs that could not be read in this update, and folders that could not be listed. */
+  readonly #unreadable = new Set<AbsPath>()
   #found: ReadonlyMap<AbsPath, Found> = new Map()
   #agyRead: Promise<AgyIndex> | null = null
   #filesDone = 0
@@ -1256,10 +1276,11 @@ class SourceScan {
 
   async run(): Promise<void> {
     this.#emit(true)
-    this.#found = await new Discovery(this.files, this.source, this.problems, this.#signal).run()
+    const discovery = new Discovery(this.files, this.source, this.problems, this.#signal)
+    this.#found = await discovery.run()
+    for (const dir of discovery.unlisted) this.#unreadable.add(dir)
     this.#filesTotal = this.#found.size
 
-    const unreadable = new Set<AbsPath>()
     for (const found of this.#found.values()) {
       this.#signal?.throwIfAborted()
       try {
@@ -1267,8 +1288,7 @@ class SourceScan {
         if (info !== null && !info.isDirectory) this.#stats.set(found.path, info)
       } catch (thrown) {
         if (!(thrown instanceof FileAccessError)) throw thrown
-        unreadable.add(found.path)
-        this.#problem(found.path, { kind: 'unreadable', reason: thrown.reason })
+        this.#cannotRead(found.path, thrown.reason)
       }
     }
     this.#filesTotal = this.#stats.size
@@ -1329,13 +1349,13 @@ class SourceScan {
       dirty.add(state.run)
       // Any change can hide a rewrite before the saved complete-line offset. A metadata-only
       // refresh leaves that for the store's digest check, unless the file did not even grow.
-      if (verify || info.sizeBytes <= state.log.sizeBytes || await this.#metaChanged(path, state.log, verify)) cold.add(state.run)
+      if (verify || info.sizeBytes <= state.log.sizeBytes || state.log.mtimeMs === UNREAD_MTIME || await this.#metaChanged(path, state.log, verify)) cold.add(state.run)
     }
 
     /* what is gone */
     for (const [path, state] of [...files]) {
       if (state.log.sourceId !== this.source.id) continue
-      if (this.#stats.has(path) || unreadable.has(path)) continue
+      if (this.#stats.has(path) || this.#unreadable.has(path)) continue
       drop(path, state)
     }
 
@@ -1393,29 +1413,77 @@ class SourceScan {
       } catch (thrown) {
         this.index._warm.delete(plan.run)
         if (this.#signal?.aborted === true) throw thrown
-        if (thrown instanceof FileAccessError) {
-          this.#problem(thrown.path, { kind: 'unreadable', reason: thrown.reason })
-        } else {
-          const [rootPath] = plan.paths
-          if (rootPath !== undefined) this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
-        }
+        const [rootPath] = plan.paths
+        if (thrown instanceof FileAccessError) this.#cannotRead(thrown.path, thrown.reason)
+        else if (rootPath !== undefined) this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
+        // The run keeps its last entry, which knows nothing of what its files name now.
+        if (rootPath !== undefined && entries.has(plan.run)) await this.#holdBack(rootPath)
       }
     }
+    for (const path of this.#unreadable) await this.#holdBack(path)
     this.#emit(true)
   }
 
-  /** Whether the meta file beside a Claude Code sub-agent's log is not the one the index read. */
+  #cannotRead(path: AbsPath, reason: FileAccessReason): void {
+    this.#unreadable.add(path)
+    this.#problem(path, { kind: 'unreadable', reason })
+  }
+
+  /**
+   * Marks the run that the log or folder at `path` belongs to, so never-copy holds it back until
+   * a scan has read `path`: it may name a folder no one has checked. One the index does not hold
+   * yet gets a file record with no bytes, which joins no run's entry.
+   */
+  async #holdBack(path: AbsPath): Promise<void> {
+    const files = this.index._files
+    const state = files.get(path)
+    if (state !== undefined) {
+      state.log = { ...state.log, mtimeMs: UNREAD_MTIME, hasUnreadCwd: true }
+      return
+    }
+    const run = await this.#runOfPath(path)
+    const entry = run === null ? undefined : this.index._entries.get(run)
+    if (run === null || entry === undefined) return
+    const log = logOfFingerprint({ path, sizeBytes: 0, mtimeMs: UNREAD_MTIME, byteOffset: 0 }, entry)
+    files.set(path, { log: { ...log, hasUnreadCwd: true, cachedAt: this.options.now }, run, isRoot: false, indexed: false })
+  }
+
+  /** The run of a log, or of a folder of sub-agent logs, by its path alone; `null` when the path does not say. */
+  async #runOfPath(path: AbsPath): Promise<RunId | null> {
+    const relative = path.slice(this.source.rootPath.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
+    const conversation = /^brain\/([^/]+)/.exec(relative)?.[1]
+    const agy = conversation === undefined ? undefined : agyLogPathOf(`brain/${conversation}/.system_generated/logs/transcript_full.jsonl`)?.session
+    if (agy !== undefined && (this.source.runner === 'agy' || this.source.runner === 'mixed')) {
+      const { rows } = await this.#agy()
+      const session = agyRunOf({ head: readAgyHead(rows.get(agy) ?? null, [], agy, null, rows) })
+      return session === null ? null : runIdOf('agy', session)
+    }
+    for (const log of [relative, `${relative}/agent-x.jsonl`, `${relative}/subagents/agent-x.jsonl`]) {
+      if (runnerAt(log, this.source.runner) !== 'claude_code') continue
+      const at = claudeLogPathOf(log)
+      if (at?.kind === 'sub-agent') return runIdOf('claude_code', at.session)
+    }
+    return null
+  }
+
+  /**
+   * Whether the meta file beside a Claude Code sub-agent's log is not the one the index read. One
+   * it could not read is asked for again each time, and counts as changed once it can be read.
+   */
   async #metaChanged(path: AbsPath, log: LogFile, verify: boolean): Promise<boolean> {
     if (log.runner !== 'claude_code' || !log.isSubAgentFile) return false
     const meta = await this.files.stat(claudeMetaPathOf(path)).catch((thrown: unknown) => {
       if (thrown instanceof FileAccessError) return undefined
       throw thrown
     })
-    if (meta === undefined) return false
+    // Reading the run again marks it held back; once it is, there is nothing new to say.
+    if (meta === undefined) return log.metaMtimeMs !== UNREAD_MTIME
     const metaBytes = meta !== null && !meta.isDirectory ? meta.sizeBytes : 0
     const metaMtimeMs = metaBytes > 0 ? meta?.mtimeMs ?? null : null
-    return metaBytes !== log.metaBytes || metaMtimeMs !== log.metaMtimeMs ||
-      (verify && metaBytes > 0 && !await this.#matchesDigest(claudeMetaPathOf(path), metaBytes, log.metaDigest))
+    if (metaBytes !== log.metaBytes || metaMtimeMs !== log.metaMtimeMs) return true
+    if (metaBytes === 0) return false
+    if (log.metaDigest === null) return this.#canRead(claudeMetaPathOf(path), metaBytes)
+    return verify && !await this.#matchesDigest(claudeMetaPathOf(path), metaBytes, log.metaDigest)
   }
 
   /**
@@ -1423,7 +1491,7 @@ class SourceScan {
    * another run, its folders changed, or neither. New folders are written to the file's
    * record at once, so never-copy sees them even if the run cannot be assembled again.
    *
-   * The host answers `[]` for a database it cannot read. So when the summaries come back
+   * A host rejects for a database it cannot read, but one that is gone or half made gives `[]`. So when the summaries come back
    * empty, a session they used to place keeps its run, its project and the folders it had,
    * and never-copy holds it back until they are read again.
    */
@@ -1434,7 +1502,7 @@ class SourceScan {
     const row = agy.rows.get(id) ?? null
     const now = agyFoldersOf(row, agy.history.get(id))
     const { log } = state
-    const head = readAgyHead(row, [], id)
+    const head = readAgyHead(row, [], id, null, agy.rows)
     const session = agyRunOf({ head })
     const isRoot = head.lineage.kind !== 'sub-agent'
     const samePlace = isRoot === state.isRoot && (session === null ? null : runIdOf('agy', session)) === state.run
@@ -1446,8 +1514,8 @@ class SourceScan {
     const sameFolders = log.cwds.length === cwds.length && log.cwds.every((cwd, i) => cwd === cwds[i])
     if (sameFolders && log.hasUnreadCwd === hasUnreadCwd) return null
     const reassemble = !sameFolders && !lost && state.indexed
-    // An mtime no file has: until the run is assembled again, the next scan reads it.
-    state.log = { ...log, cwds, hasUnreadCwd, ...(reassemble ? { mtimeMs: instant(0) } : {}) }
+    // Until the run is assembled again, the next scan reads it.
+    state.log = { ...log, cwds, hasUnreadCwd, ...(reassemble ? { mtimeMs: UNREAD_MTIME } : {}) }
     return reassemble ? 'folders' : null
   }
 
@@ -1457,6 +1525,16 @@ class SourceScan {
     if (held === undefined || (await this.#agy()).rows.size > 0) return head
     const cwds = [...new Set([...head.file.cwds, ...held.cwds])]
     return { ...head, file: { ...head.file, cwds, hasUnreadCwd: head.file.hasUnreadCwd || held.hasUnreadCwd } }
+  }
+
+  async #canRead(path: AbsPath, size: number): Promise<boolean> {
+    try {
+      await this.files.readRange(path, 0, size)
+      return true
+    } catch (thrown) {
+      if (thrown instanceof FileAccessError) return false
+      throw thrown
+    }
   }
 
   async #matchesDigest(path: AbsPath, size: number, digest: string | null): Promise<boolean> {
@@ -1484,7 +1562,7 @@ class SourceScan {
     let root: AbsPath | null = null
     const subs: AbsPath[] = []
     for (const [path, state] of files) {
-      if (state.run !== run) continue
+      if (state.run !== run || (!state.isRoot && !state.indexed && this.#unreadable.has(path))) continue
       if (state.isRoot && root === null) root = path
       else subs.push(path)
     }
@@ -1536,28 +1614,37 @@ class SourceScan {
     const cached = this.#heads.get(path)
     if (cached !== undefined) return cached
     const found = this.#found.get(path)
-    if (found === undefined) return null
-    const now = this.options.now
-    const id = this.source.id
+    if (found === undefined || this.#unreadable.has(path)) return null
     let head: SessionFile | null
-    switch (found.runner) {
-      case 'claude_code':
-        head = await claudeSessionFile(this.files, this.source.rootPath, found.relative, id, now)
-        break
-      case 'codex':
-        head = await codexSessionFile(this.files, path, id, now)
-        break
-      case 'agy':
-        head = await agyHeadOf(this.files, path, await this.#agy(), id, now)
-        head = head === null ? null : await this.#withHeldFolders(path, head)
-        break
+    try {
+      head = await this.#readHead(found)
+    } catch (thrown) {
+      if (!(thrown instanceof FileAccessError)) throw thrown
+      this.#cannotRead(path, thrown.reason)
+      return null
     }
     if (head === null) {
-      this.#problem(path, { kind: 'unreadable', reason: 'io' })
+      this.#cannotRead(path, 'io')
       return null
     }
     this.#heads.set(path, head)
     return head
+  }
+
+  async #readHead(found: Found): Promise<SessionFile | null> {
+    const { path } = found
+    const now = this.options.now
+    const id = this.source.id
+    switch (found.runner) {
+      case 'claude_code':
+        return claudeSessionFile(this.files, this.source.rootPath, found.relative, id, now)
+      case 'codex':
+        return codexSessionFile(this.files, path, id, now)
+      case 'agy': {
+        const head = await agyHeadOf(this.files, path, await this.#agy(), id, now)
+        return head === null ? null : this.#withHeldFolders(path, head)
+      }
+    }
   }
 
   #runOf(path: AbsPath, head: SessionFile): RunId | null {

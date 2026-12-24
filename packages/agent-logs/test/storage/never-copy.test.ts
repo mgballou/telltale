@@ -10,15 +10,18 @@ import { join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { AgySummaryRow } from '../../src/agy-head.js'
+import { FileAccessError } from '../../src/errors.js'
+import type { FileAccess } from '../../src/file-access.js'
 import { nodeFileAccess } from '../../src/node/file-access-node.js'
 import { nodeStorageDisk } from '../../src/node/storage-disk.js'
 import type { RunId } from '../../src/primitives.js'
-import { runId } from '../../src/primitives.js'
-import type { ScanHost, ScanIndex } from '../../src/scan-index.js'
+import { absPath, runId } from '../../src/primitives.js'
+import type { ScanHost } from '../../src/scan-index.js'
+import { ScanIndex, scanIndexSnapshotOf } from '../../src/scan-index.js'
 import type { CopyPlan } from '../../src/storage/plan.js'
 import { copyPlanOf } from '../../src/storage/plan.js'
 import { CopyStore } from '../../src/storage/store.js'
-import { AGY_ROWS, AGY_RUN, CLAUDE_MAIN, CLIENT, CODEX_RUN, filesUnder, hostWith, MAIN_ID, REPO, SLUG, world } from './fixture.js'
+import { AGY_ROWS, AGY_RUN, CLAUDE_MAIN, CLIENT, CODEX_RUN, filesUnder, hostWith, MAIN_ID, NOW, REPO, SLUG, world } from './fixture.js'
 import type { World } from './fixture.js'
 
 let open: World | null = null
@@ -330,5 +333,161 @@ describe('a metadata-only scan', () => {
     expect(plan).toEqual(planOf(w, await w.scan()))
     expect(ofRun(plan, CLAUDE_MAIN)).toBe(0)
     expect(await landed(w, plan, MAIN_ID)).toEqual([])
+  })
+})
+
+/** The disk, where `op` on a path ending in `end` is refused. */
+function refusing(op: 'stat' | 'list' | 'readRange', end: string): FileAccess {
+  const refuse = (at: string, path: string): Promise<never> | null =>
+    at === op && path.replaceAll('\\', '/').endsWith(end) ? Promise.reject(FileAccessError.permissionDenied(absPath(path))) : null
+  return {
+    stat: (path) => refuse('stat', path) ?? files.stat(path),
+    list: (dir) => refuse('list', dir) ?? files.list(dir),
+    readRange: (path, offset, length) => refuse('readRange', path) ?? files.readRange(path, offset, length),
+  }
+}
+
+/** The index as the next launch finds it. */
+const reloaded = (index: ScanIndex): ScanIndex => ScanIndex.fromSnapshot(scanIndexSnapshotOf(JSON.parse(JSON.stringify(index.snapshot()))))
+
+const SUB_LOG = 'agent-a0000000000000101.jsonl'
+const SUB_META = 'agent-a0000000000000101.meta.json'
+const AGY_SUB = `${SUB_ID}/.system_generated/logs/transcript_full.jsonl`
+
+describe('a file of a run that is there but cannot be read', () => {
+  it.each<[string, 'stat' | 'list' | 'readRange', string, RunId, string]>([
+    ['a sub-agent log that cannot be looked at', 'stat', SUB_LOG, CLAUDE_MAIN, MAIN_ID],
+    ['a sub-agent log that cannot be opened', 'readRange', SUB_LOG, CLAUDE_MAIN, MAIN_ID],
+    ['a folder of sub-agent logs that cannot be listed', 'list', `${MAIN_ID}/subagents`, CLAUDE_MAIN, MAIN_ID],
+    ['a meta file that cannot be looked at', 'stat', SUB_META, CLAUDE_MAIN, MAIN_ID],
+    ['a meta file that cannot be opened', 'readRange', SUB_META, CLAUDE_MAIN, MAIN_ID],
+    ['an Antigravity sub-agent log that cannot be looked at', 'stat', AGY_SUB, AGY_RUN, ROOT_ID],
+    ['an Antigravity sub-agent log that cannot be opened', 'readRange', AGY_SUB, AGY_RUN, ROOT_ID],
+  ])('holds the whole run back until it can be: %s', async (_name, op, end, run, id) => {
+    const w = make()
+    const whole = planOf(w, await w.scan())
+    expect(ofRun(whole, run)).toBeGreaterThan(1)
+    for (const verifyCopyContents of [true, false]) {
+      // Cold, and by an index that had read it before the refusal.
+      for (const index of [undefined, await w.scan()]) {
+        const held = await w.scan(index, { files: refusing(op, end), verifyCopyContents })
+        const plan = planOf(w, held)
+        const known = index !== undefined && op === 'readRange' && !verifyCopyContents
+        // A metadata-only scan opens no file whose size and time are the same.
+        if (!known) {
+          expect(ofRun(plan, run)).toBe(0)
+          expect(plan.unchecked.files).toBeGreaterThan(0)
+          expect(await landed(w, plan, id)).toEqual([])
+          await w.scan(held, { files: refusing(op, end), verifyCopyContents })
+          expect(ofRun(planOf(w, held), run)).toBe(0)
+          expect(planOf(w, reloaded(held))).toEqual(planOf(w, held))
+        }
+        await w.scan(held, { verifyCopyContents })
+        expect(planOf(w, held)).toEqual(whole)
+      }
+    }
+  })
+
+  it('holds a run back when a known sub-agent log grew and could not be opened', async () => {
+    const w = make()
+    const index = await w.scan(undefined, { verifyCopyContents: false })
+    const sub = filesUnder(w.claude).find((p) => p.endsWith(SUB_LOG))
+    if (sub === undefined) throw new Error('fixture sub-agent is missing')
+    appendFileSync(sub, `${JSON.stringify({ type: 'future-record', cwd: CLIENT })}\n`)
+    await w.scan(index, { files: refusing('readRange', SUB_LOG), verifyCopyContents: false })
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBe(0)
+    expect(await landed(w, planOf(w, index), MAIN_ID)).toEqual([])
+    await w.scan(index, { verifyCopyContents: false })
+    expect(planOf(w, index)).toEqual(planOf(w, await w.scan()))
+    expect(planOf(w, index).excluded.files).toBeGreaterThan(1)
+  })
+
+  it('lets a run go again when its known sub-agent log grew while it could not be looked at', async () => {
+    const w = make()
+    const index = await w.scan(undefined, { verifyCopyContents: false })
+    const sub = filesUnder(w.claude).find((p) => p.endsWith(SUB_LOG))
+    if (sub === undefined) throw new Error('fixture sub-agent is missing')
+    appendFileSync(sub, `${JSON.stringify({ type: 'system', sessionId: MAIN_ID, cwd: REPO, timestamp: AT })}\n`)
+    await w.scan(index, { files: refusing('stat', SUB_LOG), verifyCopyContents: false })
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBe(0)
+    await w.scan(index, { verifyCopyContents: false })
+    expect(planOf(w, index)).toEqual(planOf(w, await w.scan()))
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBeGreaterThan(1)
+  })
+
+  it.each([0, 1])('finishes the scan when the root log grew and a sub-agent log is refused after %i looks', async (looks) => {
+    const w = make()
+    const index = await w.scan()
+    appendFileSync(claudeLog(w), `${JSON.stringify({ type: 'system', sessionId: MAIN_ID, cwd: REPO, timestamp: AT })}\n`)
+    let left = looks
+    const refused = refusing('stat', SUB_LOG)
+    const late: FileAccess = { ...files, stat: (path) => (path.endsWith(SUB_LOG) && left-- > 0 ? files.stat(path) : refused.stat(path)) }
+    await w.scan(index, { files: late })
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBe(0)
+    expect(ofRun(planOf(w, index), CODEX_RUN)).toBeGreaterThan(0)
+  })
+
+  it('holds a run back while one of its files waits to be read into it', async () => {
+    const w = make()
+    const snapshot = (await w.scan()).snapshot()
+    const sub = snapshot.files.find((f) => f.path.endsWith(SUB_LOG))?.path
+    if (sub === undefined) throw new Error('fixture sub-agent is missing')
+    const entries = snapshot.entries.map((e) => ({ ...e, fileFingerprints: e.fileFingerprints.filter((f) => f.path !== sub) }))
+    const waiting = [{ path: sub, runId: CLAUDE_MAIN }]
+    expect(ofRun(copyPlanOf({ ...snapshot, entries, waiting }, w.sources, [{ folder: 'home', path: w.home }], PATTERNS), CLAUDE_MAIN)).toBe(0)
+  })
+
+  it('says once that a log cannot be read, and leaves other runs alone', async () => {
+    const w = make()
+    const index = ScanIndex.fromSnapshot(null)
+    const { problems } = await index.update(refusing('stat', SUB_LOG), hostWith(AGY_ROWS), w.sources, { now: NOW, mode: 'incremental' })
+    expect(problems.filter((p) => p.path.endsWith(SUB_LOG))).toHaveLength(1)
+    expect(ofRun(planOf(w, index), CODEX_RUN)).toBeGreaterThan(0)
+    expect(ofRun(planOf(w, index, []), CLAUDE_MAIN)).toBeGreaterThan(0)
+  })
+})
+
+describe('Antigravity, where the folder is easy to miss', () => {
+  it('counts the last history line before its newline is written', async () => {
+    const w = make()
+    writeHistory(w, [named(REPO, 1)])
+    appendFileSync(join(w.agy, 'history.jsonl'), JSON.stringify({ display: 'x', ...named(CLIENT, 2) }))
+    const plan = planOf(w, await w.scan())
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(await landed(w, plan, ROOT_ID)).toEqual([])
+  })
+
+  it('ties a sub-agent at depth 2 to its run', async () => {
+    const w = make()
+    const deep = '00000000-0000-4000-8000-0000000000e8'
+    const logs = (id: string): string => join(w.agy, 'brain', id, '.system_generated', 'logs')
+    mkdirSync(logs(deep), { recursive: true })
+    writeFileSync(join(logs(deep), 'transcript_full.jsonl'), readFileSync(join(logs(SUB_ID), 'transcript_full.jsonl')))
+    const row = (folder: string): AgySummaryRow => ({ conversationId: deep, workspaceUris: [uri(folder)], parentConversationId: SUB_ID, nestingDepth: 2, agentName: 'research' })
+    const index = await w.scan(undefined, { host: hostWith([...AGY_ROWS, row(REPO)]) })
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(3)
+    const moved = hostWith([...AGY_ROWS, row(CLIENT)])
+    for (const from of [index, undefined]) {
+      const plan = planOf(w, await w.scan(from, { host: moved }))
+      expect(ofRun(plan, AGY_RUN)).toBe(0)
+      expect(plan.excluded.files).toBeGreaterThanOrEqual(3)
+      expect(await landed(w, plan, ROOT_ID)).toEqual([])
+    }
+  })
+
+  it('leaves parents that go round in a circle tied to no run', async () => {
+    const w = make()
+    const host = hostWith([
+      { conversationId: ROOT_ID, workspaceUris: [uri(REPO)], parentConversationId: SUB_ID, nestingDepth: 1, agentName: '' },
+      { conversationId: SUB_ID, workspaceUris: [uri(REPO)], parentConversationId: ROOT_ID, nestingDepth: 1, agentName: '' },
+    ])
+    expect(ofRun(planOf(w, await w.scan(undefined, { host })), AGY_RUN)).toBe(0)
+  })
+
+  it('holds a cold scan back when the summaries cannot be read, whatever history says', async () => {
+    const w = make()
+    writeHistory(w, [named(REPO, 1)])
+    const host = { ...hostWith([]), agySummaries: () => Promise.reject(new Error('locked')) }
+    expect(ofRun(planOf(w, await w.scan(undefined, { host })), AGY_RUN)).toBe(0)
   })
 })
