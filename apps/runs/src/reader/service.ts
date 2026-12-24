@@ -1002,7 +1002,7 @@ export class ReaderService {
         return this.#setStoragePolicy(request.value)
       }
       default:
-        return { ok: false, error: { kind: 'internal', why: `${call} is not built yet` } }
+        return { ok: false, error: { kind: 'internal', why: `${String(call)} is not built yet` } }
     }
   }
 
@@ -1083,7 +1083,7 @@ export class ReaderService {
     const previous = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
     const { keepCopy, excludePatterns } = request
     // A later preference save cannot cancel a purge still waiting on storage.
-    const pending = previous.purgeStoredCopy || (!keepCopy && request.purgeStoredCopy)
+    const pending = previous.purgeStoredCopy === true || (!keepCopy && request.purgeStoredCopy)
     const next = { keepCopy, excludePatterns, ...(pending ? { purgeStoredCopy: true } : {}) }
     this.#setConfig({ ...this.#config, storagePolicy: next })
     try {
