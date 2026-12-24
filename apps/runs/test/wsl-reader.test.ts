@@ -647,13 +647,16 @@ describe('the app with the WSL reader', () => {
     expect(savedCodex().why).toContain('cache-write retention window not recorded for gpt-5.6-sol')
   })
 
-  it('a fresh profile whose probe finds nothing saves no source list, so the next launch probes again', async () => {
+  it('a fresh profile saves an empty list when no WSL roots exist', async () => {
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
     const h = launch(services(() => Promise.resolve([]), disk, downWsl))
     await h.service.idle()
     expect((await view(h)).sources).toEqual([])
-    expect(disk.config.length).toBe(0)
-    expect(readSourcesConfig(disk.config)).toEqual({ state: 'none' })
+    expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { sources: [] } })
+    const { root, roots } = home()
+    const again = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, downWsl))
+    await again.service.idle()
+    expect((await view(again)).sources).toEqual([])
   })
 
   it('without a WSL reader in the window, it reads the share itself', async () => {
