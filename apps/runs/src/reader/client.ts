@@ -61,6 +61,7 @@ export function readerClient(transport: Transport): ReaderClient {
     search: (params, options) => request('search', params, options),
     getProjectView: (params, options) => request('getProjectView', params, options),
     getProjectTrends: (params, options) => request('getProjectTrends', params, options),
+    getDeliveryView: (params, options) => request('getDeliveryView', params, options),
     getRecordView: (params, options) => request('getRecordView', params, options),
     getRecordSteps: (params, options) => request('getRecordSteps', params, options),
     getStepDetail: (params, options) => request('getStepDetail', params, options),

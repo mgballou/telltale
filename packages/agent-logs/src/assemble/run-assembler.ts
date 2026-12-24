@@ -19,6 +19,7 @@
  * Pure: no Node built-ins, no clock reads.
  */
 
+import { DeliveryTrace } from '../delivery/marks.js'
 import { RunAssemblyError } from '../errors.js'
 import type { AgyLogEvent } from '../events/agy.js'
 import type { ClaudeLogEvent } from '../events/claude.js'
@@ -134,6 +135,8 @@ export interface ToolCallInput {
   /** On the root's main stream: not a sidechain record, not a sub-agent file. */
   readonly main: boolean
   readonly facts: StepFacts
+  /** The folder a command starts in, when its arguments name one. */
+  readonly folder?: string
   /** For a spawn step, the key its sub-agent's `spawnKey` matches. */
   readonly spawnKey?: string
   /** An edit's change as diff text, set only when the sink `wantsDiff` (a step's detail). */
@@ -154,6 +157,8 @@ export interface RunSink {
   readonly keep: 'summary' | 'full'
   /** Asks the adapters for `ToolCallInput.diffText`; only `readStepDetail` sets it. */
   readonly wantsDiff?: boolean
+  /** Whether a result's output is read in summary mode too, for the call it answers. */
+  wantsOutput?(callId: string): boolean
   /** Any timestamped record of the session. */
   clock(session: SessionState, at: Instant): void
   /** One assistant record's usage. Records of one call merge by each column's max. */
@@ -386,6 +391,7 @@ export class RunAssembler implements RunSink {
   readonly #toolCounts = emptyToolCounts()
   readonly #files = new Set<AbsPath>()
   readonly #tools = new Set<string>()
+  readonly #delivery: DeliveryTrace
   #stepCount = 0
   #duplicateToolCalls = 0
   #orphanResults = 0
@@ -405,6 +411,7 @@ export class RunAssembler implements RunSink {
     this.#options = options
     this.keep = options.keep
     this.runner = root.file.runner
+    this.#delivery = new DeliveryTrace(this.runner)
     this.runId = runId(`${root.file.runner}:${root.head.sessionId}`)
     this.#root = newSessionState(root, true, null, null, 0)
     this.#sessions.set(this.#root.id, this.#root)
@@ -439,7 +446,11 @@ export class RunAssembler implements RunSink {
 
   /** One Claude Code event of `session`. */
   addEvent(session: SessionId, event: ClaudeLogEvent): void {
-    feedClaudeEvent(this, this.#state(session, 'claude_code'), event)
+    const state = this.#state(session, 'claude_code')
+    feedClaudeEvent(this, state, event)
+    if (!state.isRoot || event.isSidechain) return
+    if (event.kind === 'assistant') this.#delivery.turn(event.stopReason === 'end_turn' ? event.timestamp : null)
+    else if (event.kind === 'user') this.#delivery.turn(null)
   }
 
   /** One Codex event of `session`, in file order. Call `endFile` after each file. */
@@ -447,6 +458,9 @@ export class RunAssembler implements RunSink {
     const state = this.#state(session, 'codex')
     this.#codex ??= new CodexFeed()
     this.#codex.feed(this, state, event)
+    if (!state.isRoot) return
+    if (event.kind === 'task_complete') this.#delivery.turn(event.limitExceeded ? null : event.timestamp)
+    else if (event.kind === 'task_started' || event.kind === 'tool_call') this.#delivery.turn(null)
   }
 
   /** One Antigravity event of `session`, in file order. Call `endFile` after each file. */
@@ -503,6 +517,8 @@ export class RunAssembler implements RunSink {
     this.#tools.add(call.rawToolName)
     for (const file of call.facts.filesTouched) this.#files.add(file)
 
+    if (call.facts.command !== null) this.#delivery.call(session.id, call.callId, call.facts.command, call.at, call.folder ?? null)
+
     const draft: StepDraft = {
       callId: call.callId,
       apiCallId: call.apiCallId,
@@ -528,6 +544,10 @@ export class RunAssembler implements RunSink {
     if (call.category === 'Agent') this.#spawns.push(draft)
   }
 
+  wantsOutput(callId: string): boolean {
+    return this.keep === 'full' || this.#delivery.wants(callId)
+  }
+
   toolResult(_session: SessionState, result: ToolResultInput): void {
     const draft = this.#pending.get(result.callId)
     if (draft === undefined) {
@@ -536,6 +556,7 @@ export class RunAssembler implements RunSink {
       return
     }
     this.#pending.delete(result.callId)
+    this.#delivery.result(result.callId, result.isError, result.output, result.at)
     draft.endedAt = result.at
     draft.isError = result.isError
     draft.agentId = result.agentId
@@ -754,6 +775,7 @@ export class RunAssembler implements RunSink {
       costEstimate: run.costEstimate,
       filesTouched: run.filesTouched,
       toolsUsed: [...this.#tools].sort(),
+      delivery: this.#delivery.delivery(),
     }
   }
 

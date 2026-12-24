@@ -60,6 +60,7 @@ import {
   withSource,
 } from './sources'
 import { checkCompareViewRequest, compareViewOf } from './compare-view'
+import { checkDeliveryViewRequest, deliveryViewOf } from './delivery-view'
 import { checkIndexViewRequest, indexRowOf, indexViewKey, indexViewOf } from './index-view'
 import { checkProjectTrendsRequest, projectTrendsOf } from './project-trends'
 import { checkProjectViewRequest, projectViewOf } from './project-view'
@@ -1042,6 +1043,11 @@ export class ReaderService {
         const request = checkProjectTrendsRequest(params)
         if (!request.ok) return request
         return projectTrendsOf(request.value, { entries: this.#index.entries(), projects: this.#index.projects() })
+      }
+      case 'getDeliveryView': {
+        const request = checkDeliveryViewRequest(params)
+        if (!request.ok) return request
+        return deliveryViewOf(request.value, { entries: this.#index.entries() })
       }
       case 'search': {
         const request = checkSearchRequest(params)
