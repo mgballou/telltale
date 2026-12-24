@@ -1,30 +1,34 @@
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { UsageError, parseArgs } from '../args.ts'
 import { isFrameManifest, parseEvent } from '../events.ts'
 import { listChecks } from '../host.ts'
 import { isInside, isWindowsPath, toWindowsPath, toWslPath } from '../paths.ts'
 import { concatList, evenSize, parseProbe } from '../record.ts'
+import { assertDisposableProfile, prepareProfile } from '../profile.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
 describe('parseArgs', () => {
   it('reads a check and its options', () => {
-    const o = parseArgs(['smoke', '--record', '5', '--out=/tmp/x', '--no-lock', '--timeout', '10'])
+    const o = parseArgs(['smoke', '--record', '5', '--out=/tmp/x', '--profile=/mnt/d/check-profile', '--no-lock', '--timeout', '10'])
     expect(o.check).toBe('smoke')
     expect(o.recordSeconds).toBe(5)
     expect(o.out).toBe('/tmp/x')
+    expect(o.profile).toBe('/mnt/d/check-profile')
     expect(o.lock).toBe(false)
     expect(o.timeoutSeconds).toBe(10)
   })
 
   it('defaults to the lock, 30 s waits and no recording', () => {
     const o = parseArgs(['smoke'])
-    expect(o).toMatchObject({ lock: true, lockSeconds: 120, timeoutSeconds: 30, recordSeconds: null, build: false })
+    expect(o).toMatchObject({ lock: true, lockSeconds: 120, timeoutSeconds: 30, recordSeconds: null, build: false, profile: null })
   })
 
   it("passes options after the check name that it does not know to the check", () => {
@@ -38,6 +42,65 @@ describe('parseArgs', () => {
     expect(() => parseArgs(['smoke', '--record', 'abc'])).toThrow(UsageError)
     expect(() => parseArgs(['--bogus', 'smoke'])).toThrow(UsageError)
     expect(() => parseArgs(['smoke', 'files'])).toThrow(UsageError)
+  })
+})
+
+describe('disposable app-check profiles', () => {
+  it('accepts a missing or empty profile directory', () => {
+    const root = mkdtempSync(join(tmpdir(), 'runs-profile-'))
+    try {
+      const missing = join(root, 'missing')
+      const empty = join(root, 'empty')
+      mkdirSync(empty)
+      expect(() => assertDisposableProfile(missing)).not.toThrow()
+      expect(() => assertDisposableProfile(empty)).not.toThrow()
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a nonempty profile and preserves its marker', () => {
+    const root = mkdtempSync(join(tmpdir(), 'runs-profile-'))
+    try {
+      const marker = join(root, 'keep.txt')
+      writeFileSync(marker, 'existing data')
+      const prepare = vi.fn()
+      expect(() => prepareProfile(root, prepare)).toThrow(/not empty/)
+      expect(prepare).not.toHaveBeenCalled()
+      expect(readFileSync(marker, 'utf8')).toBe('existing data')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a nonempty profile through the driver entry point before launch and preserves its marker', () => {
+    const root = mkdtempSync(join(tmpdir(), 'runs-driver-profile-'))
+    const profile = join(root, 'profile')
+    const marker = join(profile, 'keep.txt')
+    const jobPath = join(root, 'job.json')
+    mkdirSync(profile)
+    writeFileSync(marker, 'existing data')
+    writeFileSync(jobPath, JSON.stringify({
+      check: 'smoke',
+      exe: join(root, 'missing-runs.exe'),
+      profile,
+      outDir: join(root, 'out'),
+      recordSeconds: null,
+      timeoutSeconds: 1,
+      keepProfile: false,
+      playwrightDir: join(root, 'missing-playwright'),
+    }))
+    try {
+      const driver = join(HERE, '..', 'driver.ts')
+      const child = spawnSync(process.execPath, ['--experimental-strip-types', driver, jobPath], { encoding: 'utf8', timeout: 15_000 })
+      expect(child.status).toBe(1)
+      const events = child.stdout.split('\n').filter(Boolean).map((line) => JSON.parse(line) as { kind: string; name?: string; error?: string })
+      expect(events).toContainEqual(expect.objectContaining({ kind: 'step', name: 'prepare the profile', error: expect.stringMatching(/not empty/) }))
+      expect(readFileSync(marker, 'utf8')).toBe('existing data')
+      expect(child.stdout).not.toContain('launch runs.exe')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })
 

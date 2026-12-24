@@ -9,6 +9,7 @@ import type { Port } from './bridge'
 import { workerBridge } from './bridge'
 import { scanFiles } from './scan-files'
 import { ReaderService } from './service'
+import type { ReaderPorts } from './service'
 import { readIncoming } from './wire'
 
 export interface WorkerClocks {
@@ -18,7 +19,8 @@ export interface WorkerClocks {
 
 const defaultClocks: WorkerClocks = { clock: () => performance.now(), now: () => Date.now() }
 
-export function runReaderWorker(port: Port, clocks: WorkerClocks = defaultClocks): ReaderService {
+/** `copies` reads the logs kept in app storage; the app's worker passes none until it writes any. */
+export function runReaderWorker(port: Port, clocks: WorkerClocks = defaultClocks, copies?: ReaderPorts['copies']): ReaderService {
   const bridge = workerBridge(port)
   const service = new ReaderService({
     files: ({ signal, mode }) => scanFiles(bridge, { signal, acrossFiles: mode === 'full' }),
@@ -43,6 +45,7 @@ export function runReaderWorker(port: Port, clocks: WorkerClocks = defaultClocks
       defaults: () => bridge.defaults(),
     },
     wsl: bridge.wsl,
+    ...(copies === undefined ? {} : { copies }),
   })
 
   port.addEventListener('message', (event) => {

@@ -125,7 +125,7 @@ describe('AppScanHost.agySummaries', () => {
     expect(host.lastAgyRead).toMatchObject({ database: 'read', copyMs: 40, copiedBytes: 4096, skippedRows: 2 })
   })
 
-  it('returns [] for a missing database or a failed command', async () => {
+  it('returns [] for a missing database, and rejects when one could not be read', async () => {
     const missing = new AppScanHost(WSL, () =>
       Promise.resolve({ ...agyReply, database: 'missing', rows: [], copiedBytes: 0 }),
     )
@@ -133,8 +133,11 @@ describe('AppScanHost.agySummaries', () => {
     expect(missing.lastAgyRead?.database).toBe('missing')
 
     const failed = new AppScanHost(WSL, () => Promise.reject(new Error('boom')))
-    expect(await failed.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).toEqual([])
+    await expect(failed.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).rejects.toThrow('could not be read')
     expect(failed.lastAgyRead).toBeNull()
+
+    const locked = new AppScanHost(WSL, () => Promise.resolve({ ...agyReply, database: 'unreadable', rows: [], reason: 'locked' }))
+    await expect(locked.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).rejects.toThrow('could not be read')
   })
 
   it('refuses a reply with an unknown database state', () => {

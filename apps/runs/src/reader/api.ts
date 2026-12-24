@@ -110,6 +110,9 @@ export interface IndexFilter {
  *  without the per-session tokens only a reprice reads. */
 export type IndexRow = Omit<ScanIndexEntry, 'fileFingerprints' | 'filesTouched' | 'toolsUsed' | 'tokens' | 'models' | 'tokensBySession'>
 
+/** A run `search` lists: the Index's row without its log path. */
+export type SearchRow = Omit<IndexRow, 'rootFilePath'>
+
 /** A run on a galaxy, shown or faded. Hidden runs ship too, so a filter fades them in place. */
 export interface GalaxyRun { readonly row: IndexRow; readonly visible: boolean }
 
@@ -172,7 +175,7 @@ export interface SearchRequest extends QueryScope {
 
 export interface SearchResult {
   readonly query: string
-  readonly runs: readonly IndexRow[]             // best `limit` matches: title, project name, model
+  readonly runs: readonly SearchRow[]            // best `limit` matches: title, project name, model
   readonly matchedRunIds: readonly RunId[]       // every match, for galaxy rings
   readonly matchedByDay: readonly { readonly date: Instant; readonly count: number }[]  // for TimeStrip rings
   readonly files: readonly SearchFileHit[]       // against ScanIndexEntry.filesTouched

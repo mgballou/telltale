@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { AgySummaryRow } from '../src/agy-head.js'
 import type { AbsPath, Instant, RunId } from '../src/primitives.js'
-import { absPath, instant, runId, sourceId } from '../src/primitives.js'
+import { absPath, dollars, instant, runId, sourceId } from '../src/primitives.js'
 import { PRICES_VERSION } from '../src/pricing.js'
 import type { ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate } from '../src/scan-index.js'
 import { SCAN_INDEX_FORMAT, ScanIndex, scanIndexSnapshotOf } from '../src/scan-index.js'
@@ -43,6 +43,7 @@ const claudeSubFile = absPath(
 const worktreeFile = absPath(`${CLAUDE_ROOT}/${WT_SLUG}/00000000-0000-4000-8000-000000000201.jsonl`)
 const codexDir = `${CODEX_ROOT}/2026/11/20`
 const codexRootFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-00-00000000-0000-4000-8000-0000000000d1.jsonl`)
+const fixtureCodexRootFile = join(FIXTURES, 'codex', '2026', '11', '20', 'rollout-2026-11-20T10-00-00-00000000-0000-4000-8000-0000000000d1.jsonl')
 const codexSubFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-07-00000000-0000-4000-8000-0000000000d2.jsonl`)
 
 const AGY_ROWS: readonly AgySummaryRow[] = [
@@ -142,9 +143,9 @@ const update = (
   index: ScanIndex,
   files: MemoryFileAccess,
   h: ScanHost,
-  extra: { mode?: 'incremental' | 'full'; signal?: AbortSignal; onProgress?: (p: ScanProgress) => void; clock?: () => number } = {},
+  extra: { mode?: 'incremental' | 'full'; verifyCopyContents?: boolean; signal?: AbortSignal; onProgress?: (p: ScanProgress) => void; clock?: () => number } = {},
 ): Promise<ScanUpdate> =>
-  index.update(files, h, SOURCES, { now: T0, mode: extra.mode ?? 'incremental', ...extra })
+  index.update(files, h, SOURCES, { now: T0, mode: extra.mode ?? 'incremental', verifyCopyContents: false, ...extra })
 
 /** Paths read since `mark`, each once. */
 const readSince = (files: MemoryFileAccess, mark: number): readonly string[] =>
@@ -245,7 +246,8 @@ describe('ScanIndex: a second scan', () => {
     expect(result.removedRunIds).toEqual([])
     expect(index.entries()).toEqual(before)
     expect(h.gitCalls).toHaveLength(2)
-    expect(h.agyCalls).toHaveLength(1)
+    // An agy session's folder is not in its transcript, so each scan asks for the rows.
+    expect(h.agyCalls).toHaveLength(2)
   })
 
   it('reads no file body when nothing changed, from a saved snapshot', async () => {
@@ -260,13 +262,52 @@ describe('ScanIndex: a second scan', () => {
     const result = await update(second, files, h)
     expect(files.reads.length - mark).toBe(0)
     expect(h.gitCalls).toEqual([])
-    expect(h.agyCalls).toEqual([])
+    expect(h.agyCalls).toHaveLength(1)
     expect(result.changedRunIds).toEqual([])
     expect(second.entries()).toEqual(first.entries())
     expect(second.projects()).toEqual(first.projects())
   })
 
-  it('reads an appended file from its offset, and the entry matches a fresh scan', async () => {
+  it('reads an appended file from its offset on a metadata-only scan, and the entry matches a fresh scan', async () => {
+    const files = tree()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const offset = index.entry(CODEX_RUN)?.fileFingerprints[0]?.byteOffset ?? -1
+    expect(offset).toBeGreaterThan(0)
+
+    // Twice, so the second resume goes on from the first.
+    for (const [i, at] of [later(1000), later(2000)].entries()) {
+      files.append(codexRootFile, CODEX_LINE, at)
+      const mark = files.reads.length
+      const result = await update(index, files, host())
+      expect(readSince(files, mark)).toEqual([codexRootFile])
+      for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset + i * CODEX_LINE.length)
+      expect(result.changedRunIds).toEqual([CODEX_RUN])
+    }
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host())
+    expect(index.entry(CODEX_RUN)).toEqual(fresh.entry(CODEX_RUN))
+    expect(index.logFilesOf(CODEX_RUN)).toEqual(fresh.logFilesOf(CODEX_RUN))
+  })
+
+  it('reads an appended Claude Code sub-agent file from its offset on a metadata-only scan', async () => {
+    const files = tree()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const offset = index.entry(CLAUDE_MAIN)?.fileFingerprints.find((f) => f.path === claudeSubFile)?.byteOffset ?? -1
+    files.append(
+      claudeSubFile,
+      claudeLine('00000000-0000-4000-8000-000000000101', '00000000-0000-4000-9000-000000000099', '2026-11-20T09:03:30.000Z'),
+      later(1000),
+    )
+    const mark = files.reads.length
+    await update(index, files, host())
+    expect(readSince(files, mark)).toEqual([claudeSubFile])
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    expect(index.entry(CLAUDE_MAIN)).toEqual(await freshEntry(files, CLAUDE_MAIN))
+  })
+
+  it('re-reads a run from the start when a file grew before a copy scan, and the entry matches a fresh scan', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
@@ -275,10 +316,15 @@ describe('ScanIndex: a second scan', () => {
 
     files.append(codexRootFile, CODEX_LINE, later(1000))
     const mark = files.reads.length
-    const result = await update(index, files, host())
+    const result = await update(index, files, host(), { verifyCopyContents: true })
 
-    expect(readSince(files, mark)).toEqual([codexRootFile])
-    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    // The copy scan reads every log to check it, so this names the run's own files.
+    expect(readSince(files, mark).filter((path) => path.startsWith(codexDir))).toEqual([
+      codexRootFile,
+      codexSubFile,
+      absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`),
+    ])
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBe(0)
     expect(result.changedRunIds).toEqual([CODEX_RUN])
     const entry = index.entry(CODEX_RUN)
     expect(entry?.fileFingerprints[0]?.byteOffset).toBe(offset + CODEX_LINE.length)
@@ -286,12 +332,37 @@ describe('ScanIndex: a second scan', () => {
     expect(entry).toEqual(await freshEntry(files, CODEX_RUN))
   })
 
-  it('reads an appended Claude Code sub-agent file from its offset, and the entry matches a fresh scan', async () => {
+  it('keeps cache writes from an equal-total legacy row appended after a warm scan', async () => {
+    const files = tree()
+    const legacyFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`)
+    const sourceText = readFileSync(join(FIXTURES, 'codex', '2026', '11', '20', legacyFile.split('/').at(-1) ?? ''), 'utf8')
+      .replaceAll('gpt-6-luna', 'gpt-5.6-sol')
+    const duplicate = sourceText.split('\n').find((line) => line.includes('"type":"token_count"') && line.includes('"total_tokens":6290'))
+    if (duplicate === undefined) throw new Error('missing legacy usage row')
+    files.put(legacyFile, sourceText.replace(duplicate, duplicate
+      .replaceAll('"cached_input_tokens":2000,', '')
+      .replaceAll('"cache_write_input_tokens":0,', '')), T0)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    const appended = duplicate
+      .replaceAll('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+      .replace('"timestamp":"2026-11-20T10:00:34.000Z"', '"timestamp":"2026-11-20T10:00:35.000Z"') + '\n'
+    files.append(legacyFile, appended, later(1000))
+
+    await update(index, files, host())
+    const incremental = index.entry(CODEX_RUN)
+    const fresh = await freshEntry(files, CODEX_RUN)
+    expect(incremental).toEqual(fresh)
+    expect(incremental?.tokensBySession.flat(1).some((part) => (part.tokens.cacheWriteUnknownTokens ?? 0) > 0)).toBe(true)
+    expect(incremental?.costEstimate).toMatchObject({ kind: 'unpriced', why: 'cache-write retention window not recorded for gpt-5.6-sol' })
+  })
+
+  it('reassembles a Claude run when a sub-agent file grew before a copy scan, and the entry matches a fresh scan', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
     const before = index.entry(CLAUDE_MAIN)
-    const offset = before?.fileFingerprints.find((f) => f.path === claudeSubFile)?.byteOffset ?? -1
 
     files.append(
       claudeSubFile,
@@ -299,10 +370,11 @@ describe('ScanIndex: a second scan', () => {
       later(1000),
     )
     const mark = files.reads.length
-    await update(index, files, host())
+    await update(index, files, host(), { verifyCopyContents: true })
 
-    expect(readSince(files, mark)).toEqual([claudeSubFile])
-    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    expect(readSince(files, mark)).toContain(claudeRootFile)
+    expect(readSince(files, mark)).toContain(claudeSubFile)
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBe(0)
     const after = index.entry(CLAUDE_MAIN)
     expect(after?.tokensTotal).toBeGreaterThan(before?.tokensTotal ?? 0)
     expect(after).toEqual(await freshEntry(files, CLAUDE_MAIN))
@@ -436,7 +508,74 @@ describe('scanIndexSnapshotOf', () => {
 })
 
 describe('ScanIndex: repricing', () => {
-  it('reprices every entry from tokensBySession when PRICES_VERSION changed, reading no file', async () => {
+  it.each(['priced', 'unpriced'] as const)('keeps a pending Codex rescan across a partial upgrade and reload with %s old cost', async (oldCostKind) => {
+    const files = tree()
+    const original = readFileSync(fixtureCodexRootFile, 'utf8')
+    files.put(codexRootFile, original
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => line.includes('"response_id":"resp-d1-2"')
+        ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+        : line)
+      .join('\n'))
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const saved = roundTrip(first.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((entry) => ({
+        ...entry,
+        ...(entry.runId === CODEX_RUN && oldCostKind === 'priced'
+          ? { costEstimate: { kind: 'priced' as const, dollars: dollars(0.01), priceTableVersion: '2026-01-01' } }
+          : {}),
+        tokensBySession: entry.tokensBySession.map((session) => session.map((part) => {
+          const unknown = part.tokens.cacheWriteUnknownTokens ?? 0
+          if (unknown === 0) return part
+          const tokens = { ...part.tokens, inputTokens: part.tokens.inputTokens + unknown }
+          delete tokens.cacheWriteUnknownTokens
+          return { ...part, tokens }
+        })),
+      })),
+    }
+    const upgraded = ScanIndex.fromSnapshot(stale)
+    const claude = SOURCES.filter((item) => item.runner === 'claude_code')
+    await upgraded.update(files, host(), claude, { now: T0, mode: 'incremental' })
+    expect(upgraded.entry(CODEX_RUN)?.costEstimate.kind).not.toBe('priced')
+    expect(upgraded.snapshot().entries.find((entry) => entry.runId === CODEX_RUN)?.costEstimate.kind).not.toBe('priced')
+
+    const relaunched = ScanIndex.fromSnapshot(roundTrip(upgraded.snapshot()))
+    const mark = files.reads.length
+    await update(relaunched, files, host())
+    expect(readSince(files, mark)).toContain(codexRootFile)
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host(), { mode: 'full' })
+    expect(relaunched.entry(CODEX_RUN)?.tokensBySession).toEqual(fresh.entry(CODEX_RUN)?.tokensBySession)
+    expect(relaunched.entry(CODEX_RUN)?.costEstimate).toEqual(fresh.entry(CODEX_RUN)?.costEstimate)
+    expect(relaunched.entry(CODEX_RUN)?.costEstimate).toMatchObject({
+      kind: 'unpriced',
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
+  })
+
+  it('removes a Codex run whose root disappeared during its first upgrade scan', async () => {
+    const files = tree()
+    files.remove(codexSubFile)
+    files.remove(absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`))
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const saved = roundTrip(first.snapshot())
+    const stale: ScanIndexSnapshot = { ...saved, pricesVersion: '2026-01-01' }
+    const upgraded = ScanIndex.fromSnapshot(stale)
+    files.remove(codexRootFile)
+
+    const result = await update(upgraded, files, host())
+    expect(result.removedRunIds).toContain(CODEX_RUN)
+    expect(upgraded.entry(CODEX_RUN)).toBeNull()
+    expect(upgraded.snapshot().entries.map((entry) => entry.runId)).not.toContain(CODEX_RUN)
+  })
+
+  it('reprices stale entries and rereads Codex files for token-accounting migrations', async () => {
     const files = tree()
     const first = ScanIndex.fromSnapshot(null)
     await update(first, files, host())
@@ -456,13 +595,61 @@ describe('ScanIndex: repricing', () => {
     for (const entry of second.entries()) {
       const was = first.entry(entry.runId)?.costEstimate
       const now = entry.costEstimate
-      expect(now.kind).toBe(was?.kind)
+      expect(now.kind).toBe(entry.runner === 'codex' ? 'unmeasured' : was?.kind)
       expect(now.priceTableVersion).toBe(PRICES_VERSION)
       if (now.kind === 'priced' && was?.kind === 'priced') expect(now.dollars).toBeCloseTo(was.dollars, 9)
     }
     await update(second, files, host())
-    expect(files.reads.length - mark).toBe(0)
+    const reread = readSince(files, mark)
+    expect(reread).toContain(codexRootFile)
+    expect(reread.every((path) => path.startsWith(codexDir))).toBe(true)
+    expect(second.entry(CODEX_RUN)?.costEstimate).toEqual(first.entry(CODEX_RUN)?.costEstimate)
     expect(ScanIndex.fromSnapshot(saved).repricedOnLoad).toBe(0)
+  })
+
+  it('re-reads legacy Codex entries whose index cannot record cache-write retention', async () => {
+    const files = tree()
+    const original = readFileSync(fixtureCodexRootFile, 'utf8')
+    const withWrites = original
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => {
+        if (!line.includes('"response_id":"resp-d1-2"')) return line
+        return line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+      })
+      .join('\n')
+    files.put(codexRootFile, withWrites)
+
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const saved = roundTrip(first.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((entry) => ({
+        ...entry,
+        tokensBySession: entry.tokensBySession.map((session) =>
+          session.map((part) => {
+            const unknown = part.tokens.cacheWriteUnknownTokens ?? 0
+            if (unknown === 0) return part
+            const tokens = { ...part.tokens, inputTokens: part.tokens.inputTokens + unknown }
+            delete tokens.cacheWriteUnknownTokens
+            return { ...part, tokens }
+          }),
+        ),
+      })),
+    }
+
+    const mark = files.reads.length
+    const incremental = ScanIndex.fromSnapshot(stale)
+    await update(incremental, files, host(), { mode: 'incremental' })
+    expect(readSince(files, mark)).toContain(codexRootFile)
+    expect(incremental.entry(CODEX_RUN)?.tokensBySession).toEqual(first.entry(CODEX_RUN)?.tokensBySession)
+    expect(incremental.entry(CODEX_RUN)?.costEstimate).toEqual(first.entry(CODEX_RUN)?.costEstimate)
+    expect(incremental.entry(CODEX_RUN)?.costEstimate).toMatchObject({
+      kind: 'unpriced',
+      why: 'cache-write retention window not recorded for gpt-5.6-sol',
+    })
   })
 })
 
@@ -556,13 +743,13 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     expect(loaded.snapshot().layout).toEqual(old.layout)
   })
 
-  it('keeps format-2 entries without rescanning them', async () => {
+  it('keeps current-format entries without rescanning them', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(2)
+    expect(SCAN_INDEX_FORMAT).toBe(7)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())
@@ -702,7 +889,7 @@ describe('ScanIndex: sources', () => {
 
     const rest = SOURCES.filter((s) => s.runner !== 'claude_code')
     const mark = files.reads.length
-    await index.update(files, host(), rest, { now: T0, mode: 'incremental' })
+    await index.update(files, host(), rest, { now: T0, mode: 'incremental', verifyCopyContents: false })
     expect(index.entries()).toHaveLength(2)
     expect(readSince(files, mark)).toEqual([])
     expect(index.removeSource(sourceId('claude-local')).removedRunIds).toEqual([])
@@ -735,7 +922,7 @@ describe('ScanIndex: adoptSources (the WSL reader)', () => {
     // The other reader's index: Claude Code only, where the worktree run has since gone.
     files.remove(worktreeFile)
     const other = ScanIndex.fromSnapshot(null)
-    await other.update(files, host(), SOURCES.filter((s) => s.id === CLAUDE), { now: T0, mode: 'incremental' })
+    await other.update(files, host(), SOURCES.filter((s) => s.id === CLAUDE), { now: T0, mode: 'incremental', verifyCopyContents: false })
 
     const adopted = app.adoptSources(roundTrip(other.snapshot()), [CLAUDE])
     expect(adopted.removedRunIds).toEqual([CLAUDE_WT])
@@ -779,6 +966,91 @@ describe('ScanIndex: adoptSources (the WSL reader)', () => {
     const after = await update(app, files, host())
     expect(readSince(files, mark)).toEqual([])
     expect(after.changedRunIds).toEqual([])
+  })
+
+  /** The fixture tree with a positive-write Sol root, and the index an older reader saved of it: writes inside input, run priced. */
+  async function olderReader(): Promise<{ readonly files: MemoryFileAccess; readonly stale: ScanIndexSnapshot }> {
+    const files = tree()
+    files.put(codexRootFile, readFileSync(fixtureCodexRootFile, 'utf8')
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => line.includes('"response_id":"resp-d1-2"')
+        ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+        : line)
+      .join('\n'))
+    const reader = ScanIndex.fromSnapshot(null)
+    await update(reader, files, host())
+    const saved = roundTrip(reader.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((entry) => ({
+        ...entry,
+        costEstimate: { kind: 'priced' as const, dollars: dollars(0.01), priceTableVersion: '2026-01-01' },
+        tokensBySession: entry.tokensBySession.map((session) => session.map((part) => {
+          const { cacheWriteUnknownTokens = 0, ...tokens } = part.tokens
+          return { ...part, tokens: { ...tokens, inputTokens: tokens.inputTokens + cacheWriteUnknownTokens } }
+        })),
+      })),
+    }
+    return { files, stale }
+  }
+
+  const PENDING = { kind: 'unmeasured', priceTableVersion: PRICES_VERSION, why: 'Codex usage rescan pending after pricing migration' }
+  const codexWaiting = (snapshot: ScanIndexSnapshot): number => snapshot.waiting.filter((w) => w.runId === CODEX_RUN).length
+
+  it.each(['an empty index', 'an entry already pending'] as const)('adopts an older Codex index over %s as pending, and the next update rereads it', async (over) => {
+    const { files, stale } = await olderReader()
+    const app = ScanIndex.fromSnapshot(over === 'an empty index' ? null : stale)
+    const adopted = app.adoptSources(roundTrip(stale), SOURCES.map((s) => s.id))
+    expect(adopted.changedRunIds.includes(CODEX_RUN)).toBe(over === 'an empty index')
+
+    // The same rule as loading that snapshot: Codex waits, every other runner is repriced.
+    expect(app.entry(CODEX_RUN)?.costEstimate).toEqual(PENDING)
+    expect(app.entries()).toEqual(ScanIndex.fromSnapshot(stale).entries())
+    expect(app.entry(CLAUDE_MAIN)?.costEstimate.kind).toBe('priced')
+    const saved = roundTrip(app.snapshot())
+    expect(saved.entries.find((e) => e.runId === CODEX_RUN)?.costEstimate).toEqual(PENDING)
+    expect(codexWaiting(saved)).toBe(3)
+
+    const fresh = await freshEntry(files, CODEX_RUN)
+    for (const index of [app, ScanIndex.fromSnapshot(saved)]) {
+      const mark = files.reads.length
+      await update(index, files, host())
+      const reread = readSince(files, mark)
+      expect(reread).toContain(codexRootFile)
+      expect(reread.every((path) => path.startsWith(codexDir))).toBe(true)
+      expect(index.entry(CODEX_RUN)).toEqual(fresh)
+      expect(index.entry(CODEX_RUN)?.costEstimate).toMatchObject({
+        kind: 'unpriced',
+        why: 'cache-write retention window not recorded for gpt-5.6-sol',
+      })
+      expect(codexWaiting(index.snapshot())).toBe(0)
+    }
+  })
+
+  it('keeps the pending markers of an adopted snapshot that was upgraded but not yet reread', async () => {
+    const { files, stale } = await olderReader()
+    // The other reader loaded the old index, was stopped before Codex, and saved at the current prices.
+    const upgraded = roundTrip(ScanIndex.fromSnapshot(stale).snapshot())
+    expect(upgraded.pricesVersion).toBe(PRICES_VERSION)
+
+    const app = ScanIndex.fromSnapshot(null)
+    app.adoptSources(upgraded, [CODEX])
+    expect(app.entry(CODEX_RUN)?.costEstimate).toEqual(PENDING)
+    expect(codexWaiting(app.snapshot())).toBe(3)
+    await update(app, files, host())
+    expect(app.entry(CODEX_RUN)).toEqual(await freshEntry(files, CODEX_RUN))
+  })
+
+  it('removes an adopted pending run whose root is gone by the next update', async () => {
+    const { files, stale } = await olderReader()
+    const app = ScanIndex.fromSnapshot(null)
+    app.adoptSources(stale, [CODEX])
+    files.remove(codexRootFile)
+    const result = await update(app, files, host())
+    expect(result.removedRunIds).toEqual([CODEX_RUN])
+    expect(app.snapshot().entries.map((e) => e.runId)).not.toContain(CODEX_RUN)
   })
 })
 

@@ -10,7 +10,9 @@ import { describe, expect, it } from 'vitest'
 
 import type { AgySummaryRow } from '../src/agy-head.js'
 import {
+  agyFoldersOf,
   agyHistoryCwds,
+  agyHistoryFolders,
   agyLogPathOf,
   agySummariesById,
   compareAgyHeads,
@@ -209,6 +211,33 @@ describe('agyHistoryCwds', () => {
       '',
     ])
     expect([...cwds]).toEqual([[LOOSE, '/home/dev/first']])
+  })
+})
+
+describe('agyHistoryFolders', () => {
+  it('keeps every folder, earliest first, and says when one could not be read', () => {
+    const folders = agyHistoryFolders([
+      line({ timestamp: 2, workspace: '/home/dev/later', conversationId: LOOSE }),
+      line({ workspace: '/home/dev/no-time', conversationId: LOOSE }),
+      line({ timestamp: 1, workspace: '/home/dev/first', conversationId: LOOSE }),
+      line({ timestamp: 3, workspace: '/home/dev/first', conversationId: LOOSE }),
+      line({ timestamp: 1, workspace: 'relative', conversationId: CHILD }),
+      `{"conversationId":"${ROOT}","workspace":"/home/dev/cut`,
+    ])
+    expect(folders.get(sessionId(LOOSE))).toEqual({ cwds: ['/home/dev/first', '/home/dev/later', '/home/dev/no-time'], unread: false })
+    expect(folders.get(sessionId(CHILD))).toEqual({ cwds: [], unread: true })
+    expect(folders.get(sessionId(ROOT))).toEqual({ cwds: [], unread: true })
+  })
+})
+
+describe('agyFoldersOf', () => {
+  it('joins the row to history, and does not let history stand in for a row with no folder', () => {
+    const history = { cwds: [absPath('/home/dev/b')], unread: false }
+    const row = { ...rootRow, workspaceUris: ['file:///home/dev/a', 'file:///home/dev/b'] }
+    expect(agyFoldersOf(row, history)).toEqual({ cwds: ['/home/dev/a', '/home/dev/b'], unread: false })
+    expect(agyFoldersOf({ ...rootRow, workspaceUris: [] }, history)).toEqual({ cwds: ['/home/dev/b'], unread: true })
+    expect(agyFoldersOf(null, history)).toEqual(history)
+    expect(agyFoldersOf(null, undefined)).toEqual({ cwds: [], unread: false })
   })
 })
 
