@@ -37,7 +37,9 @@
  * the rule. A snapshot without a `layout` (an older one) has its projects placed on load.
  *
  * **Repricing.** A snapshot written under another `PRICES_VERSION` is
- * repriced on load from each entry's `tokensBySession`, without a file read.
+ * repriced on load or adoption from each entry's `tokensBySession`. Codex entries are
+ * marked for a rescan because older token summaries do not record the cache
+ * write bucket; other runners can be repriced without rereading their files.
  * Each model's tokens are priced at the run's `startedAt`, so a run that
  * spans a dated rate change (`pricing.ts`, `changes`) is priced at the rate
  * in force when it started.
@@ -729,23 +731,52 @@ export class ScanIndex {
     for (const [id, slot] of placeGalaxies(placed, fresh)) this.#layout.set(id, slot)
   }
 
-  #load(snapshot: ScanIndexSnapshot): void {
+  /**
+   * Takes the entries, files and waiting files of sources `wanted` (every source when
+   * null) from `snapshot`, and returns the entries as taken. Load and adoption both come
+   * through here, so a snapshot of older prices migrates the same way in each: a Codex
+   * entry turns unmeasured with its files waiting for a reread, every other entry is
+   * repriced, and a file that was waiting still waits.
+   */
+  #takeRows(snapshot: ScanIndexSnapshot, wanted: ReadonlySet<SourceId> | null): readonly ScanIndexEntry[] {
     const logs = new Map(snapshot.files.map((f) => [f.path, f]))
     const reprice = snapshot.pricesVersion !== PRICES_VERSION
+    const taken: ScanIndexEntry[] = []
     for (const stored of snapshot.entries) {
-      const entry = reprice ? repriced(stored) : stored
-      if (reprice) this.#repriced += 1
+      if (wanted?.has(stored.sourceId) === false) continue
+      const requiresUsageRescan = reprice && stored.runner === 'codex'
+      const entry = requiresUsageRescan ? rescanPending(stored) : reprice ? repriced(stored) : stored
+      taken.push(entry)
       this.#entries.set(entry.runId, entry)
       for (const fp of entry.fileFingerprints) {
         const log = logs.get(fp.path) ?? logOfFingerprint(fp, entry)
-        this.#files.set(fp.path, { log, run: entry.runId, isRoot: fp.path === entry.rootFilePath, indexed: true })
+        this.#files.set(fp.path, {
+          log,
+          run: entry.runId,
+          isRoot: fp.path === entry.rootFilePath,
+          indexed: !requiresUsageRescan,
+        })
       }
     }
     for (const wait of snapshot.waiting) {
       const log = logs.get(wait.path)
-      if (log === undefined || this.#files.has(wait.path)) continue
-      this.#files.set(wait.path, { log, run: wait.runId, isRoot: false, indexed: false })
+      if (log === undefined || wanted?.has(log.sourceId) === false) continue
+      const existing = this.#files.get(wait.path)
+      // A file another source of this index holds stays that source's.
+      if (existing !== undefined && wanted?.has(existing.log.sourceId) === false) continue
+      this.#files.set(wait.path, {
+        log,
+        run: wait.runId ?? existing?.run ?? null,
+        isRoot: existing?.isRoot ?? false,
+        indexed: false,
+      })
     }
+    return taken
+  }
+
+  #load(snapshot: ScanIndexSnapshot): void {
+    const taken = this.#takeRows(snapshot, null)
+    if (snapshot.pricesVersion !== PRICES_VERSION) this.#repriced = taken.length
     for (const p of snapshot.projects) {
       this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
       for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
@@ -887,7 +918,8 @@ export class ScanIndex {
    * index holds for them; every other source stays as it is. Another reader scanned
    * those sources (the app's WSL reader writes such a snapshot), so this reads no file.
    * Rows of other sources in `snapshot` are ignored. A snapshot of another `format`
-   * holds nothing usable and changes nothing. Projects merge: a cwd takes the
+   * holds nothing usable and changes nothing. One of older prices migrates as on load:
+   * its Codex runs are unmeasured until a scan rereads them. Projects merge: a cwd takes the
    * snapshot's answer, and a project keeps the cwds it already knew.
    */
   adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[]): ScanUpdate {
@@ -903,24 +935,7 @@ export class ScanIndex {
       this.#warm.delete(id)
     }
 
-    const reprice = snapshot.pricesVersion !== PRICES_VERSION
-    const logs = new Map(snapshot.files.map((f) => [f.path, f]))
-    const after = new Map<RunId, ScanIndexEntry>()
-    for (const stored of snapshot.entries) {
-      if (!wanted.has(stored.sourceId)) continue
-      const entry = reprice ? repriced(stored) : stored
-      after.set(entry.runId, entry)
-      this.#entries.set(entry.runId, entry)
-      for (const fp of entry.fileFingerprints) {
-        const log = logs.get(fp.path) ?? logOfFingerprint(fp, entry)
-        this.#files.set(fp.path, { log, run: entry.runId, isRoot: fp.path === entry.rootFilePath, indexed: true })
-      }
-    }
-    for (const wait of snapshot.waiting) {
-      const log = logs.get(wait.path)
-      if (log === undefined || !wanted.has(log.sourceId) || this.#files.has(wait.path)) continue
-      this.#files.set(wait.path, { log, run: wait.runId, isRoot: false, indexed: false })
-    }
+    const after = new Map(this.#takeRows(snapshot, wanted).map((entry) => [entry.runId, entry]))
     for (const p of snapshot.projects) {
       const known = this.#projects.get(p.id)
       if (known === undefined) {
@@ -1067,6 +1082,16 @@ function repriced(entry: ScanIndexEntry): ScanIndexEntry {
   return { ...entry, costEstimate: sumCostEstimates(sessions) }
 }
 
+/** A Codex entry of older prices: its token summary may lack the cache-write bucket, so it has no cost until its files are reread. */
+const rescanPending = (entry: ScanIndexEntry): ScanIndexEntry => ({
+  ...entry,
+  costEstimate: {
+    kind: 'unmeasured',
+    priceTableVersion: PRICES_VERSION,
+    why: 'Codex usage rescan pending after pricing migration',
+  },
+})
+
 /** A `LogFile` rebuilt from an entry's fingerprint when the snapshot's `files` lacks it. */
 const logOfFingerprint = (fp: FileFingerprint, entry: ScanIndexEntry): LogFile => ({
   path: fp.path,
@@ -1184,12 +1209,13 @@ class SourceScan {
       if (state.log.sourceId !== this.source.id) continue
       if (this.#stats.has(path) || unreadable.has(path)) continue
       files.delete(path)
-      if (!state.indexed || state.run === null || !entries.has(state.run)) continue
-      if (state.isRoot) this.#removeRun(state.run)
-      else {
-        dirty.add(state.run)
-        cold.add(state.run)
+      if (state.isRoot && state.run !== null && entries.has(state.run)) {
+        this.#removeRun(state.run)
+        continue
       }
+      if (!state.indexed || state.run === null || !entries.has(state.run)) continue
+      dirty.add(state.run)
+      cold.add(state.run)
     }
 
     /* new files, and files still waiting for a root: read their heads */
