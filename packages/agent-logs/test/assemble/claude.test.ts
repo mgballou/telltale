@@ -368,6 +368,7 @@ describe('a run that one prompt keeps alive', () => {
           byteOffset: 0,
           isSubAgentFile: false,
           cwds: [],
+          hasUnreadCwd: false,
           metaBytes: 0,
           metaMtimeMs: null,
           metaDigest: null,

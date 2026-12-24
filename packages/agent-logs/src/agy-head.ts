@@ -15,7 +15,7 @@
  * this file is the pure half.
  *
  * - `cwd` is `workspace_uris[0]` with `file://` stripped. The rest of the list
- *   stays on the row for worktree folding.
+ *   stays on the row for worktree folding, and `agyFoldersOf` gives never-copy all of it.
  * - **With no row**, `cwd` comes from `history.jsonl`, and only from a line
  *   that names the session's `conversationId`. Otherwise it is absent. It is
  *   never read out of the prose in `content`.
@@ -26,6 +26,7 @@
  * Written new; see `./head.ts` for what it follows.
  */
 
+import type { NamedFolders } from './events/folders.js'
 import type { FileAccess } from './file-access.js'
 import type { Fact, HeadFile, HeadReader, HeadStop, JsonRecord, Lineage, SessionHead } from './head.js'
 import {
@@ -130,32 +131,74 @@ export function pathOfFileUri(uri: string): AbsPath | null {
 
 /* --------------------------------------------------------------- history -- */
 
+/** By session, the folders `history.jsonl` names for it, the earliest `timestamp` first. */
+export type AgyHistory = ReadonlyMap<SessionId, NamedFolders>
+
+const SESSION_IDS = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi
+
 /**
- * `cwd` by session from the lines of `<agy root>/history.jsonl`, for sessions
- * with no database row. Only lines that name a `conversationId` and carry an
- * absolute `workspace` count; for a session named on several lines, the
- * earliest `timestamp` wins.
+ * Every folder the lines of `<agy root>/history.jsonl` name for a session. Only lines that
+ * name a `conversationId` count. A `workspace` that is no absolute path, and a broken line
+ * that holds a session's id, mark that session `unread`.
  */
-export function agyHistoryCwds(lines: Iterable<string>): ReadonlyMap<SessionId, AbsPath> {
-  const found = new Map<SessionId, { readonly cwd: AbsPath; readonly at: number }>()
+export function agyHistoryFolders(lines: Iterable<string>): AgyHistory {
+  interface Named { readonly cwd: AbsPath; readonly at: number }
+  const found = new Map<SessionId, { readonly named: Named[]; unread: boolean }>()
+  const of = (id: SessionId): { readonly named: Named[]; unread: boolean } => {
+    const held = found.get(id) ?? { named: [], unread: false }
+    found.set(id, held)
+    return held
+  }
   for (const line of lines) {
     if (line.trim().length === 0) continue
     let parsed: unknown
     try {
       parsed = JSON.parse(line)
     } catch {
+      for (const [text] of line.matchAll(SESSION_IDS)) {
+        const id = sessionIdOrNull(text)
+        if (id !== null) of(id).unread = true
+      }
       continue
     }
     if (!isRecord(parsed)) continue
     const id = sessionIdOrNull(parsed['conversationId'])
     const workspace = parsed['workspace']
-    if (id === null || typeof workspace !== 'string' || !isAbsolutePath(workspace)) continue
+    if (id === null || workspace === undefined || workspace === null || workspace === '') continue
+    if (typeof workspace !== 'string' || !isAbsolutePath(workspace)) {
+      of(id).unread = true
+      continue
+    }
     const stamp = parsed['timestamp']
     const at = typeof stamp === 'number' && Number.isFinite(stamp) ? stamp : Number.POSITIVE_INFINITY
-    const held = found.get(id)
-    if (held === undefined || at < held.at) found.set(id, { cwd: absPath(workspace), at })
+    of(id).named.push({ cwd: absPath(workspace), at })
   }
-  return new Map([...found].map(([id, { cwd }]) => [id, cwd]))
+  return new Map(
+    [...found].map(([id, { named, unread }]) => {
+      const inOrder = named.sort((a, b) => (a.at === b.at ? 0 : a.at < b.at ? -1 : 1))
+      return [id, { cwds: [...new Set(inOrder.map((n) => n.cwd))], unread }]
+    }),
+  )
+}
+
+/** Each session's earliest folder: the head's `cwd` for a session with no database row. */
+export const agyFirstCwds = (history: AgyHistory): ReadonlyMap<SessionId, AbsPath> =>
+  new Map([...history].flatMap(([id, { cwds: [first] }]) => (first === undefined ? [] : [[id, first] as const])))
+
+/** `agyFirstCwds` from the lines of `<agy root>/history.jsonl`. */
+export const agyHistoryCwds = (lines: Iterable<string>): ReadonlyMap<SessionId, AbsPath> => agyFirstCwds(agyHistoryFolders(lines))
+
+/**
+ * Every folder an `agy` session names, its head's `cwd` first: all of its row's
+ * `workspace_uris`, then those of `history.jsonl`. A row with no folder, or with a URI that is
+ * not a path, leaves `unread` set: history alone cannot stand in for it.
+ */
+export function agyFoldersOf(row: AgySummaryRow | null, history: NamedFolders | undefined): NamedFolders {
+  const paths = (row?.workspaceUris ?? []).map(pathOfFileUri)
+  return {
+    cwds: [...new Set([...paths.filter((path) => path !== null), ...(history?.cwds ?? [])])],
+    unread: (row !== null && paths.length === 0) || paths.includes(null) || history?.unread === true,
+  }
 }
 
 /* ----------------------------------------------------------------- paths -- */

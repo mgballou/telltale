@@ -46,6 +46,7 @@ export async function codexSessionFile(
       byteOffset: 0,
       isSubAgentFile: head.head.lineage.kind === 'sub-agent',
       cwds: head.head.cwd.kind === 'read' ? [head.head.cwd.value] : [],
+      hasUnreadCwd: false,
       metaBytes: 0,
       metaMtimeMs: null,
       metaDigest: null,

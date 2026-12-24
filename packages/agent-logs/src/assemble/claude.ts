@@ -14,6 +14,8 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import { claudeLogPathOf, claudeMetaPathOf, readClaudeHeadFile } from '../claude-head.js'
 import type { EventTally } from '../events/common.js'
 import { parseClaudeLine } from '../events/claude.js'
+import type { NamedFolders } from '../events/folders.js'
+import { foldersOfText } from '../events/folders.js'
 import type { FileAccess } from '../file-access.js'
 import { readLines } from '../file-access.js'
 import type { AbsPath, Instant, SourceId } from '../primitives.js'
@@ -45,6 +47,8 @@ export async function claudeSessionFile(
   let metaBytes = 0
   let metaMtimeMs: Instant | null = null
   let metaDigest: string | null = null
+  // The meta file is copied with the transcript, so a folder it names counts too.
+  let metaFolders: NamedFolders = { cwds: [], unread: false }
   const watched: FileAccess = {
     async stat(asked) {
       const found = await files.stat(asked)
@@ -57,7 +61,10 @@ export async function claudeSessionFile(
     list: (dir) => files.list(dir),
     async readRange(from, offset, length) {
       const bytes = await files.readRange(from, offset, length)
-      if (from === metaPath && offset === 0 && bytes.length === metaBytes) metaDigest = bytesToHex(sha256(bytes))
+      if (from === metaPath && offset === 0 && bytes.length === metaBytes) {
+        metaDigest = bytesToHex(sha256(bytes))
+        metaFolders = foldersOfText(new TextDecoder('utf-8').decode(bytes))
+      }
       return bytes
     },
   }
@@ -73,7 +80,8 @@ export async function claudeSessionFile(
       mtimeMs: info.mtimeMs,
       byteOffset: 0,
       isSubAgentFile: at.kind === 'sub-agent',
-      cwds: head.head.cwd.kind === 'read' ? [head.head.cwd.value] : [],
+      cwds: [...new Set([...(head.head.cwd.kind === 'read' ? [head.head.cwd.value] : []), ...metaFolders.cwds])],
+      hasUnreadCwd: metaFolders.unread,
       metaBytes,
       metaMtimeMs,
       metaDigest,

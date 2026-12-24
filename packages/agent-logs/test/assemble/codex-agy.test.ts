@@ -401,6 +401,7 @@ describe('an agy session whose head found no model', () => {
         byteOffset: 0,
         isSubAgentFile: false,
         cwds: [],
+        hasUnreadCwd: false,
         metaBytes: 0,
         metaMtimeMs: null,
         metaDigest: null,

@@ -8,7 +8,7 @@
  *
  * Once there is a pattern, a file whose folders the index cannot vouch for is held back too:
  * one whose records name none, or one not read into a run yet. A held-back root holds back
- * its run.
+ * its run, and so does any file that names a folder the index could not read.
  */
 
 import { sha256 } from '@noble/hashes/sha2.js'
@@ -104,7 +104,7 @@ export function copyPlanOf(
   for (const f of placed) {
     const metaMatches = f.log.runner === 'claude_code' && f.log.isSubAgentFile && f.log.metaBytes > 0 && matches(claudeMetaPathOf(f.log.path))
     if (matches(f.log.path) || f.log.cwds.some(matches) || metaMatches) matched.add(unitOf(f))
-    if (f.isRoot && !known(f)) unvouched.add(unitOf(f))
+    if ((f.isRoot && !known(f)) || (excludePatterns.length > 0 && f.log.hasUnreadCwd)) unvouched.add(unitOf(f))
   }
 
   const files: CopyFile[] = []
