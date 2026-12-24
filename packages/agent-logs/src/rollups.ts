@@ -7,7 +7,7 @@
  */
 
 import type { TokenSums } from './pricing.js'
-import { PRICES_VERSION, priceUsage, priceUsageAt } from './pricing.js'
+import { PRICES_VERSION, priceUsage, priceUsageAt, rateFor } from './pricing.js'
 import type { Instant } from './primitives.js'
 import { dollars } from './primitives.js'
 import type { CostEstimate } from './types/usage.js'
@@ -96,8 +96,9 @@ function resolveTableVersion(parts: readonly CostEstimate[]): string {
 
 const NO_RATE = 'no published rate for '
 
-/** The reason an estimate is incomplete when an existing model's write TTL is absent. */
+/** Explain why a model's usage could not be priced. */
 export function unpricedWhy(model: string, tokens: TokenSums): string {
+  if (rateFor(model) === null) return `${NO_RATE}${model}`
   return (tokens.cacheWriteUnknownTokens ?? 0) > 0
     ? `cache-write retention window not recorded for ${model}`
     : `${NO_RATE}${model}`
