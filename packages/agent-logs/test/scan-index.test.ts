@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { AgySummaryRow } from '../src/agy-head.js'
 import type { AbsPath, Instant, RunId } from '../src/primitives.js'
-import { absPath, instant, runId, sourceId } from '../src/primitives.js'
+import { absPath, dollars, instant, runId, sourceId } from '../src/primitives.js'
 import { PRICES_VERSION } from '../src/pricing.js'
 import type { ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate } from '../src/scan-index.js'
 import { SCAN_INDEX_FORMAT, ScanIndex, scanIndexSnapshotOf } from '../src/scan-index.js'
@@ -292,14 +292,15 @@ describe('ScanIndex: a second scan', () => {
     const legacyFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`)
     const sourceText = readFileSync(join(FIXTURES, 'codex', '2026', '11', '20', legacyFile.split('/').at(-1) ?? ''), 'utf8')
       .replaceAll('gpt-6-luna', 'gpt-5.6-sol')
-    files.put(legacyFile, sourceText, T0)
+    const duplicate = sourceText.split('\n').find((line) => line.includes('"type":"token_count"') && line.includes('"total_tokens":6290'))
+    if (duplicate === undefined) throw new Error('missing legacy usage row')
+    files.put(legacyFile, sourceText.replace(duplicate, duplicate
+      .replaceAll('"cached_input_tokens":2000,', '')
+      .replaceAll('"cache_write_input_tokens":0,', '')), T0)
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
 
-    const duplicate = sourceText.split('\n').find((line) => line.includes('"type":"token_count"') && line.includes('"total_tokens":6290'))
-    if (duplicate === undefined) throw new Error('missing legacy usage row')
     const appended = duplicate
-      .replaceAll('"cached_input_tokens":2000', '"cached_input_tokens":1944')
       .replaceAll('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
       .replace('"timestamp":"2026-11-20T10:00:34.000Z"', '"timestamp":"2026-11-20T10:00:35.000Z"') + '\n'
     files.append(legacyFile, appended, later(1000))
@@ -462,7 +463,7 @@ describe('scanIndexSnapshotOf', () => {
 })
 
 describe('ScanIndex: repricing', () => {
-  it('keeps a pending Codex rescan across a partial upgrade and reload', async () => {
+  it.each(['priced', 'unpriced'] as const)('keeps a pending Codex rescan across a partial upgrade and reload with %s old cost', async (oldCostKind) => {
     const files = tree()
     const original = readFileSync(fixtureCodexRootFile, 'utf8')
     files.put(codexRootFile, original
@@ -480,6 +481,9 @@ describe('ScanIndex: repricing', () => {
       pricesVersion: '2026-01-01',
       entries: saved.entries.map((entry) => ({
         ...entry,
+        ...(entry.runId === CODEX_RUN && oldCostKind === 'priced'
+          ? { costEstimate: { kind: 'priced' as const, dollars: dollars(0.01), priceTableVersion: '2026-01-01' } }
+          : {}),
         tokensBySession: entry.tokensBySession.map((session) => session.map((part) => {
           const unknown = part.tokens.cacheWriteUnknownTokens ?? 0
           if (unknown === 0) return part
@@ -546,7 +550,7 @@ describe('ScanIndex: repricing', () => {
     for (const entry of second.entries()) {
       const was = first.entry(entry.runId)?.costEstimate
       const now = entry.costEstimate
-      expect(now.kind).toBe(was?.kind)
+      expect(now.kind).toBe(entry.runner === 'codex' ? 'unmeasured' : was?.kind)
       expect(now.priceTableVersion).toBe(PRICES_VERSION)
       if (now.kind === 'priced' && was?.kind === 'priced') expect(now.dollars).toBeCloseTo(was.dollars, 9)
     }
@@ -554,6 +558,7 @@ describe('ScanIndex: repricing', () => {
     const reread = readSince(files, mark)
     expect(reread).toContain(codexRootFile)
     expect(reread.every((path) => path.startsWith(codexDir))).toBe(true)
+    expect(second.entry(CODEX_RUN)?.costEstimate).toEqual(first.entry(CODEX_RUN)?.costEstimate)
     expect(ScanIndex.fromSnapshot(saved).repricedOnLoad).toBe(0)
   })
 

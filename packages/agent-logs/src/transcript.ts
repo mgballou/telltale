@@ -168,14 +168,14 @@ export class TranscriptLedger {
   readonly #calls = new Map<string, AssistantRecord>()
   #records = 0
 
-  add(record: AssistantRecord): void {
+  add(record: AssistantRecord, mergeUsage = maxUsage): void {
     this.#records += 1
     const held = this.#calls.get(record.callId)
     this.#calls.set(
       record.callId,
       held === undefined
         ? record
-        : { callId: held.callId, model: held.model, usage: maxUsage(held.usage, record.usage) },
+        : { callId: held.callId, model: held.model, usage: mergeUsage(held.usage, record.usage) },
     )
   }
 

@@ -37,17 +37,19 @@ import type { RunSink, SessionState, StepFacts } from './run-assembler.js'
 
 const SUMMARY_CHARS = 160
 
-const maxUsage = (a: TokenSums, b: TokenSums): TokenSums => {
+export function mergeCodexUsage(a: TokenSums, b: TokenSums): TokenSums {
   const write5m = Math.max(a.cacheWrite5mTokens, b.cacheWrite5mTokens)
   const write1h = Math.max(a.cacheWrite1hTokens, b.cacheWrite1hTokens)
   const writeUnknown = Math.max(a.cacheWriteUnknownTokens ?? 0, b.cacheWriteUnknownTokens ?? 0)
-  const cacheRead = Math.max(a.cacheReadTokens, b.cacheReadTokens)
+  const input = Math.max(
+    a.inputTokens + a.cacheReadTokens + a.cacheWrite5mTokens + a.cacheWrite1hTokens + (a.cacheWriteUnknownTokens ?? 0),
+    b.inputTokens + b.cacheReadTokens + b.cacheWrite5mTokens + b.cacheWrite1hTokens + (b.cacheWriteUnknownTokens ?? 0),
+  )
+  // Preserve reported writes if the two rows claim overlapping cache buckets.
+  const remainingInput = input - write5m - write1h - writeUnknown
+  const cacheRead = Math.min(remainingInput, Math.max(a.cacheReadTokens, b.cacheReadTokens))
   return {
-    inputTokens:
-      Math.max(
-        a.inputTokens + a.cacheReadTokens + a.cacheWrite5mTokens + a.cacheWrite1hTokens + (a.cacheWriteUnknownTokens ?? 0),
-        b.inputTokens + b.cacheReadTokens + b.cacheWrite5mTokens + b.cacheWrite1hTokens + (b.cacheWriteUnknownTokens ?? 0),
-      ) - cacheRead - write5m - write1h - writeUnknown,
+    inputTokens: remainingInput - cacheRead,
     outputTokens: Math.max(a.outputTokens, b.outputTokens),
     cacheReadTokens: cacheRead,
     cacheWrite5mTokens: write5m,
@@ -318,7 +320,7 @@ export class CodexFeed {
           if (held !== undefined) {
             st.held[st.held.length - 1] = {
               ...held,
-              record: { ...held.record, usage: maxUsage(held.record.usage, codexTokenSums(event.lastTokenUsage)) },
+              record: { ...held.record, usage: mergeCodexUsage(held.record.usage, codexTokenSums(event.lastTokenUsage)) },
             }
           }
           return

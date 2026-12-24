@@ -41,7 +41,7 @@ import type { CostEstimate, ModelCount, ModelTokens, UsageMeasurement } from '..
 import type { SessionHead } from '../head.js'
 import { AgyFeed } from './agy-events.js'
 import { feedClaudeEvent } from './claude-events.js'
-import { CodexFeed } from './codex-events.js'
+import { CodexFeed, mergeCodexUsage } from './codex-events.js'
 import type { Span, SubAgentGroup } from './spans.js'
 import { ActivitySpans, groupByHour, overlapWith, packLanes, splitIdle } from './spans.js'
 
@@ -474,7 +474,7 @@ export class RunAssembler implements RunSink {
   }
 
   apiCall(session: SessionState, record: AssistantRecord, at: Instant | null): void {
-    this.#ledger.add(record)
+    this.#ledger.add(record, this.runner === 'codex' ? mergeCodexUsage : undefined)
     if (!this.#calls.has(record.callId)) {
       this.#calls.set(record.callId, { session, at, toolCalls: 0 })
     }
