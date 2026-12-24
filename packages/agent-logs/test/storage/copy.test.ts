@@ -7,12 +7,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { nodeFileAccess } from '../../src/node/file-access-node.js'
 import { nodeStorageDisk } from '../../src/node/storage-disk.js'
-import { absPath, type AbsPath } from '../../src/primitives.js'
+import { absPath, instant, type AbsPath } from '../../src/primitives.js'
 import { ScanIndex } from '../../src/scan-index.js'
 import { StorageGuardError } from '../../src/storage/guard.js'
 import { copyPlanOf } from '../../src/storage/plan.js'
 import type { CopyProgress } from '../../src/storage/store.js'
 import { CopyStore, StorageError } from '../../src/storage/store.js'
+import { encodeManifest } from '../../src/storage/manifest.js'
 import { withStoredCopies } from '../../src/storage/stored-files.js'
 import {
   AGY_RUN,
@@ -118,6 +119,28 @@ describe('the estimate', () => {
 })
 
 describe('the copy', () => {
+  it('reopens a manifest larger than one native read through bounded reads', async () => {
+    const w = make()
+    const original = absPath(`/${'x'.repeat(17 * 1024 * 1024)}`)
+    const manifest = encodeManifest([{
+      stored: 'home/missing.jsonl', original, sourceId: w.sources[0]?.id ?? ('' as never),
+      runner: 'codex', runId: null, cwds: [], sizeBytes: 0, mtimeMs: instant(0), complete: true,
+    }], [])
+    expect(manifest.length).toBeGreaterThan(16 * 1024 * 1024)
+    await disk.makeRoot(w.storage)
+    await disk.create(absPath(join(w.storage, 'manifest.json')), manifest)
+    const capped: typeof disk = {
+      ...disk,
+      readRange: (path, offset, length) => {
+        if (length > 16 * 1024 * 1024) throw new Error('native read limit exceeded')
+        return disk.readRange(path, offset, length)
+      },
+    }
+    const reopened = await CopyStore.open(capped, w.storage)
+    expect(reopened.copies()).toHaveLength(1)
+    expect(reopened.copies()[0]?.original).toBe(original)
+  })
+
   it('mirrors the logs below $HOME, byte for byte', async () => {
     const w = make()
     const store = await copyAll(w, await w.scan())

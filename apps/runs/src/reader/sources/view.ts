@@ -60,12 +60,12 @@ export function sourceOf(
 }
 
 /** The view, with the storage policy at its default: no copy kept, the estimate the sources' size. */
-export function sourcesViewOf(sources: readonly Source[]): SourcesView {
+export function sourcesViewOf(sources: readonly Source[], current?: StoragePolicy): SourcesView {
   const storagePolicy: StoragePolicy = {
-    keepCopy: false,
-    excludePatterns: [],
-    estimatedCopyBytes: sources.reduce((n, s) => n + s.totalBytes, 0),
-    storedCopyBytes: 0,
+    keepCopy: current?.keepCopy ?? false,
+    excludePatterns: current?.excludePatterns ?? [],
+    estimatedCopyBytes: current?.estimatedCopyBytes ?? sources.reduce((n, s) => n + s.totalBytes, 0),
+    storedCopyBytes: current?.storedCopyBytes ?? 0,
   }
   return { sourceLabelCount: new Set(sources.map((s) => s.label)).size, sources, storagePolicy }
 }
