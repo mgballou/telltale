@@ -61,7 +61,7 @@ export interface IndexState {
 }
 
 /** Which prompt the field shows, if any (Loading, Empty). */
-export type FieldPrompt = 'scanning' | 'no-sources' | 'no-runs' | null
+export type FieldPrompt = 'scanning' | 'no-sources' | 'all-hidden' | 'no-runs' | null
 
 export function promptOf(state: IndexState): FieldPrompt {
   const view = state.shown?.view
@@ -74,12 +74,14 @@ export function promptOf(state: IndexState): FieldPrompt {
   }
   if (total === 0 && state.scanning) return 'scanning'
   if (view.sourceGroups.length === 0) return 'no-sources'
+  if (view.sourceGroups.every((group) => !group.enabled)) return 'all-hidden'
   if (visible === 0) return 'no-runs'
   return null
 }
 
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
+const NO_HIDDEN: readonly string[] = []
 const NO_FILTERS: readonly IndexFilter[] = []
 
 /**
@@ -93,6 +95,7 @@ export function useIndexView(
   pick: DayPick | null = null,
   onBadPick?: () => void,
   filters: readonly IndexFilter[] = NO_FILTERS,
+  hiddenSourceLabels: readonly string[] = NO_HIDDEN,
 ): IndexState {
   const [state, setState] = useState<IndexState>({ shown: null, error: null, scanning: false })
   const badPickRef = useRef(onBadPick)
@@ -138,7 +141,7 @@ export function useIndexView(
       const asOf = Date.now()
       const zone = timeZone()
       const days = firstDay === null || lastDay === null ? null : { firstDay, lastDay }
-      const request = { range, brush: brushForRequest(days, range, asOf, zone), asOf: instant(asOf), timeZone: zone, hiddenSourceLabels: [], filters: filtersRef.current }
+      const request = { range, brush: brushForRequest(days, range, asOf, zone), asOf: instant(asOf), timeZone: zone, hiddenSourceLabels, filters: filtersRef.current }
       void client.getIndexView(request, { signal: controller.signal }).then((reply) => {
         if (!live || mine !== asked) return
         inFlight = null
@@ -186,7 +189,7 @@ export function useIndexView(
       inFlight?.abort()
       stop()
     }
-  }, [client, range, firstDay, lastDay, filtersKey])
+  }, [client, range, firstDay, lastDay, filtersKey, hiddenSourceLabels])
 
   return state
 }
@@ -240,7 +243,9 @@ export function IndexScreen({
   const dropPick = useCallback(() => {
     setPicked(null)
   }, [])
-  const state = useIndexView(client, range, pick, dropPick, filters)
+  const [unchecked, setUnchecked] = useState<ReadonlySet<string>>(() => new Set())
+  const hidden = useMemo(() => [...unchecked], [unchecked])
+  const state = useIndexView(client, range, pick, dropPick, filters, hidden)
   const onPick = useCallback(
     (next: DayPick | null) => {
       setPicked(next === null ? null : { range, pick: next })
@@ -249,9 +254,6 @@ export function IndexScreen({
   )
   const prompt = promptOf(state)
   const { onHoverRun, tooltip } = useRunTooltip()
-  // The rail draws the SOURCE boxes and keeps what is unchecked here; nothing sends it to getIndexView yet.
-  const [unchecked, setUnchecked] = useState<ReadonlySet<string>>(() => new Set())
-
   // Each prompt change is a mark, so a check sees "Scanning logs…" even when it came and went
   // before the check looked.
   useEffect(() => {
@@ -296,7 +298,7 @@ export function IndexScreen({
           visibleTokens={view?.visibleTokens ?? 0}
           modelBuckets={rail?.models ?? []}
           sourceGroups={rail?.sources ?? []}
-          loading={view === null}
+          loading={view === null || prompt === 'scanning'}
           onToggleSource={(label, enabled) => {
             setUnchecked((was) => {
               const next = new Set(was)
@@ -347,6 +349,12 @@ export function IndexScreen({
               </span>
             </Prompt>
           ) : null}
+          {prompt === 'all-hidden' ? (
+            <Prompt>
+              <span className="bg-rx-field px-2">showing 0 of {view?.sourceGroups.length} sources · all hidden</span>
+              <Button onClick={() => { setUnchecked(new Set()) }}>Reset</Button>
+            </Prompt>
+          ) : null}
           {prompt === 'no-runs' ? (
             <Prompt>
               <span>{NO_RUNS_TEXT}</span>
@@ -361,7 +369,7 @@ export function IndexScreen({
         </div>
       </div>
       <div className="col-span-2 min-h-0 border-t border-rx-border bg-rx-bar" data-testid="index-strip" aria-label="Runs per day">
-        <TimeStrip view={view} meta={stripMeta} timeZone={timeZone()} search={stripSearch} onPick={onPick} failure={state.error} />
+        <TimeStrip view={prompt === 'scanning' ? null : view} meta={stripMeta} timeZone={timeZone()} search={stripSearch} onPick={onPick} failure={state.error} />
       </div>
       {tooltip}
     </div>

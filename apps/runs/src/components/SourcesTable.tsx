@@ -332,7 +332,7 @@ export function SourcesTable({
     <div
       data-testid="sources-table"
       className="max-w-[1200px] overflow-hidden rounded-md border border-rx-border [&_td]:h-[42px] [&_td]:py-[7px] [&_tbody_tr:last-child_td]:border-b-0"
-      style={{ minHeight: sources.length === 0 && !loading ? 120 : undefined }}
+      style={{ height: sources.length === 0 && !loading ? 120 : undefined }}
     >
       <Table
         columns={columns}

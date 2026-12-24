@@ -111,7 +111,6 @@ interface ScreenProps {
   readonly onView: (view: IndexView) => void
 }
 
-const NO_HIDDEN_LABELS: readonly string[] = []
 const NO_CHIPS: readonly FilterChip[] = []
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
@@ -180,7 +179,9 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const [heldView, setHeldView] = useState<IndexView | null>(null)
   const zone = useMemo(timeZone, [])
   const filters = useMemo(() => filtersOf(chips), [chips])
-  const searchScope = useMemo(() => ({ range, filters, hiddenSourceLabels: NO_HIDDEN_LABELS }), [range, filters])
+  const searchScope = useMemo(() => ({
+    range, filters, hiddenSourceLabels: heldView?.sourceGroups.filter((group) => !group.enabled).map((group) => group.label) ?? [],
+  }), [range, filters, heldView])
   const searched = useSearch(client, paletteOpen, query, searchScope, zone)
   const recent = useMemo(() => recentRuns(heldView), [heldView])
   const hasQuery = query.trim() !== ''
