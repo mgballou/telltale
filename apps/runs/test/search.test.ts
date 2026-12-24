@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 import type { SearchRequest } from '../src/reader/api'
 import { checkSearchRequest, SEARCH_HITS_MAX, SearchIndex } from '../src/reader/search'
+import { PALETTE_LIMIT } from '../src/search/use-search'
 
 
 const PRICED: CostEstimate = { kind: 'priced', dollars: dollars(0.42), priceTableVersion: PRICES_VERSION }
@@ -174,6 +175,13 @@ describe('search', () => {
     expect(r.tools).toHaveLength(SEARCH_HITS_MAX)
     expect(r.matchedByDay.reduce((n, d) => n + d.count, 0)).toBe(60)
     expect(r.matchedByDay).toHaveLength(10)
+  })
+
+  it('returns five palette run rows from twenty title matches', () => {
+    const matches = Array.from({ length: 20 }, () => entry('2026-11-10T10:00:00Z'))
+    const result = ask(matches, 'A run', { limit: PALETTE_LIMIT })
+    expect(result.matchedRunIds).toHaveLength(20)
+    expect(result.runs).toHaveLength(5)
   })
 
   it('finds nothing for a word that is nowhere', () => {
