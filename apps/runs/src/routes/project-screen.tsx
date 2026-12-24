@@ -25,6 +25,7 @@ interface Shown {
 export function ProjectScreen({ client, id, range, navigate, onProject }: ProjectProps) {
   const [shown, setShown] = useState<Shown | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [bucketRuns, setBucketRuns] = useState<ReadonlySet<string> | null>(null)
   const { onHoverRun, tooltip } = useRunTooltip()
 
   useEffect(() => {
@@ -94,6 +95,7 @@ export function ProjectScreen({ client, id, range, navigate, onProject }: Projec
               meta={shown?.meta ?? { range, indexVersion: 0, scanning: false }}
               fitKey={range}
               ariaLabel={`${view?.project.name ?? 'Project'} · ${String(view?.totals.runCount ?? 0)} runs · Ctrl+K to search`}
+              matched={bucketRuns}
               onHoverRun={onHoverRun}
               onClickRun={(row) => {
                 navigate({ screen: 'record', runId: row.runId, returnProjectId: id })
@@ -106,7 +108,7 @@ export function ProjectScreen({ client, id, range, navigate, onProject }: Projec
               ) : null}
             </GalaxyField>
           </div>
-          <Drawer view={view} />
+          <Drawer view={view} trends={{ client, id, range, onBucketRuns: setBucketRuns }} />
           {tooltip}
         </>
       )}
