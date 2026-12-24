@@ -725,7 +725,7 @@ describe('the source calls', () => {
     expect(saved()?.layout).toEqual([])
     mkdirSync(dirname(live), { recursive: true })
     writeFileSync(live, log)
-    expect(await active.client.addSource({ rootPath: source.path, label: null })).toMatchObject({ ok: true })
+    expect(await active.client.addSource({ rootPath: absPath(source.path), label: null })).toMatchObject({ ok: true })
     await active.service.idle()
     expect(saved()?.layout).toEqual([{ projectId: REPO, x: 0, y: 0 }])
   })

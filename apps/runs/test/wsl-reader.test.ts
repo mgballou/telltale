@@ -242,7 +242,7 @@ describe('runJob', () => {
     const { root, roots } = home()
     const repo = join(root, 'repo')
     execFileSync('git', ['init', '-q', repo])
-    const [source] = roots
+    const sources = roots.filter((source) => source.runner === 'claude_code')
     for (const path of filesUnder(join(root, '.claude', 'projects'))) {
       writeFileSync(path, readFileSync(path, 'utf8').replaceAll(REPO, join(repo, '.git', subdir)))
     }
@@ -257,7 +257,7 @@ describe('runJob', () => {
       now: () => Date.now(),
     }
     for (const mode of ['full', 'incremental'] as const) {
-      expect(await runJob(jobOver(index, [source], mode), deps)).toBe('done')
+      expect(await runJob(jobOver(index, sources, mode), deps)).toBe('done')
       const snapshot = scanIndexSnapshotOf(JSON.parse(readFileSync(index, 'utf8')))
       expect(snapshot?.entries.map((entry) => entry.projectId), mode).toEqual([repo])
       expect(lines.at(-1), mode).toMatchObject({ type: 'done', problems: [] })
