@@ -102,15 +102,18 @@ export async function runSearchApi(ctx: CheckContext): Promise<void> {
     await ctx.step(`search ${what}: ${String(TIMES)} requests`, async () => {
       const marks = await ask(ctx, query, TIMES, 'search-run', TIMES)
       assertTimedSearchReplies(marks, TIMES)
+      // Every reply is timed, so every reply must hold its matches, not only the last.
+      for (const { detail } of marks) {
+        if (corpus && expected !== undefined) assertExpectedSearchMatch(detail, expected)
+        const broken = [
+          num(detail['runs']) > LIMIT ? `runs ${String(num(detail['runs']))} over the limit` : '',
+          num(detail['files']) > FILES_TOOLS_MAX ? 'files over 20' : '',
+          num(detail['tools']) > FILES_TOOLS_MAX ? 'tools over 20' : '',
+          num(detail['byDaySum']) !== num(detail['matched']) ? `matchedByDay sums to ${String(num(detail['byDaySum']))}, not ${String(num(detail['matched']))}` : '',
+        ].filter((x) => x !== '')
+        if (broken.length > 0) throw new Error(broken.join('; '))
+      }
       const d = marks.at(-1)?.detail ?? {}
-      if (corpus && expected !== undefined) assertExpectedSearchMatch(d, expected)
-      const broken = [
-        num(d['runs']) > LIMIT ? `runs ${String(num(d['runs']))} over the limit` : '',
-        num(d['files']) > FILES_TOOLS_MAX ? 'files over 20' : '',
-        num(d['tools']) > FILES_TOOLS_MAX ? 'tools over 20' : '',
-        num(d['byDaySum']) !== num(d['matched']) ? `matchedByDay sums to ${String(num(d['byDaySum']))}, not ${String(num(d['matched']))}` : '',
-      ].filter((x) => x !== '')
-      if (broken.length > 0) throw new Error(broken.join('; '))
       const reader = marks.map((m) => num(m.detail['elapsed']))
       const page = marks.map((m) => num(m.detail['wallMs']))
       ctx.info(

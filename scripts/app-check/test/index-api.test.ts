@@ -1,27 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
 import type { Mark } from '../../app-check-m1/scan.ts'
 import type { Manifest } from '../../app-check-m2/corpus.ts'
-import { assertBrushCoverage, assertCorpusMatches, assertIndexReplyBatch, assertRangeCoverage, brushForFirstDay, runIndexApi } from '../../app-check-m2/index-api.ts'
-
-const runnerMocks = vi.hoisted(() => ({ marksFrom: vi.fn(), openReadouts: vi.fn(), noUnreachableWsl: vi.fn() }))
-vi.mock('../../app-check-m1/scan.ts', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../app-check-m1/scan.ts')>()
-  return {
-    ...actual,
-    marksFrom: runnerMocks.marksFrom,
-    openReadouts: runnerMocks.openReadouts,
-    noUnreachableWsl: runnerMocks.noUnreachableWsl,
-    Stream: class {
-      readonly notes = []
-      async until(): Promise<Mark> { return mark({ outcome: 'done', elapsed: 5 }) }
-      of(): Mark[] { return [] }
-    },
-  }
-})
+import { assertBrushCoverage, assertCorpusMatches, assertIndexReplyBatch, assertRangeCoverage, brushForFirstDay } from '../../app-check-m2/index-api.ts'
 
 const manifest: Manifest = {
   runs: 3,
@@ -45,12 +26,8 @@ const rows = [
 ]
 
 const mark = (detail: Record<string, unknown>): Mark => ({ name: 'test', detail } as Mark)
-const scratch: string[] = []
-afterEach(() => {
-  vi.clearAllMocks()
-  for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true })
-})
 
+// `apps/runs/test/budget-runners.test.tsx` runs the whole check over real reader replies.
 describe('index API budget assertions', () => {
   it('rejects a corpus missing a transcript even when all runs remain', () => {
     const incomplete = rows.map((row, i) => i === 0 ? { ...row, fileFingerprints: ['a'] } : row)
@@ -119,120 +96,6 @@ describe('index API budget assertions', () => {
     expect(() => assertRangeCoverage({ ...manifest, runs: 2 }, rowsAtTransition, actual, '7d', asOf, 'America/Santiago')).not.toThrow()
     expect(() => assertRangeCoverage({ ...manifest, runs: 2 }, rowsAtTransition, { ...actual, runs: 1 }, '7d', asOf, 'America/Santiago')).toThrow(/7d range reports/)
     expect(() => assertRangeCoverage({ ...manifest, runs: 2 }, rowsAtTransition, { ...actual, visibleRuns: 1 }, '7d', asOf, 'America/Santiago')).toThrow(/7d range reports/)
-  })
-
-  it.each(['an early reduced reply', 'a failed cached repeat'] as const)('rejects %s inside the real range runner batch', async (failure) => {
-    const profile = mkdtempSync(join(tmpdir(), 'index-runner-'))
-    scratch.push(profile)
-    mkdirSync(join(profile, 'data'), { recursive: true })
-    mkdirSync(join(profile, 'corpus'), { recursive: true })
-    const asOf = Date.parse('2026-09-12T16:00:00.000Z')
-    const entries = [
-      { sourceLabel: 'host-a', startedAt: asOf - 60_000, fileFingerprints: [] },
-      { sourceLabel: 'host-a', startedAt: asOf - 30_000, fileFingerprints: [] },
-    ]
-    const runnerManifest: Manifest = { ...manifest, runs: 2, transcripts: 0, roots: [{ source: 'host-a', runner: 'claude_code', path: 'host-a/claude', runs: 2 }] }
-    writeFileSync(join(profile, 'data', 'scan-index.json'), JSON.stringify({ entries }))
-    writeFileSync(join(profile, 'corpus', 'corpus.json'), JSON.stringify(runnerManifest))
-    const replies = Array.from({ length: 21 }, (_, i) => mark({
-      ok: failure === 'a failed cached repeat' && i === 20 ? false : true,
-      cached: i === 20,
-      elapsed: 4,
-      asOf,
-      runs: failure === 'an early reduced reply' && i === 4 ? 1 : 2,
-      visibleRuns: 2,
-      groups: [{ label: 'host-a', runCount: 2 }],
-      dailyDates: [],
-    }))
-    runnerMocks.openReadouts.mockResolvedValue(undefined)
-    runnerMocks.noUnreachableWsl.mockResolvedValue(undefined)
-    let reads = 0
-    runnerMocks.marksFrom.mockImplementation(async (_ctx: unknown, name: string) => {
-      if (name !== 'runs:index-reply') return []
-      reads += 1
-      return reads % 2 === 1 ? [] : replies
-    })
-    const fields = new Map<string, string>()
-    const ctx = {
-      args: ['--corpus'], profile, timeoutSeconds: 1,
-      info: () => undefined,
-      step: async (name: string, fn: () => Promise<unknown>) => {
-        try { return await fn() } catch (error) { throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`) }
-      },
-      page: {
-        reload: async () => undefined,
-        evaluate: async () => 'America/Santiago',
-        getByTestId: (id: string) => ({
-          waitFor: async () => undefined,
-          fill: async (value: string) => { fields.set(id, value) },
-          click: async () => undefined,
-        }),
-      },
-    } as unknown as import('../check-api.ts').CheckContext
-    await expect(runIndexApi(ctx)).rejects.toThrow(failure === 'an early reduced reply'
-      ? /getIndexView 24h: .*The 24h range reports 1 runs and 2 visible/
-      : /getIndexView 24h: .*The cached repeat failed/)
-  })
-
-  it.each(['a brush that drops its run', 'an early failed source-filter sample'] as const)('rejects %s in the standalone runner', async (failure) => {
-    const profile = mkdtempSync(join(tmpdir(), 'index-runner-'))
-    scratch.push(profile)
-    mkdirSync(join(profile, 'data'), { recursive: true })
-    mkdirSync(join(profile, 'corpus'), { recursive: true })
-    const asOf = Date.parse('2026-04-05T13:45:00.000Z')
-    const entries = [
-      { sourceLabel: 'host-a', startedAt: Date.parse('2026-04-05T13:30:00.000Z'), fileFingerprints: [] },
-      { sourceLabel: 'host-a', startedAt: Date.parse('2026-04-05T13:40:00.000Z'), fileFingerprints: [] },
-    ]
-    const runnerManifest: Manifest = { ...manifest, runs: 2, transcripts: 0, roots: [{ source: 'host-a', runner: 'claude_code', path: 'host-a/claude', runs: 2 }] }
-    writeFileSync(join(profile, 'data', 'scan-index.json'), JSON.stringify({ entries }))
-    writeFileSync(join(profile, 'corpus', 'corpus.json'), JSON.stringify(runnerManifest))
-    const daily = Date.parse('2026-04-04T13:00:00.000Z')
-    const reply = (cached: boolean, more: Record<string, unknown> = {}) => mark({
-      ok: true, cached, elapsed: 4, asOf, runs: 2, visibleRuns: 2,
-      groups: [{ label: 'host-a', runCount: 2, enabled: more['enabled'] !== false }],
-      dailyDates: [daily, Date.parse('2026-04-05T14:00:00.000Z')], bytes: 100, projects: 1, days: 2, stripVisible: 2,
-      visibleTokens: 10, fadedByLabel: {}, brushRange: null, ...more,
-    })
-    const batch = (count: number, overrides: (i: number) => Record<string, unknown> = () => ({})) =>
-      Array.from({ length: count + 1 }, (_, i) => reply(i === count, overrides(i)))
-    const batches = [batch(20), batch(20), batch(20), batch(20), batch(20, () => ({
-      brushRange: { start: daily, end: asOf },
-      ...(failure === 'a brush that drops its run' ? { visibleRuns: 0 } : {}),
-    })),
-      [
-        reply(false, { visibleRuns: 0, stripVisible: 0, visibleTokens: 0, fadedByLabel: { 'host-a': 2 }, groups: [{ label: 'host-a', runCount: 2, enabled: false }] }),
-        reply(true, { visibleRuns: 0, stripVisible: 0, visibleTokens: 0, fadedByLabel: { 'host-a': 2 }, groups: [{ label: 'host-a', runCount: 2, enabled: false }] }),
-      ],
-      batch(20, (i) => i === 4 ? { ok: false, error: { kind: 'invalid-request' } } : {}),
-    ]
-    runnerMocks.openReadouts.mockResolvedValue(undefined)
-    runnerMocks.noUnreachableWsl.mockResolvedValue(undefined)
-    let active: Mark[] = []
-    let batchIndex = 0
-    let readIndex = 0
-    runnerMocks.marksFrom.mockImplementation(async (_ctx: unknown, name: string) => {
-      if (name !== 'runs:index-reply') return []
-      if (readIndex++ % 2 === 0) return []
-      active = batches[batchIndex] ?? []
-      batchIndex += 1
-      return active
-    })
-    const ctx = {
-      args: [], profile, timeoutSeconds: 1,
-      info: () => undefined,
-      step: async (name: string, fn: () => Promise<unknown>) => {
-        try { return await fn() } catch (error) { throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`) }
-      },
-      page: {
-        reload: async () => undefined,
-        evaluate: async () => 'Australia/Sydney',
-        getByTestId: (_id: string) => ({ waitFor: async () => undefined, fill: async () => undefined, click: async () => undefined }),
-      },
-    } as unknown as import('../check-api.ts').CheckContext
-    await expect(runIndexApi(ctx)).rejects.toThrow(failure === 'a brush that drops its run'
-      ? /a valid all-range brush.*The brush shows 0 runs; corpus expects 2/
-      : /source filter 1: A reply failed/)
   })
 
   it('uses local calendar midnight across the daylight-saving fallback', () => {

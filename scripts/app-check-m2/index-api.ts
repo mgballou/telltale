@@ -36,11 +36,21 @@ function localParts(ms: number, timeZone: string): { readonly year: number; read
   return { year: value('year'), month: value('month'), day: value('day'), hour: value('hour'), minute: value('minute'), second: value('second') }
 }
 
-/** Finds the same local calendar boundary used by the reader, including DST offsets. */
+/**
+ * The start of the local day `days` from the one holding `ms`, as the reader finds it. A date
+ * the zone skipped has no start (Apia, 30 Dec 2011), so this moves on the same way to one that does.
+ */
 function dayBoundary(ms: number, days: number, timeZone: string): number {
   const p = localParts(ms, timeZone)
-  const target = new Date(Date.UTC(p.year, p.month - 1, p.day + days))
-  const targetWall = Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), target.getUTCDate())
+  const targetWall = Date.UTC(p.year, p.month - 1, p.day + days)
+  const start = dayStart(targetWall, timeZone)
+  const got = localParts(start, timeZone)
+  if (days === 0 || Date.UTC(got.year, got.month - 1, got.day) === targetWall) return start
+  return dayStart(targetWall + Math.sign(days) * 86_400_000, timeZone)
+}
+
+/** The first instant of the local date whose UTC midnight is `targetWall`, including DST offsets. */
+function dayStart(targetWall: number, timeZone: string): number {
   const dayOf = (at: number): number => {
     const local = localParts(at, timeZone)
     return Date.UTC(local.year, local.month - 1, local.day)
@@ -97,13 +107,19 @@ export function assertTimedReplies(marks: readonly Mark[], expected: number): vo
   if (untimed !== undefined) throw new Error('An uncached reply had no finite reader timing')
 }
 
-/** A cached repeat is displayed as evidence too, so it must be a successful finite reply. */
+/** What a reply reports; its cached repeat answers the same request, so all of it must agree. */
+const REPLY_FIGURES = ['asOf', 'runs', 'visibleRuns', 'projects', 'days', 'dailyDates', 'dailyTotal', 'dailyVisible', 'brushRange', 'visibleTokens', 'costEstimate', 'groups', 'fadedByLabel', 'bytes'] as const
+
+/** A cached repeat is displayed as evidence too, so it must be a finite reply equal to the one it repeats. */
 export function assertCachedReply(marks: readonly Mark[]): void {
   const cached = marks.find((m) => m.detail['cached'] === true)
   if (cached === undefined || cached.detail['ok'] !== true) throw new Error('The cached repeat failed')
   if (typeof cached.detail['elapsed'] !== 'number' || !Number.isFinite(cached.detail['elapsed'])) {
     throw new Error('The cached repeat had no finite reader timing')
   }
+  const repeated = marks.filter((m) => m.detail['cached'] !== true).at(-1)
+  const off = REPLY_FIGURES.filter((key) => JSON.stringify(cached.detail[key]) !== JSON.stringify(repeated?.detail[key]))
+  if (off.length > 0) throw new Error(`The cached repeat differs from the reply it repeats: ${off.join(', ')}`)
 }
 
 /** Validates one named runner batch so failures identify the workload that lost evidence. */
@@ -191,6 +207,25 @@ export function assertBrushCoverage(rows: readonly Record<string, unknown>[], de
   }).length
   if (num(detail['visibleRuns']) !== expected) {
     throw new Error(`The brush shows ${String(num(detail['visibleRuns']))} runs; corpus expects ${String(expected)}`)
+  }
+}
+
+/** The brush covers the first strip day up to now, so it must show every run the strip counts there by now. */
+export function assertBrushFillsFirstDay(rows: readonly Record<string, unknown>[], all: Readonly<Record<string, unknown>>, detail: Readonly<Record<string, unknown>>, now: number): void {
+  const dates = Array.isArray(all['dailyDates']) ? all['dailyDates'] : []
+  const onDay = num(Array.isArray(all['dailyVisible']) ? all['dailyVisible'][0] : undefined)
+  const dayEnd = typeof dates[1] === 'number' ? dates[1] : Infinity
+  const later = rows.filter((row) => num(row['startedAt']) >= now && num(row['startedAt']) < dayEnd).length
+  if (num(detail['visibleRuns']) !== onDay - later) {
+    throw new Error(`The brush shows ${String(num(detail['visibleRuns']))} runs; the strip counts ${String(onDay - later)} on its first day`)
+  }
+}
+
+/** Hiding one label must fade exactly its runs in every timed reply. */
+export function assertSourceFilterCoverage(shown: Readonly<Record<string, unknown>>, detail: Readonly<Record<string, unknown>>, runCount: number): void {
+  const expected = num(shown['visibleRuns']) - runCount
+  if (num(detail['runs']) !== num(shown['runs']) || num(detail['visibleRuns']) !== expected) {
+    throw new Error(`The filter reports ${String(num(detail['runs']))} runs and ${String(num(detail['visibleRuns']))} visible; expected ${String(num(shown['runs']))} and ${String(expected)}`)
   }
 }
 
@@ -296,7 +331,7 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
       if (corpus) {
         if (corpusManifest === null) throw new Error('The corpus manifest was not checked')
         const timeZone = await ctx.page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
-        for (const mark of marks.filter((m) => m.detail['cached'] !== true)) {
+        for (const mark of marks) {
           assertRangeCoverage(corpusManifest, corpusRows, mark.detail, range, num(mark.detail['asOf']), timeZone)
         }
       }
@@ -308,11 +343,6 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
       if (last === undefined || cached === undefined) throw new Error('No replies')
       byRange.set(range, last)
       const d = last.detail
-      if (corpus) {
-        if (corpusManifest === null) throw new Error('The corpus manifest was not checked')
-        const timeZone = await ctx.page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)
-        assertRangeCoverage(corpusManifest, corpusRows, d, range, num(d['asOf']), timeZone)
-      }
       ctx.info(
         `${range} reply`,
         `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${quantile(reader, 0.95).toFixed(0)} ms; page p50 ${quantile(page, 0.5).toFixed(0)} ms, p95 ${quantile(page, 0.95).toFixed(0)} ms; cached ${num(cached.detail['elapsed']).toFixed(0)} ms`,
@@ -329,18 +359,20 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
   await ctx.step('a valid all-range brush stays inside the 250 ms budget', async () => {
     const all = byRange.get('all')
     const dates = all?.detail['dailyDates']
-    const brush = Array.isArray(dates) ? brushForFirstDay(dates.filter((d): d is number => typeof d === 'number'), Date.now()) : null
-    if (brush === null) throw new Error('The all-range reply has no valid represented day for a brush')
+    const now = Date.now()
+    const brush = Array.isArray(dates) ? brushForFirstDay(dates.filter((d): d is number => typeof d === 'number'), now) : null
+    if (all === undefined || brush === null) throw new Error('The all-range reply has no valid represented day for a brush')
     const brushText = `${String(brush.start)},${String(brush.end)}`
     const marks = await ask(ctx, { 'index-range': 'all', 'index-brush': brushText }, TIMES)
     assertIndexReplyBatch('all range brush', marks, TIMES, true)
     const built = marks.filter((m) => m.detail['cached'] !== true)
     const reader = built.map((m) => num(m.detail['elapsed']))
     const p95 = quantile(reader, 0.95)
-    const last = built.at(-1)
-    if (last?.detail['ok'] !== true || last.detail['brushRange'] === null) throw new Error('The valid brush was not applied')
-    assertBrushCoverage(indexedRows, last.detail, brush)
-    ctx.info('all brush reply', `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(last.detail['visibleRuns']))} visible runs`)
+    for (const mark of marks) {
+      assertBrushCoverage(indexedRows, mark.detail, brush)
+      assertBrushFillsFirstDay(indexedRows, all.detail, mark.detail, now)
+    }
+    ctx.info('all brush reply', `reader p50 ${quantile(reader, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(built.at(-1)?.detail['visibleRuns']))} visible runs`)
     if (p95 > INDEX_BUDGET_MS) throw new Error(`getIndexView all with brush p95 exceeds ${String(INDEX_BUDGET_MS)} ms`)
   })
 
@@ -350,8 +382,10 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     const groups = groupsOf(shown).sort((a, b) => b.runCount - a.runCount)
     const target = groups[0]
     if (target === undefined || target.runCount === 0) throw new Error('No label holds runs')
-    const [hidden] = await ask(ctx, { 'index-range': 'all', 'index-hidden': target.label }, 1)
-    if (hidden?.detail['ok'] !== true) throw new Error(`The reply failed: ${JSON.stringify(hidden?.detail['error'])}`)
+    const marks = await ask(ctx, { 'index-range': 'all', 'index-hidden': target.label }, 1)
+    assertIndexReplyBatch('hidden label', marks, 1, true)
+    const [hidden] = marks
+    if (hidden === undefined) throw new Error('No reply')
     const s = shown.detail
     const h = hidden.detail
     const faded = isRecord(h['fadedByLabel']) ? h['fadedByLabel'] : {}
@@ -377,12 +411,11 @@ export async function runIndexApi(ctx: CheckContext): Promise<void> {
     for (const [i, group] of groups.entries()) {
       const marks = await ask(ctx, { 'index-range': 'all', 'index-hidden': group.label }, TIMES)
       assertIndexReplyBatch(`source filter ${String(i + 1)}`, marks, TIMES, true)
+      for (const mark of marks) assertSourceFilterCoverage(shown.detail, mark.detail, group.runCount)
       const built = marks.filter((m) => m.detail['cached'] !== true)
       const elapsed = built.map((m) => num(m.detail['elapsed']))
       const p95 = quantile(elapsed, 0.95)
-      const last = built.at(-1)
-      if (last?.detail['ok'] !== true) throw new Error(`Source filter ${String(i + 1)} failed`)
-      ctx.info(`source filter ${String(i + 1)} of ${String(groups.length)}`, `reader p50 ${quantile(elapsed, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(last.detail['visibleRuns']))} visible runs`)
+      ctx.info(`source filter ${String(i + 1)} of ${String(groups.length)}`, `reader p50 ${quantile(elapsed, 0.5).toFixed(0)} ms, p95 ${p95.toFixed(0)} ms; ${String(num(built.at(-1)?.detail['visibleRuns']))} visible runs`)
       if (p95 > SOURCE_FILTER_BUDGET_MS) throw new Error(`Source filter ${String(i + 1)} p95 exceeds ${String(SOURCE_FILTER_BUDGET_MS)} ms`)
     }
   })
