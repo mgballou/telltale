@@ -189,7 +189,7 @@ async function run(ctx: CheckContext): Promise<void> {
     else await act()
   })
   await ctx.step('a median run opens', async () => {
-    // The palette lists at most 20 runs and matches titles, which most runs share: a median run can open by address.
+    // The palette lists at most five runs. Most fictional runs share a title, so a median run can open by address.
     await open(ctx, 'median', medianBySteps(rows.filter((r) => r.steps > 0)), BUDGET.medianReplyMs, misses, false)
   })
 
