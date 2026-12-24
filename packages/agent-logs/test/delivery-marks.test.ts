@@ -1,0 +1,156 @@
+/** What a run's commands say about delivery. Every repository, commit and command is made up. */
+
+import { describe, expect, it } from 'vitest'
+
+import type { DeliveryMark } from '../src/delivery/marks.js'
+import { commitId, DeliveryTrace, MARKS_CAP, pullRequestAddress, sameCommit } from '../src/delivery/marks.js'
+import { shellCommandsOf } from '../src/delivery/shell.js'
+import { instant } from '../src/primitives.js'
+import type { RunnerKind } from '../src/runner.js'
+
+const PR = 'https://github.com/acme/tools/pull/7'
+const OTHER = 'https://github.com/acme/tools/pull/8'
+
+type Call = readonly [command: string, output?: string | null, more?: { readonly error?: boolean; readonly session?: string; readonly folder?: string }]
+
+/** The marks of these commands, run one after another, without their times. */
+function marks(calls: readonly Call[], runner: RunnerKind = 'claude_code'): readonly object[] {
+  const trace = new DeliveryTrace(runner)
+  for (const [i, [command, output, more]] of calls.entries()) {
+    const id = `call-${String(i)}`
+    trace.call(more?.session ?? 'root', id, command, instant(i * 10), more?.folder ?? null)
+    if (output !== undefined) trace.result(id, more?.error === true, output, instant(i * 10 + 5))
+  }
+  return trace.delivery().marks.map((mark: DeliveryMark) => Object.fromEntries(Object.entries(mark).filter(([key]) => key !== 'at')))
+}
+
+const COMMIT = ['git commit -m "Add a retry"', '[retry 1a2b3c4] Add a retry\n 1 file changed'] as const
+const OPEN = ['gh pr create --title "Retry" --body "Adds one"', `${PR}\n`] as const
+
+describe('shell commands', () => {
+  const words = (line: string): readonly (readonly string[])[] => shellCommandsOf(line).map((c) => c.words)
+
+  it('keeps quoted text, heredocs, substitutions and comments out of the commands', () => {
+    expect(words('echo "a && gh pr merge 1" \'; gh x\' # gh pr merge 2')).toEqual([['echo', 'a && gh pr merge 1', '; gh x']])
+    expect(words('gh pr create --body "$(cat <<\'EOF\'\nSay "hi" && gh pr merge 3)\nEOF\n)" && git status')).toEqual([['gh', 'pr', 'create', '--body', '$'], ['git', 'status']])
+    expect(words('cat > notes <<EOF\ngh pr merge 4\nEOF\ngit status')).toEqual([['cat', '>', 'notes'], ['git', 'status']])
+    expect(words('git push 2>&1 | tail -5')).toEqual([['git', 'push', '2>&1'], ['tail', '-5']])
+  })
+
+  it('reads the line inside a shell call, quoted or as a bare argument list', () => {
+    expect(words("bash -lc 'git add . && git commit'")).toEqual([['git', 'add', '.'], ['git', 'commit']])
+    expect(words('/bin/bash -lc git add . && git commit')).toEqual([['git', 'add', '.'], ['git', 'commit']])
+    expect(words('GH_HOST=x timeout 60 gh pr view')).toEqual([['gh', 'pr', 'view']])
+  })
+
+  it.each([
+    ['x', [true]],
+    ['x && y', [true, true]],
+    ['x; y', [false, true]],
+    ['x | y', [false, true]],
+    ['x || y', [false, false]],
+    ['x || y; z', [false, false, true]],
+    ['x &', [false]],
+    ['x;', [true]],
+  ])('says which commands a zero exit proves: %s', (line, proven) => {
+    expect(shellCommandsOf(line).map((c) => c.provenByExit)).toEqual(proven)
+  })
+})
+
+describe('addresses and commits', () => {
+  it('spells one pull request one way, and refuses anything else', () => {
+    expect(pullRequestAddress('https://GitHub.com/Acme/tools/pull/007/files#diff')).toBe(PR)
+    for (const text of ['acme/tools#7', 'https://github.com/acme/tools/issues/7', 'https://github.com/acme/tools/pull/', 'retry']) expect(pullRequestAddress(text)).toBeNull()
+  })
+
+  it('takes a commit of 7 to 40 hex digits, short or whole', () => {
+    expect(commitId(' 1A2B3C4 ')).toBe('1a2b3c4')
+    expect([commitId('1a2b3c'), commitId('retry-1')]).toEqual([null, null])
+    expect(sameCommit('1a2b3c4', '1a2b3c4d5e6f')).toBe(true)
+    expect(sameCommit('1a2b3c4d', '1a2b3c4e')).toBe(false)
+  })
+})
+
+describe('delivery marks', () => {
+  it('ties a pull request to the commit the same folder made last', () => {
+    expect(marks([COMMIT, OPEN])).toEqual([
+      { kind: 'committed', commit: '1a2b3c4' },
+      { kind: 'opened', pullRequest: PR, commit: '1a2b3c4' },
+    ])
+  })
+
+  it.each<[string, readonly Call[]]>([
+    ['a checkout came between', [COMMIT, ['git checkout other', ''], OPEN]],
+    ['a later commit printed no id', [COMMIT, ['git commit -qm more', ''], OPEN]],
+    ['it opens another branch', [COMMIT, ['gh pr create --head other --fill', PR]]],
+    ['the shell moved to another folder', [COMMIT, ['cd /work/other && ls', ''], OPEN]],
+    ['the commit was in another folder', [['git -C /work/other commit -m x', '[x 1a2b3c4] x'], OPEN]],
+    ['another session made it', [[COMMIT[0], COMMIT[1], { session: 'agent-1' }], OPEN]],
+    ['the runner started it elsewhere', [[COMMIT[0], COMMIT[1], { folder: '/work/a' }], [OPEN[0], OPEN[1], { folder: '/work/b' }]]],
+  ])('does not tie them when %s', (_, calls) => {
+    expect(marks(calls).at(-1)).toEqual({ kind: 'opened', pullRequest: PR, commit: null })
+  })
+
+  it('opens nothing on a refusal that prints the address of the one already open', () => {
+    expect(marks([['git push && gh pr create --fill', `a pull request for branch "retry" already exists:\n${PR}`, { error: true }]])).toEqual([])
+  })
+
+  it('reads a push, and its pull request when the branch is known', () => {
+    const push: Call = ['git push 2>&1 | tail -3', 'To github.com:acme/tools.git\n   1a2b3c4..5d6e7f8  retry -> retry\n']
+    expect(marks([push])).toEqual([{ kind: 'pushed', from: '1a2b3c4', to: '5d6e7f8', pullRequest: null }])
+    expect(marks([[`gh pr checkout ${PR}`, ''], push]).at(-1)).toMatchObject({ kind: 'pushed', pullRequest: PR })
+    expect(marks([[`gh pr checkout ${PR}`, ''], ['git switch other', ''], push]).at(-1)).toMatchObject({ kind: 'pushed', pullRequest: null })
+  })
+
+  it('drops the old end of a push to main, which any goal may have landed', () => {
+    expect(marks([['git push', '   1a2b3c4..5d6e7f8  HEAD -> main']])).toEqual([{ kind: 'pushed', from: null, to: '5d6e7f8', pullRequest: null }])
+  })
+
+  it.each([
+    [`gh pr review ${PR} --request-changes --body "--approve"`, 'changes-requested'],
+    ['gh pr review 7 -R acme/tools -a', 'approved'],
+    [`gh pr review ${PR} -c -b "Looks fine"`, 'commented'],
+  ])('reads the answer of a review: %s', (command, answer) => {
+    expect(marks([[command, '']])).toEqual([{ kind: 'reviewed', pullRequest: PR, answer, confirmed: true }])
+  })
+
+  it('does not guess the repository of a bare number', () => {
+    expect(marks([['gh pr review 7 --approve', '']])).toEqual([])
+    expect(marks([OPEN, ['gh pr review 8 --approve', '']])).toHaveLength(1)
+  })
+
+  it('leaves a review or a merge unconfirmed when the log does not show its exit', () => {
+    const review = `gh pr review ${PR} --approve`
+    const answered = (confirmed: boolean): object[] => [{ kind: 'reviewed', pullRequest: PR, answer: 'approved', confirmed }]
+    expect(marks([[`${review} | cat`, '']])).toEqual(answered(false))
+    expect(marks([[review, 'Command running in background with ID: b1']])).toEqual(answered(false))
+    expect(marks([[review]])).toEqual(answered(false))
+    expect(marks([[review, '', { error: true }]])).toEqual([])
+    expect(marks([[review, '']], 'codex')).toEqual(answered(false))
+    expect(marks([[review, 'Exit code: 0\nOutput:\n']], 'codex')).toEqual(answered(true))
+    expect(marks([[review, '{"output":"","metadata":{"exit_code":0}}']], 'codex')).toEqual(answered(true))
+    expect(marks([[review, 'Process exited with code 1\n']], 'codex')).toEqual([])
+  })
+
+  it('does not take auto-merge for a merge', () => {
+    expect(marks([[`gh pr merge ${PR} --auto --squash`, '']])).toEqual([])
+    expect(marks([[`gh pr merge ${PR} --squash`, '']])).toEqual([{ kind: 'merged', pullRequest: PR, confirmed: true }])
+  })
+
+  it('keeps a look once', () => {
+    expect(marks([[`gh pr view ${OTHER}`, ''], [`gh pr diff ${OTHER}`, ''], ['git checkout 5d6e7f8', '']])).toEqual([
+      { kind: 'looked', pullRequest: OTHER, commit: null },
+      { kind: 'looked', pullRequest: null, commit: '5d6e7f8' },
+    ])
+  })
+
+  it('says when a run had more marks than it keeps', () => {
+    const trace = new DeliveryTrace('claude_code')
+    for (let i = 0; i <= MARKS_CAP; i += 1) {
+      trace.call('root', String(i), 'git commit -m x', instant(i))
+      trace.result(String(i), false, `[x ${(0x1000000 + i).toString(16)}] x`, instant(i))
+    }
+    expect(trace.delivery()).toMatchObject({ cut: true })
+    expect(trace.delivery().marks).toHaveLength(MARKS_CAP)
+  })
+})
