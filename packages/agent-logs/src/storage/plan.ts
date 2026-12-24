@@ -8,8 +8,12 @@
  *
  * Once there is a pattern, a file whose folders the index cannot vouch for is held back too:
  * one whose records name none, or one not read into a run yet. A held-back root holds back
- * its run.
+ * its run, and so does any file that names a folder the index could not read, and any file of
+ * the run that is not in its entry because it could not be read.
  */
+
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex } from '@noble/hashes/utils.js'
 
 import type { AbsPath, Instant, RunId, SourceId } from '../primitives.js'
 import type { RunnerKind } from '../runner.js'
@@ -32,10 +36,12 @@ export interface CopyFile {
   readonly sizeBytes: number
   /** Physical size seen by the scan, including any incomplete trailing line. */
   readonly sourceSizeBytes: number
+  readonly copyDigest: string | null
   readonly mtimeMs: Instant
   /** Its meta file's bytes; 0 where there is none. */
   readonly metaBytes: number
   readonly metaMtimeMs: Instant | null
+  readonly metaDigest: string | null
 }
 
 export interface CopyTally {
@@ -74,6 +80,8 @@ function placedFiles(snapshot: ScanIndexSnapshot): readonly Placed[] {
   })
 }
 
+const emptyDigest = bytesToHex(sha256(new Uint8Array(0)))
+
 const unitOf = (file: Placed): string => file.runId ?? file.log.path
 
 /** The run of each file that has one, read or waiting. */
@@ -97,7 +105,7 @@ export function copyPlanOf(
   for (const f of placed) {
     const metaMatches = f.log.runner === 'claude_code' && f.log.isSubAgentFile && f.log.metaBytes > 0 && matches(claudeMetaPathOf(f.log.path))
     if (matches(f.log.path) || f.log.cwds.some(matches) || metaMatches) matched.add(unitOf(f))
-    if (f.isRoot && !known(f)) unvouched.add(unitOf(f))
+    if (((f.isRoot || !f.read) && !known(f)) || (excludePatterns.length > 0 && f.log.hasUnreadCwd)) unvouched.add(unitOf(f))
   }
 
   const files: CopyFile[] = []
@@ -124,10 +132,12 @@ export function copyPlanOf(
       cwds: log.cwds,
       stored: storedPathOf(log.path, source, homes),
       sizeBytes: log.byteOffset,
+      copyDigest: log.byteOffset === 0 ? emptyDigest : log.copyDigest,
       sourceSizeBytes: log.sizeBytes,
       mtimeMs: log.mtimeMs,
       metaBytes: log.metaBytes,
       metaMtimeMs: log.metaMtimeMs,
+      metaDigest: log.metaDigest,
     })
   }
   files.sort((a, b) => (a.original < b.original ? -1 : a.original > b.original ? 1 : 0))

@@ -25,6 +25,8 @@ export interface StoredCopy {
   readonly sizeBytes: number
   /** The original's time when copied. */
   readonly mtimeMs: Instant
+  /** The digest verified at publication, absent in older manifests. */
+  readonly copyDigest?: string
   /** False while the copy is being written, or when the file is not as listed. */
   readonly complete: boolean
 }
@@ -43,6 +45,7 @@ const isRow = (v: unknown): v is StoredCopy => {
     cwds.every((c) => typeof c === 'string') &&
     typeof v['sizeBytes'] === 'number' &&
     typeof v['mtimeMs'] === 'number' &&
+    (v['copyDigest'] === undefined || typeof v['copyDigest'] === 'string') &&
     typeof v['complete'] === 'boolean'
   )
 }

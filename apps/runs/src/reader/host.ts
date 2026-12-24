@@ -4,8 +4,8 @@
 // `wsl_sources` finds the WSL distros and their default roots.
 //
 // Every reply is checked here before it is trusted; a reply of the wrong shape reads as
-// a failure. `gitCommonDir` gives null and `agySummaries` gives []
-// when the host cannot answer.
+// a failure. `gitCommonDir` gives null when the host cannot answer. `agySummaries` rejects, so
+// that never-copy does not take an unread database for an empty one.
 
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { absPath, isAbsolutePath } from 'agent-logs'
@@ -38,7 +38,7 @@ export interface AgySummaryRow {
 export interface ScanHost {
   /** Runs `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; null when it fails. */
   gitCommonDir(cwd: AbsPath): Promise<AbsPath | null>
-  /** agy only: rows of conversation_summaries.db under the source root; [] when it cannot be read. */
+  /** agy only: rows of conversation_summaries.db under the source root; [] when there is none. Rejects when it cannot be read. */
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
 }
 
@@ -289,7 +289,9 @@ export class AppScanHost implements ScanHost {
   }
 
   async agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
-    return (await this.readAgy(root))?.rows ?? []
+    const read = await this.readAgy(root)
+    if (read === null || read.database === 'unreadable') throw new Error('agy_summaries: the database could not be read')
+    return read.rows
   }
 
   /** The whole reply, with the copy and query times; null when the command failed. */

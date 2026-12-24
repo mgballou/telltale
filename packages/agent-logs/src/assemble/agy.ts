@@ -2,8 +2,8 @@
  * Assembles one Antigravity (`agy`) run from its transcripts.
  *
  * An `agy` run is a top-level conversation and the sub-agents whose
- * `conversation_summaries.db` row names it as parent (all at depth 1 on this
- * PC; `agy-head.ts`). `agySessionFile` reads one transcript's head from its
+ * `conversation_summaries.db` row names it as parent, or names one of those
+ * (all at depth 1 on this PC; `agy-head.ts`). `agySessionFile` reads one transcript's head from its
  * row and first lines, and `assembleAgyRun` streams the root and then each
  * sub-agent, a line at a time, into a `RunAssembler`.
  *
@@ -11,8 +11,8 @@
  * the database rows come from the caller (`node/agy-head.ts` in Node).
  */
 
-import type { AgySummaryRow } from '../agy-head.js'
-import { readAgyHeadFile } from '../agy-head.js'
+import type { AgyHistory, AgySummaryRow } from '../agy-head.js'
+import { agyFoldersOf, agyLogPathOf, readAgyHeadFile } from '../agy-head.js'
 import type { EventTally } from '../events/common.js'
 import { parseAgyLine } from '../events/agy.js'
 import type { FileAccess } from '../file-access.js'
@@ -26,20 +26,24 @@ export { agyStepFacts } from './agy-events.js'
 /**
  * An `agy` transcript's head and file record, or `null` when `path` is not
  * named as a transcript is, its head could not be read, or the file is gone.
- * `rows` is `conversation_summaries.db` by id; `history` is `agyHistoryCwds`.
+ * `rows` is `conversation_summaries.db` by id; `history` is `agyHistoryFolders`.
  */
 export async function agySessionFile(
   files: FileAccess,
   path: AbsPath,
   rows: ReadonlyMap<string, AgySummaryRow>,
-  history: ReadonlyMap<SessionId, AbsPath>,
+  history: AgyHistory,
   sourceId: SourceId,
   cachedAt: Instant,
 ): Promise<SessionFile | null> {
   const info = await files.stat(path)
   if (info === null || info.isDirectory) return null
-  const head = await readAgyHeadFile(files, path, rows, history)
+  const id = agyLogPathOf(path)?.session
+  if (id === undefined) return null
+  const first = history.get(id)?.cwds[0]
+  const head = await readAgyHeadFile(files, path, rows, first === undefined ? new Map() : new Map([[id, first]]))
   if (head.kind !== 'head') return null
+  const folders = agyFoldersOf(rows.get(id) ?? null, history.get(id))
   return {
     head: head.head,
     file: {
@@ -50,9 +54,13 @@ export async function agySessionFile(
       mtimeMs: info.mtimeMs,
       byteOffset: 0,
       isSubAgentFile: head.head.lineage.kind === 'sub-agent',
-      cwds: head.head.cwd.kind === 'read' ? [head.head.cwd.value] : [],
+      cwds: folders.cwds,
+      hasUnreadCwd: folders.unread,
       metaBytes: 0,
       metaMtimeMs: null,
+      metaDigest: null,
+      copyDigest: null,
+      scanDigest: null,
       malformedLineCount: 0,
       unknownEventCount: 0,
       cachedAt,
@@ -61,7 +69,7 @@ export async function agySessionFile(
 }
 
 /** The run an `agy` transcript belongs to: its own id at the top, else its row's root. `null` when unknown. */
-export function agyRunOf(session: SessionFile): SessionId | null {
+export function agyRunOf(session: Pick<SessionFile, 'head'>): SessionId | null {
   const lineage = session.head.lineage
   if (lineage.kind === 'root') return session.head.sessionId
   if (lineage.kind === 'sub-agent') return lineage.root.kind === 'read' ? lineage.root.value : null

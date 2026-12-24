@@ -10,6 +10,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import type { AgySummaryRow } from '../../src/agy-head.js'
+import type { FileAccess } from '../../src/file-access.js'
 import { nodeFileAccess } from '../../src/node/file-access-node.js'
 import type { AbsPath, RunId } from '../../src/primitives.js'
 import { absPath, instant, runId, sourceId } from '../../src/primitives.js'
@@ -34,15 +35,18 @@ export const AGY_RUN: RunId = runId('agy:00000000-0000-4000-8000-0000000000e1')
 
 export const NOW = instant(Date.parse('2026-11-30T12:00:00Z'))
 
-const AGY_ROWS: readonly AgySummaryRow[] = [
+export const AGY_ROWS: readonly AgySummaryRow[] = [
   { conversationId: '00000000-0000-4000-8000-0000000000e1', workspaceUris: [`file://${REPO}`], parentConversationId: '', nestingDepth: 0, agentName: '' },
   { conversationId: '00000000-0000-4000-8000-0000000000e2', workspaceUris: [`file://${REPO}`], parentConversationId: '00000000-0000-4000-8000-0000000000e1', nestingDepth: 1, agentName: 'research' },
 ]
 
-export const host: ScanHost = {
+/** A host whose Antigravity summaries are `rows`. */
+export const hostWith = (rows: readonly AgySummaryRow[]): ScanHost => ({
   gitCommonDir: () => Promise.resolve(null),
-  agySummaries: () => Promise.resolve(AGY_ROWS),
-}
+  agySummaries: () => Promise.resolve(rows),
+})
+
+export const host: ScanHost = hostWith(AGY_ROWS)
 
 export function filesUnder(dir: string): string[] {
   let names: string[]
@@ -88,7 +92,7 @@ export interface World {
   readonly codex: string
   readonly agy: string
   readonly sources: readonly Source[]
-  scan(index?: ScanIndex): Promise<ScanIndex>
+  scan(index?: ScanIndex, options?: { readonly host?: ScanHost; readonly verifyCopyContents?: boolean; readonly files?: FileAccess }): Promise<ScanIndex>
   dispose(): void
 }
 
@@ -114,8 +118,8 @@ export function world(): World {
     codex,
     agy,
     sources,
-    async scan(index = ScanIndex.fromSnapshot(null)) {
-      await index.update(nodeFileAccess(), host, sources, { now: NOW, mode: 'incremental' })
+    async scan(index = ScanIndex.fromSnapshot(null), { host: scanHost = host, verifyCopyContents = true, files = nodeFileAccess() } = {}) {
+      await index.update(files, scanHost, sources, { now: NOW, mode: 'incremental', verifyCopyContents })
       return index
     },
     dispose() {

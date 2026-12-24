@@ -12,7 +12,7 @@ import { leaksIn, reposIn } from '../../../packages/agent-logs/test/leaks.ts'
 import type { Manifest } from '../../app-check-m2/corpus.ts'
 import type { RunPlan, Runner } from '../../app-check-m2/corpus.ts'
 import type { RiverStats } from '../../app-check-m2/river-runs.ts'
-import { MANIFEST, runFiles, SPEC_DATASET, specPlan, teamPlan, templateOf, writeCorpus } from '../../app-check-m2/corpus.ts'
+import { runFiles, SPEC_DATASET, specPlan, teamPlan, templateOf, writeCorpus } from '../../app-check-m2/corpus.ts'
 
 const made: string[] = []
 afterEach(() => {
@@ -68,6 +68,10 @@ function filesUnder(dir: string): string[] {
   })
 }
 
+function treeBytes(dir: string): Map<string, Buffer> {
+  return new Map(filesUnder(dir).map((file) => [file.slice(dir.length + 1), readFileSync(file)]))
+}
+
 /** Every key path in a JSON value, arrays by position: what a rewrite must never change. */
 function keyPaths(value: unknown, at = ''): string[] {
   if (Array.isArray(value)) return value.flatMap((v, i) => keyPaths(v, `${at}[${String(i)}]`))
@@ -119,7 +123,8 @@ describe('the corpus generator', () => {
   }, 30_000)
 
   it('writes the team corpus the reader indexes run for run, the same bytes each time', async () => {
-    const plan = teamPlan(300)
+    const asOf = Date.UTC(2026, 11, 3, 1, 5)
+    const plan = teamPlan(300, 10_000, asOf)
     const { dir, manifest } = corpus(plan)
     const index = await indexOf(dir, manifest)
     expect(index.entries()).toHaveLength(300)
@@ -127,9 +132,41 @@ describe('the corpus generator', () => {
     expect(new Set(index.projects().map((p) => p.name))).toEqual(new Set(plan.map((r) => r.project)))
     expect(manifest.byRunner.claude_code + manifest.byRunner.codex + manifest.byRunner.agy).toBe(300)
     expect(manifest.subAgents).toBeGreaterThan(0)
-    const again = corpus(teamPlan(300))
-    expect(readFileSync(join(again.dir, MANIFEST), 'utf8')).toBe(readFileSync(join(dir, MANIFEST), 'utf8'))
+    const again = corpus(teamPlan(300, 10_000, asOf))
+    expect(treeBytes(again.dir)).toEqual(treeBytes(dir))
   })
+
+  it.each([Date.UTC(2024, 0, 15, 9), Date.UTC(2032, 6, 20, 18)])(
+    'keeps the team plan populated in nested recent ranges at %s',
+    (asOf) => {
+      const plan = teamPlan(3, 10_000, asOf)
+      const [dayRun, weekRun, monthRun] = plan.map((run) => run.startedAt)
+      expect(dayRun).toBeGreaterThan(asOf - 86_400_000)
+      expect(dayRun).toBeLessThanOrEqual(asOf)
+      expect(weekRun).toBeGreaterThan(asOf - 7 * 86_400_000)
+      expect(weekRun).toBeLessThanOrEqual(asOf - 86_400_000)
+      expect(monthRun).toBeGreaterThan(asOf - 30 * 86_400_000)
+      expect(monthRun).toBeLessThanOrEqual(asOf - 7 * 86_400_000)
+    },
+  )
+
+  it('never puts a generated start after an early-morning reference time', () => {
+    const asOf = Date.UTC(2026, 11, 3, 0, 5)
+    const plan = teamPlan(100, 10_000, asOf)
+    expect(plan.every((run) => run.startedAt <= asOf)).toBe(true)
+  })
+
+  it('writes 10,000 runs that the reader parses without file errors', async () => {
+    const { dir, manifest } = corpus(teamPlan(10_000))
+    const index = await indexOf(dir, manifest)
+    const entries = index.entries()
+    expect(entries).toHaveLength(10_000)
+    expect(manifest.runs).toBe(10_000)
+    expect(manifest.byRunner.claude_code + manifest.byRunner.codex + manifest.byRunner.agy).toBe(10_000)
+    expect(entries.reduce((sum, entry) => sum + entry.fileFingerprints.length, 0)).toBe(manifest.transcripts)
+    const snapshot = index.snapshot()
+    expect(snapshot.files.every((file) => file.malformedLineCount === 0)).toBe(true)
+  }, 300_000)
 
   it('spreads tokens like real runs: a median near 0.84M and a long tail', async () => {
     const { dir, manifest } = corpus(teamPlan(400))

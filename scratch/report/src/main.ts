@@ -4,6 +4,7 @@ import { performance } from 'node:perf_hooks'
 
 import {
   absPath,
+  agyFirstCwds,
   agySummariesById,
   claudeLogPathOf,
   codexLogPathOf,
@@ -199,7 +200,7 @@ async function scanAgy(files: FileAccess, agyRoot: string): Promise<RunnerReport
   const root = absPath(agyRoot)
   const summaries = readAgySummaries(join(agyRoot, AGY_SUMMARIES_FILE))
   const rows = agySummariesById(summaries.kind === 'read' ? summaries.rows : [])
-  const history = await readAgyHistory(files, root)
+  const history = agyFirstCwds(await readAgyHistory(files, root))
   const transcripts = await agyTranscripts(files, root)
   const results = await mapBatched(transcripts, 16, (file) => readAgyHeadFile(files, file, rows, history))
   const report = summarizeHeads('agy', results, performance.now() - start)

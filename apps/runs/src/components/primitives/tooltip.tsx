@@ -54,6 +54,8 @@ export interface TooltipProps {
   readonly maxWidthPx?: number; // default 360
   /** Set for a DOM trigger's `aria-describedby`; a card without one is hidden from assistive tech. */
   readonly id?: string;
+  /** Flip left near the right edge (virtual Canvas anchors); DOM triggers clamp inside the window instead. */
+  readonly flipX?: boolean;
 }
 
 /** The card's offset from the anchor (`+14px`). */
@@ -67,9 +69,10 @@ export interface Placement {
 }
 
 /**
- * Where the card's top-left corner goes: 14 px right of and below the anchor; to the left of or
- * above it where that side would leave the window; then clamped, so the card stays inside the
- * window at every edge, even one too small to hold it beside the anchor.
+ * Where the card's top-left corner goes: 14 px right of and below the anchor (or at `anchor.x`
+ * when `flipX` is false); to the left of or above it where that side would leave the window; then
+ * clamped, so the card stays inside the window at every edge, even one too small to hold it beside
+ * the anchor.
  */
 export function placeTooltip(
   anchor: { readonly x: number; readonly y: number },
@@ -77,13 +80,14 @@ export function placeTooltip(
   view: { readonly width: number; readonly height: number },
   offset: number = TOOLTIP_OFFSET_PX,
   edge: number = TOOLTIP_EDGE_PX,
+  flipX = true,
 ): Placement {
-  const along = (at: number, length: number, room: number): number => {
-    let p = at + offset
-    if (p + length > room - edge) p = at - offset - length
+  const along = (at: number, length: number, room: number, flip: boolean): number => {
+    let p = flip ? at + offset : at
+    if (flip && p + length > room - edge) p = at - offset - length
     return Math.max(edge, Math.min(p, room - edge - length))
   }
-  return { x: along(anchor.x, size.width, view.width), y: along(anchor.y, size.height, view.height) }
+  return { x: along(anchor.x, size.width, view.width, flipX), y: along(anchor.y, size.height, view.height, true) }
 }
 
 const MONTH_DAY = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' })
@@ -193,7 +197,7 @@ export function TooltipCard({ content, maxWidthPx = 360, className }: { readonly
   )
 }
 
-export function Tooltip({ open, anchor, content, maxWidthPx = 360, id }: TooltipProps) {
+export function Tooltip({ open, anchor, content, maxWidthPx = 360, id, flipX = true }: TooltipProps) {
   const boxRef = useRef<HTMLDivElement>(null)
   const shown = open && anchor !== null && content !== null
 
@@ -201,7 +205,7 @@ export function Tooltip({ open, anchor, content, maxWidthPx = 360, id }: Tooltip
   useLayoutEffect(() => {
     const box = boxRef.current
     if (!shown || box === null) return
-    const at = placeTooltip(anchor, { width: box.offsetWidth, height: box.offsetHeight }, { width: window.innerWidth, height: window.innerHeight })
+    const at = placeTooltip(anchor, { width: box.offsetWidth, height: box.offsetHeight }, { width: window.innerWidth, height: window.innerHeight }, TOOLTIP_OFFSET_PX, TOOLTIP_EDGE_PX, flipX)
     box.style.left = `${String(Math.round(at.x))}px`
     box.style.top = `${String(Math.round(at.y))}px`
     box.style.visibility = 'visible'
@@ -264,6 +268,6 @@ export function useHoverTip(content: string | null): HoverTip {
       },
       'aria-describedby': open ? id : undefined,
     },
-    card: content === null ? null : <Tooltip open={open} anchor={anchor} content={content} id={id} />,
+    card: content === null ? null : <Tooltip open={open} anchor={anchor} content={content} id={id} flipX={false} />,
   }
 }
