@@ -1702,9 +1702,14 @@ class SourceScan {
       for (const row of rows.values()) {
         if (row.parentConversationId === '' && row.nestingDepth === 0) continue
         const relative = `brain/${row.conversationId}/.system_generated/logs/transcript_full.jsonl`
-        if (agyLogPathOf(relative) === null) continue
+        const agy = agyLogPathOf(relative)
+        if (agy === null) continue
         const path = joinPath(this.source.rootPath, relative)
-        if (!this.#stats.has(path)) this.#unreadable.add(path)
+        if (this.#stats.has(path)) continue
+        // A complete chain can name a pruned run. Only observed access failures or
+        // summary evidence that could affect a live run need to hold anything back.
+        const root = agyRootOf(rows, agy.session)
+        if (root === null || entries.get(runIdOf('agy', root))?.sourceId === this.source.id) this.#unreadable.add(path)
       }
     }
     for (const path of this.#unreadable) await this.#holdBack(path)

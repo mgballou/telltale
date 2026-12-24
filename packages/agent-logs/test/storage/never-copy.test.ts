@@ -244,6 +244,49 @@ describe('storage lookup and cleanup', () => {
     expect(readFileSync(join(w.storage, saved.stored))).toEqual(bytes)
   })
 
+  it.each(['replace', 'recover cleanup', 'remove'] as const)('preserves an unlisted partial beside a committed transcript on %s', async (mutation) => {
+    const w = make()
+    const original = absPath(claudeLog(w))
+    const plan = planOf(w, await w.scan())
+    const disk = nodeStorageDisk()
+    const store = await CopyStore.open(disk, w.storage)
+    await store.copy(files, { ...plan, files: plan.files.filter((file) => file.original === original) })
+    const saved = store.copyOf(original)
+    if (saved === null) throw new Error('fixture copy is missing')
+    const oldPath = join(w.storage, saved.stored)
+    const partial = oldPath + '.partial'
+    writeFileSync(partial, 'unlisted fixture')
+
+    if (mutation !== 'remove') {
+      appendFileSync(original, '\n')
+      const updated = planOf(w, await w.scan())
+      const onlyRoot = { ...updated, files: updated.files.filter((file) => file.original === original) }
+      if (mutation === 'recover cleanup') {
+        const blocked = await CopyStore.open({
+          ...disk,
+          removeFile(path) {
+            if (path === oldPath) return Promise.reject(new Error('fixture cleanup refusal'))
+            return disk.removeFile(path)
+          },
+        }, w.storage)
+        await expect(blocked.copy(files, onlyRoot)).rejects.toThrow('fixture cleanup refusal')
+        expect(readFileSync(partial, 'utf8')).toBe('unlisted fixture')
+        const reopened = await CopyStore.open(disk, w.storage)
+        expect((await reopened.copy(files, onlyRoot)).copiedFiles).toBe(0)
+      } else {
+        expect((await store.copy(files, onlyRoot)).copiedFiles).toBe(1)
+      }
+      const replacement = (await CopyStore.open(disk, w.storage)).copyOf(original)
+      if (replacement === null) throw new Error('replacement copy is missing')
+      expect(readFileSync(join(w.storage, replacement.stored))).toEqual(readFileSync(original))
+    } else {
+      await store.remove([saved.stored])
+      expect((await CopyStore.open(nodeStorageDisk(), w.storage)).copyOf(original)).toBeNull()
+    }
+    expect(filesUnder(w.storage)).not.toContain(oldPath)
+    expect(readFileSync(partial, 'utf8')).toBe('unlisted fixture')
+  })
+
   it.each(['', '.partial'] as const)('preserves an unlisted destination%s when staging fails and on retry', async (suffix) => {
     const w = make()
     const plan = planOf(w, await w.scan())
@@ -832,6 +875,36 @@ describe('Antigravity, where the folder is easy to miss', () => {
       }
     },
   )
+
+  it.each(['incremental', 'cold'] as const)('keeps a surviving Antigravity run eligible after pruning on a %s scan', async (mode) => {
+    const w = make()
+    const prunedRoot = '00000000-0000-4000-8000-0000000000e8'
+    const prunedChild = '00000000-0000-4000-8000-0000000000e9'
+    const logs = (id: string): string => join(w.agy, 'brain', id, '.system_generated', 'logs')
+    for (const [id, template] of [[prunedRoot, ROOT_ID], [prunedChild, SUB_ID]] as const) {
+      mkdirSync(logs(id), { recursive: true })
+      cpSync(join(logs(template), 'transcript_full.jsonl'), join(logs(id), 'transcript_full.jsonl'))
+    }
+    const host = hostWith([
+      ...AGY_ROWS,
+      { conversationId: prunedRoot, workspaceUris: [uri(REPO)], parentConversationId: '', nestingDepth: 0, agentName: '' },
+      { conversationId: prunedChild, workspaceUris: [uri(REPO)], parentConversationId: prunedRoot, nestingDepth: 1, agentName: 'research' },
+    ])
+    const index = await w.scan(undefined, { host })
+    const pruned = runId(`agy:${prunedRoot}`)
+    expect(ofRun(planOf(w, index), pruned)).toBe(2)
+    for (const id of [prunedRoot, prunedChild]) rmSync(join(w.agy, 'brain', id), { recursive: true })
+
+    const first = await w.scan(mode === 'incremental' ? index : undefined, { host })
+    for (const scanned of [first, await w.scan(reloaded(first), { host })]) {
+      const plan = planOf(w, scanned)
+      expect(ofRun(plan, AGY_RUN)).toBe(2)
+      expect(ofRun(plan, pruned)).toBe(0)
+      expect(ofRun(plan, CODEX_RUN)).toBeGreaterThan(0)
+      expect(planOf(w, reloaded(scanned))).toEqual(plan)
+    }
+    expect(await landed(w, planOf(w, first), ROOT_ID)).toHaveLength(1)
+  })
 
   it('leaves parents that go round in a circle tied to no run', async () => {
     const w = make()

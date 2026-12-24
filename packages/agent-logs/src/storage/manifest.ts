@@ -38,7 +38,7 @@ interface Manifest {
 }
 
 export function encodeManifest(copies: Iterable<StoredCopy>, cleanup: readonly string[]): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify({ format: MANIFEST_FORMAT, copies: [...copies], cleanup }))
+  return new TextEncoder().encode(JSON.stringify({ format: MANIFEST_FORMAT, copies: [...copies], cleanup, exactCleanup: true }))
 }
 
 const isRow = (v: unknown): v is StoredCopy => {
@@ -69,5 +69,8 @@ export function decodeManifest(bytes: Uint8Array): Manifest | null {
   const cleanup = parsed['cleanup'] ?? []
   if (parsed['format'] !== MANIFEST_FORMAT || !Array.isArray(copies) || !copies.every(isRow) ||
       !Array.isArray(cleanup) || !cleanup.every((path): path is string => typeof path === 'string')) return null
-  return { copies, cleanup }
+  // Older manifests record base names and implicitly include their staging paths.
+  const exactCleanup = parsed['exactCleanup']
+  if (exactCleanup !== undefined && exactCleanup !== true) return null
+  return { copies, cleanup: exactCleanup === true ? cleanup : cleanup.flatMap((path) => [path + PARTIAL, path]) }
 }

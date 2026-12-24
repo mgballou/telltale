@@ -137,7 +137,7 @@ export class CopyStore {
       .flatMap((path) => [path, path + PARTIAL]).map((path) => keyOf(path).toLowerCase()))
     for (const target of manifest.cleanup) {
       storedParts(target)
-      if (reserved.has(keyOf(target).toLowerCase()) || reserved.has(keyOf(target + PARTIAL).toLowerCase())) {
+      if (reserved.has(keyOf(target).toLowerCase())) {
         throw new StorageGuardError(target, 'which is still in use')
       }
     }
@@ -235,7 +235,7 @@ export class CopyStore {
       const writes = jobs.filter((job) => job.write)
       const rows = new Map(this.#rows)
       if (writes.length > 0) {
-        await this.#save(this.#rows, writes.map((job) => job.row.stored))
+        await this.#save(this.#rows, writes.flatMap(({ row }) => [row.stored + PARTIAL, row.stored]))
         try {
           const failed = await this.#stageRun(files, checks, writes, options, (bytes) => {
             progress.at(done + bytes)
@@ -464,7 +464,6 @@ export class CopyStore {
       const rows: StoredCopy[] = []
       for (const target of new Set(stored)) {
         await guardedPath(this.#disk, this.#root, target)
-        await guardedPath(this.#disk, this.#root, `${target}${PARTIAL}`)
         const row = listed.get(target)
         if (row === undefined) throw new StorageGuardError(target, 'which is not a listed copy')
         rows.push(row)
@@ -472,7 +471,6 @@ export class CopyStore {
       const gone = { files: 0, bytes: 0 }
       try {
         for (const row of rows) {
-          await removeStoredFile(this.#disk, this.#root, `${row.stored}${PARTIAL}`)
           await removeStoredFile(this.#disk, this.#root, row.stored)
           this.#delete(row.original)
           if (!this.#isAvailable(row)) continue
@@ -514,7 +512,6 @@ export class CopyStore {
   async #clearPending(): Promise<void> {
     if (this.#cleanup.length === 0) return
     for (const target of this.#cleanup) {
-      await writing(() => removeStoredFile(this.#disk, this.#root, target + PARTIAL))
       await writing(() => removeStoredFile(this.#disk, this.#root, target))
     }
     await this.#save(this.#rows, [])

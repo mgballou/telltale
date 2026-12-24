@@ -622,7 +622,9 @@ describe('what a stopped copy leaves', () => {
       async create(path, bytes) {
         if (path.endsWith('.partial') && !path.endsWith('manifest.json.partial')) {
           const manifest = JSON.parse(readFileSync(join(w.storage, 'manifest.json'), 'utf8')) as { cleanup: string[] }
-          expect(manifest.cleanup).toContain(relative(w.storage, path).slice(0, -'.partial'.length))
+          const partial = relative(w.storage, path)
+          expect(manifest.cleanup).toContain(partial)
+          expect(manifest.cleanup).toContain(partial.slice(0, -'.partial'.length))
           listed += 1
         }
         await disk.create(path, bytes)
