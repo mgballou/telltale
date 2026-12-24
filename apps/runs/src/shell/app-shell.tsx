@@ -27,6 +27,7 @@ export interface AppShellProps {
   readonly range?: TimeRangeKey
   readonly onRangeChange?: (range: TimeRangeKey) => void
   /** The Record screen's project and title for the breadcrumb; null until its call answers. */
+  readonly compareProject?: string | undefined
   readonly recordNames?: RecordNames | null
   /** The top bar's search trigger. */
   readonly onOpenSearch?: () => void
@@ -35,7 +36,7 @@ export interface AppShellProps {
 
 const NOTHING = (): void => undefined
 
-export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, recordNames = null, onOpenSearch = NOTHING, children }: AppShellProps) {
+export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, recordNames = null, compareProject, onOpenSearch = NOTHING, children }: AppShellProps) {
   // ui.range feeds getIndexView and getProjectView.
   const [ownRange, setOwnRange] = useState<TimeRangeKey>('30d')
   const range = rangeProp ?? ownRange
@@ -64,7 +65,7 @@ export function AppShell({ appName, route, navigate, client, range: rangeProp, o
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-rx-bar text-rx-fg" data-testid="app-shell" data-screen={route.screen}>
       <TopBar
         appName={appName}
-        breadcrumbs={breadcrumbsFor(route, navigate, recordNames)}
+        breadcrumbs={breadcrumbsFor(route, navigate, recordNames, compareProject)}
         showEscProjectButton={onProject}
         range={range}
         rangeTabsActive={rangeTabsActive(route)}

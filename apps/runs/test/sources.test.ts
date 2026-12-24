@@ -292,7 +292,10 @@ function services(defaults: readonly DefaultRoot[], disk: Disk, denied: Readonly
       )
     },
     read: async (path, offset, length) => {
-      const handle = await open_(path)
+      const handle = await open_(path).catch((thrown: unknown) => {
+        // Rust names the reason (`ReadError::of_io`), and the scan tells a missing file from a failed read by it.
+        throw Object.assign(new Error(String(thrown)), { reason: existsSync(path) ? 'io' : 'not-found' })
+      })
       try {
         const buffer = new Uint8Array(length)
         const { bytesRead } = await handle.read(buffer, 0, length, offset)
@@ -585,6 +588,218 @@ describe('the source calls', () => {
     // The fixture scan is quick: it either refuses, or the scan had already read everything.
     if (!reply.ok) expect(reply.error).toMatchObject({ kind: 'scan-running', scanId: started.kind === 'scan-started' ? started.scanId : '' })
     await h.service.idle()
+  })
+
+  it.each(['rows', 'git', 'rows, sent as no list', 'git, for one folder'] as const)(
+    'a failed lookup in the window (%s) reaches the index: the project keeps its place, and the next rescan puts its runs back',
+    async (failed) => {
+      const { root, defaults } = home()
+      const anchor = join(root, '.claude', 'projects', '-home-dev-projects-anchor', '00000000-0000-4000-8000-000000000301.jsonl')
+      const main = readFileSync(join(FIXTURES, 'claude', '-home-dev-projects-example-app', '00000000-0000-4000-8000-000000000101.jsonl'), 'utf8')
+      mkdirSync(dirname(anchor), { recursive: true })
+      writeFileSync(anchor, main.replaceAll('000000000101', '000000000301').replaceAll(JSON.stringify(REPO), JSON.stringify('/home/dev/projects/anchor')).replaceAll('2026-11-20', '2026-11-18'))
+      // Only Antigravity and Codex runs are left in the project off the origin, each filed there by a lookup.
+      const live = '/home/dev/projects/looked-up'
+      for (const path of filesUnder(join(root, '.codex'))) {
+        writeFileSync(path, readFileSync(path, 'utf8').replaceAll(JSON.stringify(REPO), JSON.stringify(`${live}-wt`)))
+      }
+      const used = failed.startsWith('rows') ? defaults.filter((d) => d.runner !== 'codex') : defaults.filter((d) => d.runner !== 'agy')
+      const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+      let down = false
+      const window: ReaderHostServices = {
+        ...services(used, disk),
+        gitCommonDirs: (cwds) => {
+          if (down && failed === 'git') return Promise.reject(new Error('wsl.exe could not start'))
+          return Promise.resolve(cwds.map((c) => (c === `${live}-wt` ? (down && failed.startsWith('git') ? false : absPath(`${live}/.git`)) : null)))
+        },
+        agySummaries: () => {
+          if (!down || !failed.startsWith('rows')) return Promise.resolve(AGY_ROWS.map((r) => ({ ...r, workspaceUris: [`file://${live}`] })))
+          return failed === 'rows' ? Promise.reject(new Error('the database is locked')) : Promise.resolve(null as never)
+        },
+      }
+      const slots = (): Record<string, unknown> =>
+        Object.fromEntries((scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))?.layout ?? []).map((r) => [r.projectId, { x: r.x, y: r.y }]))
+      const h = launch(window)
+      await h.service.idle()
+      const before = slots()
+      expect(before['/home/dev/projects/anchor']).toEqual({ x: 0, y: 0 })
+      expect(before[live]).toBeDefined()
+
+      rmSync(anchor)
+      down = true
+      await h.client.rescanSources({ sourceIds: null, mode: 'full' })
+      await h.service.idle()
+      expect(slots()[live]).toEqual(before[live])
+
+      down = false
+      await h.client.rescanSources({ sourceIds: null, mode: 'incremental' })
+      await h.service.idle()
+      const { '/home/dev/projects/anchor': gone, ...kept } = before
+      expect(gone).toBeDefined()
+      expect(slots()).toEqual(kept)
+    },
+  )
+
+  it.each(['its source is removed', 'its original is deleted'] as const)(
+    'a project whose log is also in a second source keeps its place when %s',
+    async (gone) => {
+      const { root, defaults } = home()
+      const main = readFileSync(join(FIXTURES, 'claude', '-home-dev-projects-example-app', '00000000-0000-4000-8000-000000000101.jsonl'), 'utf8')
+      const put = (folder: string, session: string, project: string, day: string): string => {
+        const path = join(root, folder, `-home-dev-projects-${project}`, `00000000-0000-4000-8000-000000000${session}.jsonl`)
+        mkdirSync(dirname(path), { recursive: true })
+        writeFileSync(path, main.replaceAll('000000000101', `000000000${session}`).replaceAll(JSON.stringify(REPO), JSON.stringify(`/home/dev/projects/${project}`)).replaceAll('2026-11-20', day))
+        return path
+      }
+      const anchor = put('.claude/projects', '301', 'anchor', '2026-11-18')
+      put('logs', '303', 'kept', '2026-11-19')
+      const original = put('logs', '302', 'live', '2026-11-20')
+      put('backup', '302', 'live', '2026-11-20')
+      const live = '/home/dev/projects/live'
+      const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+      const h = launch(services(defaults, disk))
+      await h.service.idle()
+      const add = async (folder: string): Promise<SourceId> => {
+        const added = await h.client.addSource({ rootPath: absPath(join(root, folder)), label: null })
+        if (!added.ok) throw new Error(JSON.stringify(added.error))
+        await h.service.idle()
+        return added.value.source.id
+      }
+      const logs = await add('logs')
+      await add('backup')
+      const centers = async (): Promise<Record<string, unknown>> => {
+        const reply = await h.client.getIndexView({ range: 'all', brush: null, asOf: instant(Date.parse('2026-12-03T12:00:00Z')), timeZone: 'UTC', hiddenSourceLabels: [], filters: [] })
+        if (!reply.ok) throw new Error(JSON.stringify(reply.error))
+        return Object.fromEntries(reply.value.projectGalaxies.map(({ project }) => [project.id, project.galaxyCenter]))
+      }
+      const before = await centers()
+      expect(before['/home/dev/projects/anchor']).toEqual({ x: 0, y: 0 })
+      expect(before[live]).toBeDefined()
+
+      rmSync(anchor)
+      if (gone === 'its source is removed') {
+        const removed = await h.client.removeSource({ sourceId: logs, deleteStoredCopy: false })
+        if (!removed.ok) throw new Error(JSON.stringify(removed.error))
+      } else rmSync(original)
+      for (const mode of ['incremental', 'full'] as const) {
+        await h.client.rescanSources({ sourceIds: null, mode })
+        await h.service.idle()
+        const after = await centers()
+        expect(after[live]).toEqual(before[live])
+        expect(after['/home/dev/projects/anchor']).toBeUndefined()
+      }
+    },
+  )
+
+  it.each([false, true])('saves slots released by removing the last missing source (relaunch: %s)', async (relaunch) => {
+    const { defaults } = home()
+    const source = defaults.find((candidate) => candidate.runner === 'claude_code')
+    if (source === undefined) throw new Error('No Claude Code fixture source')
+    const live = join(source.path, '-home-dev-projects-example-app', '00000000-0000-4000-8000-000000000101.jsonl')
+    const log = readFileSync(live, 'utf8')
+    const earlier = join(source.path, '-home-dev-projects-anchor', '00000000-0000-4000-8000-000000000301.jsonl')
+    mkdirSync(dirname(earlier), { recursive: true })
+    writeFileSync(earlier, log.replaceAll('000000000101', '000000000301').replaceAll(REPO, '/home/dev/projects/anchor').replaceAll('2026-11-20', '2026-11-18'))
+
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const saved = () => scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    const h = launch(services([source], disk))
+    await h.service.idle()
+    const before = saved()?.layout
+    expect(before).toHaveLength(2)
+    expect(before?.find((slot) => slot.projectId === REPO)).not.toMatchObject({ x: 0, y: 0 })
+
+    rmSync(source.path, { recursive: true })
+    await h.client.rescanSources({ sourceIds: null, mode: 'full' })
+    await h.service.idle()
+    expect(saved()).toMatchObject({ entries: [], files: [], layout: before })
+    expect(await h.client.removeSource({ sourceId: sourceIdOf(source.path), deleteStoredCopy: false })).toMatchObject({
+      ok: true, value: { removedRunCount: 0 },
+    })
+    await h.service.idle()
+    expect(saved()?.layout).toEqual([])
+
+    const active = relaunch ? launch(services([], disk)) : h
+    await active.service.idle()
+    expect((await view(active)).sources).toHaveLength(0)
+    expect(saved()?.layout).toEqual([])
+    mkdirSync(dirname(live), { recursive: true })
+    writeFileSync(live, log)
+    expect(await active.client.addSource({ rootPath: absPath(source.path), label: null })).toMatchObject({ ok: true })
+    await active.service.idle()
+    expect(saved()?.layout).toEqual([{ projectId: REPO, x: 0, y: 0 }])
+  })
+
+  it('cancelling during the final source stat keeps the saved slot until a completed scan', async () => {
+    const { defaults } = home()
+    const source = defaults.find((candidate) => candidate.runner === 'claude_code')
+    if (source === undefined) throw new Error('No Claude Code fixture source')
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const base = services([source], disk)
+    let entered = (): void => undefined
+    let resume = (): void => undefined
+    const paused = new Promise<void>((resolve) => { entered = resolve })
+    const gate = new Promise<void>((resolve) => { resume = resolve })
+    let pause = false
+    const h = launch({
+      ...base,
+      async stat(path) {
+        if (pause && path === source.path) {
+          entered()
+          await gate
+        }
+        return base.stat(path)
+      },
+    })
+    const saved = () => scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    await h.service.idle()
+    const before = saved()?.layout
+    expect(before).toHaveLength(1)
+    for (const path of filesUnder(source.path)) rmSync(path)
+    pause = true
+    const scan = await h.client.rescanSources({ sourceIds: null, mode: 'full' })
+    if (!scan.ok) throw new Error(JSON.stringify(scan.error))
+    await paused
+    const cancelled = h.client.cancelScan({ scanId: scan.value.scanId })
+    // A reply to this later message confirms that the worker has handled the cancel request.
+    await h.client.getScanStatus({})
+    resume()
+    expect(await cancelled).toMatchObject({ ok: true, value: { cancelled: true } })
+    await h.service.idle()
+    expect(saved()?.entries).toHaveLength(0)
+    expect(saved()?.layout).toEqual(before)
+
+    pause = false
+    await h.client.rescanSources({ sourceIds: null, mode: 'full' })
+    await h.service.idle()
+    expect(saved()?.layout).toEqual([])
+  })
+
+  it('a source list that cannot be read once moves no galaxy at the launch after', async () => {
+    const { root, defaults } = home()
+    const anchor = join(root, '.claude', 'projects', '-home-dev-projects-anchor', '00000000-0000-4000-8000-000000000301.jsonl')
+    const main = readFileSync(join(FIXTURES, 'claude', '-home-dev-projects-example-app', '00000000-0000-4000-8000-000000000101.jsonl'), 'utf8')
+    mkdirSync(dirname(anchor), { recursive: true })
+    writeFileSync(anchor, main.replaceAll('000000000101', '000000000301').replaceAll(JSON.stringify(REPO), JSON.stringify('/home/dev/projects/anchor')).replaceAll('2026-11-20', '2026-11-18'))
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const layout = (): unknown => scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))?.layout
+    await launch(services(defaults, disk)).service.idle()
+    const before = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))?.layout ?? []
+    expect(before.length).toBeGreaterThan(1)
+    rmSync(anchor)
+
+    // The window finds one of the three sources, so the scan that follows has runs to save.
+    const codex = defaults.filter((d) => d.runner === 'codex')
+    const during = launch({ ...services(codex, disk), readSourcesConfig: () => Promise.reject(new Error('the disk is busy')) })
+    await during.service.idle()
+    expect(during.notes.find((n) => n.kind === 'sources-loaded')).toMatchObject({ state: 'unreadable', sources: 1 })
+    expect(layout()).toEqual(before)
+    // The list on disk is still the person's.
+    const kept = readSourcesConfig(disk.config)
+    expect(kept.state === 'loaded' ? kept.config.sources.length : 0).toBe(3)
+
+    await launch(services(defaults, disk)).service.idle()
+    expect(layout()).toEqual(before.filter((r) => r.projectId !== '/home/dev/projects/anchor'))
   })
 
   it('a launch drops the runs of a source that is no longer saved', async () => {

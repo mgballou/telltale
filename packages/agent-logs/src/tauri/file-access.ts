@@ -107,8 +107,10 @@ export function tauriFileAccess(fs: TauriFsSubset): FileAccess {
     try {
       const target = await fs.stat(childOf(dir, entry.name))
       return { name: entry.name, isDirectory: target.isDirectory }
-    } catch {
-      return { name: entry.name, isDirectory: false }
+    } catch (thrown) {
+      const reason = reasonOfPluginError(thrown)
+      // As the Node adapter does: a broken link holds nothing, and any other failure may hide a folder.
+      return { name: entry.name, isDirectory: false, ...(reason === 'not-found' || reason === 'not-a-directory' ? {} : { unresolved: true }) }
     }
   }
 

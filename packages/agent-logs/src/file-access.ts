@@ -13,11 +13,15 @@ export interface FileStat {
   readonly sizeBytes: number
   readonly mtimeMs: Instant
   readonly isDirectory: boolean
+  /** A folder that is gone, known only from the stored copies of logs it held. */
+  readonly stored?: true
 }
 
 export interface DirEntry {
   readonly name: string
   readonly isDirectory: boolean
+  /** A link whose target could not be reached, so `isDirectory: false` is a guess. Absent for a broken link. */
+  readonly unresolved?: true
 }
 
 export interface FileAccess {
