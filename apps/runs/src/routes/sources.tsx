@@ -12,6 +12,7 @@ import type { FileAccessReason, ScanProgress, Source, SourceId } from 'agent-log
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 
+import { About } from '@/components/about'
 import { Button } from '@/components/primitives/button'
 import { SourcesTable } from '@/components/SourcesTable'
 
@@ -323,8 +324,9 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
         />
       </div>
 
-      <footer className="mt-auto px-1 pt-10 font-sans text-body text-rx-dim" data-testid="sources-footer">
-        {SOURCES_FOOTER}
+      <footer className="mt-auto flex flex-wrap items-center gap-x-3 px-1 pt-10 font-sans text-body text-rx-dim">
+        <span data-testid="sources-footer">{SOURCES_FOOTER}</span>
+        <About />
       </footer>
     </div>
   )
