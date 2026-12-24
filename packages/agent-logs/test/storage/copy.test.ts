@@ -125,7 +125,7 @@ describe('the copy', () => {
     const manifest = encodeManifest([{
       stored: 'home/missing.jsonl', original, sourceId: w.sources[0]?.id ?? ('' as never),
       runner: 'codex', runId: null, cwds: [], sizeBytes: 0, mtimeMs: instant(0), complete: true,
-    }])
+    }], [])
     expect(manifest.length).toBeGreaterThan(16 * 1024 * 1024)
     await disk.makeRoot(w.storage)
     await disk.create(absPath(join(w.storage, 'manifest.json')), manifest)
