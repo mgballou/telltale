@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 import { absPath, instant, projectId } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, FileStat, SourceId } from 'agent-logs'
+import { nodeStorageDisk } from 'agent-logs/node'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { ApiError, ReaderClient, ReaderEvent, ReplyMessage, ScanId, Transport } from '../src/reader/api'
@@ -205,7 +206,9 @@ function start(services: ReaderHostServices): Harness {
   const seen: Seen[] = []
   const wire: unknown[] = []
   windowSide.addEventListener('message', (e) => wire.push(e.data))
-  serveBridge(windowSide, services, (note) => notes.push(note))
+  const storage = mkdtempSync(join(tmpdir(), 'runs-empty-storage-'))
+  cleanups.push(() => { rmSync(storage, { recursive: true, force: true }) })
+  serveBridge(windowSide, { ...services, storageRoot: () => Promise.resolve(absPath(storage)), storageDisk: nodeStorageDisk() }, (note) => notes.push(note))
   const client = readerClient(workerTransport(windowSide))
   const waiters: (() => void)[] = []
   client.subscribe((event) => {

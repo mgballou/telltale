@@ -538,6 +538,11 @@ function launch(s: ReaderHostServices, copies?: Parameters<typeof runReaderWorke
   const notes: ReaderNote[] = []
   const seen: ReaderEvent[] = []
   const windowSide = port2 as unknown as Port
+  if (s.storageRoot === undefined && copies === undefined) {
+    const storage = mkdtempSync(join(tmpdir(), 'runs-empty-storage-'))
+    cleanups.push(() => { rmSync(storage, { recursive: true, force: true }) })
+    s = { ...s, storageRoot: () => Promise.resolve(absPath(storage)), storageDisk: nodeStorageDisk() }
+  }
   serveBridge(windowSide, s, (note) => notes.push(note))
   const client = readerClient(workerTransport(windowSide))
   client.subscribe((event) => seen.push(event))

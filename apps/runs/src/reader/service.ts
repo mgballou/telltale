@@ -394,8 +394,9 @@ export class ReaderService {
   /** The id promised to a request that queued behind a scan that was ending. */
   #nextId: ScanId | null = null
   readonly #ready: Promise<void>
-  /** The saved source list could not be read, so nothing replaces it until the person changes a source. */
+  /** The saved config could not be read, so fallback settings must stay in memory. */
   #listUnread = false
+  readonly #removing = new Set<SourceId>()
   /** At launch the saved source list was read, so the sources here are all there are. */
   #listTrusted = false
 
@@ -469,7 +470,9 @@ export class ReaderService {
     )
     this.#setConfig(config)
     const held = await port.opened().catch((): readonly SourceFolder[] => [])
-    const adopted = this.#adoptInto(held)
+    const adoption = this.#adoptInto(held, this.#config)
+    this.#setConfig(adoption.config)
+    const adopted = adoption.ids
     // A fresh profile whose probe found nothing saves nothing, so the next launch probes again.
     // A config this build cannot read is left on disk, not replaced by the defaults.
     this.#listUnread = read.state === 'unreadable'
@@ -539,28 +542,36 @@ export class ReaderService {
   }
 
   /** Runs `write` after the writes before it, so two never overlap. */
-  #serial(write: () => Promise<void>): Promise<void> {
+  #serial<T>(write: () => Promise<T>): Promise<T> {
     const next = this.#writes.then(write, write)
-    this.#writes = next.catch(() => undefined)
+    this.#writes = next.then(() => undefined, () => undefined)
     return next
   }
 
-  #writeConfig(): Promise<void> {
-    this.#listUnread = false
-    const bytes = encodeSourcesConfig(this.#config)
+  #writeConfig(update?: (current: SourcesConfig) => SourcesConfig): Promise<void> {
+    return this.#writeConfigResult((current) => ({ config: update?.(current) ?? current, result: undefined }), update === undefined)
+  }
+
+  /** Publishes a config change only after its write succeeds, inside the same queue. */
+  #writeConfigResult<T>(update: (current: SourcesConfig) => { config: SourcesConfig; result: T }, force = false): Promise<T> {
     return this.#serial(async () => {
+      if (this.#listUnread) throw new Error('The saved sources config could not be read. Restart the reader to retry.')
+      const { config, result } = update(this.#config)
+      if (!force && config === this.#config) return result
       try {
-        await this.ports.sources.config.write(bytes)
+        await this.ports.sources.config.write(encodeSourcesConfig(config))
       } catch (thrown) {
         this.ports.note({ kind: 'snapshot-failed', why: `sources config: ${reasonOf(thrown)}` })
         throw thrown
       }
+      if (config !== this.#config) this.#setConfig(config)
+      return result
     })
   }
 
   /** Adds each folder Rust holds that the config lacks, with a default label. Returns the new ids. */
-  #adoptInto(folders: readonly SourceFolder[]): SourceId[] {
-    let config = this.#config
+  #adoptInto(folders: readonly SourceFolder[], current: SourcesConfig): { config: SourcesConfig; ids: SourceId[] } {
+    let config = current
     const ids: SourceId[] = []
     for (const f of folders) {
       const id = sourceIdOf(f.path)
@@ -575,16 +586,17 @@ export class ReaderService {
       config = next.value.config
       ids.push(next.value.entry.id)
     }
-    if (ids.length > 0) this.#setConfig(config)
-    return ids
+    return { config, ids }
   }
 
   /** A folder opened to the reader while it runs (an older check's `add_source_folder`) joins the sources. */
   async #adopt(folders: readonly SourceFolder[]): Promise<void> {
     await this.#probe()
-    const ids = this.#adoptInto(folders)
+    const ids = await this.#writeConfigResult((current) => {
+      const { config, ids } = this.#adoptInto(folders, current)
+      return { config, result: ids }
+    }).catch(() => [])
     if (ids.length === 0) return
-    await this.#writeConfig().catch(() => undefined)
     this.ports.emit({ kind: 'sources-changed' })
     for (const id of ids) this.#added.add(id)
     if (this.#addTimer !== null) return
@@ -830,10 +842,10 @@ export class ReaderService {
       const copies = await this.#requireCopies()
       const targets = copies.copies().filter((row) => row.sourceId === id).map((row) => row.stored)
       if (targets.length > 0) await copies.remove(targets)
-      const pending = new Set(this.#config.pendingSourceDeletions)
-      pending.delete(id)
-      this.#setConfig({ ...this.#config, pendingSourceDeletions: [...pending] })
-      await this.#writeConfig()
+      await this.#writeConfig((current) => ({
+        ...current,
+        pendingSourceDeletions: current.pendingSourceDeletions?.filter((pending) => pending !== id) ?? [],
+      }))
       this.ports.emit({ kind: 'sources-changed' })
     })
   }
@@ -852,9 +864,10 @@ export class ReaderService {
       if (stored.length > 0) await copies.remove(stored)
       if (policy.purgeStoredCopy) {
         // Settings can change while unlinking. Only clear the completed request.
-        const { keepCopy, excludePatterns } = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
-        this.#setConfig({ ...this.#config, storagePolicy: { keepCopy, excludePatterns } })
-        await this.#writeConfig()
+        await this.#writeConfig((current) => {
+          const { keepCopy, excludePatterns } = current.storagePolicy ?? DEFAULT_STORAGE_POLICY
+          return { ...current, storagePolicy: { keepCopy, excludePatterns } }
+        })
       }
       this.ports.emit({ kind: 'sources-changed' })
     })
@@ -1060,11 +1073,12 @@ export class ReaderService {
 
   /** Checks the folder, opens it to the reader, saves it, and starts its scan (api `addSource`). */
   async #addSource(rootPath: AbsPath, label: string | null): Promise<Answer<'addSource'>> {
+    if (this.#listUnread) throw new Error('The saved sources config could not be read. Restart the reader to retry.')
     const before = conflictOf(this.#config, rootPath)
     if (before !== null) return { ok: false, error: before }
     const key = normalizedRoot(rootPath)
     const id = sourceIdOf(rootPath)
-    if (this.#opening.has(key) || this.#openingWslSources.has(id)) return { ok: false, error: { kind: 'source-exists', sourceId: id } }
+    if (this.#opening.has(key) || this.#openingWslSources.has(id) || this.#removing.has(id)) return { ok: false, error: { kind: 'source-exists', sourceId: id } }
     const runner = runnerOfRoot(rootPath)
     const port = this.ports.sources
     this.#opening.add(key)
@@ -1090,22 +1104,20 @@ export class ReaderService {
       } finally {
         probe.abort()
       }
-      const next = withSource(
-        this.#config,
-        { rootPath: kept, runner, label: label ?? defaultLabelOf(kept, this.#machineName), host: this.#hostOf(kept) },
-        this.ports.now(),
-      )
-      if (!next.ok) return next
-      const previous = this.#config
-      const removedSources = previous.removedSources?.filter((removed) => removed !== id)
-      this.#setConfig(removedSources === undefined ? next.value.config : { ...next.value.config, removedSources })
-      try {
-        await this.#writeConfig()
-      } catch (thrown) {
-        this.#setConfig(previous)
+      const conflict = await this.#writeConfigResult((current) => {
+        const next = withSource(
+          current,
+          { rootPath: kept, runner, label: label ?? defaultLabelOf(kept, this.#machineName), host: this.#hostOf(kept) },
+          this.ports.now(),
+        )
+        if (!next.ok) return { config: current, result: next }
+        const removedSources = current.removedSources?.filter((removed) => removed !== id)
+        return { config: removedSources === undefined ? next.value.config : { ...next.value.config, removedSources }, result: null }
+      }).catch(async (thrown: unknown) => {
         await port.closeFolder(kept).catch(() => undefined)
-        return { ok: false, error: { kind: 'internal', why: `The source list was not saved: ${reasonOf(thrown)}` } }
-      }
+        return { ok: false, error: { kind: 'internal', why: `The source list was not saved: ${reasonOf(thrown)}` } } as const
+      })
+      if (conflict !== null) return conflict
       const scan = this.#request([id], 'incremental')
       this.ports.emit({ kind: 'sources-changed' })
       return { ok: true, value: { source: this.#viewOf(id), scan } }
@@ -1119,8 +1131,8 @@ export class ReaderService {
     const entry = this.#config.sources.find((e) => e.id === id)
     if (entry === undefined) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
     if (entry.label !== label) {
-      this.#setConfig(mapEntries(this.#config, (e) => (e.id === id ? { ...e, label } : e)))
-      await this.#writeConfig()
+      await this.#writeConfig((current) => mapEntries(current, (e) => (e.id === id ? { ...e, label } : e)))
+      if (!this.#config.sources.some((source) => source.id === id)) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
       const changed = this.#index.relabelSource(id, label)
       // Each label is a group on the index screens, so a relabel changes them even with no runs.
       this.#changed(changed.changedProjectIds, changed.changedRunIds)
@@ -1132,18 +1144,12 @@ export class ReaderService {
 
   async #setStoragePolicy(request: StoragePolicyRequest): Promise<Answer<'setStoragePolicy'>> {
     await this.#requireCopies()
-    const previous = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
-    const { keepCopy, excludePatterns } = request
-    // A later preference save cannot cancel a purge still waiting on storage.
-    const pending = previous.purgeStoredCopy === true || (!keepCopy && request.purgeStoredCopy)
-    const next = { keepCopy, excludePatterns, ...(pending ? { purgeStoredCopy: true } : {}) }
-    this.#setConfig({ ...this.#config, storagePolicy: next })
-    try {
-      await this.#writeConfig()
-    } catch (thrown) {
-      if (this.#config.storagePolicy === next) this.#setConfig({ ...this.#config, storagePolicy: previous })
-      throw thrown
-    }
+    await this.#writeConfig((current) => {
+      const { keepCopy, excludePatterns } = request
+      // A later preference save cannot cancel a purge still waiting on storage.
+      const pending = current.storagePolicy?.purgeStoredCopy === true || (!keepCopy && request.purgeStoredCopy)
+      return { ...current, storagePolicy: { keepCopy, excludePatterns, ...(pending ? { purgeStoredCopy: true } : {}) } }
+    })
     this.#reconcileStoragePolicy()
     this.ports.emit({ kind: 'sources-changed' })
     if (request.keepCopy) this.#copyEligible()
@@ -1155,27 +1161,29 @@ export class ReaderService {
     if (!this.#config.sources.some((entry) => entry.id === id)) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
     const copies = deleteStoredCopy ? await this.#requireCopies() : undefined
     const entry = this.#config.sources.find((e) => e.id === id)
-    if (entry === undefined) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
+    if (entry === undefined || this.#removing.has(id)) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
     const scan = this.#scan
     if (scan !== null && !scan.readDone && scan.sources.some((x) => x.id === id)) {
       return { ok: false, error: { kind: 'scan-running', scanId: scan.id } }
     }
     const sourceCopies = copies?.copies().filter((row) => row.sourceId === id) ?? []
     const freedBytes = sourceCopies.filter((row) => row.complete).reduce((n, row) => n + row.sizeBytes, 0)
-    this.#queued.delete(id)
-    this.#added.delete(id)
-    this.#openedWslSources.delete(id)
-    let config = {
-      ...withoutSource(this.#config, id),
-      // A native notification can still be waiting on the defaults probe after its open finishes.
-      removedSources: [...(this.#config.removedSources ?? []), id],
+    this.#removing.add(id)
+    try {
+      await this.#writeConfig((current) => ({
+        ...withoutSource(current, id),
+        // Native notifications can outlive either the open or the worker.
+        removedSources: [...(current.removedSources ?? []), id],
+        ...(deleteStoredCopy ? { pendingSourceDeletions: [...new Set([...(current.pendingSourceDeletions ?? []), id])] } : {}),
+      }))
+      this.#queued.delete(id)
+      this.#added.delete(id)
+      this.#openedWslSources.delete(id)
+      await this.ports.sources.closeFolder(entry.rootPath).catch(() => undefined)
+    } finally {
+      this.#removing.delete(id)
+      this.#next()
     }
-    if (deleteStoredCopy && config.pendingSourceDeletions?.includes(id) !== true) {
-      config = { ...config, pendingSourceDeletions: [...(config.pendingSourceDeletions ?? []), id] }
-    }
-    this.#setConfig(config)
-    await this.#writeConfig()
-    await this.ports.sources.closeFolder(entry.rootPath).catch(() => undefined)
     const removal = this.#index.removeSource(id)
     const removedData = removal.removedRunIds.length > 0 || removal.removedFiles > 0
     if (removedData) this.#changed(removal.changedProjectIds, removal.removedRunIds)
@@ -1200,8 +1208,9 @@ export class ReaderService {
   /** Starts a scan, or joins the one running and queues what it lacks. */
   #request(ids: readonly SourceId[], mode: Mode): ScanTicket {
     const running = this.#scan
+    // Wait for a removal to commit or fail before starting another scan of that source.
     // A scan that was cancelled or has read everything is ending: a request after that is a new scan.
-    if (running !== null && (running.readDone || running.controller.signal.aborted)) {
+    if (ids.some((id) => this.#removing.has(id)) || (running !== null && (running.readDone || running.controller.signal.aborted))) {
       for (const sid of ids) this.#queued.set(sid, mode === 'full' || this.#queued.get(sid) === 'full' ? 'full' : 'incremental')
       this.#nextId ??= this.#newId()
       return { scanId: this.#nextId, sourceIds: [...this.#queued.keys()] }
@@ -1259,6 +1268,7 @@ export class ReaderService {
 
   #next(): void {
     if (this.#queued.size === 0 || this.#scan !== null) return
+    if ([...this.#queued.keys()].some((id) => this.#removing.has(id))) return
     const queued = [...this.#queued]
     this.#queued.clear()
     const mode: Mode = queued.some(([, m]) => m === 'full') ? 'full' : 'incremental'
@@ -1520,8 +1530,9 @@ export class ReaderService {
       }
       this.#health.set(source.id, { unreadableFileCount, rootError })
     }
-    this.#setConfig(mapEntries(this.#config, (e) => (ids.has(e.id) ? { ...e, lastScannedAt: at } : e)))
-    if (!this.#listUnread) await this.#writeConfig().catch(() => undefined)
+    const scannedAt = (current: SourcesConfig): SourcesConfig => mapEntries(current, (e) => (ids.has(e.id) ? { ...e, lastScannedAt: at } : e))
+    if (this.#listUnread) this.#setConfig(scannedAt(this.#config))
+    else await this.#writeConfig(scannedAt).catch(() => undefined)
     this.ports.emit({ kind: 'sources-changed' })
     this.#reconcileStoragePolicy()
     this.#copyEligible()

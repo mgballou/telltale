@@ -385,6 +385,11 @@ function launch(s: ReaderHostServices, copies?: () => Promise<CopyStore>): Harne
   const notes: ReaderNote[] = []
   const seen: ReaderEvent[] = []
   const windowSide = port2 as unknown as Port
+  if (s.storageRoot === undefined && copies === undefined) {
+    const storage = mkdtempSync(join(tmpdir(), 'runs-empty-storage-'))
+    cleanups.push(() => { rmSync(storage, { recursive: true, force: true }) })
+    s = { ...s, storageRoot: () => Promise.resolve(absPath(storage)), storageDisk: nodeStorageDisk() }
+  }
   serveBridge(windowSide, s, (note) => notes.push(note))
   const client = readerClient(workerTransport(windowSide))
   const waiters: (() => void)[] = []
@@ -677,6 +682,46 @@ describe('the source calls', () => {
     expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { storagePolicy: { keepCopy: false } } })
   })
 
+  it('keeps copies after a failed removal followed by a request to retain them', async () => {
+    const { defaults, root } = home()
+    const source = defaults.find((candidate) => candidate.runner === 'codex')
+    if (source === undefined) throw new Error('fixture source missing')
+    const id = sourceIdOf(source.path)
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const storageRoot = absPath(join(root, 'storage'))
+    const storageDisk = nodeStorageDisk()
+    const host = { ...services([source], disk), storageRoot: () => Promise.resolve(storageRoot), storageDisk }
+    let refuse = false
+    const h = launch({
+      ...host,
+      writeSourcesConfig: (bytes) => refuse ? Promise.reject(new Error('temporary refusal')) : host.writeSourcesConfig(bytes),
+    })
+    await h.service.idle()
+    expect(await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).toMatchObject({ ok: true })
+    await h.service.idle()
+    const rows = async () => (await CopyStore.open(storageDisk, storageRoot)).copies()
+    const saved = await rows()
+    expect(saved).toHaveLength(3)
+    expect(saved.every((row) => row.complete && row.sourceId === id)).toBe(true)
+
+    refuse = true
+    expect(await h.client.removeSource({ sourceId: id, deleteStoredCopy: true })).toMatchObject({ ok: false })
+    expect(await rows()).toEqual(saved)
+    refuse = false
+    // A failed removal is allowed to leave the source in place. Otherwise explicitly re-add it.
+    if (!(await view(h)).sources.some((entry) => entry.id === id)) {
+      expect(await h.client.addSource({ rootPath: absPath(source.path), label: null })).toMatchObject({ ok: true })
+      await h.service.idle()
+    }
+    expect(await h.client.removeSource({ sourceId: id, deleteStoredCopy: false })).toMatchObject({ ok: true })
+    await h.service.idle()
+    expect(await rows()).toEqual(saved)
+    rmSync(source.path, { recursive: true })
+    await launch(host).service.idle()
+    expect(await rows()).toEqual(saved)
+    expect(saved.every((row) => existsSync(join(storageRoot, row.stored)))).toBe(true)
+  })
+
   it('replays a failed source deletion and keeps unrelated copies', async () => {
     const { defaults, root } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
@@ -693,7 +738,24 @@ describe('the source calls', () => {
         await base.removeFile(path)
       },
     }, storageRoot)
-    const h = launch(services(defaults, disk), () => Promise.resolve(store))
+    const host = services(defaults, disk)
+    let refuseWrite = false
+    let startWrite = (): void => undefined
+    let finishWrite = (): void => undefined
+    const started = new Promise<void>((resolve) => { startWrite = resolve })
+    const finish = new Promise<void>((resolve) => { finishWrite = resolve })
+    const h = launch({
+      ...host,
+      writeSourcesConfig: async (bytes) => {
+        if (refuseWrite) {
+          refuseWrite = false
+          startWrite()
+          await finish
+          throw new Error('temporary refusal')
+        }
+        await host.writeSourcesConfig(bytes)
+      },
+    }, () => Promise.resolve(store))
     await h.service.idle()
     expect(await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).toMatchObject({ ok: true })
     await h.service.idle()
@@ -711,8 +773,34 @@ describe('the source calls', () => {
       config: { pendingSourceDeletions: [removed.sourceId] },
     })
     const excludePatterns = ['/example/another-exclusion']
-    expect(await h.client.setStoragePolicy({ keepCopy: false, excludePatterns, purgeStoredCopy: false })).toMatchObject({ ok: true })
+    const other = survivors[0]
+    if (other === undefined) throw new Error('unrelated fixture copy missing')
+    refuseWrite = true
+    const failed = h.client.removeSource({ sourceId: other.sourceId, deleteStoredCopy: true })
+    await started
+    const policy = h.client.setStoragePolicy({ keepCopy: false, excludePatterns, purgeStoredCopy: false })
+    finishWrite()
+    expect(await failed).toMatchObject({ ok: false })
+    expect(await policy).toMatchObject({ ok: true })
     await h.service.idle()
+
+    const acknowledged = disk.config.slice()
+    const fallback = services(defaults, disk)
+    const unreadable = launch({
+      ...fallback,
+      readSourcesConfig: () => Promise.reject(new Error('temporary refusal')),
+    }, () => Promise.resolve(store))
+    await unreadable.service.idle()
+    expect(disk.config).toEqual(acknowledged)
+    const extraFolder = absPath(join(root, 'extra'))
+    mkdirSync(extraFolder)
+    await fallback.openFolder(extraFolder, 'codex')
+    expect(await unreadable.client.addSource({ rootPath: extraFolder, label: null })).toMatchObject({ ok: false })
+    expect(await unreadable.client.relabelSource({ sourceId: other.sourceId, label: 'Example' })).toMatchObject({ ok: false })
+    expect(await unreadable.client.removeSource({ sourceId: other.sourceId, deleteStoredCopy: false })).toMatchObject({ ok: false })
+    expect(await unreadable.client.setStoragePolicy({ keepCopy: false, excludePatterns: [], purgeStoredCopy: false })).toMatchObject({ ok: false })
+    expect(disk.config).toEqual(acknowledged)
+    expect(existsSync(target)).toBe(true)
 
     const reopened = await CopyStore.open(base, storageRoot)
     const restarted = launch(services(defaults, disk), () => Promise.resolve(reopened))
