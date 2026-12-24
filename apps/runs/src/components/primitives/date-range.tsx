@@ -53,7 +53,10 @@ function Calendar({ value, minDate, maxDate, onChange, warning }: DateRangeProps
           } else if (differenceInCalendarDays(day, anchor) >= 366) {
             setError('A period is at most 366 days')
           } else {
-            onChange({ start: instant(anchor.getTime()), end: instant(addDays(day, 1).getTime()) })
+            onChange({
+              start: instant(startOfDay(anchor).getTime()),
+              end: instant(startOfDay(addDays(day, 1)).getTime()),
+            })
           }
         }}
         classNames={{

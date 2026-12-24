@@ -5,13 +5,17 @@ import type { ScanIndexEntry } from 'agent-logs'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { App } from '../src/App'
-import { dateLabel, paired } from '../src/compare/dates'
-import type { EventMessage, ReplyMessage, SourcesView } from '../src/reader/api'
+import { dateLabel, paired, trailing } from '../src/compare/dates'
+import type { EventMessage, ReplyMessage, SearchResult, SourcesView } from '../src/reader/api'
 import { readerClient } from '../src/reader/client'
 import { checkCompareViewRequest, compareViewOf } from '../src/reader/compare-view'
 import { sourceOfFolder } from '../src/reader/sources'
 import { hashOf, parseHash } from '../src/routes'
-import { billing, entry, HOUR, NO_RATE, PROJECTS, unmeasured, WEB } from './project-fixtures'
+import { billing, BILLING, entry, HOUR, NO_RATE, priced, PROJECTS, unmeasured, WEB } from './project-fixtures'
+
+// The Index canvas layers need a native drawing context, which jsdom lacks.
+vi.mock('../src/galaxy/galaxy-field', () => ({ GalaxyField: () => null }))
+vi.mock('../src/strip/time-strip', () => ({ TimeStrip: () => null }))
 
 it('round trips a scoped comparison and both half-open periods', () => {
   const route = {
@@ -28,8 +32,8 @@ it('round trips a scoped comparison and both half-open periods', () => {
 const day = (d: number): number => new Date(2026, 10, d).getTime()
 const meta = { indexVersion: 1, scanning: false, elapsed: duration(1) }
 
-function mount(entries: ScanIndexEntry[], hash = '#/compare') {
-  vi.useFakeTimers({ toFake: ['Date'], now: day(21) })
+function mount(entries: ScanIndexEntry[], hash = '#/compare', today = day(21)) {
+  vi.useFakeTimers({ toFake: ['Date'], now: today })
   window.history.replaceState(null, '', hash)
   let hear: (message: ReplyMessage | EventMessage) => void = () => undefined
   const client = readerClient({
@@ -42,11 +46,23 @@ function mount(entries: ScanIndexEntry[], hash = '#/compare') {
       const { id, call, params } = message
       const sources: SourcesView = {
         sourceLabelCount: 1,
-        sources: [{ ...sourceOfFolder({ path: '/fixture', runner: 'codex' }), minStartedAt: instant(day(2)), maxEndedAt: instant(day(21)) }],
+        sources: [{ ...sourceOfFolder({ path: '/fixture', runner: 'codex' }), minStartedAt: instant(Math.min(day(2), ...entries.map(e => e.startedAt))), maxEndedAt: instant(day(21)) }],
         storagePolicy: { keepCopy: false, excludePatterns: [], estimatedCopyBytes: 0, storedCopyBytes: 0 },
       }
+      if (call === 'getSourcesView') {
+        hear({ id, ok: true, result: sources, meta })
+        return
+      }
+      if (call === 'search') {
+        const result: SearchResult = {
+          query: 'web', runs: [], matchedRunIds: [], matchedByDay: [], files: [], tools: [],
+          filterSuggestions: [{ id: 'web', kind: 'project', value: WEB, label: 'project: web-app' }],
+        }
+        hear({ id, ok: true, result, meta })
+        return
+      }
       if (call !== 'getCompareView') {
-        hear({ id, ok: true, result: call === 'getSourcesView' ? sources : null, meta })
+        hear({ id, ok: false, error: { kind: 'invalid-request', field: 'call', why: 'unused in comparison fixture' } })
         return
       }
       const request = checkCompareViewRequest(params)
@@ -61,6 +77,7 @@ function mount(entries: ScanIndexEntry[], hash = '#/compare') {
 afterEach(() => {
   cleanup()
   vi.useRealTimers()
+  vi.unstubAllEnvs()
 })
 
 const rows = (): string[][] => Array.from(document.querySelectorAll('tbody tr'), row =>
@@ -125,6 +142,14 @@ it('rejects inverted picks, pairs custom dates and keeps B when editing A', asyn
   expect(parseHash(location.hash)).toMatchObject({
     periods: { periodA: { start: day(8), end: day(10) }, periodB: { start: day(18), end: day(21) } },
   })
+
+  fireEvent.click(screen.getByRole('button', { name: /^Period A/ }))
+  fireEvent.click(pick('10'))
+  fireEvent.click(pick('11'))
+  await screen.findByRole('heading', { name: 'All projects · Nov 10 – 11 vs Nov 18 – 20' })
+  expect(parseHash(location.hash)).toMatchObject({
+    periods: { periodA: { start: day(10), end: day(12) }, periodB: { start: day(18), end: day(21) } },
+  })
 })
 
 it('uses red for more time waiting and neutral dashes for zero on either side', async () => {
@@ -153,4 +178,67 @@ it('drops both unconfirmed dates on Escape', async () => {
   await waitFor(() => { expect(screen.queryByRole('dialog')).toBeNull() })
   expect(screen.getByRole('button', { name: /^Period B/ }).textContent).toBe('Nov 15 – 21, 2026')
   expect(location.hash).toBe('#/compare')
+})
+
+it.each([
+  ['#/compare', 'All projects', '2'],
+  ['#/compare/' + encodeURIComponent(BILLING), 'billing-api', '1'],
+])('ignores Index chips on %s', async (hash, title, count) => {
+  mount([entry(day(8)), billing(day(8)), entry(day(15)), billing(day(15))], '#/')
+  Element.prototype.scrollIntoView = () => undefined
+  fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
+  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'web' } })
+  fireEvent.click(await screen.findByRole('option', { name: /project: web-app/ }))
+  await screen.findByText('project: web-app')
+
+  location.hash = hash
+  await screen.findByRole('heading', { name: new RegExp('^' + title) })
+  await waitFor(() => { expect(rows()[0]).toEqual(['runs', count, count, '0%']) })
+})
+
+it('suppresses the change from a priced positive baseline to a priced zero', async () => {
+  mount([entry(day(8)), entry(day(15), { costEstimate: priced(0) })])
+  await screen.findByText('Est. $0.00')
+  expect(rows()[3]).toEqual(['est. $', 'Est. $1.00', 'Est. $0.00', '—'])
+})
+
+it('shows positive sub-cent estimates with their change', async () => {
+  mount([
+    entry(day(8), { costEstimate: priced(0.001) }),
+    entry(day(15), { costEstimate: priced(0.002) }),
+  ])
+  await screen.findByText('+100%')
+  expect(rows()[3]).toEqual(['est. $', 'Est. <$0.01', 'Est. <$0.01', '+100%'])
+})
+
+const santiagoDay = (d: number, h = 0, m = 0): ReturnType<typeof instant> =>
+  instant(new Date(2026, 8, d, h, m).getTime())
+
+it('excludes the next day after selecting the midnight clock-change day', async () => {
+  vi.stubEnv('TZ', 'America/Santiago')
+  expect(new Date(santiagoDay(6)).getHours()).toBe(1)
+  const periodB = { start: santiagoDay(6), end: santiagoDay(7) }
+  const initial = hashOf({ screen: 'compare', periods: {
+    periodA: { start: santiagoDay(5), end: santiagoDay(6) }, periodB,
+  } })
+  mount([entry(santiagoDay(5, 0, 30)), entry(santiagoDay(6, 1, 30)), entry(santiagoDay(7, 0, 30))], initial, santiagoDay(10))
+  await waitFor(() => { expect(rows()[0]).toEqual(['runs', '1', '1', '0%']) })
+  fireEvent.click(screen.getByRole('button', { name: /^Period B/ }))
+  const sixth = screen.getByText('6', { selector: 'button' })
+  fireEvent.click(sixth)
+  fireEvent.click(sixth)
+  await screen.findByText('Select window to compare to')
+  fireEvent.click(screen.getByText('Apply'))
+  expect(parseHash(location.hash)).toMatchObject({ periods: {
+    periodA: { start: santiagoDay(5), end: santiagoDay(6) }, periodB,
+  } })
+  await waitFor(() => { expect(rows()[0]).toEqual(['runs', '1', '1', '0%']) })
+})
+
+it('normalizes both boundaries of trailing windows around a midnight clock change', () => {
+  vi.stubEnv('TZ', 'America/Santiago')
+  vi.useFakeTimers({ toFake: ['Date'], now: santiagoDay(6, 12) })
+  expect(trailing(1)).toEqual({ start: santiagoDay(6), end: santiagoDay(7) })
+  expect(paired({ start: santiagoDay(6), end: santiagoDay(7) }).periodA)
+    .toEqual({ start: santiagoDay(5), end: santiagoDay(6) })
 })

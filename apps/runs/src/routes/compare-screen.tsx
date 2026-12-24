@@ -6,14 +6,13 @@ import { CompareTable } from '../compare/compare-table'
 import { dateLabel, paired, trailing } from '../compare/dates'
 import { MixPanel } from '../compare/mix-panel'
 import { PeriodGalaxiesRow } from '../compare/period-galaxies'
-import type { CompareView, IndexFilter, ReaderClient, SourcesView } from '../reader/api'
+import type { CompareView, ReaderClient, SourcesView } from '../reader/api'
 import type { Navigate, Route } from './index'
 
 interface CompareProps {
   readonly client: ReaderClient | null
   readonly route: Extract<Route, { screen: 'compare' }>
   readonly navigate: Navigate
-  readonly filters: readonly IndexFilter[]
   readonly onProject: (project: CompareView['scopeProject']) => void
 }
 
@@ -26,7 +25,7 @@ function bounds(sources: SourcesView['sources']) {
   }
 }
 
-export function CompareScreen({ client, route, navigate, filters, onProject }: CompareProps) {
+export function CompareScreen({ client, route, navigate, onProject }: CompareProps) {
   const [defaults] = useState(() => paired(trailing(7)))
   const periods = route.periods ?? defaults
   const scope = route.projectId ? projectId(route.projectId) : 'all'
@@ -45,7 +44,7 @@ export function CompareScreen({ client, route, navigate, filters, onProject }: C
         if (!signal.aborted && reply.ok) setDates(bounds(reply.value.sources))
       })
       void client.getCompareView({
-        scope, ...periods, filters, hiddenSourceLabels: [],
+        scope, ...periods, filters: [], hiddenSourceLabels: [],
         asOf: instant(Date.now()), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, { signal }).then(reply => {
         if (signal.aborted) return
@@ -64,7 +63,7 @@ export function CompareScreen({ client, route, navigate, filters, onProject }: C
       pending?.abort()
       stop()
     }
-  }, [client, scope, periods, filters, onProject])
+  }, [client, scope, periods, onProject])
 
   const name = view?.scopeProject?.name ?? (scope === 'all' ? 'All projects' : 'Project')
   const showYear = new Date(periods.periodA.start).getFullYear() !== new Date(periods.periodB.start).getFullYear()

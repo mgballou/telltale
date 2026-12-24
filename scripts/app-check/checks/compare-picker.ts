@@ -34,13 +34,12 @@ export default defineCheck({
         await page.getByRole('button', { name: 'Apply' }).click()
         await page.waitForFunction(n => {
           const query = new URLSearchParams(location.hash.split('?')[1])
-          const end = new Date()
-          end.setHours(0, 0, 0, 0)
-          end.setDate(end.getDate() + 1)
-          const start = new Date(end)
-          start.setDate(start.getDate() - n)
-          const previous = new Date(start)
-          previous.setDate(previous.getDate() - n)
+          const today = new Date()
+          const boundary = (offset: number) =>
+            new Date(today.getFullYear(), today.getMonth(), today.getDate() + offset)
+          const end = boundary(1)
+          const start = boundary(1 - n)
+          const previous = boundary(1 - 2 * n)
           return query.get('a') === [previous.getTime(), start.getTime()].join(',') &&
             query.get('b') === [start.getTime(), end.getTime()].join(',')
         }, days)

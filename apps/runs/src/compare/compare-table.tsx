@@ -19,6 +19,7 @@ function hours(ms: number): string {
 }
 
 function dollars(n: number): string {
+  if (n > 0 && n < 0.01) return 'Est. <$0.01'
   return 'Est. $' + n.toFixed(n < 100 ? 2 : 0)
 }
 

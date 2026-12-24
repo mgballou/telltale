@@ -154,7 +154,7 @@ function Screen({ route, navigate, range, profile, reader, onProject, onRecordNa
     case 'record':
       return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} />
     case 'compare':
-      return <CompareScreen client={reader?.client ?? null} route={route} navigate={navigate} filters={filters} onProject={onProject} />
+      return <CompareScreen client={reader?.client ?? null} route={route} navigate={navigate} onProject={onProject} />
     case 'project':
       return <ComingScreen screen={route.screen} />
   }

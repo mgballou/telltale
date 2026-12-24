@@ -4,7 +4,12 @@ import type { DateRangeValue } from '../reader/api'
 import type { Periods } from './address'
 
 export function trailing(days: number, end = addDays(startOfDay(new Date()), 1)): DateRangeValue {
-  return { start: instant(addDays(end, -days).getTime()), end: instant(end.getTime()) }
+  // A day that starts at 01:00 can carry that hour into neighboring days.
+  const endDay = startOfDay(end)
+  return {
+    start: instant(startOfDay(addDays(endDay, -days)).getTime()),
+    end: instant(endDay.getTime()),
+  }
 }
 
 export function paired(periodB: DateRangeValue): Periods {
