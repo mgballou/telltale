@@ -6,7 +6,7 @@
  *
  * - A folder key counts at any depth, in an accepted record as in a refused line. A list of the
  *   places a runner writes one goes stale: each new record kind would be a hole.
- * - The one thing passed over in an accepted record is its content (`CONTENT_KEY`): message
+ * - Skip Codex tool input schemas and accepted records’ content (`CONTENT_KEY`): message
  *   text, and what a tool was given or gave back. A `cwd` there is a tool's own argument, often
  *   relative, not where the session ran. A refused line has no known shape, so all of it counts.
  * - Only folder keys count. A folder a session was merely allowed to write to (Codex
@@ -41,7 +41,8 @@ export class FolderTally {
     this.#take(record['cwd'])
     const payload = record['payload']
     if (isRecord(payload)) this.#take(payload['cwd'])
-    this.#walk(record, CONTENT_KEY)
+    const tools = record['type'] === 'session_meta' && isRecord(payload) ? payload['dynamic_tools'] : undefined
+    this.#walk(record, CONTENT_KEY, Array.isArray(tools) ? new Set<unknown>(tools) : undefined)
   }
 
   /** The text of a line, or of a whole JSON file, that no parser accepted. */
@@ -61,7 +62,7 @@ export class FolderTally {
     return { cwds: [...this.#cwds], unread: this.#unread }
   }
 
-  #walk(value: unknown, skip?: RegExp): void {
+  #walk(value: unknown, skip?: RegExp, tools?: ReadonlySet<unknown>): void {
     // A stack, not recursion: a line can nest deeper than the call stack.
     const left: unknown[] = [value]
     while (left.length > 0) {
@@ -69,6 +70,7 @@ export class FolderTally {
       if (Array.isArray(next)) for (const item of next) left.push(item)
       else if (isRecord(next)) {
         for (const [key, held] of Object.entries(next)) {
+          if (key === 'input_schema' && tools?.has(next) === true) continue
           if (FOLDER_KEY.test(key)) this.#take(held)
           if (typeof held === 'object' && held !== null && skip?.test(key) !== true) left.push(held)
         }

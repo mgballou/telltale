@@ -260,6 +260,34 @@ describe('a folder on a line the parser does not accept, or does not take one fr
     expect(ofRun(planOf(w, index, []), CLAUDE_MAIN)).toBeGreaterThan(1)
   })
 
+  it('ignores cwd properties in Codex tool schemas but still checks the session folder', async () => {
+    const w = make()
+    const path = codexLog(w)
+    const tools = [{ name: 'inspect', input_schema: { type: 'object', properties: { cwd: { type: 'string' } } } }]
+    writeFileSync(path, readFileSync(path, 'utf8').replace('"payload":{', `"payload":{"dynamic_tools":${JSON.stringify(tools)},`))
+    const index = await w.scan()
+    expect(await landed(w, planOf(w, index), '0000000000d1')).toHaveLength(1)
+    expect(ofRun(planOf(w, index, [REPO]), CODEX_RUN)).toBe(0)
+  })
+
+  it('checks a worktree in a sidecar after its log disappears', async () => {
+    const w = make()
+    const index = await w.scan()
+    const meta = filesUnder(w.claude).find((p) => p.endsWith(SUB_META))
+    if (meta === undefined) throw new Error('fixture sidecar is missing')
+    rmSync(meta.replace('.meta.json', '.jsonl'))
+    writeFileSync(meta, JSON.stringify({ worktreePath: CLIENT }))
+    for (const from of [index, undefined]) {
+      const scanned = await w.scan(from)
+      const plan = planOf(w, scanned)
+      expect(await landed(w, plan, MAIN_ID)).toEqual([])
+      expect(plan.excluded.files).toBeGreaterThan(1)
+      expect(planOf(w, reloaded(scanned))).toEqual(plan)
+    }
+    rmSync(meta)
+    expect(ofRun(planOf(w, await w.scan(index)), CLAUDE_MAIN)).toBeGreaterThan(0)
+  })
+
   it('excludes a run whose sub-agent meta file names the matched folder', async () => {
     const w = make()
     const meta = filesUnder(w.claude).find((p) => p.endsWith('agent-a0000000000000101.meta.json'))
@@ -290,6 +318,30 @@ describe('a folder on a line the parser does not accept, or does not take one fr
     const w = make()
     appendFileSync(claudeLog(w), '{"type":"user","mess\n')
     expect(ofRun(planOf(w, await w.scan()), CLAUDE_MAIN)).toBeGreaterThan(1)
+  })
+})
+
+describe('a transcript the index never read', () => {
+  it.each(['orphan', 'duplicate'])('reports the %s without writing an empty copy', async (kind) => {
+    const w = make()
+    if (kind === 'orphan') rmSync(claudeLog(w))
+    else {
+      const other = join(w.claude, 'another-project')
+      mkdirSync(other)
+      writeFileSync(join(other, MAIN_ID + '.jsonl'), readFileSync(claudeLog(w)))
+    }
+    const index = await w.scan()
+    const waiting = index.snapshot().waiting.filter((f) => f.path.includes(MAIN_ID))
+    expect(waiting.length).toBeGreaterThan(0)
+    const plan = planOf(w, index, [])
+    const store = await CopyStore.open(nodeStorageDisk(), w.storage)
+    const result = await store.copy(files, plan)
+    for (const { path } of waiting) {
+      expect(store.copyOf(path)).toBeNull()
+      expect(result.skipped).toContainEqual({ original: path, why: 'unreadable' })
+    }
+    expect(plan.unchecked.files).toBe(waiting.length)
+    expect(store.storedCopyBytes).toBe(plan.estimatedCopyBytes)
   })
 })
 
@@ -334,6 +386,31 @@ describe('a metadata-only scan', () => {
     expect(result.skipped).toContainEqual({ original: meta, why: 'changed' })
     expect(filesUnder(w.storage).filter((path) => path.includes(MAIN_ID))).toEqual([])
     expect(store.copies().some((row) => row.runId === CODEX_RUN && row.complete)).toBe(true)
+  })
+
+  it('keeps prior copies readable if a sibling changes before replacement', async () => {
+    const w = make()
+    const index = await w.scan()
+    const store = await CopyStore.open(nodeStorageDisk(), w.storage)
+    await store.copy(files, planOf(w, index))
+    const root = absPath(claudeLog(w))
+    const original = readFileSync(root)
+    const meta = filesUnder(w.claude).find((p) => p.endsWith(SUB_META))
+    if (meta === undefined) throw new Error('fixture sidecar is missing')
+    appendFileSync(root, next(REPO))
+    appendFileSync(meta, ' ')
+    const plan = planOf(w, await w.scan(index))
+    const result = await store.copy(files, plan, {
+      onProgress(progress) {
+        if (progress.bytesDone === 0) appendFileSync(meta, ' ')
+      },
+    })
+    expect(result.copiedFiles).toBe(0)
+    const reopened = await CopyStore.open(nodeStorageDisk(), w.storage)
+    const saved = reopened.copyOf(root)
+    if (saved === null) throw new Error('previous root missing')
+    expect(await reopened.readCopy(saved, 0, saved.sizeBytes)).toEqual(Uint8Array.from(original))
+    expect(filesUnder(w.storage).some((p) => p.endsWith('.partial'))).toBe(false)
   })
 
   it('never lets a rewritten start land, and the next copy scan excludes it', async () => {
@@ -476,7 +553,7 @@ describe('Antigravity, where the folder is easy to miss', () => {
     expect(await landed(w, plan, ROOT_ID)).toEqual([])
   })
 
-  it('ties a sub-agent at depth 2 to its run', async () => {
+  it.each([true, false])('protects the root at depth 2 (parent row present: %s)', async (present) => {
     const w = make()
     const deep = '00000000-0000-4000-8000-0000000000e8'
     const logs = (id: string): string => join(w.agy, 'brain', id, '.system_generated', 'logs')
@@ -485,11 +562,12 @@ describe('Antigravity, where the folder is easy to miss', () => {
     const row = (folder: string): AgySummaryRow => ({ conversationId: deep, workspaceUris: [uri(folder)], parentConversationId: SUB_ID, nestingDepth: 2, agentName: 'research' })
     const index = await w.scan(undefined, { host: hostWith([...AGY_ROWS, row(REPO)]) })
     expect(ofRun(planOf(w, index), AGY_RUN)).toBe(3)
-    const moved = hostWith([...AGY_ROWS, row(CLIENT)])
+    const moved = hostWith([...AGY_ROWS.filter((r) => present || r.conversationId !== SUB_ID), row(CLIENT)])
     for (const from of [index, undefined]) {
       const plan = planOf(w, await w.scan(from, { host: moved }))
       expect(ofRun(plan, AGY_RUN)).toBe(0)
-      expect(plan.excluded.files).toBeGreaterThanOrEqual(3)
+      expect(ofRun(plan, CODEX_RUN)).toBeGreaterThan(0)
+      if (present) expect(plan.excluded.files).toBeGreaterThanOrEqual(3)
       expect(await landed(w, plan, ROOT_ID)).toEqual([])
     }
   })

@@ -4,8 +4,8 @@
  *
  * - A file is listed in the manifest before its first byte is written, so a delete can reach
  *   anything a stopped or crashed copy left behind.
- * - A run is verified in full before any replacement lands. Each file is written as `<name>.partial` and renamed when whole, so a half copy is never read
- *   or counted.
+ * - A changed file stops its run before any replacement lands. Each file is written as
+ *   `<name>.partial` and renamed when whole, so a half copy is never read or counted.
  * - A copy takes the bytes the index has read, and no more: a line written since the last scan
  *   has not been checked against the never-copy patterns.
  * - Copies and deletes run one at a time.
@@ -28,7 +28,7 @@ import type { StoredCopy } from './manifest.js'
 import { decodeManifest, encodeManifest, MANIFEST_NAME, PARTIAL } from './manifest.js'
 import { neverCopyMatcher } from './patterns.js'
 import type { CopyFile, CopyPlan, CopyTally } from './plan.js'
-import { runsOf } from './plan.js'
+import { logMatches, runsOf } from './plan.js'
 
 /** The storage folder is full, unwritable, or holds a list this cannot read. */
 export class StorageError extends CoreError {
@@ -199,7 +199,7 @@ export class CopyStore {
   }
 
   async #copy(files: FileAccess, plan: CopyPlan, options: CopyOptions): Promise<CopyResult> {
-    const skipped: SkippedFile[] = []
+    const skipped: SkippedFile[] = (plan.unread ?? []).map((original) => ({ original, why: 'unreadable' }))
     const { jobs, changed } = await this.#jobs(files, plan, skipped, options.signal)
     // Listed before written.
     for (const job of jobs) this.#set(job.row)
@@ -347,12 +347,11 @@ export class CopyStore {
     const chunk = options.chunkBytes ?? COPY_CHUNK_BYTES
     const partial = `${row.stored}${PARTIAL}`
     const temp = await writing(() => guardedPath(this.#disk, this.#root, partial, true))
-    await writing(async () => {
-      if (temp.entry !== null) await this.#disk.removeFile(temp.path)
-      await this.#disk.create(temp.path, new Uint8Array(0))
-    })
-    let verified = false
     try {
+      await writing(async () => {
+        if (temp.entry !== null) await this.#disk.removeFile(temp.path)
+        await this.#disk.create(temp.path, new Uint8Array(0))
+      })
       const initial = await files.stat(row.original).catch(() => null)
       if (initial === null || initial.isDirectory || initial.sizeBytes !== sourceSizeBytes || initial.mtimeMs !== row.mtimeMs) return 'changed'
       const hash = sha256.create()
@@ -376,10 +375,9 @@ export class CopyStore {
       const finalInfo = await files.stat(row.original).catch(() => null)
       if (finalInfo === null || finalInfo.isDirectory || finalInfo.sizeBytes !== initial.sizeBytes || finalInfo.mtimeMs !== initial.mtimeMs) return 'changed'
       staged.set(job, temp.path)
-      verified = true
       return null
     } finally {
-      if (!verified) await this.#disk.removeFile(temp.path).catch(() => undefined)
+      if (!staged.has(job)) await this.#disk.removeFile(temp.path).catch(() => undefined)
     }
   }
 
@@ -434,12 +432,7 @@ export class CopyStore {
       if (matches(row.original) || row.cwds.some(matches)) units.add(unitOf(row))
     }
     for (const log of snapshot?.files ?? []) {
-      const metaMatches =
-        log.runner === 'claude_code' &&
-        log.isSubAgentFile &&
-        log.metaBytes > 0 &&
-        matches(claudeMetaPathOf(log.path))
-      if (!matches(log.path) && !log.cwds.some(matches) && !metaMatches) continue
+      if (!logMatches(log, matches)) continue
       units.add(runs.get(log.path) ?? keyOf(log.path))
     }
     const found = [...this.#rows.values()].filter((row) => units.has(unitOf(row)))

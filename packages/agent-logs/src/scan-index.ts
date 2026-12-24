@@ -79,7 +79,7 @@ import { parseAgyLine } from './events/agy.js'
 import { parseClaudeLine } from './events/claude.js'
 import { parseCodexLine } from './events/codex.js'
 import type { NamedFolders } from './events/folders.js'
-import { FolderTally } from './events/folders.js'
+import { FolderTally, foldersOfText } from './events/folders.js'
 import type { DirEntry, FileAccess, FileStat } from './file-access.js'
 import { readLines } from './file-access.js'
 import { readLineRanges } from './line-ranges.js'
@@ -400,6 +400,7 @@ function runnerAt(relative: string, runner: Source['runner']): RunnerKind | null
 
 class Discovery {
   readonly found = new Map<AbsPath, Found>()
+  readonly sidecars = new Map<AbsPath, RunId>()
 
   readonly files: FileAccess
   readonly source: Source
@@ -437,6 +438,12 @@ class Discovery {
   }
 
   add(relative: string): void {
+    if (relative.endsWith('.meta.json') && (this.source.runner === 'claude_code' || this.source.runner === 'mixed')) {
+      const transcript = relative.slice(0, -'.meta.json'.length) + '.jsonl'
+      const at = claudeLogPathOf(transcript)
+      if (at?.kind === 'sub-agent') this.sidecars.set(joinPath(this.source.rootPath, transcript), runIdOf('claude_code', at.session))
+      return
+    }
     const runner = runnerAt(relative, this.source.runner)
     if (runner === null) return
     const path = joinPath(this.source.rootPath, relative)
@@ -1434,8 +1441,39 @@ class SourceScan {
         if (rootPath !== undefined && entries.has(plan.run)) await this.#holdBack(rootPath)
       }
     }
+    await this.#orphanMeta(discovery)
     for (const path of this.#unreadable) await this.#holdBack(path)
     this.#emit(true)
+  }
+
+  /** Refresh separately from transcript folders so removing a leftover sidecar clears its exclusion. */
+  async #orphanMeta(discovery: Discovery): Promise<void> {
+    if (this.source.runner !== 'claude_code' && this.source.runner !== 'mixed') return
+    const byRun = new Map<RunId, (NamedFolders & { path: AbsPath })[]>()
+    for (const [transcript, run] of discovery.sidecars) {
+      if (this.#stats.has(transcript)) continue
+      this.#signal?.throwIfAborted()
+      const path = claudeMetaPathOf(transcript)
+      let folders: NamedFolders = { cwds: [], unread: true }
+      try {
+        const info = await this.files.stat(path)
+        if (info !== null && !info.isDirectory) {
+          const bytes = await this.files.readRange(path, 0, info.sizeBytes)
+          if (bytes.length === info.sizeBytes) folders = foldersOfText(new TextDecoder().decode(bytes))
+        }
+      } catch (thrown) {
+        if (!(thrown instanceof FileAccessError)) throw thrown
+        this.#problem(path, { kind: 'unreadable', reason: thrown.reason })
+      }
+      const held = byRun.get(run) ?? []
+      held.push({ path, ...folders })
+      byRun.set(run, held)
+    }
+    for (const state of this.index._files.values()) {
+      if (!state.isRoot || state.run === null || state.log.sourceId !== this.source.id || state.log.runner !== 'claude_code') continue
+      const orphanMeta = byRun.get(state.run)
+      if (orphanMeta !== undefined || state.log.orphanMeta !== undefined) state.log = { ...state.log, orphanMeta: orphanMeta ?? [] }
+    }
   }
 
   #cannotRead(path: AbsPath, reason: FileAccessReason): void {
