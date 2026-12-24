@@ -95,11 +95,28 @@ describe('delivery marks', () => {
     expect(marks([['git push && gh pr create --fill', `a pull request for branch "retry" already exists:\n${PR}`, { error: true }]])).toEqual([])
   })
 
-  it('reads a push, and its pull request when the branch is known', () => {
+  it('reads a push without inferring its pull request from a checkout', () => {
     const push: Call = ['git push 2>&1 | tail -3', 'To github.com:acme/tools.git\n   1a2b3c4..5d6e7f8  retry -> retry\n']
     expect(marks([push])).toEqual([{ kind: 'pushed', from: '1a2b3c4', to: '5d6e7f8', pullRequest: null }])
-    expect(marks([[`gh pr checkout ${PR}`, ''], push]).at(-1)).toMatchObject({ kind: 'pushed', pullRequest: PR })
+    expect(marks([[`gh pr checkout ${PR}`, ''], push]).at(-1)).toMatchObject({ kind: 'pushed', pullRequest: null })
+    expect(marks([OPEN, push]).at(-1)).toMatchObject({ kind: 'pushed', pullRequest: null })
     expect(marks([[`gh pr checkout ${PR}`, ''], ['git switch other', ''], push]).at(-1)).toMatchObject({ kind: 'pushed', pullRequest: null })
+  })
+
+  it.each([
+    `echo $'don\\'t; gh pr review ${PR} --approve'`,
+    `echo "$(printf %s $'don\\'t); gh pr review ${PR} --approve')"`,
+    `echo $(printf %s $'don\\'t); gh pr review ${PR} --approve')`,
+  ])('keeps ANSI-C quoted text out of delivery marks: %s', (command) => {
+    expect(marks([[command, '']])).toEqual([])
+  })
+
+  it.each(['--dry-run', '--dr', '-n', '-vn', '$mode', "$'--dry-run'"])('ignores proposed updates from git push %s', (flag) => {
+    expect(marks([[`git push ${flag} origin retry`, '   1a2b3c4..5d6e7f8  retry -> retry']])).toEqual([])
+  })
+
+  it('does not reuse dry-run output for another push in the same call', () => {
+    expect(marks([['git push --dry-run origin retry && git push origin docs', '   1a2b3c4..5d6e7f8  retry -> retry']])).toEqual([])
   })
 
   it('drops the old end of a push to main, which any goal may have landed', () => {

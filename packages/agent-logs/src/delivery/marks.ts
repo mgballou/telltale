@@ -179,6 +179,12 @@ function gitOf(words: readonly string[]): { readonly verb: string; readonly args
   return { verb: words[i] ?? '', args: words.slice(i + 1), folder }
 }
 
+/** A dry-run flag or an argument whose expansion could supply one. */
+function unprovenPushArg(arg: string): boolean {
+  const dryRun = arg.startsWith('--dr') && '--dry-run'.startsWith(arg)
+  return dryRun || /^-[vqfud46]*n/.test(arg) || arg.includes('$')
+}
+
 /** One session's folders, by the path its commands name; `''` is wherever the shell stands. */
 type Folders = Map<string, Folder>
 
@@ -192,6 +198,7 @@ function marksOf(commands: readonly ShellCommand[], result: Result, at: Instant,
   const failed = result.exit === 'failed' && commands.length === 1
   const commits = [...text.matchAll(COMMITTED)].map((m) => m[1] ?? '')
   const commitCalls = commands.filter((c) => c.words[0] === 'git' && gitOf(c.words).verb === 'commit').length
+  const pushCalls = commands.filter((c) => c.words[0] === 'git' && gitOf(c.words).verb === 'push').length
   const creates = commands.filter((c) => c.words[0] === 'gh' && c.words[1] === 'pr' && c.words[2] === 'create').length
   let place = startsIn ?? ''
   const folderAt = (key: string): Folder => {
@@ -222,11 +229,12 @@ function marksOf(commands: readonly ShellCommand[], result: Result, at: Instant,
         folder.commit = commits.length === commitCalls ? (commits.shift() ?? null) : null
         if (folder.commit !== null) marks.push({ kind: 'committed', at, commit: folder.commit })
       } else if (git.verb === 'push') {
-        const pushes = [...text.matchAll(PUSHED)]
-        for (const [, from, to, ref] of pushes) {
+        // Several pushes share one output stream, so a range cannot be assigned to one of them.
+        if (pushCalls !== 1 || git.args.some(unprovenPushArg)) continue
+        for (const [, from, to, ref] of text.matchAll(PUSHED)) {
           if (from === undefined || to === undefined || ref === undefined) continue
           const trunk = TRUNK.test(ref)
-          marks.push({ kind: 'pushed', at, from: trunk ? null : from, to, pullRequest: trunk || pushes.length > 1 ? null : folder.on })
+          marks.push({ kind: 'pushed', at, from: trunk ? null : from, to, pullRequest: null })
         }
       } else if (!failed) {
         if (['checkout', 'switch', 'worktree'].includes(git.verb)) {

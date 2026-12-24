@@ -70,6 +70,24 @@ class Scanner {
     return inner
   }
 
+  /** At Bash's $'...': escaped quotes stay inside the argument. */
+  ansi(): string {
+    this.i += 2
+    const start = this.i
+    let escaped = false
+    while (this.i < this.text.length && this.text.charAt(this.i) !== "'") {
+      if (this.text.charAt(this.i) === '\\') {
+        escaped = true
+        this.i += 2
+      } else {
+        this.i += 1
+      }
+    }
+    const value = escaped ? '$' : this.text.slice(start, this.i)
+    this.i += 1
+    return value
+  }
+
   double(): string {
     let out = ''
     this.i += 1
@@ -104,7 +122,8 @@ class Scanner {
     let depth = 1
     while (this.i < this.text.length && depth > 0) {
       const c = this.text.charAt(this.i)
-      if (c === "'") this.single()
+      if (this.text.startsWith("$'", this.i)) this.ansi()
+      else if (c === "'") this.single()
       else if (c === '"') this.double()
       else if (c === '\\') this.i += 2
       else if (c === '\n') this.newline()
@@ -140,7 +159,8 @@ function piecesOf(text: string): readonly Piece[] {
   }
   while (s.i < text.length) {
     const c = text.charAt(s.i)
-    if (c === "'") word = (word ?? '') + s.single()
+    if (text.startsWith("$'", s.i)) word = (word ?? '') + s.ansi()
+    else if (c === "'") word = (word ?? '') + s.single()
     else if (c === '"') word = (word ?? '') + s.double()
     else if (c === '`' || text.startsWith('$(', s.i)) word = (word ?? '') + s.substitution()
     else if (c === '\\') {

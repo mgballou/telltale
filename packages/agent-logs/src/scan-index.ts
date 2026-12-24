@@ -108,8 +108,9 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 7: `cwds` holds the folders at any depth of an accepted record, and `hasUnreadCwd` is set
  *   for a log or meta file that could not be read. A format-6 file can lack either.
  * - 8: entries gain `delivery`, which only the logs hold, so every run is read again.
+ * - 9: delivery marks are rebuilt with stricter shell and push evidence.
  */
-export const SCAN_INDEX_FORMAT = 8
+export const SCAN_INDEX_FORMAT = 9
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500

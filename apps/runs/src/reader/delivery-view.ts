@@ -284,7 +284,7 @@ function eventsOf(goal: DeliveryViewRequest['goal'], entries: ReadonlyMap<RunId,
       // The log's own marks say which commit and when, so a record adds only a time it gives.
       if (record.at !== null || !events.some((e) => e.kind === 'work' && e.runId === record.runId)) events.push({ kind: 'work', at, runId: record.runId, commit: null })
     } else if (record.kind === 'review') {
-      const same = (e: GoalEvent): boolean => e.kind === 'review' && e.runId === record.runId && e.answer === record.answer
+      const same = (e: GoalEvent): boolean => e.kind === 'review' && e.runId === record.runId && e.answer === record.answer && e.at === at
       if (events.some((e) => same(e) && e.kind === 'review' && e.confirmed)) continue
       events = events.filter((e) => !same(e))
       events.push({ kind: 'review', at, runId: record.runId, answer: record.answer, confirmed: true, source: 'recorded' })
@@ -324,7 +324,7 @@ function attemptsOf(events: readonly GoalEvent[]): readonly Draft[] {
     const last = drafts.at(-1)
     if (event.kind === 'work') {
       const handedOver = event.commit !== null && typeof last?.commit === 'string' && sameCommit(last.commit, event.commit)
-      const answered = last !== undefined && (last.uses.length > 0 || last.reviews.some((r) => r.answer !== 'commented'))
+      const answered = last !== undefined && (last.uses.some((u) => u.counts.kind === 'yes') || last.reviews.some((r) => r.answer !== 'commented'))
       const goesOn = last !== undefined && (handedOver || (!answered && last.runIds.includes(event.runId)))
       const draft = goesOn ? last : next(event.at)
       if (!draft.runIds.includes(event.runId)) draft.runIds.push(event.runId)
@@ -341,7 +341,7 @@ function attemptsOf(events: readonly GoalEvent[]): readonly Draft[] {
     const { runId: by, at, result, commit } = event
     const maker = by !== null && drafts.some((d) => d.runIds.includes(by))
     const why =
-      result === 'worked' && maker
+      maker
         ? 'The run that used it also made it, so this is not a separate check'
         : commit !== null && draft.commit === null
           ? 'The log does not show which commit the attempt handed over, so it cannot be matched to the one used'

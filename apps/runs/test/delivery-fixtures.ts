@@ -124,10 +124,22 @@ const checker = claudeLog({
 })
 export const CORRECTED = {
   /** What (a) lacks. */
-  logs: [fixer, checker],
+  logs: [fixer, checker] as const,
   goal: { ...REFUSED.goal, records: [{ kind: 'use', runId: checker.runId, at: null, result: 'worked', commit: '5d6e7f8' }] } satisfies DeliveryGoal,
   fixer: fixer.runId,
   checker: checker.runId,
+}
+
+export function proposedFix(push: string, branch: string, from: string): MadeLog {
+  return codexLog({
+    n: '703',
+    start: '2026-11-11T09:00:00Z',
+    prompt: 'Update the upload retry.',
+    commands: [
+      [`gh pr checkout ${RETRY_PR}`, ''],
+      [push, `   ${from}..5d6e7f8  ${branch} -> ${branch}`],
+    ],
+  })
 }
 
 /* (c) usage and links are missing */

@@ -21,7 +21,7 @@ import { overTheWire } from '../src/reader/wire'
 import { runReaderWorker } from '../src/reader/worker-main'
 import { workerTransport } from '../src/reader/worker-transport'
 import type { MadeLog } from './delivery-fixtures'
-import { CORRECTED, EXPORT_PR, REFUSED, RETRY_PR, UNKNOWN } from './delivery-fixtures'
+import { CORRECTED, EXPORT_PR, REFUSED, RETRY_PR, UNKNOWN, proposedFix } from './delivery-fixtures'
 import { entry, HOUR, priced, unmeasured } from './project-fixtures'
 
 const cleanups: (() => void)[] = []
@@ -165,6 +165,42 @@ describe('three made-up goals through the reader', () => {
     expect(after.totals.costPerDelivery).toEqual({ kind: 'estimated', deliveries: 1, costEstimate: after.totals.costEstimate })
   })
 
+  it('keeps a later refusal from the original reviewer after the fix', async () => {
+    const a = await app([...REFUSED.logs, ...CORRECTED.logs])
+    const view = await a.ask({
+      ...CORRECTED.goal,
+      records: [
+        ...CORRECTED.goal.records,
+        { kind: 'review', runId: REFUSED.refuser, at: instant(Date.parse('2026-11-11T10:00:00Z')), answer: 'changes-requested' },
+      ],
+    })
+    expect(view).toMatchObject({
+      status: 'not-shipped',
+      attempts: [
+        { reviews: [{ source: 'log', answer: 'changes-requested' }] },
+        { reviews: [{ source: 'recorded', answer: 'changes-requested' }] },
+      ],
+    })
+  })
+
+  it.each([
+    ['an unrelated branch', 'git push origin docs', 'docs', 'aaaaaaa'],
+    ['a dry run', 'git push --dry-run', 'retry', '1a2b3c4'],
+  ])('keeps the refusal after a push for %s', async (_, push, branch, from) => {
+    const a = await app([...REFUSED.logs, proposedFix(push, branch, from), CORRECTED.logs[1]])
+    const view = await a.ask(CORRECTED.goal)
+    expect(view).toMatchObject({ status: 'not-shipped', commits: ['1a2b3c4'], totals: { retries: { value: 0 } } })
+  })
+
+  it('ignores a failed use by the writer', async () => {
+    const a = await app(REFUSED.logs.slice(0, 1))
+    const view = await a.ask({
+      ...REFUSED.goal,
+      records: [{ kind: 'use', runId: REFUSED.writer, at: instant(Date.parse('2026-11-10T09:10:00Z')), result: 'failed', commit: '1a2b3c4' }],
+    })
+    expect(view).toMatchObject({ status: 'unknown', attempts: [{ uses: [{ counts: { kind: 'no' } }] }] })
+  })
+
   it('(c) keeps missing usage and a missing link unknown', async () => {
     const a = await app(UNKNOWN.logs)
     const merged = await a.ask(UNKNOWN.goal)
@@ -246,6 +282,16 @@ describe('what does not ship', () => {
     expect(ask([maker], [worked(null, 1, 'aaaaaa1')]).status).toBe('shipped')
     const later = run(2, [pushed(2, 'aaaaaa1', 'bbbbbb2')])
     expect(ask([maker, later], [worked(null, 1)])).toMatchObject({ status: 'unknown', attempts: [{ uses: [{ result: 'worked' }] }, { number: 2, uses: [] }] })
+  })
+
+  it('keeps work after a maker’s failed use in the same attempt', () => {
+    const maker = run(0, [opened(0), pushed(2, 'aaaaaa1', 'bbbbbb2')])
+    const failed = { ...worked(maker.runId, 1, 'aaaaaa1'), result: 'failed' } as const
+    expect(ask([maker], [failed, worked(null, 3, 'bbbbbb2')])).toMatchObject({
+      status: 'shipped',
+      attempts: [{ number: 1, commit: 'bbbbbb2' }],
+      totals: { retries: { value: 0 } },
+    })
   })
 
   it('a result that failed when used, until a later attempt', () => {
