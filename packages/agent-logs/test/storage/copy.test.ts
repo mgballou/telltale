@@ -943,7 +943,7 @@ describe('a run whose original is gone', () => {
     rmSync(join(w.claude, SLUG), { recursive: true })
     rmSync(join(w.claude, CLIENT_SLUG), { recursive: true })
     const theirs = (await w.scan()).snapshot()
-    const update = index.adoptSources(theirs, ids, (path) => store.copyOf(path) !== null)
+    const update = index.adoptSources(theirs, ids, { retain: (path) => store.copyOf(path) !== null })
     expect(update.removedRunIds).toEqual([CLAUDE_CLIENT])
     expect((await opened(index, w, store, CLAUDE_MAIN)).record.steps.length).toBeGreaterThan(0)
   })

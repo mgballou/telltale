@@ -9,7 +9,7 @@
 import { absPath, FileAccessError, instant, runId } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, DiskEntry, FileAccessReason, FileStat, RunId, ScanHost, StorageDisk } from 'agent-logs'
 
-import type { SourceHost } from './host'
+import type { GitAnswer, SourceHost } from './host'
 import type { ReaderNote, SnapshotStore, WslReaderPort, WslRun } from './service'
 import type { DefaultRoot, SourceDefaults } from './sources/config'
 import { isObject } from './wire'
@@ -37,7 +37,9 @@ export interface ReaderHostServices {
   stat(path: AbsPath): Promise<FileStat | null>
   list(path: AbsPath): Promise<readonly ListedEntry[]>
   read(path: AbsPath, offset: number, length: number): Promise<Uint8Array>
-  gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly (AbsPath | null)[]>
+  /** One answer per `cwd`, in order. */
+  gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly GitAnswer[]>
+  /** Rejects when the rows are there but cannot be read. */
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
   readSnapshot(): Promise<Uint8Array>
   writeSnapshot(bytes: Uint8Array): Promise<void>
@@ -630,22 +632,23 @@ export function workerBridge(port: Port): WorkerBridge {
   }
 
   // git calls made in one turn go to the window as one batch, so Rust starts `wsl.exe` once.
-  let gitBatch: { cwd: AbsPath; resolve: (d: AbsPath | null) => void }[] = []
+  let gitBatch: { cwd: AbsPath; resolve: (d: AbsPath | null) => void; reject: (e: Error) => void }[] = []
   const flushGit = (): void => {
     const batch = gitBatch
     gitBatch = []
     const cwds = [...new Set(batch.map((b) => b.cwd))]
     ask({ op: 'git', cwds }).then(
       (value) => {
-        const dirs = Array.isArray(value) ? value : []
-        const answers = new Map(cwds.map((cwd, i): [AbsPath, AbsPath | null] => {
-          const dir: unknown = dirs[i]
-          return [cwd, typeof dir === 'string' ? absPath(dir) : null]
-        }))
-        for (const b of batch) b.resolve(answers.get(b.cwd) ?? null)
+        const dirs: readonly unknown[] = Array.isArray(value) ? value : []
+        for (const b of batch) {
+          const dir = dirs[cwds.indexOf(b.cwd)]
+          if (typeof dir === 'string') b.resolve(absPath(dir))
+          else if (dir === null) b.resolve(null)
+          else b.reject(new Error(`git could not be asked about ${b.cwd}`))
+        }
       },
-      () => {
-        for (const b of batch) b.resolve(null)
+      (thrown: unknown) => {
+        for (const b of batch) b.reject(thrown instanceof Error ? thrown : new Error(String(thrown)))
       },
     )
   }
@@ -656,9 +659,9 @@ export function workerBridge(port: Port): WorkerBridge {
     read: async (path, offset, length) => asBytes(await ask({ op: 'read', path, offset, length })),
     host: {
       gitCommonDir: (cwd) =>
-        new Promise((resolve) => {
+        new Promise((resolve, reject) => {
           if (gitBatch.length === 0) setTimeout(flushGit, 0)
-          gitBatch.push({ cwd, resolve })
+          gitBatch.push({ cwd, resolve, reject })
         }),
       agySummaries: async (root) => {
         const rows = await ask({ op: 'agy', root })

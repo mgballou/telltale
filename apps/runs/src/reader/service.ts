@@ -394,6 +394,10 @@ export class ReaderService {
   /** The id promised to a request that queued behind a scan that was ending. */
   #nextId: ScanId | null = null
   readonly #ready: Promise<void>
+  /** The saved source list could not be read, so nothing replaces it until the person changes a source. */
+  #listUnread = false
+  /** At launch the saved source list was read, so the sources here are all there are. */
+  #listTrusted = false
 
   constructor(private readonly ports: ReaderPorts) {
     this.#ready = this.#load().then(() => this.#launch())
@@ -468,8 +472,9 @@ export class ReaderService {
     const adopted = this.#adoptInto(held)
     // A fresh profile whose probe found nothing saves nothing, so the next launch probes again.
     // A config this build cannot read is left on disk, not replaced by the defaults.
+    this.#listUnread = read.state === 'unreadable'
     const fresh = read.state === 'none' && added > 0
-    if (fresh || adopted.length > 0 || (read.state === 'loaded' && read.dropped > 0)) {
+    if (fresh || (adopted.length > 0 && !this.#listUnread) || (read.state === 'loaded' && read.dropped > 0)) {
       await this.#writeConfig().catch(() => undefined)
     }
 
@@ -477,10 +482,14 @@ export class ReaderService {
     this.#reconcileStoragePolicy()
 
     const saved = new Set(this.#config.sources.map((e) => e.id))
+    // A list that could not be read says nothing about which sources are gone, so their projects keep their places.
+    const keepSlots = read.state === 'unreadable'
+    this.#listTrusted = !keepSlots
+    if (!keepSlots) this.#index.expectSources([...saved])
     let pruned = 0
     for (const id of this.#index.sourceSummaries().keys()) {
       if (saved.has(id)) continue
-      pruned += this.#index.removeSource(id).removedRunIds.length
+      pruned += this.#index.removeSource(id, { keepSlots }).removedRunIds.length
     }
     if (pruned > 0) this.#changed('all', 'all')
 
@@ -524,6 +533,8 @@ export class ReaderService {
   #setConfig(config: SourcesConfig): void {
     this.#config = config
     this.#sources = config.sources.map((e) => sourceOf(e, undefined))
+    // One added but not scanned yet may hold a log that has just left another.
+    if (this.#listTrusted) this.#index.expectSources(config.sources.map((e) => e.id))
     for (const id of [...this.#health.keys()]) if (!config.sources.some((e) => e.id === id)) this.#health.delete(id)
   }
 
@@ -535,6 +546,7 @@ export class ReaderService {
   }
 
   #writeConfig(): Promise<void> {
+    this.#listUnread = false
     const bytes = encodeSourcesConfig(this.#config)
     return this.#serial(async () => {
       try {
@@ -706,17 +718,18 @@ export class ReaderService {
     }
   }
 
-  /** The stored copies; `undefined` without any, or when the storage folder cannot be read. */
-  async #copies(): Promise<ReaderCopies | undefined> {
-    return this.ports.copies?.().catch(() => undefined)
+  /** The stored copies; `unread` when there may be some, but the storage folder cannot be read. */
+  async #copies(): Promise<{ readonly stored: ReaderCopies | null; readonly unread: boolean }> {
+    if (this.ports.copies === undefined) return { stored: null, unread: false }
+    return this.ports.copies().then((stored) => ({ stored, unread: false }), () => ({ stored: null, unread: true }))
   }
 
   /** One scan's or one read's view of the logs, with the stored copies behind them. */
-  async #files(options: Parameters<ReaderPorts['files']>[0]): Promise<ReturnType<ReaderPorts['files']>> {
+  async #files(options: Parameters<ReaderPorts['files']>[0], copies = this.#copies()): Promise<ReturnType<ReaderPorts['files']>> {
     const files = this.ports.files(options)
-    const copies = await this.#copies()
-    if (copies === undefined) return files
-    const both = withStoredCopies(files, copies)
+    const { stored } = await copies
+    if (stored === null) return files
+    const both = withStoredCopies(files, stored)
     return files.counts === undefined ? both : { ...both, counts: files.counts }
   }
 
@@ -761,12 +774,12 @@ export class ReaderService {
   async #storageViewPolicy(): Promise<StoragePolicy> {
     const saved = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
     const plan = this.#copyPlan(saved.excludePatterns)
-    const copies = await this.#copies()
+    const { stored } = await this.#copies()
     return {
       keepCopy: saved.keepCopy,
       excludePatterns: saved.excludePatterns,
       estimatedCopyBytes: plan.estimatedCopyBytes,
-      storedCopyBytes: copies?.storedCopyBytes ?? 0,
+      storedCopyBytes: stored?.storedCopyBytes ?? 0,
     }
   }
 
@@ -1164,10 +1177,10 @@ export class ReaderService {
     await this.#writeConfig()
     await this.ports.sources.closeFolder(entry.rootPath).catch(() => undefined)
     const removal = this.#index.removeSource(id)
-    if (removal.removedRunIds.length > 0 || removal.removedFiles > 0) {
-      this.#changed(removal.changedProjectIds, removal.removedRunIds)
-      void this.#serial(() => this.#save())
-    }
+    const removedData = removal.removedRunIds.length > 0 || removal.removedFiles > 0
+    if (removedData) this.#changed(removal.changedProjectIds, removal.removedRunIds)
+    // Removing the last source can release slots even if an earlier scan dropped all its logs.
+    if (removedData || this.#config.sources.length === 0) await this.#serial(() => this.#save())
     this.ports.emit({ kind: 'sources-changed' })
     if (deleteStoredCopy) this.#deleteSourceCopies(id)
     return { ok: true, value: { removedRunCount: removal.removedRunIds.length, freedBytes } }
@@ -1267,6 +1280,8 @@ export class ReaderService {
       this.#lastProgress,
     )
     const before = stampOf(this.#index)
+    const slotsOf = (): string => JSON.stringify(this.#index.snapshot().layout)
+    const slots = slotsOf()
     let seen = before
     const cancelWatch = watchIndexChanges(
       clock,
@@ -1281,7 +1296,8 @@ export class ReaderService {
       },
     )
 
-    const files = await this.#files({ signal: scan.controller.signal, mode: scan.mode })
+    const copies = await this.#copies()
+    const files = await this.#files({ signal: scan.controller.signal, mode: scan.mode }, Promise.resolve(copies))
     let update: ScanUpdate | null = null
     let outcome: 'done' | 'cancelled' | 'failed' = 'done'
     let error: ApiError | undefined
@@ -1294,6 +1310,9 @@ export class ReaderService {
         now: instant(scan.startedAt),
         mode: scan.mode,
         verifyCopyContents: false,
+        round: scan.id,
+        // A run whose original is gone is missing from this scan when its copy cannot be read.
+        partial: copies.unread,
         signal: scan.controller.signal,
         clock,
         onProgress,
@@ -1308,7 +1327,7 @@ export class ReaderService {
       }
       const updates: ScanUpdate[] = []
       // The WSL readers run while the app reads its own sources.
-      const wsl = [...byDistro].map(([distro, group]) => this.#scanInWsl(scan, distro, group, onProgress, inApp))
+      const wsl = [...byDistro].map(([distro, group]) => this.#scanInWsl(scan, distro, group, copies, onProgress, inApp))
       if (local.length > 0) updates.push(await inApp(local))
       updates.push(...(await Promise.all(wsl)))
       update = mergedUpdate(updates)
@@ -1353,7 +1372,8 @@ export class ReaderService {
       this.#changed('all', 'all')
     }
 
-    if (this.#dirty || after !== before || (update !== null && hasChanges(update))) await this.#serial(() => this.#save())
+    // A scan can free a slot and change no run.
+    if (this.#dirty || after !== before || slotsOf() !== slots || (update !== null && hasChanges(update))) await this.#serial(() => this.#save())
     if (outcome === 'done' && update !== null) await this.#scanned(scan, update)
 
     const elapsed = duration(ms(clock() - scan.startClock))
@@ -1384,6 +1404,7 @@ export class ReaderService {
     scan: RunningScan,
     distro: string,
     group: readonly Source[],
+    copies: { readonly stored: StoredCopies | null; readonly unread: boolean },
     onProgress: (progress: ScanProgress) => void,
     inApp: (sources: readonly Source[]) => Promise<ScanUpdate>,
   ): Promise<ScanUpdate> {
@@ -1391,9 +1412,8 @@ export class ReaderService {
     if (port === undefined) return await inApp(group)
     const t0 = this.ports.clock()
     const ids = group.map((s) => s.id)
-    const copies = await this.#copies()
-    /** The runs the reader in WSL no longer finds, but the app holds a copy of. */
-    const retain = copies === undefined ? undefined : (path: AbsPath): boolean => copies.copyOf(path) !== null
+    /** The runs the reader in WSL no longer finds, but the app holds a copy of, or may hold one of. */
+    const retain = (path: AbsPath): boolean => copies.unread || (copies.stored?.copyOf(path) ?? null) !== null
     const note = (outcome: Extract<ReaderNote, { kind: 'wsl-scanned' }>['outcome'], why: string, done?: Record<string, unknown>): void => {
       const n = (k: string): number => (typeof done?.[k] === 'number' ? done[k] : 0)
       this.ports.note({
@@ -1421,7 +1441,7 @@ export class ReaderService {
       const wanted = new Set<SourceId>(ids)
       if (!this.#index.entries().some((e) => wanted.has(e.sourceId))) {
         const saved = await port.readIndex(distro).then(snapshotOf, () => null)
-        if (saved !== null) return { ...this.#index.adoptSources(saved, ids, retain), problems }
+        if (saved !== null) return { ...this.#index.adoptSources(saved, ids, { current: false, retain, round: scan.id }), problems }
       }
       return { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems }
     }
@@ -1473,7 +1493,9 @@ export class ReaderService {
       return await unreachable(`its index could not be read: ${reasonOf(thrown)}`)
     }
     if (snapshot === null) return unreachable('its index is not a snapshot')
-    const adopted = this.#index.adoptSources(snapshot, ids, retain)
+    // Cancellation can arrive while the window is reading a completed reader's snapshot.
+    const current = last.type === 'done' && !scan.controller.signal.aborted
+    const adopted = this.#index.adoptSources(snapshot, ids, { current, retain, round: scan.id })
     if (last.type === 'busy') {
       // Another reader holds the distro's index (an app opened twice): take what it last saved.
       note('busy', `pid ${String(last.pid)}`)
@@ -1499,7 +1521,7 @@ export class ReaderService {
       this.#health.set(source.id, { unreadableFileCount, rootError })
     }
     this.#setConfig(mapEntries(this.#config, (e) => (ids.has(e.id) ? { ...e, lastScannedAt: at } : e)))
-    await this.#writeConfig().catch(() => undefined)
+    if (!this.#listUnread) await this.#writeConfig().catch(() => undefined)
     this.ports.emit({ kind: 'sources-changed' })
     this.#reconcileStoragePolicy()
     this.#copyEligible()
