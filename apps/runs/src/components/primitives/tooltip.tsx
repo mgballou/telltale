@@ -26,6 +26,7 @@ export interface RunTooltipData {
   readonly kind: 'run';
   readonly costEstimate: CostEstimate;
   readonly tokensTotal: number;
+  readonly tokensUnmeasured?: boolean;
   readonly title: string;
   readonly projectName: string;
   readonly primaryModel: string;
@@ -177,7 +178,7 @@ export function TooltipCard({ content, maxWidthPx = 360, className }: { readonly
         <span>{content}</span>
       ) : content.kind === 'run' ? (
         <>
-          <CostLead cost={content.costEstimate} tokens={content.tokensTotal} />
+          <CostLead cost={content.costEstimate} tokens={content.tokensTotal} unmeasured={content.tokensUnmeasured === true} />
           <Parts parts={runParts(content)} />
         </>
       ) : (

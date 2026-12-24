@@ -43,8 +43,6 @@ export const NO_SOURCES_TEXT = 'No sources configured — open Sources to add lo
 export const NO_RUNS_TEXT = 'No runs match active filters'
 /** The rail's cost before the first reply; it shows the Loading `—`, never this. */
 const NO_COST: CostEstimate = { kind: 'unmeasured', priceTableVersion: '', why: 'loading' }
-/** F and double-click only move the camera until the Project screen is built and opens here. */
-const SNAP_STAYS_ON_INDEX = (): void => undefined
 
 interface Shown {
   readonly view: IndexView
@@ -231,6 +229,7 @@ export interface IndexScreenProps {
   readonly onResetFilters?: () => void
   readonly search?: IndexSearch | null
   /** Each reply the screen shows, so the palette can list the newest runs without asking. */
+  readonly onOpenProject?: (id: string) => void
   readonly onView?: (view: IndexView) => void
 }
 
@@ -246,6 +245,7 @@ export function IndexScreen({
   onRemoveChip = NOTHING,
   onResetFilters = NOTHING,
   search = null,
+  onOpenProject,
   onView,
 }: IndexScreenProps) {
   // The strip's picked days belong to the range they were picked in; a new range shows all of it.
@@ -331,7 +331,7 @@ export function IndexScreen({
           ariaLabel={ariaLabel}
           search={fieldSearch}
           onHoverRun={onHoverRun}
-          onSnapProject={SNAP_STAYS_ON_INDEX}
+          onSnapProject={(project) => onOpenProject?.(project.id)}
         >
           {state.error !== null ? (
             <div

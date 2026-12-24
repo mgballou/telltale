@@ -1,6 +1,6 @@
 /// <reference lib="dom" />
 // `camera`: scroll zooms about the pointer, F and double-click snap in a 300 ms ease, Esc
-// zooms back out, and past 1.6x the snap HUD brackets the project F would pick.
+// returns from Project to Index, and past 1.6x the snap HUD brackets the project F would pick.
 //
 //   node scripts/app-check.mjs scan --cold --timeout 300              once, to leave your profile
 //   node scripts/app-check.mjs camera --timeout 300                   your logs, from that profile
@@ -423,6 +423,22 @@ async function run(ctx: CheckContext): Promise<void> {
     ctx.info('hint', `"${full.hint}"`)
   })
 
+  const openedProject = async (from: number, via: 'f' | 'dblclick', target: Hull, before: Field): Promise<Move> => {
+    await ctx.page.locator('[data-testid="galaxy-field"][data-mode="project"]').waitFor()
+    const move = await until(ctx, `a ${via} camera move`, 10, async () => (await movesFrom(ctx, from)).find((m) => m.via === via))
+    const correctHash = await ctx.page.evaluate((id) => location.hash === `#/project/${encodeURIComponent(id)}`, target.id)
+    if (!correctHash || move.projectId !== target.id) throw new Error('The snap opened the wrong project')
+    if (!camsMatch(move.camera, snapCam(target, before))) throw new Error('The Index snap landed off its target camera')
+    return move
+  }
+
+  const returnToIndex = async (): Promise<void> => {
+    await ctx.page.keyboard.press('Escape')
+    await ctx.page.getByTestId('screen-index').waitFor()
+    await settled(ctx, ctx.timeoutSeconds)
+    if (!camsMatch((await fieldNow(ctx)).camera, fullCam)) throw new Error('The returning Index did not fit the full view')
+  }
+
   /** Presses Esc at the full view and holds that nothing moved and nothing was drawn. */
   const escAtFull = async (when: string): Promise<void> => {
     const before = await fieldNow(ctx)
@@ -506,25 +522,16 @@ async function run(ctx: CheckContext): Promise<void> {
     }
     from = await moveCount(ctx)
     await ctx.page.keyboard.press('f')
-    const { move, field } = await awaitMove(ctx, from, 'f')
-    if (move.projectId !== probe.target.id) {
-      const which = move.projectId === probe.nearest.id ? ', the nearest center' : ''
-      throw new Error(`F snapped to ${name(move.projectId)}${which}; the F rule picks ${name(probe.target.id)}, ${kind === 'gap' ? 'the nearest hull edge' : 'the hull that holds the center'}`)
-    }
+    const move = await openedProject(from, 'f', probe.target, view)
     if (hudError !== null) throw hudError
     const timing = checkSnapTiming(move)
-    if (!camsMatch(field.camera, snapCam(probe.target, field))) throw new Error('F landed off the snap camera')
     ctx.info(label, moveLine(move, name(move.projectId)))
     const rule = fRuleOf(hulls, probe.target, c.x, c.y)
     ctx.info(`${label}: pick`, `${name(move.projectId)}, ${rule}${probe.exact ? ` (${name(probe.nearest.id)})` : ''}; ${timing}`)
     ctx.info(`${label}: HUD before F`, hudLine)
     report.push(`${label} · ${moveLine(move, name(move.projectId))}`)
     await shot(kind === 'gap' ? 'snap-f-gap' : 'snap-f-inside')
-    from = await moveCount(ctx)
-    await ctx.page.keyboard.press('Escape')
-    const back = await awaitMove(ctx, from, 'esc')
-    checkSnapTiming(back.move)
-    if (!camsMatch(back.field.camera, fullCam)) throw new Error('Esc landed off the full view')
+    await returnToIndex()
   }
 
   await ctx.step('F from a gap snaps to the galaxy with the nearest hull edge, not the nearest center', async () => {
@@ -594,15 +601,12 @@ async function run(ctx: CheckContext): Promise<void> {
     const atFull = fWanted(hulls, fullCam.x, fullCam.y)
     const from = await moveCount(ctx)
     await ctx.page.keyboard.press('f')
-    const { move, field } = await awaitMove(ctx, from, 'f')
-    if (move.projectId !== want.id) throw new Error(`F snapped to ${name(move.projectId)}; the F rule picks ${name(want.id)}`)
+    const move = await openedProject(from, 'f', want, before)
     const timing = checkSnapTiming(move)
-    if (!camsMatch(field.camera, snapCam(want, field))) throw new Error('F landed off the snap camera min(W, H) / (galaxyRadius * 2.5)')
-    if (field.hud !== null || field.badge !== null) throw new Error('The HUD shows once snapped')
     ctx.info('F', moveLine(move, name(move.projectId)))
     ctx.info('F: timing', timing)
     const how = fRuleOf(hulls, want, before.camera.x, before.camera.y)
-    ctx.info('F: pick', `${how} from zoom ${before.zoom.toFixed(2)}x${atFull?.id === want.id ? ' (also the pick at the full view)' : ' (not the pick at the full view)'}; landed at ${field.zoom.toFixed(2)}x, HUD hidden`)
+    ctx.info('F: pick', `${how} from zoom ${before.zoom.toFixed(2)}x${atFull?.id === want.id ? ' (also the pick at the full view)' : ' (not the pick at the full view)'}; Index snap landed at ${move.zoomTo.toFixed(2)}x`)
     // How close the call was: the two nearest hull edges from that view's center, in screen px.
     const c = before.camera
     const edges = hulls
@@ -614,15 +618,7 @@ async function run(ctx: CheckContext): Promise<void> {
     await shot('snap-f')
   })
 
-  await ctx.step('Esc from the F snap flies back to the full view', async () => {
-    const from = await moveCount(ctx)
-    await ctx.page.keyboard.press('Escape')
-    const { move, field } = await awaitMove(ctx, from, 'esc')
-    const timing = checkSnapTiming(move)
-    if (!camsMatch(field.camera, fullCam) || Math.abs(field.zoom - 1) > 1e-6) throw new Error(`Esc landed at zoom ${field.zoom.toFixed(3)}x, off the full view`)
-    ctx.info('Esc from F', `${moveLine(move, '—')}; ${timing}`)
-    report.push(`Esc from F · ${moveLine(move, '—')}`)
-  })
+  await ctx.step('Esc from the F project returns to the Index', returnToIndex)
 
   await ctx.step('at the full view again, Esc does nothing', async () => {
     await escAtFull('after Esc')
@@ -642,11 +638,8 @@ async function run(ctx: CheckContext): Promise<void> {
     const pickAt = toScreen(f.camera, f, centerPick.x, centerPick.y)
     const from = await moveCount(ctx)
     await ctx.page.mouse.dblclick(box.left + target.at.x, box.top + target.at.y)
-    const { move, field } = await awaitMove(ctx, from, 'dblclick')
-    if (move.projectId !== target.h.id) throw new Error(`The double-click snapped to ${name(move.projectId)}; under the pointer was ${name(target.h.id)}`)
+    const move = await openedProject(from, 'dblclick', target.h, f)
     const timing = checkSnapTiming(move)
-    if (!camsMatch(field.camera, snapCam(target.h, field))) throw new Error('The double-click landed off the snap camera')
-    if (field.hud !== null) throw new Error('The HUD shows once snapped')
     ctx.info('double-click', moveLine(move, name(move.projectId)))
     ctx.info('double-click: timing', timing)
     ctx.info(
@@ -657,15 +650,7 @@ async function run(ctx: CheckContext): Promise<void> {
     await shot('snap-dblclick')
   })
 
-  await ctx.step('Esc from the double-click snap flies back to the full view', async () => {
-    const from = await moveCount(ctx)
-    await ctx.page.keyboard.press('Escape')
-    const { move, field } = await awaitMove(ctx, from, 'esc')
-    const timing = checkSnapTiming(move)
-    if (!camsMatch(field.camera, fullCam)) throw new Error('Esc landed off the full view')
-    ctx.info('Esc from double-click', `${moveLine(move, '—')}; ${timing}`)
-    report.push(`Esc from double-click · ${moveLine(move, '—')}`)
-  })
+  await ctx.step('Esc from the double-click project returns to the Index', returnToIndex)
 
   await ctx.step('Esc from a wheel zoom flies back to the full view', async () => {
     let from = await moveCount(ctx)
@@ -693,7 +678,7 @@ async function run(ctx: CheckContext): Promise<void> {
 }
 
 export default defineCheck({
-  description: 'The Index camera: scroll zoom about the pointer, F and double-click snaps in 300 ms, Esc back to the full view, and the snap HUD. --spec-dataset for the 1,070-run corpus.',
+  description: 'The Index camera: scroll zoom about the pointer, F and double-click open a project after a 300 ms snap, Esc returns to the Index, and the snap HUD. --spec-dataset for the 1,070-run corpus.',
   flags: ['--spec-dataset'],
   prepare,
   run,
