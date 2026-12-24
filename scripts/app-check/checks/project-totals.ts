@@ -26,7 +26,6 @@ export default defineCheck({
       const cells = drawer.getByTestId('stat-cell')
       const labels = await cells.locator('[data-slot="label"]').allTextContents()
       assert.deepEqual(labels, ['EST.', 'RUNS', 'WALL', 'ACTIVE', 'TOKENS'])
-      ctx.info(caption, labels.join(' | '))
       const t = view.totals
       const price = costText(t.costEstimate)
       const noTokens = t.runCount > 0 && t.tokensTotal === 0 && t.costEstimate.kind === 'unmeasured'
@@ -35,14 +34,14 @@ export default defineCheck({
       ])
       assert.deepEqual(await cells.first().locator('[data-slot="note"]').allTextContents(), price.note === null ? [] : [`(${price.note})`])
       const bars = {
-        'BY MODEL': view.byModel.map((m) => [`${m.family} ${m.runCount}`, `${m.family}: ${m.sharePercent}%`]),
-        'BY TOOL': view.byTool.map((t) => [`${t.category} ${t.sharePercent}%`, `${t.category}: ${t.sharePercent}%`]),
+        'BY MODEL': view.byModel.map((m) => [`${m.family} ${m.runCount}`, `${m.family}: ${m.sharePercent}%`, m.runCount, 0]),
+        'BY TOOL': view.byTool.map((t) => [`${t.category} ${t.sharePercent}%`, `${t.category}: ${t.sharePercent}%`, t.count, 0]),
       }
       for (const [title, expected] of Object.entries(bars)) {
         const segments = drawer.getByLabel(title).getByRole('listitem')
-        const actual = await segments.evaluateAll((items) => items.map((el) => [el.textContent, el.getAttribute('aria-label')]))
+        const actual = await segments.evaluateAll((items) => items.map((el) => [el.textContent, el.getAttribute('aria-label'), Number(getComputedStyle(el).flexGrow), (el as HTMLElement).tabIndex]))
         assert.deepEqual(actual, expected)
-        ctx.info(title, actual.map((pair) => pair.join(' · ')).join(' | '))
+        ctx.info(title, `${actual.length} segments`)
       }
     })
   },

@@ -34,8 +34,8 @@ export async function openProject(ctx: CheckContext, via: 'F' | 'double-click'):
   })
   ctx.timing(via, performance.now() - start)
   const id = await page.evaluate(() => decodeURIComponent(location.hash.slice('#/project/'.length)))
-  assert.ok(page.url().includes('#/project/') && id)
-  if (via === 'double-click') assert.equal(id, largest.id)
+  assert.ok(page.url().includes('#/project/') && id.length > 0, 'Project hash is missing')
+  if (via === 'double-click') assert.ok(id === largest.id, 'Double-click opened the wrong project')
   const canvas = await canvasBox(ctx)
   const drawer = await page.getByLabel('Project details').boundingBox()
   const width = await page.evaluate(() => innerWidth)
@@ -43,7 +43,7 @@ export async function openProject(ctx: CheckContext, via: 'F' | 'double-click'):
   assert.ok(Math.abs(canvas.width + drawer.width - width) <= 1 && canvas.left === 0)
   const frame = await page.evaluate(() => (performance.getEntriesByName('runs:project-frame').at(-1) as PerformanceMark).detail as { dots: number; expected: number })
   assert.equal(frame.dots, frame.expected)
-  ctx.info(via, `project ${id}, canvas ${canvas.width}×${canvas.height}, drawer ${drawer.width}, ${frame.dots} dots`)
+  ctx.info(via, `canvas ${canvas.width}×${canvas.height}, drawer ${drawer.width}, ${frame.dots} dots`)
 }
 
 export default defineCheck({
@@ -52,11 +52,29 @@ export default defineCheck({
   prepare,
   async run(ctx) {
     const { page } = ctx
+    const camera = () => page.evaluate(() => {
+      const field = document.querySelector<HTMLElement>('[data-testid="galaxy-field"][data-mode="project"]')
+      const state = JSON.parse(field?.dataset['state'] ?? '{}') as { camera?: { x: number; y: number; s: number } }
+      if (state.camera === undefined) throw new Error('Project camera is unavailable')
+      return state.camera
+    })
     await ctx.step('F opens Project and Escape returns', async () => {
       await openProject(ctx, 'F')
       assert.ok(await page.getByText('Compare periods', { exact: true }).isDisabled())
+      const initial = await camera()
+      const canvas = await canvasBox(ctx)
+      await page.mouse.move(canvas.left + canvas.width / 2, canvas.top + canvas.height / 2)
+      await page.mouse.wheel(0, -100)
+      await page.waitForFunction((scale) => {
+        const field = document.querySelector<HTMLElement>('[data-testid="galaxy-field"][data-mode="project"]')
+        const state = JSON.parse(field?.dataset['state'] ?? '{}') as { camera?: { s: number } }
+        return (state.camera?.s ?? 0) > scale
+      }, initial.s)
+      const zoomed = await camera()
       await page.getByRole('tab', { name: 'Trends' }).click()
+      assert.deepEqual(await camera(), zoomed)
       await page.getByRole('tab', { name: 'Totals & runs' }).click()
+      assert.deepEqual(await camera(), zoomed)
       await pickRange(ctx, '7d')
       await page.getByTestId('project-range').filter({ hasText: '(7d)' }).waitFor()
       await page.keyboard.press('Escape')
