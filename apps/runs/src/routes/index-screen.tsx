@@ -56,8 +56,10 @@ interface Shown {
 export interface IndexState {
   readonly shown: Shown | null
   readonly error: ApiError | null
-  /** A scan is running, from the newest of: a reply's meta, a scan event, `getScanStatus`. */
+  /** A scan is running, from scan events or the reader's initial status. */
   readonly scanning: boolean
+  /** A scan ended and the view requested after it is still pending. */
+  readonly refreshingAfterScan: boolean
 }
 
 /** Which prompt the field shows, if any (Loading, Empty). */
@@ -65,14 +67,15 @@ export type FieldPrompt = 'scanning' | 'no-sources' | 'all-hidden' | 'no-runs' |
 
 export function promptOf(state: IndexState): FieldPrompt {
   const view = state.shown?.view
-  if (view === undefined) return state.scanning ? 'scanning' : null
+  const pending = state.scanning || state.refreshingAfterScan
+  if (view === undefined) return pending ? 'scanning' : null
   let total = 0
   let visible = 0
   for (const g of view.projectGalaxies) {
     total += g.totalRuns
     visible += g.visibleRuns
   }
-  if (total === 0 && state.scanning) return 'scanning'
+  if (total === 0 && pending) return 'scanning'
   if (view.sourceGroups.length === 0) return 'no-sources'
   if (view.sourceGroups.every((group) => !group.enabled)) return 'all-hidden'
   if (visible === 0) return 'no-runs'
@@ -97,7 +100,7 @@ export function useIndexView(
   filters: readonly IndexFilter[] = NO_FILTERS,
   hiddenSourceLabels: readonly string[] = NO_HIDDEN,
 ): IndexState {
-  const [state, setState] = useState<IndexState>({ shown: null, error: null, scanning: false })
+  const [state, setState] = useState<IndexState>({ shown: null, error: null, scanning: false, refreshingAfterScan: false })
   const badPickRef = useRef(onBadPick)
   useEffect(() => {
     badPickRef.current = onBadPick
@@ -120,8 +123,9 @@ export function useIndexView(
     let live = true
     let asked = 0
     let inFlight: AbortController | null = null
-    // A scan event is newer news than a `getScanStatus` reply still on its way.
-    let heard = false
+    // Events take precedence over replies in flight at a scan boundary.
+    let scanningFromEvent: boolean | undefined
+    let receivedView = false
     const fallback =
       firstDay === null &&
       lastDay === null &&
@@ -152,13 +156,20 @@ export function useIndexView(
             return
           }
           if (request.brush !== null) droppedPickRef.current = { range, filtersKey }
-          setState((s) => ({ ...s, error: reply.error }))
+          setState((s) => ({ ...s, error: reply.error, refreshingAfterScan: false }))
           // The brush it carried was never applied: drop the pick, so the same days can be picked again.
           if (request.brush !== null) badPickRef.current?.()
           return
         }
-        const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning }
-        setState((s) => ({ shown: { view: reply.value, meta, asOf }, error: keepError ? s.error : null, scanning: reply.meta.scanning }))
+        receivedView = true
+        const scanning = scanningFromEvent ?? reply.meta.scanning
+        const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning }
+        setState((s) => ({
+          shown: { view: reply.value, meta, asOf },
+          error: keepError ? s.error : null,
+          scanning,
+          refreshingAfterScan: false,
+        }))
       })
     }
 
@@ -168,12 +179,12 @@ export function useIndexView(
           ask()
           return
         case 'scan-started':
-          heard = true
+          scanningFromEvent = true
           setState((s) => ({ ...s, scanning: true }))
           return
         case 'scan-finished':
-          heard = true
-          setState((s) => ({ ...s, scanning: false }))
+          scanningFromEvent = false
+          setState((s) => ({ ...s, scanning: false, refreshingAfterScan: true }))
           ask()
           return
         default:
@@ -181,7 +192,7 @@ export function useIndexView(
       }
     })
     void client.getScanStatus({}).then((reply) => {
-      if (live && !heard && reply.ok) setState((s) => ({ ...s, scanning: reply.value !== null }))
+      if (live && !receivedView && scanningFromEvent === undefined && reply.ok) setState((s) => ({ ...s, scanning: reply.value !== null }))
     })
     ask()
     return () => {
