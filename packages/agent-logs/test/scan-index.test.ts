@@ -514,6 +514,42 @@ describe('scanIndexSnapshotOf', () => {
 })
 
 describe('ScanIndex: repricing', () => {
+  it.each(['restart', 'source adoption'] as const)('refreshes the stored missing-rate reason on %s without reading unchanged logs', async (path) => {
+    const files = tree()
+    files.put(codexRootFile, readFileSync(fixtureCodexRootFile, 'utf8')
+      .replace('"model":"gpt-6.2-sol"', '"model":"unknown-m"')
+      .split('\n')
+      .map((line) => line.includes('"response_id":"resp-d1-2"')
+        ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+        : line)
+      .join('\n'))
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host(), { mode: 'full' })
+    const saved = fresh.snapshot()
+    const expected = fresh.entry(CODEX_RUN)?.costEstimate
+    expect(expected).toMatchObject({ kind: 'unpriced', why: 'no published rate for unknown-m' })
+    const stale = roundTrip({
+      ...saved,
+      entries: saved.entries.map((entry) => entry.runId === CODEX_RUN && entry.costEstimate.kind === 'unpriced'
+        ? { ...entry, costEstimate: { ...entry.costEstimate, why: 'no published rate for unknown-m; cache-write retention window not recorded for unknown-m' } }
+        : entry),
+    })
+
+    const index = ScanIndex.fromSnapshot(path === 'restart' ? stale : null)
+    if (path === 'restart') {
+      expect(index.repricedOnLoad).toBe(1)
+    } else {
+      const adopted = index.adoptSources(stale, SOURCES.map((item) => item.id))
+      expect(adopted.changedRunIds).toContain(CODEX_RUN)
+    }
+    const mark = files.reads.length
+    await update(index, files, host())
+    expect(index.entry(CODEX_RUN)?.costEstimate).toEqual(expected)
+    expect(index.snapshot().entries).toEqual(saved.entries)
+    expect(ScanIndex.fromSnapshot(roundTrip(index.snapshot())).repricedOnLoad).toBe(0)
+    expect(readSince(files, mark)).toEqual([])
+  })
+
   it.each(['priced', 'unpriced'] as const)('keeps a pending Codex rescan across a partial upgrade and reload with %s old cost', async (oldCostKind) => {
     const files = tree()
     const original = readFileSync(fixtureCodexRootFile, 'utf8')
