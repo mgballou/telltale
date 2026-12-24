@@ -1302,7 +1302,7 @@ export class ReaderService {
       return await unreachable(`its index could not be read: ${reasonOf(thrown)}`)
     }
     if (snapshot === null) return unreachable('its index is not a snapshot')
-    const adopted = this.#index.adoptSources(snapshot, ids, { current: last.type !== 'busy' && !copies.unread, retain, round: scan.id })
+    const adopted = this.#index.adoptSources(snapshot, ids, { current: last.type !== 'busy', retain, round: scan.id })
     if (last.type === 'busy') {
       // Another reader holds the distro's index (an app opened twice): take what it last saved.
       note('busy', `pid ${String(last.pid)}`)

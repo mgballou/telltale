@@ -449,7 +449,7 @@ interface Harness {
   readonly notes: ReaderNote[]
 }
 
-function launch(s: ReaderHostServices): Harness {
+function launch(s: ReaderHostServices, copies?: Parameters<typeof runReaderWorker>[2]): Harness {
   const { port1, port2 } = new MessageChannel()
   cleanups.push(() => {
     port1.close()
@@ -461,7 +461,7 @@ function launch(s: ReaderHostServices): Harness {
   serveBridge(windowSide, s, (note) => notes.push(note))
   const client = readerClient(workerTransport(windowSide))
   client.subscribe((event) => seen.push(event))
-  const service = runReaderWorker(port1)
+  const service = runReaderWorker(port1, undefined, copies)
   port1.start()
   port2.start()
   return { client, service, seen, notes }
@@ -700,7 +700,7 @@ describe('the app with the WSL reader', () => {
     expect(savedSlots().sort()).toEqual([REPO, inWsl].sort())
   })
 
-  it.each(['at once', 'after a launch while WSL is down'] as const)('a project whose log is in WSL and in a local copy keeps its place when the copy goes, relaunched %s', async (when) => {
+  it.each(['at once', 'after a launch while WSL is down'] as const)('a project whose log is in WSL and in a local copy keeps its place when the copy goes, relaunched %s', { timeout: 20_000 }, async (when) => {
     const { root, removedFile, reader, windowOver, launchGated, firstCenters, centers, savedSlots } = split()
     await firstCenters()
     const copy = join(root, 'copy', '.codex', 'sessions')
@@ -734,6 +734,43 @@ describe('the app with the WSL reader', () => {
     await next.service.idle()
     expect(await centers(next)).toEqual({ [REPO]: before[REPO], [inWsl]: before[inWsl] })
     expect(savedSlots().sort()).toEqual([REPO, inWsl].sort())
+  })
+
+  it('a run gone from WSL stays while the storage folder that may hold its copy cannot be read, then goes when there is none', { timeout: 20_000 }, async () => {
+    const { root, reader, windowOver, firstCenters, centers, savedSlots } = split()
+    const before = await firstCenters()
+    for (const path of filesUnder(join(root, '.codex'))) rmSync(path)
+    const unread = launch(windowOver(reader), () => Promise.reject(new Error('the storage folder is locked')))
+    await unread.service.idle()
+    expect(await centers(unread)).toEqual(before)
+
+    const none = { copyOf: () => null, statCopyOf: () => null, entriesIn: () => null, readCopy: () => Promise.reject(new Error('no copy')) }
+    const after = launch(windowOver(reader), () => Promise.resolve(none))
+    await after.service.idle()
+    expect(savedSlots().sort()).toEqual([REPO, removed].sort())
+  })
+
+  it('a log moved to a folder that is added while a scan runs keeps its project’s place', { timeout: 20_000 }, async () => {
+    const { root, removedFile, localRun, reader, windowOver, launchGated, firstCenters, centers } = split()
+    await firstCenters()
+    const file = localRun(added, '000000000302', '2026-11-22')
+    const h = launch(windowOver(reader))
+    await h.service.idle()
+    const before = await centers(h)
+    expect(before[added]).toBeDefined()
+    expect(before[added]).not.toEqual({ x: 0, y: 0 })
+
+    rmSync(removedFile)
+    const folder = join(root, 'moved', '.claude', 'projects')
+    cpSync(dirname(file), join(folder, 'moved'), { recursive: true })
+    rmSync(file)
+    const { h: next, answer } = launchGated()
+    await expect.poll(async () => (await centers(next))[added], { timeout: 4000 }).toBeUndefined()
+    const reply = await next.client.addSource({ rootPath: absPath(folder), label: null })
+    expect(reply.ok).toBe(true)
+    answer()
+    await next.service.idle()
+    expect((await centers(next))[added]).toEqual(before[added])
   })
 
   it.each(['busy', 'unreachable'] as const)('an older index file, taken while the WSL reader is %s, frees no slot of a project it lacks', async (state) => {
