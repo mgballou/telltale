@@ -127,6 +127,27 @@ describe('an Antigravity folder that changes while the transcript does not', () 
   })
 })
 
+describe('Antigravity summaries that come back empty', () => {
+  it.each([
+    ['a folder history lacks', uri(CLIENT)],
+    ['a folder it could not read', 'remote://box/acme'],
+  ])('do not let a run out on what history says, even as its log grows: %s', async (_name, second) => {
+    const w = make()
+    writeHistory(w, [named(REPO, 1)])
+    const index = await w.scan(undefined, { host: rootRow({ workspaceUris: [uri(REPO), second] }) })
+    // The host answers [] for a database it cannot read; twice, so the first answer sticks.
+    for (let i = 0; i < 3; i += 1) {
+      if (i > 0) appendFileSync(join(w.agy, 'brain', ROOT_ID, '.system_generated', 'logs', 'transcript_full.jsonl'), '\n')
+      await w.scan(index, { host: hostWith([]) })
+      const plan = planOf(w, index)
+      expect(ofRun(plan, AGY_RUN)).toBe(0)
+      expect(await landed(w, plan, ROOT_ID)).toEqual([])
+    }
+    await w.scan(index)
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(2)
+  })
+})
+
 describe('an Antigravity history.jsonl that is there but cannot be read', () => {
   it('holds every session back, whatever its row says', async () => {
     const w = make()

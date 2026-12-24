@@ -1397,9 +1397,9 @@ class SourceScan {
    * another run, its folders changed, or neither. New folders are written to the file's
    * record at once, so never-copy sees them even if the run cannot be assembled again.
    *
-   * When the summaries come back empty, a session they used to place keeps its run and
-   * project: the host answers `[]` for a database it cannot read. Its folders are then only
-   * those history names, so with none it is not copied.
+   * The host answers `[]` for a database it cannot read. So when the summaries come back
+   * empty, a session they used to place keeps its run, its project and the folders it had,
+   * and never-copy holds it back until they are read again.
    */
   async #agyMoved(path: AbsPath, state: FileState): Promise<'run' | 'folders' | null> {
     const id = agyLogPathOf(path)?.session
@@ -1407,21 +1407,30 @@ class SourceScan {
     const agy = await this.#agy()
     const row = agy.rows.get(id) ?? null
     const now = agyFoldersOf(row, agy.history.get(id))
-    const hasUnreadCwd = now.unread || agy.unread
+    const { log } = state
     const head = readAgyHead(row, [], id)
     const session = agyRunOf({ head })
     const isRoot = head.lineage.kind !== 'sub-agent'
     const samePlace = isRoot === state.isRoot && (session === null ? null : runIdOf('agy', session)) === state.run
-    const lost = agy.rows.size === 0 && (!samePlace || now.cwds.length === 0)
+    const lost = agy.rows.size === 0 && (!samePlace || log.cwds.some((cwd) => !now.cwds.includes(cwd)))
     if (!samePlace && !lost) return 'run'
 
-    const { log } = state
-    const sameFolders = log.cwds.length === now.cwds.length && log.cwds.every((cwd, i) => cwd === now.cwds[i])
+    const cwds = lost ? [...new Set([...log.cwds, ...now.cwds])] : now.cwds
+    const hasUnreadCwd = lost || now.unread || agy.unread || (agy.rows.size === 0 && log.hasUnreadCwd)
+    const sameFolders = log.cwds.length === cwds.length && log.cwds.every((cwd, i) => cwd === cwds[i])
     if (sameFolders && log.hasUnreadCwd === hasUnreadCwd) return null
     const reassemble = !sameFolders && !lost && state.indexed
     // An mtime no file has: until the run is assembled again, the next scan reads it.
-    state.log = { ...log, cwds: now.cwds, hasUnreadCwd, ...(reassemble ? { mtimeMs: instant(0) } : {}) }
+    state.log = { ...log, cwds, hasUnreadCwd, ...(reassemble ? { mtimeMs: instant(0) } : {}) }
     return reassemble ? 'folders' : null
+  }
+
+  /** With no summaries to read, a log that is read again keeps the folders `#agyMoved` kept for it. */
+  async #withHeldFolders(path: AbsPath, head: SessionFile): Promise<SessionFile> {
+    const held = this.index._files.get(path)?.log
+    if (held === undefined || (await this.#agy()).rows.size > 0) return head
+    const cwds = [...new Set([...head.file.cwds, ...held.cwds])]
+    return { ...head, file: { ...head.file, cwds, hasUnreadCwd: head.file.hasUnreadCwd || held.hasUnreadCwd } }
   }
 
   async #matchesDigest(path: AbsPath, size: number, digest: string | null): Promise<boolean> {
@@ -1514,6 +1523,7 @@ class SourceScan {
         break
       case 'agy':
         head = await agyHeadOf(this.files, path, await this.#agy(), id, now)
+        head = head === null ? null : await this.#withHeldFolders(path, head)
         break
     }
     if (head === null) {
