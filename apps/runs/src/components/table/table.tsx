@@ -13,6 +13,7 @@
 // - Keyboard. The <table> is one Tab stop (role="grid", aria-activedescendant). Up and Down move
 //   the selected row, Home and End jump, Page Up and Page Down move a screen, Enter fires
 //   `onRowClick`. `selectedRowId` seeds the selection and moves it when the caller changes it.
+//   These keys act only while the <table> itself has focus, not a sort button or a cell's control.
 
 import { createSortedRowModel, rowSortingFeature, tableFeatures, useTable, type ColumnDef, type RowData, type SortFn, type SortingState } from '@tanstack/react-table'
 import { useVirtualizer } from '@tanstack/react-virtual'
@@ -276,6 +277,8 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLTableElement>) => {
+    // Keys bubble here from a sort button or a control in a cell, which keep their own.
+    if (event.target !== event.currentTarget) return
     const count = sortedRows.length
     if (count === 0 || loading) return
     const page = Math.max(1, Math.floor(((scrollRef.current?.clientHeight ?? 0) - TABLE_HEADER_HEIGHT) / rowHeight) - 1)

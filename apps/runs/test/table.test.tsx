@@ -201,6 +201,37 @@ describe('Table keyboard and pointer', () => {
     expect(selected()).toBe('c')
   })
 
+  it('leaves every key to a focused sort button, so Enter and Space sort and no key moves the selection', async () => {
+    const user = userEvent.setup()
+    const onRowClick = vi.fn<(r: Item) => void>()
+    const onRowSelect = vi.fn<(r: Item) => void>()
+    render(<Table columns={COLUMNS} rows={ITEMS} getRowId={(r) => r.id} selectedRowId="b" emptyMessage="none" onRowClick={onRowClick} onRowSelect={onRowSelect} />)
+    const button = within(header('tokens')).getByRole('button')
+    button.focus()
+    await user.keyboard('{Enter}')
+    expect(header('tokens').getAttribute('aria-sort')).toBe('descending')
+    await user.keyboard(' ')
+    expect(header('tokens').getAttribute('aria-sort')).toBe('ascending')
+    for (const key of ['ArrowDown', 'ArrowUp', 'Home', 'End', 'PageDown', 'PageUp', 'Enter']) {
+      expect(fireEvent.keyDown(button, { key }), `${key} keeps its default`).toBe(true)
+    }
+    expect(screen.getByText('edit retry.ts').closest('tr')?.getAttribute('aria-selected')).toBe('true')
+    expect(onRowSelect).not.toHaveBeenCalled()
+    expect(onRowClick).not.toHaveBeenCalled()
+  })
+
+  it('leaves every key to a focused control in a cell', async () => {
+    const user = userEvent.setup()
+    const onPress = vi.fn<(id: string) => void>()
+    const onRowSelect = vi.fn<(r: Item) => void>()
+    const columns: TableColumn<Item>[] = [{ id: 'act', header: 'act', renderCell: (r) => <button type="button" onClick={() => { onPress(r.id) }}>{r.name}</button> }]
+    render(<Table columns={columns} rows={ITEMS} getRowId={(r) => r.id} selectedRowId="b" emptyMessage="none" onRowSelect={onRowSelect} />)
+    screen.getByRole('button', { name: 'add backoff' }).focus()
+    await user.keyboard('{ArrowDown}{Enter}')
+    expect(onRowSelect).not.toHaveBeenCalled()
+    expect(onPress.mock.calls).toEqual([['e']])
+  })
+
   it('a click selects the row and fires the row action', async () => {
     const user = userEvent.setup()
     const onRowClick = vi.fn<(r: Item) => void>()

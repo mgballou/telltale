@@ -234,6 +234,37 @@ describe('the runs table', () => {
     await user.keyboard('{ArrowDown}{Enter}')
     expect(window.location.hash).toBe(`#/run/${none.runId}`)
   })
+
+  it('sorts on Enter at a header while a row is selected, by arrow or by coming back from its run', async () => {
+    const { cheap, dear, none } = fiveRuns()
+    await openProject([cheap, dear, none])
+    const project = window.location.hash
+    const selected = (): string[] => rowEls().filter((el) => el.getAttribute('aria-selected') === 'true').map((el) => el.dataset['rowId'] ?? '')
+    const user = userEvent.setup()
+    table().focus()
+    await user.keyboard('{ArrowDown}')
+    expect(selected()).toEqual([cheap.runId])
+    await user.tab()
+    await user.tab()
+    expect(document.activeElement).toBe(within(header('TITLE')).getByRole('button'))
+    await user.keyboard('{Enter}')
+    expect(window.location.hash).toBe(project)
+    expect(header('TITLE').getAttribute('aria-sort')).toBe('ascending')
+    await user.keyboard('{ArrowDown}')
+    expect(selected()).toEqual([cheap.runId])
+
+    table().focus()
+    await user.keyboard('{Enter}')
+    expect(window.location.hash).toBe(`#/run/${cheap.runId}`)
+    await screen.findByTestId('route-record')
+    await user.keyboard('{Escape}')
+    await rowsShown()
+    expect(selected()).toEqual([cheap.runId])
+    within(header('TOKENS')).getByRole('button').focus()
+    await user.keyboard('{Enter}')
+    expect(window.location.hash).toBe(project)
+    expect(header('TOKENS').getAttribute('aria-sort')).toBe('descending')
+  })
 })
 
 describe('1,070 runs', () => {

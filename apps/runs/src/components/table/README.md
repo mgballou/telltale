@@ -51,7 +51,7 @@ node scripts/app-check.mjs table --exe 'C:\Users\<user>\AppData\Local\run-explor
 | Markup | shadcn/ui `table`, ported by hand (`shadcn-table.tsx`) | One element per part and the `data-slot` names. Tokens replace shadcn's sizes and colors. |
 | Sort | `@tanstack/react-table` 9.3 (`useTable`, `rowSortingFeature`, `createSortedRowModel`) | One column at a time. There is no unsorted step. A number column sorts descending first, and a text column ascending. `sort` and `onSortChange` make it controlled. A row whose `sortKey` is null (an unmeasured figure) sorts last both ways. |
 | Rows | `@tanstack/react-virtual` 3.14 | `virtualize` windows the rows inside one `<table>`, with a spacer row above and below. A row is at least 30px. A cell that wraps makes its row taller, and the virtualizer measures it, unless `fixedRows` gives every row `rowHeight`. `onScroll` and `initialScrollTop` let a caller put a table back where it was. |
-| Keyboard | Bespoke | The `<table>` is one Tab stop (`role="grid"`, `aria-activedescendant`). Up and Down move the selection. Home, End, Page Up and Page Down jump. Enter fires `onRowClick`. Each sortable header is a button. |
+| Keyboard | Bespoke | The `<table>` is one Tab stop (`role="grid"`, `aria-activedescendant`). Up and Down move the selection. Home, End, Page Up and Page Down jump. Enter fires `onRowClick`. Each sortable header is a button. A focused header or control in a cell keeps its own keys. |
 
 TanStack Table 9 replaced v8's `useReactTable` and `getSortedRowModel` with `useTable`, a `tableFeatures({...})` registry and `createSortedRowModel()`. The packages ship their own agent notes under `node_modules/@tanstack/react-table/skills/`.
 
