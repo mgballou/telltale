@@ -101,7 +101,7 @@ import { readLineRanges } from './line-ranges.js'
 import { PRICES_VERSION } from './pricing.js'
 import type { AbsPath, Instant, ProjectId, RunId, SessionId, SourceId, StepId } from './primitives.js'
 import { joinPath, projectId, runId } from './primitives.js'
-import { costEstimateOf, sumCostEstimates } from './rollups.js'
+import { costEstimateOf, refreshStoredCostReason, sumCostEstimates } from './rollups.js'
 import type { RunnerKind } from './runner.js'
 import { projectRootOf } from './step-rules.js'
 import type { FileFingerprint, ScanIndexEntry } from './types/scan-index.js'
@@ -776,7 +776,7 @@ export class ScanIndex {
     return index
   }
 
-  /** How many entries `fromSnapshot` repriced because the snapshot's `pricesVersion` was not `PRICES_VERSION`. */
+  /** How many entries `fromSnapshot` updated for a price migration or a legacy cost reason. */
   get repricedOnLoad(): number {
     return this.#repriced
   }
@@ -991,7 +991,8 @@ export class ScanIndex {
    * null) from `snapshot`, and returns the entries as taken. Load and adoption both come
    * through here, so a snapshot of older prices migrates the same way in each: a Codex
    * entry turns unmeasured with its files waiting for a reread, every other entry is
-   * repriced, and a file that was waiting still waits.
+   * repriced, and a file that was waiting still waits. For current prices, refresh
+   * legacy reasons while keeping the stored amounts.
    */
   #takeRows(snapshot: ScanIndexSnapshot, wanted: ReadonlySet<SourceId> | null): readonly ScanIndexEntry[] {
     const logs = new Map(snapshot.files.map((f) => [f.path, f]))
@@ -1000,7 +1001,13 @@ export class ScanIndex {
     for (const stored of snapshot.entries) {
       if (wanted?.has(stored.sourceId) === false) continue
       const requiresUsageRescan = reprice && stored.runner === 'codex'
-      const entry = requiresUsageRescan ? rescanPending(stored) : reprice ? repriced(stored) : stored
+      let entry = stored
+      if (requiresUsageRescan) entry = rescanPending(stored)
+      else if (reprice) entry = repriced(stored)
+      else {
+        const costEstimate = refreshStoredCostReason(stored.costEstimate)
+        if (costEstimate !== stored.costEstimate) entry = { ...stored, costEstimate }
+      }
       taken.push(entry)
       this.#entries.set(entry.runId, entry)
       for (const fp of entry.fileFingerprints) {
@@ -1034,7 +1041,8 @@ export class ScanIndex {
 
   #load(snapshot: ScanIndexSnapshot): void {
     const taken = this.#takeRows(snapshot, null)
-    if (snapshot.pricesVersion !== PRICES_VERSION) this.#repriced = taken.length
+    // With no source filter, rows are returned in snapshot order.
+    this.#repriced = taken.filter((entry, index) => entry !== snapshot.entries[index]).length
     for (const p of snapshot.projects) {
       this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
       for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
