@@ -182,6 +182,8 @@ function piecesOf(text: string): readonly Piece[] {
       endPiece(c === '&' ? '&&' : '||')
       s.i += 2
     } else if (c === '&' && (text.charAt(s.i - 1) === '>' || text.charAt(s.i + 1) === '>')) {
+      // `&>file` starts a redirection; the `&` in `2>&1` goes on with one.
+      if (text.charAt(s.i - 1) !== '>') endWord()
       word = (word ?? '') + c
       s.i += 1
     } else if (c === '&' || c === '|') {
@@ -191,6 +193,8 @@ function piecesOf(text: string): readonly Piece[] {
       endPiece(';')
       s.i += 1
     } else {
+      // A redirection ends the word before it, unless that is its file descriptor.
+      if (c === '>' && !/[>&]/.test(text.charAt(s.i - 1)) && !/^\d+$/.test(word ?? '')) endWord()
       word = (word ?? '') + c
       s.i += 1
     }
