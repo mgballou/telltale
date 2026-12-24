@@ -19,6 +19,7 @@ import type { ListedEntry, Port, ReaderHostServices, SourceFolder } from '../src
 import { serveBridge } from '../src/reader/bridge'
 import { readerClient } from '../src/reader/client'
 import type { ReaderNote, ReaderService } from '../src/reader/service'
+import { NO_NODE_EXIT } from '../src/reader/service'
 import type { DefaultRoot, SourcesConfig } from '../src/reader/sources'
 import {
   checkLabel,
@@ -42,6 +43,7 @@ import {
 import { defaultRootsOf, tauriServices } from '../src/reader/tauri-services'
 import { runReaderWorker } from '../src/reader/worker-main'
 import { workerTransport } from '../src/reader/worker-transport'
+import { NO_WSL_READER } from '../src/reader/wsl-job'
 
 const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs')
 const REPO = '/home/dev/projects/example-app'
@@ -511,6 +513,85 @@ describe('the source calls', () => {
     expect((await view(launch(services(defaults, disk)))).sources).toHaveLength(3)
   })
 
+  it.each(['local', 'mixed local and WSL', 'legacy share', 'missing reader', 'missing Node'])(
+    'separates saved-source launch from WSL Git lookup (%s)',
+    async (mode) => {
+      const { defaults: [fixture] } = home()
+      if (fixture === undefined) throw new Error('missing fixture root')
+      const wslHost = { kind: 'wsl' as const, distro: 'Fixture', home: '/fixture' }
+      const share = '//wsl.localhost/Fixture/fixture/logs'
+      const mixed = mode === 'mixed local and WSL'
+      const path = mode === 'local' || mixed ? fixture.path : share
+      const saved = withSource(EMPTY_CONFIG, {
+        rootPath: absPath(path),
+        runner: fixture.runner,
+        label: 'Orchard',
+        host: mode.startsWith('missing') ? wslHost : null,
+      }, 0)
+      if (!saved.ok) throw new Error('could not save fixture source')
+      let config = saved.value.config
+      if (mixed) {
+        const extra = withSource(config, {
+          rootPath: absPath(share), runner: fixture.runner, label: 'Meadow', host: null,
+        }, 0)
+        if (!extra.ok) throw new Error('could not save the WSL fixture source')
+        config = extra.value.config
+      }
+      const disk: Disk = { config: encodeSourcesConfig(config), snapshot: new Uint8Array(0) }
+      const files = services([], disk)
+      const toFixture = (p: AbsPath): AbsPath => {
+        const normalized = p.replaceAll('\\', '/')
+        if (!normalized.startsWith(share)) return p
+        return absPath((mixed ? fixture.path + '-missing' : fixture.path) + normalized.slice(share.length))
+      }
+      const calls: string[] = []
+      let folders: readonly SourceFolder[] = []
+      const adapter = tauriServices((command, args) => {
+        calls.push(command)
+        switch (command) {
+          case 'source_folders':
+          case 'add_source_folder':
+            return Promise.resolve(folders)
+          case 'machine_name':
+            return Promise.resolve(MACHINE)
+          case 'wsl_sources':
+            return Promise.resolve([{ ...wslHost, isDefault: true, running: true, roots: [] }])
+          case 'git_common_dirs': {
+            const cwds: unknown = args instanceof Uint8Array ? undefined : args?.['cwds']
+            return Promise.resolve({ dirs: Array.isArray(cwds) ? cwds.map(() => null) : [], elapsedMs: 0 })
+          }
+          default:
+            return Promise.reject(new Error('unexpected invoke'))
+        }
+      })
+      const h = launch({
+        ...files,
+        stat: (p) => files.stat(toFixture(p)),
+        list: (p) => files.list(toFixture(p)),
+        read: (p, offset, length) => files.read(toFixture(p), offset, length),
+        sources: () => adapter.sources(),
+        openFolder: (p, runner) => {
+          folders = [...folders, { path: p, runner }]
+          return adapter.openFolder(p, runner)
+        },
+        sourceDefaults: () => adapter.sourceDefaults(),
+        gitCommonDirs: (cwds) => adapter.gitCommonDirs(cwds),
+        wsl: {
+          scan: () => mode === 'missing Node'
+            ? Promise.resolve({ code: NO_NODE_EXIT, last: null, stderr: '', elapsedMs: 0 })
+            : Promise.reject(new Error(NO_WSL_READER)),
+          stop: () => Promise.resolve(),
+          readIndex: () => Promise.resolve(new Uint8Array(0)),
+        },
+      })
+      await h.service.idle()
+      expect(h.service.runCount).toBeGreaterThan(0)
+      expect(calls.filter((command) => command === 'machine_name' || command === 'wsl_sources'))
+        .toEqual(mode === 'local' ? [] : ['wsl_sources'])
+      expect(calls.includes('git_common_dirs')).toBe(mode !== 'local')
+    },
+  )
+
   it.each(['machine_name', 'wsl_sources'])('propagates a rejected %s request through the Tauri adapter', async (failed) => {
     const host = tauriServices((command) => command === failed
       ? Promise.reject(new Error('discovery unavailable'))
@@ -891,6 +972,35 @@ describe('the source calls', () => {
     expect(saved()?.layout).toEqual([])
   })
 
+  it('preserves custom labels when a reload cannot read the source list and scans held folders', async () => {
+    const { defaults } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const host = services(defaults, disk)
+    const first = launch(host)
+    await first.service.idle()
+    const saved = readSourcesConfig(disk.config)
+    if (saved.state !== 'loaded') throw new Error('no config')
+    const labels = ['Orchard', 'Meadow', 'Grove']
+    disk.config = encodeSourcesConfig({
+      ...saved.config,
+      sources: saved.config.sources.map((source, i) => ({ ...source, label: labels[i] ?? source.label })),
+    })
+    const before = disk.config.slice()
+
+    const reloaded = launch({
+      ...host,
+      readSourcesConfig: () => Promise.reject(new Error('the disk is busy')),
+    })
+    await reloaded.next('scan-finished', 0)
+    await reloaded.service.idle()
+    expect(reloaded.notes.find((note) => note.kind === 'sources-loaded')).toMatchObject({
+      state: 'unreadable', adopted: 3,
+    })
+    const after = readSourcesConfig(disk.config)
+    expect(after.state === 'loaded' ? after.config.sources.map((source) => source.label) : []).toEqual(labels)
+    expect(disk.config).toEqual(before)
+  })
+
   it('a source list that cannot be read once moves no galaxy at the launch after', async () => {
     const { root, defaults } = home()
     const anchor = join(root, '.claude', 'projects', '-home-dev-projects-anchor', '00000000-0000-4000-8000-000000000301.jsonl')
@@ -904,9 +1014,13 @@ describe('the source calls', () => {
     expect(before.length).toBeGreaterThan(1)
     rmSync(anchor)
 
-    // The window finds one of the three sources, so the scan that follows has runs to save.
-    const codex = defaults.filter((d) => d.runner === 'codex')
-    const during = launch({ ...services(codex, disk), readSourcesConfig: () => Promise.reject(new Error('the disk is busy')) })
+    // The window still holds one folder when the worker restarts and cannot read the list.
+    const codex = defaults.find((d) => d.runner === 'codex')
+    if (codex === undefined) throw new Error('missing Codex fixture root')
+    const host = services(defaults, disk)
+    await host.openFolder(absPath(codex.path), codex.runner)
+    const during = launch({ ...host, readSourcesConfig: () => Promise.reject(new Error('the disk is busy')) })
+    await during.next('scan-finished', 0)
     await during.service.idle()
     expect(during.notes.find((n) => n.kind === 'sources-loaded')).toMatchObject({ state: 'unreadable', sources: 1 })
     expect(layout()).toEqual(before)
