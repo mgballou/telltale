@@ -11,6 +11,9 @@
  * its run.
  */
 
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex } from '@noble/hashes/utils.js'
+
 import type { AbsPath, Instant, RunId, SourceId } from '../primitives.js'
 import type { RunnerKind } from '../runner.js'
 import type { ScanIndexSnapshot } from '../scan-index.js'
@@ -32,10 +35,12 @@ export interface CopyFile {
   readonly sizeBytes: number
   /** Physical size seen by the scan, including any incomplete trailing line. */
   readonly sourceSizeBytes: number
+  readonly copyDigest: string | null
   readonly mtimeMs: Instant
   /** Its meta file's bytes; 0 where there is none. */
   readonly metaBytes: number
   readonly metaMtimeMs: Instant | null
+  readonly metaDigest: string | null
 }
 
 export interface CopyTally {
@@ -73,6 +78,8 @@ function placedFiles(snapshot: ScanIndexSnapshot): readonly Placed[] {
       : { log, runId: run.runId, isRoot: run.isRoot, read: true }
   })
 }
+
+const emptyDigest = bytesToHex(sha256(new Uint8Array(0)))
 
 const unitOf = (file: Placed): string => file.runId ?? file.log.path
 
@@ -124,10 +131,12 @@ export function copyPlanOf(
       cwds: log.cwds,
       stored: storedPathOf(log.path, source, homes),
       sizeBytes: log.byteOffset,
+      copyDigest: log.byteOffset === 0 ? emptyDigest : log.copyDigest,
       sourceSizeBytes: log.sizeBytes,
       mtimeMs: log.mtimeMs,
       metaBytes: log.metaBytes,
       metaMtimeMs: log.metaMtimeMs,
+      metaDigest: log.metaDigest,
     })
   }
   files.sort((a, b) => (a.original < b.original ? -1 : a.original > b.original ? 1 : 0))

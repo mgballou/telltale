@@ -183,6 +183,7 @@ export async function updateIndex(
   const update = await index.update(files, host, sources, {
     now: instant(Date.now()),
     mode: args.full ? 'full' : 'incremental',
+    verifyCopyContents: false,
     onProgress,
     clock: () => performance.now(),
   })

@@ -8,6 +8,9 @@
  * Written new. Pure: every read goes through `FileAccess`.
  */
 
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex } from '@noble/hashes/utils.js'
+
 import { claudeLogPathOf, claudeMetaPathOf, readClaudeHeadFile } from '../claude-head.js'
 import type { EventTally } from '../events/common.js'
 import { parseClaudeLine } from '../events/claude.js'
@@ -41,6 +44,7 @@ export async function claudeSessionFile(
   const metaPath = claudeMetaPathOf(path)
   let metaBytes = 0
   let metaMtimeMs: Instant | null = null
+  let metaDigest: string | null = null
   const watched: FileAccess = {
     async stat(asked) {
       const found = await files.stat(asked)
@@ -51,7 +55,11 @@ export async function claudeSessionFile(
       return found
     },
     list: (dir) => files.list(dir),
-    readRange: (from, offset, length) => files.readRange(from, offset, length),
+    async readRange(from, offset, length) {
+      const bytes = await files.readRange(from, offset, length)
+      if (from === metaPath && offset === 0 && bytes.length === metaBytes) metaDigest = bytesToHex(sha256(bytes))
+      return bytes
+    },
   }
   const head = await readClaudeHeadFile(watched, projectsRoot, relative)
   if (head.kind !== 'head') return null
@@ -68,6 +76,9 @@ export async function claudeSessionFile(
       cwds: head.head.cwd.kind === 'read' ? [head.head.cwd.value] : [],
       metaBytes,
       metaMtimeMs,
+      metaDigest,
+      copyDigest: null,
+      scanDigest: null,
       malformedLineCount: 0,
       unknownEventCount: 0,
       cachedAt,

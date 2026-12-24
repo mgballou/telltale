@@ -3,20 +3,16 @@
  * Index, Project and Compare screens never open every log.
  *
  * `update` walks each source through `FileAccess`, stats every log file, and
- * reads only what moved:
+ * reuses entries for current files:
  *
- * - A file whose `mtimeMs` and `sizeBytes` match its fingerprint is current,
- *   and nothing of it is read ("One reader for current").
+ * - A copy scan verifies the contents of files whose metadata matches. A metadata-only
+ *   refresh can reuse their entries without reading the file bodies.
  * - A new file's head is read to place it in a run (`Lineage`): a root's id is
  *   its `RunId`, and a sub-agent joins `lineage.root`. A sub-agent whose root
  *   is not indexed waits until the root appears; while it waits it is a
  *   `FileProblem` of kind `no-root`, not a run.
- * - A changed file is read from its `byteOffset` when its earlier bytes are
- *   known to be intact. A growing Claude transcript is assembled again from
- *   every file in its run because its earlier cwd records may have changed.
- *   Otherwise, a warm run reads only its new lines; a cold run is assembled
- *   from every file because turns, waits, idle gaps and sub-agent joins cross files.
- * - A file that shrank is read again from `0`, and its run assembled again.
+ * - A changed file is read from `0` and its run assembled again because an earlier
+ *   record can have changed. A warm run can add new sub-agent files to its assembler.
  * - A deleted root takes its run out of the index; a deleted sub-agent file
  *   has its run assembled again without it.
  *
@@ -51,6 +47,9 @@
  *
  * Written new. No code was copied.
  */
+
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex } from '@noble/hashes/utils.js'
 
 import type { GalaxySlot } from './galaxy-layout.js'
 import { galaxyRadius, placeGalaxies } from './galaxy-layout.js'
@@ -91,8 +90,9 @@ import type { LogFile, Project, Source } from './types/source.js'
  *   reprice cannot mend without the sessions, so the run is read again.
  * - 3: files gain `cwds` and `metaBytes`, which never-copy and the copy estimate read.
  * - 4: files gain `metaMtimeMs`, so copies can verify Claude sidecars against the scan.
+ * - 5: files gain content digests for incremental verification and copy validation.
  */
-export const SCAN_INDEX_FORMAT = 4
+export const SCAN_INDEX_FORMAT = 5
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500
@@ -174,7 +174,8 @@ const arrays = (v: Loose, ...keys: readonly string[]): boolean => keys.every((k)
 
 /* Each guard checks the fields the index keys on; the rest of a row is trusted, since only this module writes it. */
 const isLogFile = (v: unknown): v is LogFile =>
-  isObject(v) && strings(v, 'path', 'sourceId', 'runner') && numbers(v, 'sizeBytes', 'mtimeMs', 'byteOffset')
+  isObject(v) && strings(v, 'path', 'sourceId', 'runner') && numbers(v, 'sizeBytes', 'mtimeMs', 'byteOffset') &&
+  ['copyDigest', 'scanDigest', 'metaDigest'].every((key) => v[key] === null || typeof v[key] === 'string')
 const isProject = (v: unknown): v is Project => isObject(v) && strings(v, 'id', 'name') && arrays(v, 'worktreePaths')
 const isEntry = (v: unknown): v is ScanIndexEntry =>
   isObject(v) &&
@@ -277,8 +278,10 @@ export interface SourceRelabel {
 
 export interface ScanOptions {
   readonly now: Instant
-  /** `incremental` reads only what moved since the last update; `full` forgets everything first. */
+  /** `incremental` may reuse classifications; `full` forgets everything first. */
   readonly mode: 'incremental' | 'full'
+  /** Set false for metadata-only refreshes that do not prepare copies. Defaults to true. */
+  readonly verifyCopyContents?: boolean
   /** Aborting stops within one file. The index keeps every run it finished, then the update rejects. */
   readonly signal?: AbortSignal
   readonly onProgress?: (progress: ScanProgress) => void
@@ -476,6 +479,8 @@ async function agyHistoryOf(files: FileAccess, root: AbsPath): Promise<ReadonlyM
 /* --------------------------------------------------------------- feeding -- */
 
 interface FedFile {
+  readonly copyDigest: string | null
+  readonly scanDigest: string | null
   readonly offset: number
   readonly lines: number
   readonly malformed: number
@@ -504,7 +509,17 @@ async function feedFile(
   const options = signal === undefined ? { chunkBytes: READ_CHUNK_BYTES } : { chunkBytes: READ_CHUNK_BYTES, signal }
   // A full read keeps each step's line ranges, so its detail can be read again.
   const full = assembler.keep === 'full'
-  for await (const chunk of readLineRanges(files, path, from, options, full)) {
+  const hash = sha256.create()
+  let complete = hash.clone()
+  const hashBytes = (bytes: Uint8Array, lastNewline: number): void => {
+    const boundary = lastNewline + 1
+    if (boundary > 0) {
+      hash.update(bytes.subarray(0, boundary))
+      complete = hash.clone()
+    }
+    hash.update(bytes.subarray(boundary))
+  }
+  for await (const chunk of readLineRanges(files, path, from, options, full, from === 0 ? hashBytes : undefined)) {
     const starts = chunk.lineStarts
     for (const [i, line] of chunk.lines.entries()) {
       lines += 1
@@ -548,7 +563,11 @@ async function feedFile(
   }
   assembler.at(null)
   assembler.endFile(session)
-  return { offset, lines, malformed, unknown, cwds: [...cwds] }
+  return {
+    offset, lines, malformed, unknown, cwds: [...cwds],
+    copyDigest: from === 0 ? bytesToHex(complete.digest()) : null,
+    scanDigest: from === 0 ? bytesToHex(hash.digest()) : null,
+  }
 }
 
 /* ------------------------------------------------------------- the index -- */
@@ -693,7 +712,7 @@ export class ScanIndex {
         options.onBytes?.(done, total)
       })
       const cwds = [...new Set([...head.file.cwds, ...fed.cwds])]
-      read.push({ ...head.file, cwds, byteOffset: fed.offset, malformedLineCount: fed.malformed, unknownEventCount: fed.unknown })
+      read.push({ ...head.file, cwds, byteOffset: fed.offset, copyDigest: fed.copyDigest, scanDigest: fed.scanDigest, malformedLineCount: fed.malformed, unknownEventCount: fed.unknown })
     }
     return { kind: 'open', record: assembler.finish(), files: read, bytes: total, sources: assembler.stepSources() }
   }
@@ -1105,6 +1124,9 @@ const logOfFingerprint = (fp: FileFingerprint, entry: ScanIndexEntry): LogFile =
   cwds: [],
   metaBytes: 0,
   metaMtimeMs: null,
+  metaDigest: null,
+  copyDigest: null,
+  scanDigest: null,
   malformedLineCount: 0,
   unknownEventCount: 0,
   cachedAt: entry.endedAt,
@@ -1187,10 +1209,12 @@ class SourceScan {
     const files = this.index._files
     const entries = this.index._entries
 
-    /* what moved, by stat alone */
+    const verify = this.options.verifyCopyContents !== false
+    /* What changed since the last scan. Copy scans also verify matching metadata. */
     for (const [path, info] of this.#stats) {
       const state = files.get(path)
-      const same = state?.log.mtimeMs === info.mtimeMs && state.log.sizeBytes === info.sizeBytes
+      const sameMetadata = state?.log.mtimeMs === info.mtimeMs && state.log.sizeBytes === info.sizeBytes
+      const same = sameMetadata && (!verify || await this.#matchesDigest(path, info.sizeBytes, state.log.scanDigest))
       const run = state?.run ?? null
       const inRun = run !== null && entries.has(run)
       /* new; placed in a run but never read into it; or waiting and changed */
@@ -1207,22 +1231,21 @@ class SourceScan {
           if (meta !== undefined) {
             const metaBytes = meta !== null && !meta.isDirectory ? meta.sizeBytes : 0
             const metaMtimeMs = metaBytes > 0 ? meta?.mtimeMs ?? null : null
-            if (metaBytes !== state.log.metaBytes || metaMtimeMs !== state.log.metaMtimeMs) {
+            if (metaBytes !== state.log.metaBytes || metaMtimeMs !== state.log.metaMtimeMs ||
+                (verify && metaBytes > 0 && !await this.#matchesDigest(claudeMetaPathOf(path), metaBytes, state.log.metaDigest))) {
               dirty.add(state.run)
               cold.add(state.run)
             }
           }
         }
-        /* current, or waiting and unchanged: nothing to read */
+        /* Current, or waiting and unchanged: no assembly required. */
         this.#filesDone += 1
         this.#emit(false)
         continue
       }
       dirty.add(state.run)
-      /* Any size change can hide a rewrite before the saved complete-line offset. */
-      if (info.sizeBytes !== state.log.sizeBytes || info.mtimeMs !== state.log.mtimeMs) {
-        cold.add(state.run)
-      }
+      // Any change can hide a rewrite before the saved complete-line offset.
+      cold.add(state.run)
     }
 
     /* what is gone */
@@ -1301,6 +1324,24 @@ class SourceScan {
       }
     }
     this.#emit(true)
+  }
+
+  async #matchesDigest(path: AbsPath, size: number, digest: string | null): Promise<boolean> {
+    if (digest === null) return false
+    const hash = sha256.create()
+    try {
+      for (let offset = 0; offset < size;) {
+        this.#signal?.throwIfAborted()
+        const bytes = await this.files.readRange(path, offset, Math.min(size - offset, READ_CHUNK_BYTES))
+        if (bytes.length === 0) return false
+        hash.update(bytes)
+        offset += bytes.length
+      }
+    } catch (thrown) {
+      if (thrown instanceof FileAccessError) return false
+      throw thrown
+    }
+    return bytesToHex(hash.digest()) === digest
   }
 
   /* ---------------------------------------------------------- planning -- */
@@ -1499,6 +1540,8 @@ class SourceScan {
       sizeBytes: info?.sizeBytes ?? base.sizeBytes,
       mtimeMs: info?.mtimeMs ?? base.mtimeMs,
       byteOffset: fed.offset,
+      copyDigest: fed.copyDigest,
+      scanDigest: fed.scanDigest,
       cwds: [...new Set([...base.cwds, ...fed.cwds])],
       malformedLineCount: malformed,
       unknownEventCount: unknown,

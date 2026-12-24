@@ -32,6 +32,9 @@ export interface LogFile {
   readonly sizeBytes: number
   readonly mtimeMs: Instant
   readonly byteOffset: number
+  /** SHA-256 of the complete lines through byteOffset, and of the entire stream read. */
+  readonly copyDigest: string | null
+  readonly scanDigest: string | null
   readonly isSubAgentFile: boolean
   /**
    * Every distinct folder the session's records name, the first first; `[]` when none does.
@@ -42,6 +45,7 @@ export interface LogFile {
   readonly metaBytes: number
   /** Scan-time mtime of that sidecar; null where there is none. */
   readonly metaMtimeMs: Instant | null
+  readonly metaDigest: string | null
   readonly malformedLineCount: number
   readonly unknownEventCount: number
   readonly cachedAt: Instant

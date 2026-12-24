@@ -199,6 +199,7 @@ export async function runJob(job: WslJob, deps: ReaderDeps): Promise<'done' | 'c
       const update = await index.update(files, deps.host, sources, {
         now: instant(deps.now()),
         mode: job.mode,
+        verifyCopyContents: false,
         clock,
         ...(deps.signal === undefined ? {} : { signal: deps.signal }),
         onProgress: (progress: ScanProgress) => {

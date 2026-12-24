@@ -144,7 +144,7 @@ const update = (
   h: ScanHost,
   extra: { mode?: 'incremental' | 'full'; signal?: AbortSignal; onProgress?: (p: ScanProgress) => void; clock?: () => number } = {},
 ): Promise<ScanUpdate> =>
-  index.update(files, h, SOURCES, { now: T0, mode: extra.mode ?? 'incremental', ...extra })
+  index.update(files, h, SOURCES, { now: T0, mode: extra.mode ?? 'incremental', verifyCopyContents: false, ...extra })
 
 /** Paths read since `mark`, each once. */
 const readSince = (files: MemoryFileAccess, mark: number): readonly string[] =>
@@ -560,13 +560,13 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     expect(loaded.snapshot().layout).toEqual(old.layout)
   })
 
-  it('keeps format-2 entries without rescanning them', async () => {
+  it('keeps current-format entries without rescanning them', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(4)
+    expect(SCAN_INDEX_FORMAT).toBe(5)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())
@@ -706,7 +706,7 @@ describe('ScanIndex: sources', () => {
 
     const rest = SOURCES.filter((s) => s.runner !== 'claude_code')
     const mark = files.reads.length
-    await index.update(files, host(), rest, { now: T0, mode: 'incremental' })
+    await index.update(files, host(), rest, { now: T0, mode: 'incremental', verifyCopyContents: false })
     expect(index.entries()).toHaveLength(2)
     expect(readSince(files, mark)).toEqual([])
     expect(index.removeSource(sourceId('claude-local')).removedRunIds).toEqual([])
@@ -739,7 +739,7 @@ describe('ScanIndex: adoptSources (the WSL reader)', () => {
     // The other reader's index: Claude Code only, where the worktree run has since gone.
     files.remove(worktreeFile)
     const other = ScanIndex.fromSnapshot(null)
-    await other.update(files, host(), SOURCES.filter((s) => s.id === CLAUDE), { now: T0, mode: 'incremental' })
+    await other.update(files, host(), SOURCES.filter((s) => s.id === CLAUDE), { now: T0, mode: 'incremental', verifyCopyContents: false })
 
     const adopted = app.adoptSources(roundTrip(other.snapshot()), [CLAUDE])
     expect(adopted.removedRunIds).toEqual([CLAUDE_WT])

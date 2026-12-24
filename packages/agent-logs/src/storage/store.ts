@@ -14,6 +14,9 @@
  * option.
  */
 
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex } from '@noble/hashes/utils.js'
+
 import { claudeMetaPathOf } from '../claude-head.js'
 import { CoreError } from '../errors.js'
 import type { DirEntry, FileAccess, FileStat } from '../file-access.js'
@@ -58,7 +61,7 @@ export interface CopyOptions {
 
 export interface SkippedFile {
   readonly original: AbsPath
-  /** `gone`: pruned since the scan. `changed`: shorter than the index read. */
+  /** `gone`: pruned since the scan. `changed`: could not verify the scan's bytes. */
   readonly why: 'gone' | 'changed' | 'unreadable'
 }
 
@@ -74,7 +77,7 @@ export interface MatchedCopies extends CopyTally {
 }
 
 interface Job {
-  readonly row: StoredCopy
+  readonly row: StoredCopy & { readonly copyDigest: string }
   readonly sourceSizeBytes: number
   /** The row as it was, when a whole copy is being replaced. */
   readonly previous: StoredCopy | null
@@ -243,7 +246,7 @@ export class CopyStore {
     return { copiedFiles, copiedBytes, skipped }
   }
 
-  /** The files to write: those not held, or held at another size or time. */
+  /** The files to write: those missing or whose committed version differs from the plan. */
   async #jobs(files: FileAccess, plan: CopyPlan, skipped: SkippedFile[], signal: AbortSignal | undefined): Promise<readonly Job[]> {
     const taken = new Map([...this.#rows.values()].map((r) => [r.stored.toLowerCase(), keyOf(r.original)]))
     /** Two originals that differ only by case would share one file on a Windows disk. */
@@ -259,14 +262,18 @@ export class CopyStore {
     }
 
     const jobs: Job[] = []
-    const consider = async (file: CopyFile, original: AbsPath, stored: string, indexed: { readonly sizeBytes: number; readonly sourceSizeBytes?: number; readonly mtimeMs: Instant | null } | null): Promise<void> => {
+    const consider = async (file: CopyFile, original: AbsPath, stored: string, indexed: { readonly sizeBytes: number; readonly sourceSizeBytes?: number; readonly mtimeMs: Instant | null; readonly copyDigest: string | null }): Promise<void> => {
       signal?.throwIfAborted()
       const held = this.#rows.get(keyOf(original))
       // Folders only add up: a copy still holds what it held when the index knew more.
       const cwds = [...new Set([...(held?.cwds ?? []), ...file.cwds])]
       const about = { original, sourceId: file.sourceId, runner: file.runner, runId: file.runId ?? held?.runId ?? null, cwds }
-      const unchanged = (size: number, mtime: number): boolean => held?.complete === true && held.sizeBytes === size && held.mtimeMs === mtime
-      if (held?.complete === true && indexed?.mtimeMs !== null && indexed?.mtimeMs !== undefined && unchanged(indexed.sizeBytes, indexed.mtimeMs)) {
+      if (indexed.copyDigest === null) {
+        skipped.push({ original, why: 'changed' })
+        return
+      }
+      if (held?.complete === true && held.sizeBytes === indexed.sizeBytes &&
+          held.mtimeMs === indexed.mtimeMs && held.copyDigest === indexed.copyDigest) {
         this.#set({ ...held, ...about })
         return
       }
@@ -278,27 +285,20 @@ export class CopyStore {
         return
       }
       if (info === null || info.isDirectory) {
-        // A meta file that was never there is nothing to report.
-        if (indexed !== null) skipped.push({ original, why: 'gone' })
+        skipped.push({ original, why: 'gone' })
         return
       }
-      if (held !== undefined && indexed === null && unchanged(info.sizeBytes, info.mtimeMs)) {
-        this.#set({ ...held, ...about })
-        return
-      }
-      if (held !== undefined && indexed !== null && indexed.mtimeMs === null && held.sizeBytes === indexed.sizeBytes && info.sizeBytes === indexed.sizeBytes) {
-        this.#set({ ...held, ...about })
-        return
-      }
-      if (indexed !== null && (info.sizeBytes !== (indexed.sourceSizeBytes ?? indexed.sizeBytes) || (indexed.mtimeMs !== null && info.mtimeMs !== indexed.mtimeMs))) {
+      const sourceSizeBytes = indexed.sourceSizeBytes ?? indexed.sizeBytes
+      if (info.sizeBytes !== sourceSizeBytes || (indexed.mtimeMs !== null && info.mtimeMs !== indexed.mtimeMs)) {
         skipped.push({ original, why: 'changed' })
         return
       }
-      const sizeBytes = indexed?.sizeBytes ?? info.sizeBytes
-      const mtimeMs = indexed?.mtimeMs ?? info.mtimeMs
       jobs.push({
-        row: { ...about, stored: place(original, stored), sizeBytes, mtimeMs, complete: false },
-        sourceSizeBytes: indexed?.sourceSizeBytes ?? indexed?.sizeBytes ?? info.sizeBytes,
+        row: {
+          ...about, stored: place(original, stored), sizeBytes: indexed.sizeBytes,
+          mtimeMs: indexed.mtimeMs ?? info.mtimeMs, copyDigest: indexed.copyDigest, complete: false,
+        },
+        sourceSizeBytes,
         previous: held?.complete === true ? held : null,
       })
     }
@@ -307,14 +307,14 @@ export class CopyStore {
       await consider(file, file.original, file.stored, file)
       if (file.runner === 'claude_code' && SUB_AGENT.test(file.original)) {
         const meta = claudeMetaPathOf(file.original)
-        if (file.metaBytes > 0) await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, { sizeBytes: file.metaBytes, mtimeMs: file.metaMtimeMs })
+        if (file.metaBytes > 0) await consider(file, meta, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, { sizeBytes: file.metaBytes, mtimeMs: file.metaMtimeMs, copyDigest: file.metaDigest })
       }
     }
     return jobs
   }
 
   /** Writes one file; says why it was passed over, or `null` when it landed. */
-  async #copyOne(files: FileAccess, row: StoredCopy, options: CopyOptions, onBytes: (bytes: number) => void, onLanded: () => void, sourceSizeBytes: number): Promise<'changed' | 'unreadable' | null> {
+  async #copyOne(files: FileAccess, row: Job['row'], options: CopyOptions, onBytes: (bytes: number) => void, onLanded: () => void, sourceSizeBytes: number): Promise<'changed' | 'unreadable' | null> {
     const chunk = options.chunkBytes ?? COPY_CHUNK_BYTES
     const partial = `${row.stored}${PARTIAL}`
     const temp = await writing(() => guardedPath(this.#disk, this.#root, partial, true))
@@ -326,6 +326,7 @@ export class CopyStore {
       })
       const initial = await files.stat(row.original).catch(() => null)
       if (initial === null || initial.isDirectory || initial.sizeBytes !== sourceSizeBytes || initial.mtimeMs !== row.mtimeMs) return 'changed'
+      const hash = sha256.create()
       let offset = 0
       while (offset < row.sizeBytes) {
         options.signal?.throwIfAborted()
@@ -336,11 +337,13 @@ export class CopyStore {
           return 'unreadable'
         }
         if (bytes.length === 0) return 'changed'
+        hash.update(bytes)
         await writing(() => this.#disk.append(temp.path, bytes))
         offset += bytes.length
         onBytes(offset)
       }
       options.signal?.throwIfAborted()
+      if (bytesToHex(hash.digest()) !== row.copyDigest) return 'changed'
       const finalInfo = await files.stat(row.original).catch(() => null)
       if (finalInfo === null || finalInfo.isDirectory || finalInfo.sizeBytes !== initial.sizeBytes || finalInfo.mtimeMs !== initial.mtimeMs) return 'changed'
       await writing(async () => {

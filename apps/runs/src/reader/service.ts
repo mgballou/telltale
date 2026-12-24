@@ -1102,6 +1102,7 @@ export class ReaderService {
       this.#index.update(files, this.ports.host, sources, {
         now: instant(scan.startedAt),
         mode: scan.mode,
+        verifyCopyContents: false,
         signal: scan.controller.signal,
         clock,
         onProgress,
