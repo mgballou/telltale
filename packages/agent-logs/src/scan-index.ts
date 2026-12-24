@@ -1219,12 +1219,8 @@ class SourceScan {
         continue
       }
       dirty.add(state.run)
-      /* A growing Claude transcript may have an earlier prefix rewritten. */
-      if (
-        info.sizeBytes < state.log.byteOffset ||
-        (info.sizeBytes === state.log.sizeBytes && info.mtimeMs !== state.log.mtimeMs) ||
-        (state.log.runner === 'claude_code' && info.sizeBytes > state.log.sizeBytes && info.mtimeMs !== state.log.mtimeMs)
-      ) {
+      /* Any size change can hide a rewrite before the saved complete-line offset. */
+      if (info.sizeBytes !== state.log.sizeBytes || info.mtimeMs !== state.log.mtimeMs) {
         cold.add(state.run)
       }
     }

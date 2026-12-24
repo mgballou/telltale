@@ -266,7 +266,7 @@ describe('ScanIndex: a second scan', () => {
     expect(second.projects()).toEqual(first.projects())
   })
 
-  it('reads an appended file from its offset, and the entry matches a fresh scan', async () => {
+  it('re-reads a run from the start after a file grows, and the entry matches a fresh scan', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
     await update(index, files, host())
@@ -277,8 +277,12 @@ describe('ScanIndex: a second scan', () => {
     const mark = files.reads.length
     const result = await update(index, files, host())
 
-    expect(readSince(files, mark)).toEqual([codexRootFile])
-    for (const read of files.reads.slice(mark)) expect(read.offset).toBeGreaterThanOrEqual(offset)
+    expect(readSince(files, mark)).toEqual([
+      codexRootFile,
+      codexSubFile,
+      absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`),
+    ])
+    for (const read of files.reads.slice(mark)) expect(read.offset).toBe(0)
     expect(result.changedRunIds).toEqual([CODEX_RUN])
     const entry = index.entry(CODEX_RUN)
     expect(entry?.fileFingerprints[0]?.byteOffset).toBe(offset + CODEX_LINE.length)

@@ -206,6 +206,84 @@ describe('the copy', () => {
     expect(stored(w).filter((path) => path.includes(MAIN_ID))).toEqual([])
   })
 
+  it('excludes a Codex run whose cwd changes before a complete appended event in an incremental rewrite', async () => {
+    const w = make()
+    const index = await w.scan()
+    const main = filesUnder(w.codex).find((path) => path.includes('0000000000d1'))
+    if (main === undefined) throw new Error('fixture Codex transcript is missing')
+    const before = readFileSync(main, 'utf8')
+    const rewritten = before.replaceAll(REPO, '/home/dev/projects/private-app')
+    expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(before))
+    writeFileSync(main, rewritten)
+    appendFileSync(main, `${JSON.stringify({ timestamp: '2026-11-20T10:01:00.000Z', type: 'event_msg', ordinal: 100, payload: { type: 'task_started', turn_id: 'turn-1', started_at: 1795168860 } })}\n`)
+    const oldMtime = statSync(main).mtimeMs
+    utimesSync(main, new Date(oldMtime + 2000), new Date(oldMtime + 2000))
+
+    await w.scan(index)
+    const plan = planFor(w, index, ['private-app'])
+    const cold = await w.scan()
+    expect(plan.files.filter((file) => file.runId === CODEX_RUN)).toEqual([])
+    expect(plan.files).toEqual(planFor(w, cold, ['private-app']).files)
+
+    const store = await openStore(w)
+    await store.copy(files, plan)
+    expect(stored(w).some((path) => path.includes('0000000000d1'))).toBe(false)
+  })
+
+  it('excludes a Claude run whose cwd changes before a complete appended line when mtime is preserved', async () => {
+    const w = make()
+    const index = await w.scan()
+    const main = join(w.claude, SLUG, `${MAIN_ID}.jsonl`)
+    const before = readFileSync(main, 'utf8')
+    const rewritten = before.replaceAll(REPO, '/home/dev/projects/private-app')
+    expect(Buffer.byteLength(rewritten)).toBe(Buffer.byteLength(before))
+    const oldMtime = index.snapshot().files.find((file) => file.path === main)?.mtimeMs
+    expect(oldMtime).toBeDefined()
+    writeFileSync(main, rewritten)
+    appendFileSync(main, `${JSON.stringify({ type: 'system', sessionId: MAIN_ID, cwd: REPO, timestamp: '2026-11-30T11:00:00.000Z' })}\n`)
+    utimesSync(main, new Date(oldMtime ?? 0), new Date(oldMtime ?? 0))
+    expect(statSync(main).mtimeMs).toBe(oldMtime)
+
+    await w.scan(index)
+    const plan = planFor(w, index, ['private-app'])
+    const cold = await w.scan()
+    expect(plan.files.filter((file) => file.runId === CLAUDE_MAIN)).toEqual([])
+    expect(plan.files).toEqual(planFor(w, cold, ['private-app']).files)
+
+    const store = await openStore(w)
+    await store.copy(files, plan)
+    expect(stored(w).filter((path) => path.includes(MAIN_ID))).toEqual([])
+  })
+
+  it('excludes a Claude run whose cwd changes when a rewritten unfinished tail shrinks', async () => {
+    const w = make()
+    const main = join(w.claude, SLUG, `${MAIN_ID}.jsonl`)
+    const complete = readFileSync(main, 'utf8')
+    const unfinishedTail = 'unfinished '.repeat(40)
+    appendFileSync(main, unfinishedTail)
+    const index = await w.scan()
+    const oldOffset = index.snapshot().files.find((file) => file.path === main)?.byteOffset
+    expect(oldOffset).toBe(Buffer.byteLength(complete))
+
+    const rewritten = complete.replaceAll(REPO, '/home/dev/projects/private-app')
+    const replacementTail = `${JSON.stringify({ type: 'system', sessionId: MAIN_ID, cwd: REPO, timestamp: '2026-11-30T11:00:00.000Z' })}\n`
+    expect(Buffer.byteLength(rewritten + replacementTail)).toBeGreaterThan(oldOffset ?? Number.POSITIVE_INFINITY)
+    expect(Buffer.byteLength(rewritten + replacementTail)).toBeLessThan(Buffer.byteLength(complete) + Buffer.byteLength(unfinishedTail))
+    const oldMtime = statSync(main).mtimeMs
+    writeFileSync(main, rewritten + replacementTail)
+    utimesSync(main, new Date(oldMtime + 2000), new Date(oldMtime + 2000))
+
+    await w.scan(index)
+    const plan = planFor(w, index, ['private-app'])
+    const cold = await w.scan()
+    expect(plan.files.filter((file) => file.runId === CLAUDE_MAIN)).toEqual([])
+    expect(plan.files).toEqual(planFor(w, cold, ['private-app']).files)
+
+    const store = await openStore(w)
+    await store.copy(files, plan)
+    expect(stored(w).filter((path) => path.includes(MAIN_ID))).toEqual([])
+  })
+
   it('refreshes a sidecar-only update during an incremental scan', async () => {
     const w = make()
     const index = await w.scan()
