@@ -1527,6 +1527,269 @@ describe('ScanIndex: galaxy layout', () => {
     expect(centers(app)[shared]).toEqual(center)
   })
 
+  /** `files` with some calls answered by a failure instead. */
+  const failing = (files: FileAccess, over: { [K in keyof FileAccess]?: (path: AbsPath) => FileAccessError | null }): FileAccess => ({
+    stat: (path) => {
+      const error = over.stat?.(path) ?? null
+      return error === null ? files.stat(path) : Promise.reject(error)
+    },
+    list: (dir) => {
+      const error = over.list?.(dir) ?? null
+      return error === null ? files.list(dir) : Promise.reject(error)
+    },
+    readRange: (path, offset, length) => {
+      const error = over.readRange?.(path) ?? null
+      return error === null ? files.readRange(path, offset, length) : Promise.reject(error)
+    },
+  })
+  const io = (path: AbsPath): FileAccessError => FileAccessError.of('io', path)
+
+  /**
+   * One failed scan of a project that still exists. The project sits off the origin, whose own
+   * project is gone, so freeing its slot and placing it again would move it there.
+   */
+  interface Fault {
+    readonly name: string
+    readonly project: string
+    /** Puts the project's one log in place. */
+    readonly put: (files: MemoryFileAccess) => void | Promise<void>
+    readonly files?: (files: MemoryFileAccess) => FileAccess
+    readonly host?: () => ScanHost
+    /** The scan stops with an error. */
+    readonly throws?: boolean
+  }
+  const LIVE = '/home/dev/projects/billing-api'
+  const liveFile = absPath(`${CLAUDE_ROOT}/-home-dev-projects-billing-api/00000000-0000-4000-8000-0000000009f1.jsonl`)
+  const putLive = (files: MemoryFileAccess): void => {
+    newProjectRun(files, LIVE)
+  }
+  const AGY_PROJECT = '/home/dev/projects/agy-only'
+  const agyHost = (): ScanHost => ({
+    ...host(),
+    agySummaries: () => Promise.resolve(AGY_ROWS.map((r) => ({ ...r, workspaceUris: [`file://${AGY_PROJECT}`] }))),
+  })
+  const WT_ONLY = '/home/dev/projects/tree-only'
+  const treeHost = (): ScanHost => ({
+    ...agyHost(),
+    gitCommonDir: (cwd) => (cwd === `${WT_ONLY}-wt` ? Promise.resolve(absPath(`${WT_ONLY}/.git`)) : host().gitCommonDir(cwd)),
+  })
+  const FAULTS: readonly Fault[] = [
+    {
+      name: 'its header cannot be read',
+      project: LIVE,
+      put: putLive,
+      files: (files) => failing(files, { readRange: (p) => (p === liveFile ? io(p) : null) }),
+    },
+    {
+      name: 'its body cannot be read, though its header can',
+      project: LIVE,
+      put: putLive,
+      files: (files) => {
+        let reads = 0
+        return failing(files, { readRange: (p) => (p === liveFile && (reads += 1) > 1 ? io(p) : null) })
+      },
+    },
+    {
+      name: 'its stat fails',
+      project: LIVE,
+      put: putLive,
+      files: (files) => failing(files, { stat: (p) => (p === liveFile ? io(p) : null) }),
+    },
+    {
+      name: 'its folder cannot be listed',
+      project: LIVE,
+      put: putLive,
+      files: (files) => failing(files, { list: (p) => (liveFile.startsWith(`${p}/`) && p !== CLAUDE_ROOT ? io(p) : null) }),
+    },
+    {
+      name: 'a link to its folder cannot be followed',
+      project: LIVE,
+      put: putLive,
+      files: (files) => ({
+        ...failing(files, {}),
+        list: async (dir) =>
+          (await files.list(dir)).map((e) =>
+            dir === CLAUDE_ROOT && e.name.endsWith('billing-api') ? { name: e.name, isDirectory: false, unresolved: true as const } : e,
+          ),
+      }),
+    },
+    {
+      name: 'its source’s root is missing',
+      project: LIVE,
+      put: putLive,
+      files: (files) => ({
+        ...failing(files, { list: (p) => (p.startsWith(CLAUDE_ROOT) ? FileAccessError.notFound(p) : null) }),
+        stat: (p) => (p.startsWith(CLAUDE_ROOT) ? Promise.resolve(null) : files.stat(p)),
+      }),
+    },
+    {
+      name: 'its source’s root goes missing after it was listed',
+      project: LIVE,
+      put: putLive,
+      files: (files) => ({
+        ...failing(files, { list: (p) => (p.startsWith(`${CLAUDE_ROOT}/`) ? FileAccessError.notFound(p) : null) }),
+        stat: (p) => (p.startsWith(CLAUDE_ROOT) ? Promise.resolve(null) : files.stat(p)),
+      }),
+    },
+    {
+      name: 'the scan fails outright after placing its file',
+      project: LIVE,
+      put: putLive,
+      files: (files) => ({
+        ...failing(files, {}),
+        list: (p) => (p === CODEX_ROOT ? Promise.reject(new Error('the window is gone')) : files.list(p)),
+        readRange: (p, offset, length) => files.readRange(p, offset, length),
+      }),
+      throws: true,
+    },
+    {
+      name: 'the Antigravity rows cannot be read',
+      project: AGY_PROJECT,
+      put: () => undefined,
+      host: () => ({ ...agyHost(), agySummaries: () => Promise.reject(new Error('the database is locked')) }),
+    },
+    {
+      name: 'the Antigravity history cannot be read',
+      project: '/home/dev/projects/agy-history',
+      put: (files) => {
+        const cid = '00000000-0000-4000-8000-0000000000e7'
+        files.put(
+          absPath(`${AGY_ROOT}/brain/${cid}/.system_generated/logs/transcript_full.jsonl`),
+          readFileSync(join(FIXTURES, 'agy', 'brain', '00000000-0000-4000-8000-0000000000e1', '.system_generated', 'logs', 'transcript_full.jsonl')),
+        )
+        files.put(absPath(`${AGY_ROOT}/history.jsonl`), `${JSON.stringify({ conversationId: cid, workspace: '/home/dev/projects/agy-history' })}\n`)
+      },
+      files: (files) => failing(files, { readRange: (p) => (p.endsWith('history.jsonl') ? io(p) : null) }),
+    },
+    {
+      name: 'git cannot be asked about its worktree',
+      project: WT_ONLY,
+      put: (files) => {
+        newProjectRun(files, `${WT_ONLY}-wt`)
+      },
+      host: () => ({ ...treeHost(), gitCommonDir: () => Promise.reject(new Error('git timed out')) }),
+    },
+  ]
+
+  it.each(
+    FAULTS.flatMap((fault) =>
+      (['a full rescan', 'an old-format load'] as const).flatMap((when) =>
+        (['incremental', 'full'] as const).map((retry) => ({ fault, name: fault.name, when, retry })),
+      ),
+    ),
+  )('keeps a live project’s center when $name in $when, through a reload and a later $retry rescan', async ({ fault, when, retry }) => {
+    const files = tree()
+    anchorRun(files)
+    await fault.put(files)
+    const original = ScanIndex.fromSnapshot(null)
+    await update(original, files, treeHost())
+    const before = centers(original)
+    const center = before[fault.project]
+    expect(before[ANCHOR]).toEqual(ORIGIN)
+    expect(center).toBeDefined()
+    files.remove(anchorFile)
+
+    const saved = roundTrip(original.snapshot())
+    const index = when === 'a full rescan' ? original : ScanIndex.fromSnapshot({ ...saved, format: SCAN_INDEX_FORMAT - 1 })
+    const scan = index.update(fault.files?.(files) ?? files, fault.host?.() ?? treeHost(), SOURCES, { now: T0, mode: 'full' })
+    if (fault.throws === true) await expect(scan).rejects.toThrow('the window is gone')
+    else await scan
+    expect(slotOf(index, fault.project)).toEqual(center)
+    expect(slotOf(index, ANCHOR)).toEqual(ORIGIN)
+
+    // The next scan has nothing wrong with it: it finds the project, and only then is the origin free.
+    const next = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    await update(next, files, treeHost(), { mode: retry })
+    const { [ANCHOR]: gone, ...live } = before
+    expect(gone).toEqual(ORIGIN)
+    expect(centers(next)).toEqual(live)
+    expect(slotOf(next, ANCHOR)).toBeUndefined()
+    expect(next.snapshot().unfinished).toBeUndefined()
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, treeHost())
+    const byRun = (i: ScanIndex): unknown => [...i.entries()].sort((a, b) => (a.runId < b.runId ? -1 : 1))
+    expect(byRun(next)).toEqual(byRun(fresh))
+
+    // Settled: nothing is read again.
+    const mark = files.reads.length
+    await update(next, files, treeHost())
+    expect(files.reads.length - mark).toBe(0)
+  })
+
+  it('a log deleted while the scan runs is gone, not unread: its slot is freed', async () => {
+    const files = tree()
+    anchorRun(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const racing: FileAccess = failing(files, { readRange: (p) => (p === anchorFile ? FileAccessError.notFound(p) : null) })
+    await index.update(racing, host(), SOURCES, { now: T0, mode: 'full' })
+    expect(slotOf(index, ANCHOR)).toBeUndefined()
+    expect(index.snapshot().unfinished).toBeUndefined()
+  })
+
+  it('an incremental scan that cannot place a grown run keeps its project’s slot, and the next scan puts it back', async () => {
+    const files = tree()
+    anchorRun(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, agyHost())
+    const center = centers(index)[AGY_PROJECT]
+    expect(center).toBeDefined()
+    files.remove(anchorFile)
+    const transcript = absPath(`${AGY_ROOT}/brain/00000000-0000-4000-8000-0000000000e1/.system_generated/logs/transcript_full.jsonl`)
+    files.append(transcript, '\n', later(9000))
+    const result = await update(index, files, { ...agyHost(), agySummaries: () => Promise.reject(new Error('the database is locked')) })
+    expect(result.problems).toContainEqual({
+      sourceId: sourceId('agy-local'),
+      path: absPath(`${AGY_ROOT}/conversation_summaries.db`),
+      problem: { kind: 'unreadable', reason: 'io' },
+    })
+    expect(slotOf(index, AGY_PROJECT)).toEqual(center)
+
+    await update(index, files, agyHost())
+    expect(centers(index)[AGY_PROJECT]).toEqual(center)
+    expect(index.entry(AGY_RUN)?.fileFingerprints).toHaveLength(2)
+  })
+
+  it('after a launch, a grown run whose header cannot be read keeps its project until the next scan', async () => {
+    const files = tree()
+    anchorRun(files)
+    putLive(files)
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const center = centers(first)[LIVE]
+    files.remove(anchorFile)
+    files.append(liveFile, claudeLine('00000000-0000-4000-8000-0000000009f1', '00000000-0000-4000-8000-0000000009f6', '2026-11-21T09:01:00.000Z').replace(JSON.stringify(REPO), JSON.stringify(LIVE)), later(9000))
+    const index = ScanIndex.fromSnapshot(roundTrip(first.snapshot()))
+    // Only the first read fails: a second try in the same scan must not file the run with no project.
+    let reads = 0
+    await index.update(failing(files, { readRange: (p) => (p === liveFile && (reads += 1) === 1 ? io(p) : null) }), host(), SOURCES, { now: T0, mode: 'incremental' })
+    expect(centers(index)[LIVE]).toEqual(center)
+
+    await update(index, files, host())
+    expect(centers(index)[LIVE]).toEqual(center)
+    expect(index.entry(runId('claude_code:00000000-0000-4000-8000-0000000009f1'))?.turnCount).toBeDefined()
+    expect(slotOf(index, ANCHOR)).toBeUndefined()
+  })
+
+  it('removing a source holds its slots when asked to, until the sources are named again', async () => {
+    const files = tree()
+    anchorRun(files)
+    putLive(files)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const before = centers(index)
+    index.removeSource(sourceId('claude-local'), { keepSlots: true })
+    await index.update(files, host(), SOURCES.slice(1), { now: T0, mode: 'incremental' })
+    expect(slotOf(index, LIVE)).toEqual(before[LIVE])
+
+    const next = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    next.expectSources(ids(SOURCES))
+    files.remove(anchorFile)
+    await update(next, files, host())
+    expect(centers(next)[LIVE]).toEqual(before[LIVE])
+    expect(slotOf(next, ANCHOR)).toBeUndefined()
+  })
+
   it('releases a removed project’s slot without moving the others, and reuses the room', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)

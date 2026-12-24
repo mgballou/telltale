@@ -9,6 +9,7 @@
 // takes the index in whole with `ScanIndex.adoptSources`.
 
 import { execFile } from 'node:child_process'
+import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import type { AbsPath, AgySummaryRow, FileAccess, FileProblemReport, ScanHost, ScanIndexSnapshot, ScanProgress } from 'agent-logs'
@@ -99,21 +100,29 @@ export function wslHost(): ScanHost & { readonly calls: () => number } {
       await slot()
       calls += 1
       try {
-        return await new Promise((resolve) => {
+        return await new Promise((resolve, reject) => {
           execFile('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { timeout: 10_000 }, (error, stdout) => {
             const out = stdout.trim()
-            resolve(error === null && out.length > 0 ? absPath(out) : null)
+            if (error === null) resolve(out.length > 0 ? absPath(out) : null)
+            // An exit code is git's answer, and with no git installed there is none to wait for.
+            else if (typeof error.code === 'number' || error.code === 'ENOENT') resolve(null)
+            // Timed out, or could not start: git has not answered.
+            else reject(new Error(`git did not answer: ${error.message}`))
           })
         })
       } finally {
         release()
       }
     },
-    agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
+    async agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
       const dir = linuxPathOf(root)
-      if (dir === null) return Promise.resolve([])
-      const read = readAgySummaries(join(dir, AGY_SUMMARIES_FILE))
-      return Promise.resolve(read.kind === 'read' ? read.rows : [])
+      if (dir === null) return []
+      const path = join(dir, AGY_SUMMARIES_FILE)
+      const read = readAgySummaries(path)
+      if (read.kind === 'read') return read.rows
+      const missing = await stat(path).then(() => false, (thrown: unknown) => thrown instanceof Error && 'code' in thrown && thrown.code === 'ENOENT')
+      if (missing) return []
+      throw new Error(read.why)
     },
   }
 }

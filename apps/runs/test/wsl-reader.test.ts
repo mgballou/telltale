@@ -31,7 +31,7 @@ import { runReaderWorker } from '../src/reader/worker-main'
 import { workerTransport } from '../src/reader/worker-transport'
 import type { WslJob, WslLine } from '../src/reader/wsl-job'
 import { EXIT, lineOf } from '../src/reader/wsl-job'
-import { appFormAccess, linuxPathOf, runJob } from '../wsl-reader/reader'
+import { appFormAccess, linuxPathOf, runJob, wslHost } from '../wsl-reader/reader'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FIXTURES = resolve(HERE, '..', '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs')
@@ -129,6 +129,35 @@ describe('linuxPathOf', () => {
     expect(linuxPathOf('/home/ada/x')).toBe('/home/ada/x')
     expect(linuxPathOf('C:\\Users\\ada')).toBeNull()
     expect(linuxPathOf('\\\\server\\share\\x')).toBeNull()
+  })
+})
+
+describe('wslHost', () => {
+  it('takes a missing Antigravity database as no rows, and rejects for one it cannot read', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runs-wsl-agy-'))
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true })
+    })
+    const root = absPath(unc(dir))
+    expect(await wslHost().agySummaries(root)).toEqual([])
+    writeFileSync(join(dir, 'conversation_summaries.db'), 'not a database at all, just text')
+    await expect(wslHost().agySummaries(root)).rejects.toThrow('conversation_summaries.db')
+  })
+
+  it('takes git’s refusal, or no git at all, as no repository, and rejects when git never answers', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runs-wsl-git-'))
+    const path = process.env['PATH']
+    cleanups.push(() => {
+      process.env['PATH'] = path
+      rmSync(dir, { recursive: true, force: true })
+    })
+    process.env['PATH'] = dir
+    expect(await wslHost().gitCommonDir(absPath(REPO))).toBeNull()
+    writeFileSync(join(dir, 'git'), '#!/bin/sh\nexit 128\n', { mode: 0o755 })
+    expect(await wslHost().gitCommonDir(absPath(REPO))).toBeNull()
+    // A signal ends it, as the ten-second limit does.
+    writeFileSync(join(dir, 'git'), '#!/bin/sh\nkill -TERM $$\n', { mode: 0o755 })
+    await expect(wslHost().gitCommonDir(absPath(REPO))).rejects.toThrow()
   })
 })
 
@@ -528,7 +557,10 @@ describe('the app with the WSL reader', () => {
     expect(saved?.entries).toHaveLength(4)
   })
 
-  it('after a format change, a local scan that ends before the WSL one moves no galaxy, and frees a removed one at the end', async () => {
+  const [removed, added, inWsl] = ['removed', 'added', 'in-wsl'].map((n) => `/home/dev/projects/${n}`) as [string, string, string]
+
+  /** Claude Code logs on this PC, one project of them (`removed`) at the origin, and a Codex project in WSL. */
+  const split = () => {
     const { root, roots } = home()
     const claudeDir = join(root, '.claude', 'projects')
     const main = readFileSync(join(FIXTURES, 'claude', '-home-dev-projects-example-app', '00000000-0000-4000-8000-000000000101.jsonl'), 'utf8')
@@ -539,7 +571,6 @@ describe('the app with the WSL reader', () => {
       writeFileSync(file, main.replaceAll('000000000101', session).replaceAll(JSON.stringify(REPO), JSON.stringify(cwd)).replaceAll('2026-11-20', day))
       return file
     }
-    const [removed, added, inWsl] = ['removed', 'added', 'in-wsl'].map((n) => `/home/dev/projects/${n}`) as [string, string, string]
     const removedFile = localRun(removed, '000000000301', '2026-11-18')
     for (const path of filesUnder(join(root, '.codex'))) {
       writeFileSync(path, readFileSync(path, 'utf8').replaceAll(JSON.stringify(REPO), JSON.stringify(inWsl)))
@@ -590,14 +621,23 @@ describe('the app with the WSL reader', () => {
     /** Settles when the local scan has ended: it gives its projects their centers then, and `id` one off the origin. */
     const localDone = (h: Harness, id: string): Promise<void> =>
       expect.poll(async () => (await centers(h))[id] ?? { x: 0, y: 0 }, { timeout: 4000 }).not.toEqual({ x: 0, y: 0 })
+    /** The first launch, the local scan ending before WSL's, so `removed` takes the origin. */
+    const firstCenters = async (): ReturnType<typeof centers> => {
+      const { h, answer } = launchGated()
+      await localDone(h, REPO)
+      answer()
+      await h.service.idle()
+      const before = await centers(h)
+      expect(Object.keys(before).sort()).toEqual([REPO, inWsl, removed].sort())
+      expect(before[removed]).toEqual({ x: 0, y: 0 })
+      return before
+    }
+    return { root, disk, reader, removedFile, localRun, windowOver, launchGated, localDone, firstCenters, centers, savedSlots }
+  }
 
-    const { h: first, answer: answerFirst } = launchGated()
-    await localDone(first, REPO)
-    answerFirst()
-    await first.service.idle()
-    const before = await centers(first)
-    expect(Object.keys(before).sort()).toEqual([REPO, inWsl, removed].sort())
-    expect(before[removed]).toEqual({ x: 0, y: 0 })
+  it('after a format change, a local scan that ends before the WSL one moves no galaxy, and frees a removed one at the end', async () => {
+    const { disk, removedFile, localRun, launchGated, localDone, firstCenters, centers, savedSlots } = split()
+    const before = await firstCenters()
 
     const old = JSON.parse(new TextDecoder().decode(disk.snapshot)) as Record<string, unknown>
     disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: SCAN_INDEX_FORMAT - 1 }))
@@ -615,6 +655,62 @@ describe('the app with the WSL reader', () => {
     const after = await centers(h)
     expect(after).toEqual({ [REPO]: before[REPO], [inWsl]: before[inWsl], [added]: midway[added] })
     expect(savedSlots().sort()).toEqual([REPO, added, inWsl].sort())
+  })
+
+  it('a launch over saved centers with no runs and no reason waits for the WSL source it knows only from the source list', async () => {
+    const { disk, removedFile, launchGated, firstCenters, centers, savedSlots } = split()
+    const before = await firstCenters()
+    rmSync(removedFile)
+    // As a build before `unfinished` saved it, stopped at the first read of a full rescan.
+    const old = JSON.parse(new TextDecoder().decode(disk.snapshot)) as Record<string, unknown>
+    disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, files: [], entries: [], projects: [], waiting: [] }))
+
+    const { h, answer } = launchGated()
+    await expect.poll(async () => Object.keys(await centers(h)), { timeout: 4000 }).toEqual([REPO])
+    // The index gives the local project a center only as that scan ends.
+    await expect.poll(async () => (await centers(h))[REPO], { timeout: 4000 }).toEqual(before[REPO])
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    answer()
+    await h.service.idle()
+    expect(await centers(h)).toEqual({ [REPO]: before[REPO], [inWsl]: before[inWsl] })
+    expect(savedSlots().sort()).toEqual([REPO, inWsl].sort())
+  })
+
+  it.each(['busy', 'unreachable'] as const)('an older index file, taken while the WSL reader is %s, frees no slot of a project it lacks', async (state) => {
+    const { root, disk, removedFile, reader, windowOver, firstCenters, centers, savedSlots } = split()
+    const before = await firstCenters()
+    rmSync(removedFile)
+
+    const file = join(root, 'wsl-index.json')
+    const older = new TextEncoder().encode(
+      JSON.stringify({ ...(JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>), files: [], entries: [], projects: [], waiting: [], layout: [] }),
+    )
+    if (state === 'unreachable') {
+      // Its file is taken only when the app holds no run of its sources, as after a format change.
+      const old = JSON.parse(new TextDecoder().decode(disk.snapshot)) as Record<string, unknown>
+      disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: SCAN_INDEX_FORMAT - 1 }))
+    }
+    const stale = launch(
+      windowOver({
+        scan: () =>
+          Promise.resolve(
+            state === 'busy'
+              ? { code: EXIT.busy, last: JSON.stringify({ type: 'busy', pid: 4242 }), stderr: '', elapsedMs: 1 }
+              : { code: -1, last: null, stderr: '', elapsedMs: 1 },
+          ),
+        stop: () => Promise.resolve(),
+        readIndex: () => Promise.resolve(older.slice()),
+      }),
+    )
+    await stale.service.idle()
+    expect(stale.notes.find((n) => n.kind === 'wsl-scanned')).toMatchObject({ outcome: state })
+    expect(Object.keys(await centers(stale))).toEqual([REPO])
+    expect(savedSlots().sort()).toEqual([REPO, inWsl, removed].sort())
+
+    const after = launch(windowOver(reader))
+    await after.service.idle()
+    expect(await centers(after)).toEqual({ [REPO]: before[REPO], [inWsl]: before[inWsl] })
+    expect(savedSlots().sort()).toEqual([REPO, inWsl].sort())
   })
 
   it('a reader that cannot start never swaps the runs the app holds for an older file of fewer', async () => {

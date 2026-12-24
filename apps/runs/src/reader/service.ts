@@ -380,6 +380,8 @@ export class ReaderService {
   /** The id promised to a request that queued behind a scan that was ending. */
   #nextId: ScanId | null = null
   readonly #ready: Promise<void>
+  /** The saved source list could not be read, so nothing replaces it until the person changes a source. */
+  #listUnread = false
 
   constructor(private readonly ports: ReaderPorts) {
     this.#ready = this.#load().then(() => this.#launch())
@@ -453,17 +455,20 @@ export class ReaderService {
     const adopted = this.#adoptInto(held)
     // A fresh profile whose probe found nothing saves nothing, so the next launch probes again.
     // A config this build cannot read is left on disk, not replaced by the defaults.
+    this.#listUnread = read.state === 'unreadable'
     const fresh = read.state === 'none' && added > 0
-    if (fresh || adopted.length > 0 || (read.state === 'loaded' && read.dropped > 0)) {
+    if (fresh || (adopted.length > 0 && !this.#listUnread) || (read.state === 'loaded' && read.dropped > 0)) {
       await this.#writeConfig().catch(() => undefined)
     }
 
     const saved = new Set(this.#config.sources.map((e) => e.id))
-    this.#index.expectSources([...saved])
+    // A list that could not be read says nothing about which sources are gone, so their projects keep their places.
+    const keepSlots = read.state === 'unreadable'
+    if (!keepSlots) this.#index.expectSources([...saved])
     let pruned = 0
     for (const id of this.#index.sourceSummaries().keys()) {
       if (saved.has(id)) continue
-      pruned += this.#index.removeSource(id).removedRunIds.length
+      pruned += this.#index.removeSource(id, { keepSlots }).removedRunIds.length
     }
     if (pruned > 0) this.#changed('all', 'all')
 
@@ -518,6 +523,7 @@ export class ReaderService {
   }
 
   #writeConfig(): Promise<void> {
+    this.#listUnread = false
     const bytes = encodeSourcesConfig(this.#config)
     return this.#serial(async () => {
       try {
@@ -1286,7 +1292,7 @@ export class ReaderService {
       this.#health.set(source.id, { unreadableFileCount, rootError })
     }
     this.#setConfig(mapEntries(this.#config, (e) => (ids.has(e.id) ? { ...e, lastScannedAt: at } : e)))
-    await this.#writeConfig().catch(() => undefined)
+    if (!this.#listUnread) await this.#writeConfig().catch(() => undefined)
     this.ports.emit({ kind: 'sources-changed' })
   }
 

@@ -36,8 +36,12 @@
  * index holds a run of it, and saved in the snapshot's `layout`; `galaxy-layout.ts` holds
  * the rule. A snapshot without a `layout` (an older one) has its projects placed on load.
  * A project missing from the index is proved gone only when no source is unfinished: each one's
- * last scan ran to its end and could list its folders. Until then its slot stays, at the size
- * it last had; then the slot is free. `snapshot().unfinished` carries that across a launch.
+ * last scan ran to its end, reached everything it asked for, and still had its root folder.
+ * Until then its slot stays, at the size it last had; then the slot is free.
+ * `snapshot().unfinished` carries that across a launch. Every call a scan makes counts, through
+ * `watchedFiles` and the `ScanHost`'s rejections, so a new read needs no rule of its own. A run
+ * filed while git or Antigravity's records could not be asked may be under the wrong project,
+ * so its root file waits in the snapshot and the next scan reads it again.
  *
  * **Repricing.** A snapshot written under another `PRICES_VERSION` is
  * repriced on load or adoption from each entry's `tokensBySession`. Codex entries are
@@ -263,9 +267,15 @@ export interface ScanUpdate {
 
 /** What the index needs from outside the package. Node runs `git`; Tauri asks Rust. */
 export interface ScanHost {
-  /** `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; `null` when it fails. */
+  /**
+   * `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; `null` when git gives none.
+   * Rejects when git could not be asked, so the run is read again at the next scan.
+   */
   gitCommonDir(cwd: AbsPath): Promise<AbsPath | null>
-  /** `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when it cannot be read. */
+  /**
+   * `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when there is
+   * no such file. Rejects when it is there but could not be read, for the same reason.
+   */
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
 }
 
@@ -389,10 +399,35 @@ function runnerAt(relative: string, runner: Source['runner']): RunnerKind | null
   }
 }
 
+/** Failures that say what is at a path: no log. Any other leaves that unknown. */
+const ANSWERS: ReadonlySet<FileAccessReason> = new Set<FileAccessReason>(['not-found', 'not-a-directory', 'not-a-file'])
+
+/**
+ * `files`, with each path it could not reach added to `unreached`. The scan's own handling of a
+ * failure stays where it is; this only makes sure that none goes unnoticed.
+ */
+function watchedFiles(files: FileAccess, unreached: Set<AbsPath>): FileAccess {
+  const watch = async <T>(path: AbsPath, call: Promise<T>): Promise<T> => {
+    try {
+      return await call
+    } catch (thrown) {
+      if (!(thrown instanceof FileAccessError && ANSWERS.has(thrown.reason))) unreached.add(path)
+      throw thrown
+    }
+  }
+  return {
+    stat: (path) => watch(path, files.stat(path)),
+    list: async (dir) => {
+      const entries = await watch(dir, files.list(dir))
+      for (const entry of entries) if (entry.unresolved === true) unreached.add(joinPath(dir, entry.name))
+      return entries
+    },
+    readRange: (path, offset, length) => watch(path, files.readRange(path, offset, length)),
+  }
+}
+
 class Discovery {
   readonly found = new Map<AbsPath, Found>()
-  /** False once a folder that may hold logs could not be listed. A folder that is gone holds none. */
-  whole = true
 
   readonly files: FileAccess
   readonly source: Source
@@ -415,7 +450,6 @@ class Discovery {
     } catch (thrown) {
       if (!(thrown instanceof FileAccessError)) throw thrown
       const quiet = !isRoot && (thrown.reason === 'not-found' || thrown.reason === 'not-a-directory')
-      if (thrown.reason !== 'not-found' && thrown.reason !== 'not-a-directory') this.whole = false
       if (!quiet) {
         this.problems.push({
           sourceId: this.source.id,
@@ -485,11 +519,15 @@ class Discovery {
   }
 }
 
+/** Where an Antigravity root keeps the folders its sessions ran in. */
+const AGY_HISTORY = 'history.jsonl'
+const AGY_SUMMARIES = 'conversation_summaries.db'
+
 /** An Antigravity root's `history.jsonl`, by session: where a session's folder comes from when no summary row names it. */
 async function agyHistoryOf(files: FileAccess, root: AbsPath): Promise<ReadonlyMap<SessionId, AbsPath>> {
   const lines: string[] = []
   try {
-    for await (const chunk of readLines(files, joinPath(root, 'history.jsonl'), 0)) lines.push(...chunk.lines)
+    for await (const chunk of readLines(files, joinPath(root, AGY_HISTORY), 0)) lines.push(...chunk.lines)
   } catch {
     return new Map<SessionId, AbsPath>()
   }
@@ -573,9 +611,11 @@ export class ScanIndex {
   readonly #warm = new Map<RunId, WarmRun>()
   readonly #projects = new Map<ProjectId, ProjectState>()
   readonly #cwdProject = new Map<AbsPath, ProjectId>()
+  /** Where runs of a `cwd` go while git cannot be asked about it. Never saved, and asked again. */
+  readonly #guessedProject = new Map<AbsPath, ProjectId>()
   /** Centers in use: one per project here, and those of absent projects not yet proved gone. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
-  /** Sources whose last scan has not ended cleanly, so a run missing from them may still exist. */
+  /** Sources whose last scan did not end, or missed something, so a run missing from them may still exist. */
   readonly #unfinished = new Set<SourceId>()
   /** Runs per project when every source was last finished, or more if more were seen since. */
   readonly #layoutRuns = new Map<ProjectId, number>()
@@ -957,8 +997,10 @@ export class ScanIndex {
   /**
    * Drops every file and run of source `id` (`removeSource`). Projects left with
    * no run stay known but out of `projects()`, so a source added back finds them again.
+   * Their galaxy slots are freed, unless `keepSlots` says the removal may not be the person's:
+   * then the source counts as unfinished until a later `expectSources`.
    */
-  removeSource(id: SourceId): SourceRemoval {
+  removeSource(id: SourceId, options: { readonly keepSlots: boolean } = { keepSlots: false }): SourceRemoval {
     const removedRunIds: RunId[] = []
     const projects = new Set<ProjectId>()
     let removedFiles = 0
@@ -974,7 +1016,8 @@ export class ScanIndex {
       removedRunIds.push(runId)
       projects.add(entry.projectId)
     }
-    this.#unfinished.delete(id)
+    if (options.keepSlots) this.#unfinished.add(id)
+    else this.#unfinished.delete(id)
     this.#place(true)
     return { removedRunIds, changedProjectIds: [...projects].sort(), removedFiles }
   }
@@ -1080,6 +1123,7 @@ export class ScanIndex {
       this.#warm.clear()
       this.#projects.clear()
       this.#cwdProject.clear()
+      this.#guessedProject.clear()
       return
     }
     for (const [path, state] of [...this.#files]) if (ids.has(state.log.sourceId)) this.#files.delete(path)
@@ -1131,9 +1175,12 @@ export class ScanIndex {
   /** @internal Asks the host about every `cwd` not yet placed, all at once. */
   async _resolveCwds(host: ScanHost, cwds: Iterable<AbsPath>): Promise<void> {
     const unknown = [...new Set(cwds)].filter((cwd) => !this.#cwdProject.has(cwd))
-    const common = await Promise.all(unknown.map((cwd) => host.gitCommonDir(cwd).catch(() => null)))
+    const answers = await Promise.all(
+      unknown.map((cwd) => host.gitCommonDir(cwd).then((common) => ({ asked: true, common }), () => ({ asked: false, common: null }))),
+    )
     unknown.forEach((cwd, i) => {
-      const repoRoot = projectRootOf(cwd, common[i] ?? null)
+      const { asked, common } = answers[i] ?? { asked: false, common: null }
+      const repoRoot = projectRootOf(cwd, common)
       let id: ProjectId
       try {
         id = projectId(repoRoot)
@@ -1145,14 +1192,24 @@ export class ScanIndex {
         project = { id, name: lastSegment(repoRoot), repoRoot, cwds: new Set() }
         this.#projects.set(id, project)
       }
+      if (!asked) {
+        this.#guessedProject.set(cwd, id)
+        return
+      }
+      this.#guessedProject.delete(cwd)
       project.cwds.add(cwd)
       this.#cwdProject.set(cwd, id)
     })
   }
 
+  /** @internal True while git has not answered for `cwd`, so its project is a guess. */
+  _isGuessed(cwd: AbsPath): boolean {
+    return this.#guessedProject.has(cwd)
+  }
+
   /** @internal The project of a run whose root ran in `cwd`. Call `_resolveCwds` first. */
   _projectOf(cwd: AbsPath | null): Project {
-    const id = cwd === null ? UNASSIGNED : (this.#cwdProject.get(cwd) ?? UNASSIGNED)
+    const id = cwd === null ? UNASSIGNED : (this.#cwdProject.get(cwd) ?? this.#guessedProject.get(cwd) ?? UNASSIGNED)
     let state = this.#projects.get(id)
     if (state === undefined) {
       state = { id: UNASSIGNED, name: 'unassigned', repoRoot: null, cwds: new Set() }
@@ -1219,6 +1276,12 @@ class SourceScan {
   #found: ReadonlyMap<AbsPath, Found> = new Map()
   #agyRows: Promise<ReadonlyMap<string, AgySummaryRow>> | null = null
   #agyHistory: Promise<ReadonlyMap<SessionId, AbsPath>> | null = null
+  /** The host could not read the summary rows. */
+  #agyRowsFailed = false
+  /** Every path this scan could not reach. */
+  readonly #unreached = new Set<AbsPath>()
+  /** A run was filed on a guess, and will be read again. */
+  #misfiled = false
   #filesDone = 0
   #filesTotal: number | null = null
   #bytesDone = 0
@@ -1244,7 +1307,7 @@ class SourceScan {
     tallies: Tallies,
   ) {
     this.index = index
-    this.files = files
+    this.files = watchedFiles(files, this.#unreached)
     this.host = host
     this.source = source
     this.options = options
@@ -1256,12 +1319,11 @@ class SourceScan {
     return this.options.signal
   }
 
-  /** Resolves to false when a folder or file could not be reached, so a run missing now may still exist. */
+  /** Resolves to false when the scan missed something, so a run or project missing now may still exist. */
   async run(): Promise<boolean> {
     this.#emit(true)
     const discovery = new Discovery(this.files, this.source, this.problems, this.#signal)
     this.#found = await discovery.run()
-    let whole = discovery.whole
     this.#filesTotal = this.#found.size
 
     const unreadable = new Set<AbsPath>()
@@ -1273,7 +1335,6 @@ class SourceScan {
       } catch (thrown) {
         if (!(thrown instanceof FileAccessError)) throw thrown
         unreadable.add(found.path)
-        whole = false
         this.#problem(found.path, { kind: 'unreadable', reason: thrown.reason })
       }
     }
@@ -1331,6 +1392,9 @@ class SourceScan {
       const isRoot = head.head.lineage.kind !== 'sub-agent'
       const info = this.#stats.get(path)
       if (info === undefined) continue
+      // A sub-agent filed as a run of its own while its parent could not be looked up.
+      const held = files.get(path)
+      if (held?.isRoot === true && held.run !== null && (held.run !== run || !isRoot)) this.#removeRun(held.run)
       files.set(path, {
         log: { ...head.file, sizeBytes: info.sizeBytes, mtimeMs: info.mtimeMs, byteOffset: 0 },
         run,
@@ -1374,8 +1438,8 @@ class SourceScan {
       } catch (thrown) {
         this.index._warm.delete(plan.run)
         if (this.#signal?.aborted === true) throw thrown
+        if (thrown instanceof FileAccessError || plan.paths.some((path) => this.#unreached.has(path))) this.#forgetUnread(plan)
         if (thrown instanceof FileAccessError) {
-          if (thrown.reason !== 'not-found') whole = false
           this.#problem(thrown.path, { kind: 'unreadable', reason: thrown.reason })
         } else {
           const [rootPath] = plan.paths
@@ -1384,7 +1448,25 @@ class SourceScan {
       }
     }
     this.#emit(true)
-    return whole
+    return this.#unreached.size === 0 && !this.#misfiled && (await this.#hasRoot())
+  }
+
+  /**
+   * True when the source's folder is there now. A missing one reads as a folder of no logs, and
+   * so does every folder under a drive or share that went away, whenever in the scan it did.
+   */
+  async #hasRoot(): Promise<boolean> {
+    try {
+      return (await this.files.stat(this.source.rootPath))?.isDirectory === true
+    } catch {
+      return false
+    }
+  }
+
+  /** Drops the placed files of a run that has no entry, so the next scan reads them as new. Kept, they would wait until they change. */
+  #forgetUnread(plan: Plan): void {
+    if (this.index._entries.has(plan.run)) return
+    for (const path of plan.paths) if (this.index._files.get(path)?.indexed === false) this.index._files.delete(path)
   }
 
   /* ---------------------------------------------------------- planning -- */
@@ -1489,11 +1571,18 @@ class SourceScan {
 
   /** Read once per update, and only when an `agy` head is needed. */
   #rows(): Promise<ReadonlyMap<string, AgySummaryRow>> {
-    this.#agyRows ??= this.host
-      .agySummaries(this.source.rootPath)
-      .catch(() => [])
-      .then((rows) => agySummariesById(rows))
+    this.#agyRows ??= this.host.agySummaries(this.source.rootPath).then(agySummariesById, () => {
+      this.#agyRowsFailed = true
+      this.#problem(joinPath(this.source.rootPath, AGY_SUMMARIES), { kind: 'unreadable', reason: 'io' })
+      return new Map<string, AgySummaryRow>()
+    })
     return this.#agyRows
+  }
+
+  /** True when what names the run's project, or its parent, could not be asked. */
+  #isGuess(plan: Plan): boolean {
+    if (plan.cwd !== null && this.index._isGuessed(plan.cwd)) return true
+    return plan.runner === 'agy' && (this.#agyRowsFailed || this.#unreached.has(joinPath(this.source.rootPath, AGY_HISTORY)))
   }
 
   #history(): Promise<ReadonlyMap<SessionId, AbsPath>> {
@@ -1504,7 +1593,8 @@ class SourceScan {
   /* -------------------------------------------------------- assembling -- */
 
   async #assembleCold(plan: Plan): Promise<void> {
-    const heads = plan.heads ?? (await this.#headsOf(plan))
+    // With no head for the root there is no project to file the run under: the next scan tries again.
+    const heads = plan.heads
     const [rootPath] = plan.paths
     const root = rootPath === undefined ? undefined : heads?.get(rootPath)
     if (heads === null || root === undefined) return
@@ -1599,8 +1689,12 @@ class SourceScan {
   ): void {
     const files = this.index._files
     const [rootPath] = plan.paths
+    const guess = this.#isGuess(plan)
+    if (guess) this.#misfiled = true
     for (const [path, log] of logs) {
-      files.set(path, { log, run: plan.run, isRoot: path === rootPath, indexed: sessions.has(path) })
+      const isRoot = path === rootPath
+      // A root not marked as indexed is read again by the next scan, and its run with it.
+      files.set(path, { log, run: plan.run, isRoot, indexed: sessions.has(path) && !(isRoot && guess) })
     }
     const fingerprints: FileFingerprint[] = []
     for (const path of plan.paths) {
