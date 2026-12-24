@@ -358,6 +358,8 @@ export interface CompareMetric {
 export interface SourcesView {
   readonly sourceLabelCount: number               // distinct Source.label values
   readonly sources: readonly Source[]
+  /** Bytes in complete stored copies, grouped by source id. */
+  readonly storedCopyBytesBySource: Readonly<Record<string, number>>
   readonly storagePolicy: StoragePolicy
 }
 export interface AddSourceRequest {
@@ -391,6 +393,8 @@ export interface StoragePolicyRequest {
   readonly excludePatterns: readonly string[]
   /** Required when keepCopy goes from true to false: delete what is stored, or keep it and stop adding. */
   readonly purgeStoredCopy: boolean
+  /** The preview the person saw for `excludePatterns`. The save is refused if it no longer holds; left out, nothing is checked. */
+  readonly previewed?: StoragePolicyPreview
 }
 /** A non-destructive count of the stored copies a proposed never-copy list will remove. */
 export interface StoragePolicyPreviewRequest { readonly excludePatterns: readonly string[] }
@@ -417,6 +421,8 @@ export type ReaderEvent =
   | { readonly kind: 'sources-changed' }          // the UI calls getSourcesView again
   | { readonly kind: 'record-progress'; readonly runId: RunId; readonly bytesDone: number; readonly bytesTotal: number }
   | { readonly kind: 'copy-progress'; readonly bytesDone: number; readonly bytesTotal: number }
+  // A queued copy or delete failed in the background: the UI ends its copy progress and shows `why`.
+  | { readonly kind: 'copy-failed'; readonly why: string }
 export type ApiError =
   | { readonly kind: 'invalid-request'; readonly field: string; readonly why: string }
   | { readonly kind: 'not-found'; readonly what: 'run' | 'project' | 'source' | 'step' | 'scan'; readonly id: string }
@@ -427,5 +433,7 @@ export type ApiError =
   | { readonly kind: 'scan-running'; readonly scanId: ScanId }
   | { readonly kind: 'stale-cursor'; readonly runId: RunId }
   | { readonly kind: 'storage-failed'; readonly why: string }
+  | { readonly kind: 'preview-stale'; readonly current: StoragePolicyPreview }  // `previewed` no longer matches; nothing was saved
+  | { readonly kind: 'copy-running' }              // `previewed` cannot be checked while copies change; nothing was saved
   | { readonly kind: 'cancelled' }
   | { readonly kind: 'internal'; readonly why: string }

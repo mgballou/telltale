@@ -93,6 +93,14 @@ interface Group {
 /** A Claude Code sub-agent's transcript, which has a meta file beside it. */
 const SUB_AGENT = /[\\/]subagents[\\/]agent-[^\\/]+\.jsonl$/
 
+/**
+ * The files a listed row owns. Only older writers list a row as incomplete: they saved it so
+ * before writing its staging file, which a stop then leaves behind. A staging path beside a
+ * complete row is not that row's.
+ */
+const filesOf = (row: StoredCopy): readonly string[] =>
+  row.complete ? [row.stored] : [row.stored + PARTIAL, row.stored]
+
 const keyOf = (path: string): string => path.replaceAll('\\', '/')
 
 const mutations = new Map<string, Promise<unknown>>()
@@ -257,7 +265,7 @@ export class CopyStore {
           })
           if (failed === null) {
             for (const job of jobs) rows.set(keyOf(job.row.original), job.row)
-            await this.#save(rows, writes.flatMap(({ previous }) => previous === undefined ? [] : [previous.stored]))
+            await this.#save(rows, writes.flatMap(({ previous }) => previous === undefined ? [] : filesOf(previous)))
             copiedFiles += writes.length
             copiedBytes += writes.reduce((sum, job) => sum + job.row.sizeBytes, 0)
           } else {
@@ -481,12 +489,13 @@ export class CopyStore {
         await guardedPath(this.#disk, this.#root, target)
         const row = listed.get(target)
         if (row === undefined) throw new StorageGuardError(target, 'which is not a listed copy')
+        for (const path of filesOf(row)) await guardedPath(this.#disk, this.#root, path)
         rows.push(row)
       }
       const gone = { files: 0, bytes: 0 }
       try {
         for (const row of rows) {
-          await removeStoredFile(this.#disk, this.#root, row.stored)
+          for (const path of filesOf(row)) await removeStoredFile(this.#disk, this.#root, path)
           this.#delete(row.original)
           if (!this.#isAvailable(row)) continue
           gone.files += 1

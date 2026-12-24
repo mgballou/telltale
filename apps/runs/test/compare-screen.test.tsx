@@ -47,6 +47,7 @@ function mount(entries: ScanIndexEntry[], hash = '#/compare', today = day(21)) {
       const sources: SourcesView = {
         sourceLabelCount: 1,
         sources: [{ ...sourceOfFolder({ path: '/fixture', runner: 'codex' }), minStartedAt: instant(Math.min(day(2), ...entries.map(e => e.startedAt))), maxEndedAt: instant(day(21)) }],
+        storedCopyBytesBySource: {},
         storagePolicy: { keepCopy: false, excludePatterns: [], estimatedCopyBytes: 0, storedCopyBytes: 0 },
       }
       if (call === 'getSourcesView') {
