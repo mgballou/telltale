@@ -37,6 +37,27 @@ import type { RunSink, SessionState, StepFacts } from './run-assembler.js'
 
 const SUMMARY_CHARS = 160
 
+export function mergeCodexUsage(a: TokenSums, b: TokenSums): TokenSums {
+  const write5m = Math.max(a.cacheWrite5mTokens, b.cacheWrite5mTokens)
+  const write1h = Math.max(a.cacheWrite1hTokens, b.cacheWrite1hTokens)
+  const writeUnknown = Math.max(a.cacheWriteUnknownTokens ?? 0, b.cacheWriteUnknownTokens ?? 0)
+  const input = Math.max(
+    a.inputTokens + a.cacheReadTokens + a.cacheWrite5mTokens + a.cacheWrite1hTokens + (a.cacheWriteUnknownTokens ?? 0),
+    b.inputTokens + b.cacheReadTokens + b.cacheWrite5mTokens + b.cacheWrite1hTokens + (b.cacheWriteUnknownTokens ?? 0),
+  )
+  // Preserve reported writes if the two rows claim overlapping cache buckets.
+  const remainingInput = input - write5m - write1h - writeUnknown
+  const cacheRead = Math.min(remainingInput, Math.max(a.cacheReadTokens, b.cacheReadTokens))
+  return {
+    inputTokens: remainingInput - cacheRead,
+    outputTokens: Math.max(a.outputTokens, b.outputTokens),
+    cacheReadTokens: cacheRead,
+    cacheWrite5mTokens: write5m,
+    cacheWrite1hTokens: write1h,
+    ...(writeUnknown > 0 ? { cacheWriteUnknownTokens: writeUnknown } : {}),
+  }
+}
+
 const oneLine = (text: string): string => {
   const flat = text.replace(/\s+/g, ' ').trim()
   return flat.length > SUMMARY_CHARS ? `${flat.slice(0, SUMMARY_CHARS - 1)}…` : flat
@@ -46,16 +67,18 @@ const firstLine = (text: string): string => text.trimStart().split('\n')[0] ?? '
 
 /**
  * Codex counts cached input inside `input_tokens`. The run keeps
- * them apart, so input here is the uncached share. OpenAI bills no cache
- * write, and `cache_write_input_tokens` was 0 on every record seen.
+ * them apart, so input here is the uncached, non-write share. Codex reports
+ * cache writes without their retention window, so those tokens remain
+ * explicitly unpriced until the log gives enough information to select a rate.
  */
 export function codexTokenSums(raw: CodexRawTokenUsage): TokenSums {
   return {
-    inputTokens: Math.max(0, raw.inputTokens - raw.cachedInputTokens),
+    inputTokens: Math.max(0, raw.inputTokens - raw.cachedInputTokens - raw.cacheWriteInputTokens),
     outputTokens: raw.outputTokens,
     cacheReadTokens: raw.cachedInputTokens,
     cacheWrite5mTokens: 0,
     cacheWrite1hTokens: 0,
+    ...(raw.cacheWriteInputTokens > 0 ? { cacheWriteUnknownTokens: raw.cacheWriteInputTokens } : {}),
   }
 }
 
@@ -292,7 +315,16 @@ export class CodexFeed {
         if (st.sawUsageRecord || event.lastTokenUsage === null) return
         /* Codex writes the same count twice; a new total marks a new response. */
         const total = event.totalTokenUsage?.totalTokens ?? null
-        if (total !== null && total === st.lastTotal) return
+        if (total !== null && total === st.lastTotal) {
+          const held = st.held.at(-1)
+          if (held !== undefined) {
+            st.held[st.held.length - 1] = {
+              ...held,
+              record: { ...held.record, usage: mergeCodexUsage(held.record.usage, codexTokenSums(event.lastTokenUsage)) },
+            }
+          }
+          return
+        }
         st.lastTotal = total
         st.held.push({
           record: { callId: this.#openKey(session, st), model: st.model ?? 'unknown', usage: codexTokenSums(event.lastTokenUsage) },
@@ -364,6 +396,8 @@ export class CodexFeed {
     const st = this.#files.get(session)
     if (st === undefined) return
     if (!st.sawUsageRecord) for (const held of st.held) sink.apiCall(session, held.record, held.at)
-    st.held.length = 0
+    /* Keep the last cumulative count so an equal-total row appended on a later
+       warm scan can still replace that call with its newly recorded buckets. */
+    if (st.held.length > 1) st.held.splice(0, st.held.length - 1)
   }
 }

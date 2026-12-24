@@ -28,7 +28,7 @@ import { NO_USAGE, PRICES_VERSION, plusUsage, priceUsageAt } from '../pricing.js
 import type { AbsPath, Duration, Instant, RunId, SessionId, StepId } from '../primitives.js'
 import { dollars, duration, instant, runId, stepId } from '../primitives.js'
 import type { ModelCostPart } from '../rollups.js'
-import { costEstimateOf, sumCostEstimates } from '../rollups.js'
+import { costEstimateOf, sumCostEstimates, unpricedWhy } from '../rollups.js'
 import type { RunnerKind } from '../runner.js'
 import { idleThreshold, shareCallTokens } from '../step-rules.js'
 import type { AssistantRecord } from '../transcript.js'
@@ -41,7 +41,7 @@ import type { CostEstimate, ModelCount, ModelTokens, UsageMeasurement } from '..
 import type { SessionHead } from '../head.js'
 import { AgyFeed } from './agy-events.js'
 import { feedClaudeEvent } from './claude-events.js'
-import { CodexFeed } from './codex-events.js'
+import { CodexFeed, mergeCodexUsage } from './codex-events.js'
 import type { Span, SubAgentGroup } from './spans.js'
 import { ActivitySpans, groupByHour, overlapWith, packLanes, splitIdle } from './spans.js'
 
@@ -285,14 +285,20 @@ const oneLine = (text: string, cap: number): string => {
 }
 
 const totalOf = (t: TokenSums): number =>
-  t.inputTokens + t.outputTokens + t.cacheReadTokens + t.cacheWrite5mTokens + t.cacheWrite1hTokens
+  t.inputTokens +
+  t.outputTokens +
+  t.cacheReadTokens +
+  t.cacheWrite5mTokens +
+  t.cacheWrite1hTokens +
+  (t.cacheWriteUnknownTokens ?? 0)
 
 const sameUsage = (a: TokenSums, b: TokenSums): boolean =>
   a.inputTokens === b.inputTokens &&
   a.outputTokens === b.outputTokens &&
   a.cacheReadTokens === b.cacheReadTokens &&
   a.cacheWrite5mTokens === b.cacheWrite5mTokens &&
-  a.cacheWrite1hTokens === b.cacheWrite1hTokens
+  a.cacheWrite1hTokens === b.cacheWrite1hTokens &&
+  (a.cacheWriteUnknownTokens ?? 0) === (b.cacheWriteUnknownTokens ?? 0)
 
 const measured = (t: TokenSums, calls: number): UsageMeasurement =>
   calls > 0 ? { kind: 'measured', tokens: t } : { kind: 'unmeasured', why: 'no token usage in log' }
@@ -468,7 +474,7 @@ export class RunAssembler implements RunSink {
   }
 
   apiCall(session: SessionState, record: AssistantRecord, at: Instant | null): void {
-    this.#ledger.add(record)
+    this.#ledger.add(record, this.runner === 'codex' ? mergeCodexUsage : undefined)
     if (!this.#calls.has(record.callId)) {
       this.#calls.set(record.callId, { session, at, toolCalls: 0 })
     }
@@ -1072,7 +1078,7 @@ export class RunAssembler implements RunSink {
               kind: 'unpriced',
               priceTableVersion: PRICES_VERSION,
               unpricedModels: [priced.model],
-              why: `no published rate for ${priced.model}`,
+              why: unpricedWhy(priced.model, call.usage),
             }
       return { share: split[j] ?? NO_USAGE, cost }
     }
