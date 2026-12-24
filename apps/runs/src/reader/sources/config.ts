@@ -3,7 +3,7 @@
 // keeps its root, runner, label, the host it lives on and when its last scan
 // finished. Everything here is pure: the reader service reads and writes the bytes.
 
-import { absPath, isAbsolutePath } from 'agent-logs'
+import { absPath, isAbsolutePath, sourceId } from 'agent-logs'
 import type { AbsPath, Source, SourceId } from 'agent-logs'
 
 import type { ApiError } from '../api'
@@ -32,6 +32,10 @@ export interface SourceEntry {
 export interface SourcesConfig {
   readonly format: typeof SOURCES_CONFIG_FORMAT
   readonly sources: readonly SourceEntry[]
+  /** Removed sources whose stored copies still need deletion. */
+  readonly pendingSourceDeletions?: readonly SourceId[]
+  /** Ignore native folder notifications from opens that outlived removal, even after a reload. */
+  readonly removedWslSources?: readonly SourceId[]
   /** Persisted choices only; estimates and byte totals are recomputed from the index and store. */
   readonly storagePolicy?: { readonly keepCopy: boolean; readonly excludePatterns: readonly string[]; readonly purgeStoredCopy?: boolean }
 }
@@ -80,6 +84,11 @@ function entryOf(v: unknown): SourceEntry | null {
   }
 }
 
+function savedSourceIds(value: unknown): readonly SourceId[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.filter((id): id is string => typeof id === 'string' && /^src-[0-9a-f]{16}$/u.test(id)).map(sourceId))]
+}
+
 /** Reads the saved config. An entry that fails its check, or repeats a root, is dropped and counted. */
 export function readSourcesConfig(bytes: Uint8Array): ConfigRead {
   if (bytes.length === 0) return { state: 'none' }
@@ -105,7 +114,16 @@ export function readSourcesConfig(bytes: Uint8Array): ConfigRead {
     isPatterns(savedPolicy['excludePatterns'])
       ? { keepCopy: savedPolicy['keepCopy'], excludePatterns: savedPolicy['excludePatterns'], ...(savedPolicy['purgeStoredCopy'] === true ? { purgeStoredCopy: true } : {}) }
       : DEFAULT_STORAGE_POLICY
-  return { state: 'loaded', config: { format: SOURCES_CONFIG_FORMAT, sources, storagePolicy }, dropped: raw.length - sources.length }
+  const pendingSourceDeletions = savedSourceIds(parsed['pendingSourceDeletions'])
+  const removedWslSources = savedSourceIds(parsed['removedWslSources'])
+  const config: SourcesConfig = {
+    format: SOURCES_CONFIG_FORMAT,
+    sources,
+    storagePolicy,
+    ...(pendingSourceDeletions.length > 0 ? { pendingSourceDeletions } : {}),
+    ...(removedWslSources.length > 0 ? { removedWslSources } : {}),
+  }
+  return { state: 'loaded', config, dropped: raw.length - sources.length }
 }
 
 export const encodeSourcesConfig = (config: SourcesConfig): Uint8Array =>

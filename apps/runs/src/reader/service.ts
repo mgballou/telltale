@@ -362,6 +362,7 @@ export class ReaderService {
   readonly #lookups = new Map<RunId, StepLookup>()
   /** WSL-read sources opened to Rust for records or copies. */
   readonly #openedWslSources = new Set<SourceId>()
+  readonly #openingWslSources = new Map<SourceId, Promise<void>>()
   #config: SourcesConfig = EMPTY_CONFIG
   /** The saved sources as the scan takes them. */
   #sources: readonly Source[] = []
@@ -472,6 +473,7 @@ export class ReaderService {
       await this.#writeConfig().catch(() => undefined)
     }
 
+    for (const id of this.#config.pendingSourceDeletions ?? []) this.#deleteSourceCopies(id)
     this.#reconcileStoragePolicy()
 
     const saved = new Set(this.#config.sources.map((e) => e.id))
@@ -549,7 +551,9 @@ export class ReaderService {
     let config = this.#config
     const ids: SourceId[] = []
     for (const f of folders) {
-      if (this.#opening.has(normalizedRoot(f.path)) || conflictOf(config, f.path) !== null) continue
+      const id = sourceIdOf(f.path)
+      if (this.#opening.has(normalizedRoot(f.path)) || config.removedWslSources?.includes(id) === true) continue
+      if (config.pendingSourceDeletions?.includes(id) === true || conflictOf(config, f.path) !== null) continue
       const next = withSource(
         config,
         { rootPath: absPath(f.path), runner: f.runner, label: defaultLabelOf(f.path, this.#machineName), host: this.#hostOf(f.path) },
@@ -621,10 +625,22 @@ export class ReaderService {
     return opening
   }
 
-  async #openWslSource(source: SourceEntry): Promise<void> {
-    if (!this.#readInWsl(source) || this.#openedWslSources.has(source.id)) return
-    const opened = await this.ports.sources.openFolder(source.rootPath, source.runner).then(() => true, () => false)
-    if (opened) this.#openedWslSources.add(source.id)
+  async #openWslSource(id: SourceId): Promise<void> {
+    const source = this.#config.sources.find((entry) => entry.id === id)
+    if (source === undefined || !this.#readInWsl(source) || this.#openedWslSources.has(id)) return
+    const { rootPath, runner } = source
+    const pending = this.#openingWslSources.get(id)
+    if (pending !== undefined) return pending
+    const opening = this.ports.sources.openFolder(rootPath, runner).then(async (folders) => {
+      if (this.#config.sources.some((entry) => entry.id === id)) {
+        this.#openedWslSources.add(id)
+      } else {
+        const path = folders.find((folder) => sourceIdOf(folder.path) === id)?.path ?? rootPath
+        await this.ports.sources.closeFolder(absPath(path)).catch(() => undefined)
+      }
+    }, () => undefined).finally(() => this.#openingWslSources.delete(id))
+    this.#openingWslSources.set(id, opening)
+    await opening
   }
 
   async #readRecord(runId: RunId, stamp: string): Promise<OpenRecord | { readonly missing: AbsPath } | null> {
@@ -634,7 +650,7 @@ export class ReaderService {
     const source = this.#config.sources.find((e) => e.id === this.#index.entry(runId)?.sourceId)
     // Rust checks the folder off its main thread, so a hung WSL stalls this open, not the window.
     // A refusal is tried again on the next open; the read then fails as the folder is shut.
-    if (source !== undefined) await this.#openWslSource(source)
+    if (source !== undefined) await this.#openWslSource(source.id)
     const controller = new AbortController()
     const files = await this.#files({ signal: controller.signal, mode: 'incremental' })
     let progress = { done: 0, total: 0 }
@@ -729,12 +745,17 @@ export class ReaderService {
   }
 
   #copyPlan(patterns: readonly string[]) {
-    return copyPlanOf(this.#index.snapshot(), this.#view(), this.#storageHomes(), patterns)
+    const pending = new Set(this.#config.pendingSourceDeletions)
+    return copyPlanOf(this.#index.snapshot(), this.#view().filter((source) => !pending.has(source.id)), this.#storageHomes(), patterns)
   }
 
   async #requireCopies(): Promise<ReaderCopies> {
     if (this.ports.copies === undefined) throw new StorageError('App storage is unavailable.')
-    return this.ports.copies()
+    try {
+      return await this.ports.copies()
+    } catch (thrown) {
+      throw new StorageError(reasonOf(thrown))
+    }
   }
 
   async #storageViewPolicy(): Promise<StoragePolicy> {
@@ -770,12 +791,14 @@ export class ReaderService {
       // Opening a share can hang. Leave roots with no eligible files untouched.
       const candidates = new Set(plan.files.map((file) => file.sourceId))
       for (const source of this.#config.sources) {
-        if (candidates.has(source.id)) await this.#openWslSource(source)
+        if (candidates.has(source.id)) await this.#openWslSource(source.id)
       }
       const controller = new AbortController()
       const files = this.ports.files({ signal: controller.signal, mode: 'incremental' })
       try {
-        await copies.copy(files, plan, {
+        // The folder open can outlast source removal.
+        const saved = new Set(this.#config.sources.map((source) => source.id))
+        await copies.copy(files, { ...plan, files: plan.files.filter((file) => saved.has(file.sourceId)) }, {
           clock: this.ports.clock,
           onProgress: ({ bytesDone, bytesTotal }) => {
             this.ports.emit({ kind: 'copy-progress', bytesDone, bytesTotal })
@@ -788,8 +811,24 @@ export class ReaderService {
     })
   }
 
-  /** Apply saved deletions after earlier copies settle, including on restart. */
+  #deleteSourceCopies(id: SourceId): void {
+    this.#queueCopy(async () => {
+      if (this.#config.pendingSourceDeletions?.includes(id) !== true) return
+      const copies = await this.#requireCopies()
+      const targets = copies.copies().filter((row) => row.sourceId === id).map((row) => row.stored)
+      if (targets.length > 0) await copies.remove(targets)
+      const pending = new Set(this.#config.pendingSourceDeletions)
+      pending.delete(id)
+      this.#setConfig({ ...this.#config, pendingSourceDeletions: [...pending] })
+      await this.#writeConfig()
+      this.ports.emit({ kind: 'sources-changed' })
+    })
+  }
+
+  /** Apply saved exclusions or a purge after earlier copies settle. */
   #reconcileStoragePolicy(): void {
+    const saved = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
+    if (!saved.purgeStoredCopy && saved.excludePatterns.length === 0) return
     this.#queueCopy(async () => {
       const policy = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
       if (!policy.purgeStoredCopy && policy.excludePatterns.length === 0) return
@@ -992,9 +1031,9 @@ export class ReaderService {
       case 'previewStoragePolicy': {
         const request = checkStoragePolicyPreview(params)
         if (!request.ok) return request
-        const copies = await this.#copies()
-        const matched = copies?.matching(request.value.excludePatterns, this.#index.snapshot())
-        return { ok: true, value: { matchCount: matched?.files ?? 0, matchBytes: matched?.bytes ?? 0 } }
+        const copies = await this.#requireCopies()
+        const matched = copies.matching(request.value.excludePatterns, this.#index.snapshot())
+        return { ok: true, value: { matchCount: matched.files, matchBytes: matched.bytes } }
       }
       case 'setStoragePolicy': {
         const request = checkStoragePolicy(params)
@@ -1011,7 +1050,8 @@ export class ReaderService {
     const before = conflictOf(this.#config, rootPath)
     if (before !== null) return { ok: false, error: before }
     const key = normalizedRoot(rootPath)
-    if (this.#opening.has(key)) return { ok: false, error: { kind: 'source-exists', sourceId: sourceIdOf(rootPath) } }
+    const id = sourceIdOf(rootPath)
+    if (this.#opening.has(key) || this.#openingWslSources.has(id)) return { ok: false, error: { kind: 'source-exists', sourceId: id } }
     const runner = runnerOfRoot(rootPath)
     const port = this.ports.sources
     this.#opening.add(key)
@@ -1044,7 +1084,8 @@ export class ReaderService {
       )
       if (!next.ok) return next
       const previous = this.#config
-      this.#setConfig(next.value.config)
+      const removedWslSources = previous.removedWslSources?.filter((removed) => removed !== id)
+      this.#setConfig(removedWslSources === undefined ? next.value.config : { ...next.value.config, removedWslSources })
       try {
         await this.#writeConfig()
       } catch (thrown) {
@@ -1052,7 +1093,6 @@ export class ReaderService {
         await port.closeFolder(kept).catch(() => undefined)
         return { ok: false, error: { kind: 'internal', why: `The source list was not saved: ${reasonOf(thrown)}` } }
       }
-      const id = next.value.entry.id
       const scan = this.#request([id], 'incremental')
       this.ports.emit({ kind: 'sources-changed' })
       return { ok: true, value: { source: this.#viewOf(id), scan } }
@@ -1077,7 +1117,6 @@ export class ReaderService {
     return { ok: true, value: this.#viewOf(id) }
   }
 
-  /** Drops the source from the config and its runs from the index; never touches the folder (api `removeSource`). */
   async #setStoragePolicy(request: StoragePolicyRequest): Promise<Answer<'setStoragePolicy'>> {
     await this.#requireCopies()
     const previous = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
@@ -1092,27 +1131,35 @@ export class ReaderService {
       if (this.#config.storagePolicy === next) this.#setConfig({ ...this.#config, storagePolicy: previous })
       throw thrown
     }
-    if (pending || excludePatterns.length > 0) this.#reconcileStoragePolicy()
+    this.#reconcileStoragePolicy()
     this.ports.emit({ kind: 'sources-changed' })
     if (request.keepCopy) this.#copyEligible()
     return { ok: true, value: await this.#storageViewPolicy() }
   }
 
+  /** Drops a saved source and its runs while leaving the original folder alone. */
   async #removeSource(id: SourceId, deleteStoredCopy: boolean): Promise<Answer<'removeSource'>> {
-    const entry: SourceEntry | undefined = this.#config.sources.find((e) => e.id === id)
+    if (!this.#config.sources.some((entry) => entry.id === id)) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
+    const copies = deleteStoredCopy ? await this.#requireCopies() : undefined
+    const entry = this.#config.sources.find((e) => e.id === id)
     if (entry === undefined) return { ok: false, error: { kind: 'not-found', what: 'source', id } }
     const scan = this.#scan
     if (scan !== null && !scan.readDone && scan.sources.some((x) => x.id === id)) {
       return { ok: false, error: { kind: 'scan-running', scanId: scan.id } }
     }
-    const copies = deleteStoredCopy ? await this.#requireCopies() : undefined
     const sourceCopies = copies?.copies().filter((row) => row.sourceId === id) ?? []
     const freedBytes = sourceCopies.filter((row) => row.complete).reduce((n, row) => n + row.sizeBytes, 0)
     this.#queued.delete(id)
     this.#added.delete(id)
     this.#openedWslSources.delete(id)
-    this.#setConfig(withoutSource(this.#config, id))
-    this.#health.delete(id)
+    let config = withoutSource(this.#config, id)
+    if (this.#openingWslSources.has(id)) {
+      config = { ...config, removedWslSources: [...(config.removedWslSources ?? []), id] }
+    }
+    if (deleteStoredCopy && config.pendingSourceDeletions?.includes(id) !== true) {
+      config = { ...config, pendingSourceDeletions: [...(config.pendingSourceDeletions ?? []), id] }
+    }
+    this.#setConfig(config)
     await this.#writeConfig()
     await this.ports.sources.closeFolder(entry.rootPath).catch(() => undefined)
     const removal = this.#index.removeSource(id)
@@ -1121,13 +1168,7 @@ export class ReaderService {
       void this.#serial(() => this.#save())
     }
     this.ports.emit({ kind: 'sources-changed' })
-    if (copies !== undefined && deleteStoredCopy) {
-      this.#queueCopy(async () => {
-        const targets = copies.copies().filter((row) => row.sourceId === id).map((row) => row.stored)
-        if (targets.length > 0) await copies.remove(targets)
-        this.ports.emit({ kind: 'sources-changed' })
-      })
-    }
+    if (deleteStoredCopy) this.#deleteSourceCopies(id)
     return { ok: true, value: { removedRunCount: removal.removedRunIds.length, freedBytes } }
   }
 
@@ -1385,7 +1426,7 @@ export class ReaderService {
     }
     // Read the share from here, as the app did before the WSL reader; the launch left these folders closed.
     const fromHere = async (): Promise<ScanUpdate> => {
-      await Promise.all(group.map((s) => this.ports.sources.openFolder(s.rootPath, s.runner).catch(() => undefined)))
+      await Promise.all(group.map((s) => this.#openWslSource(s.id)))
       return inApp(group)
     }
     const stop = (): void => {
@@ -1459,6 +1500,7 @@ export class ReaderService {
     this.#setConfig(mapEntries(this.#config, (e) => (ids.has(e.id) ? { ...e, lastScannedAt: at } : e)))
     await this.#writeConfig().catch(() => undefined)
     this.ports.emit({ kind: 'sources-changed' })
+    this.#reconcileStoragePolicy()
     this.#copyEligible()
   }
 
