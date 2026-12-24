@@ -77,7 +77,7 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import type { GalaxySlot } from './galaxy-layout.js'
 import { galaxyRadius, placeGalaxies, runsOfRadius } from './galaxy-layout.js'
 import type { AgyHistory, AgySummaryRow } from './agy-head.js'
-import { agyFoldersOf, agyHistoryFolders, agyLogPathOf, agySummariesById, readAgyHead } from './agy-head.js'
+import { agyFoldersOf, agyHistoryFolders, agyLogPathOf, agyRootOf, agySummariesById, readAgyHead } from './agy-head.js'
 import { agyRunOf, agySessionFile } from './assemble/agy.js'
 import { claudeSessionFile } from './assemble/claude.js'
 import { codexRunOf, codexSessionFile } from './assemble/codex.js'
@@ -94,7 +94,7 @@ import { parseAgyLine } from './events/agy.js'
 import { parseClaudeLine } from './events/claude.js'
 import { parseCodexLine } from './events/codex.js'
 import type { NamedFolders } from './events/folders.js'
-import { FolderTally } from './events/folders.js'
+import { FolderTally, foldersOfText } from './events/folders.js'
 import type { DirEntry, FileAccess, FileStat } from './file-access.js'
 import { readLines } from './file-access.js'
 import { readLineRanges } from './line-ranges.js'
@@ -486,6 +486,7 @@ function watchedFiles(files: FileAccess, unreached: Set<AbsPath>): FileAccess {
 
 class Discovery {
   readonly found = new Map<AbsPath, Found>()
+  readonly sidecars = new Map<AbsPath, RunId>()
 
   readonly files: FileAccess
   readonly source: Source
@@ -523,6 +524,12 @@ class Discovery {
   }
 
   add(relative: string): void {
+    if (relative.endsWith('.meta.json') && (this.source.runner === 'claude_code' || this.source.runner === 'mixed')) {
+      const transcript = relative.slice(0, -'.meta.json'.length) + '.jsonl'
+      const at = claudeLogPathOf(transcript)
+      if (at?.kind === 'sub-agent') this.sidecars.set(joinPath(this.source.rootPath, transcript), runIdOf('claude_code', at.session))
+      return
+    }
     const runner = runnerAt(relative, this.source.runner)
     if (runner === null) return
     const path = joinPath(this.source.rootPath, relative)
@@ -1451,7 +1458,7 @@ const rescanPending = (entry: ScanIndexEntry): ScanIndexEntry => ({
 })
 
 /** A `LogFile` rebuilt from an entry's fingerprint when the snapshot's `files` lacks it. */
-const logOfFingerprint = (fp: FileFingerprint, entry: ScanIndexEntry): LogFile => ({
+const logOfFingerprint = (fp: FileFingerprint, entry: Pick<ScanIndexEntry, 'sourceId' | 'runner' | 'rootFilePath' | 'endedAt'>): LogFile => ({
   path: fp.path,
   sourceId: entry.sourceId,
   runner: entry.runner,
@@ -1688,6 +1695,23 @@ class SourceScan {
         if (rootPath !== undefined && entries.has(plan.run)) await this.#holdBack(rootPath)
       }
     }
+    await this.#orphanMeta(discovery)
+    if (this.#agyRead !== null) {
+      const { rows } = await this.#agyRead
+      // Summary rows can outlive transcripts or be published before them.
+      for (const row of rows.values()) {
+        if (row.parentConversationId === '' && row.nestingDepth === 0) continue
+        const relative = `brain/${row.conversationId}/.system_generated/logs/transcript_full.jsonl`
+        const agy = agyLogPathOf(relative)
+        if (agy === null) continue
+        const path = joinPath(this.source.rootPath, relative)
+        if (this.#stats.has(path)) continue
+        // A complete chain can name a pruned run. Only observed access failures or
+        // summary evidence that could affect a live run need to hold anything back.
+        const root = agyRootOf(rows, agy.session)
+        if (root === null || entries.get(runIdOf('agy', root))?.sourceId === this.source.id) this.#unreadable.add(path)
+      }
+    }
     for (const path of this.#unreadable) await this.#holdBack(path)
     this.#emit(true)
     // A root can be reachable again at the final stat even though discovery missed its logs.
@@ -1711,6 +1735,39 @@ class SourceScan {
     }
   }
 
+  /** Refresh separately from transcript folders so removing a leftover sidecar clears its exclusion. */
+  async #orphanMeta(discovery: Discovery): Promise<void> {
+    if (this.source.runner !== 'claude_code' && this.source.runner !== 'mixed') return
+    const byRun = new Map<RunId, NonNullable<LogFile['orphanMeta']>[number][]>()
+    for (const [transcript, run] of discovery.sidecars) {
+      if (this.#stats.has(transcript)) continue
+      this.#signal?.throwIfAborted()
+      const path = claudeMetaPathOf(transcript)
+      let meta: NonNullable<LogFile['orphanMeta']>[number] = { path, cwds: [], unread: true }
+      try {
+        const info = await this.files.stat(path)
+        if (info !== null && !info.isDirectory) {
+          const bytes = await this.files.readRange(path, 0, info.sizeBytes)
+          if (bytes.length === info.sizeBytes) meta = {
+            path, ...foldersOfText(new TextDecoder().decode(bytes)),
+            sizeBytes: info.sizeBytes, mtimeMs: info.mtimeMs, copyDigest: bytesToHex(sha256(bytes)),
+          }
+        }
+      } catch (thrown) {
+        if (!(thrown instanceof FileAccessError)) throw thrown
+        this.#problem(path, { kind: 'unreadable', reason: thrown.reason })
+      }
+      const held = byRun.get(run) ?? []
+      held.push(meta)
+      byRun.set(run, held)
+    }
+    for (const state of this.index._files.values()) {
+      if (!state.isRoot || state.run === null || state.log.sourceId !== this.source.id || state.log.runner !== 'claude_code') continue
+      const orphanMeta = byRun.get(state.run)
+      if (orphanMeta !== undefined || state.log.orphanMeta !== undefined) state.log = { ...state.log, orphanMeta: orphanMeta ?? [] }
+    }
+  }
+
   #cannotRead(path: AbsPath, reason: FileAccessReason): void {
     this.#unreadable.add(path)
     this.#problem(path, { kind: 'unreadable', reason })
@@ -1724,25 +1781,30 @@ class SourceScan {
   async #holdBack(path: AbsPath): Promise<void> {
     const files = this.index._files
     const state = files.get(path)
+    const relative = path.slice(this.source.rootPath.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
+    const agy = (this.source.runner === 'agy' || this.source.runner === 'mixed') && /^brain(?:\/|$)/.test(relative)
+    const run = agy || state === undefined ? await this.#runOfPath(relative) : state.run
+    const entry = run === null ? undefined : this.index._entries.get(run)
+    const unresolved = agy && (entry?.sourceId !== this.source.id || (state !== undefined && state.run !== run))
+    const unread = { hasUnreadCwd: true, ...(unresolved ? { hasUnresolvedAgyLineage: true } : {}) }
     if (state !== undefined) {
-      state.log = { ...state.log, mtimeMs: UNREAD_MTIME, hasUnreadCwd: true }
+      state.log = { ...state.log, ...unread, mtimeMs: UNREAD_MTIME }
       return
     }
-    const run = await this.#runOfPath(path)
-    const entry = run === null ? undefined : this.index._entries.get(run)
-    if (run === null || entry === undefined) return
-    const log = logOfFingerprint({ path, sizeBytes: 0, mtimeMs: UNREAD_MTIME, byteOffset: 0 }, entry)
-    files.set(path, { log: { ...log, sourceId: this.source.id, hasUnreadCwd: true, cachedAt: this.options.now }, run, isRoot: false, indexed: false })
+    if (entry === undefined && !unresolved) return
+    const log = logOfFingerprint({
+      path, sizeBytes: this.#stats.get(path)?.sizeBytes ?? 0, mtimeMs: UNREAD_MTIME, byteOffset: 0,
+    }, entry ?? { sourceId: this.source.id, runner: 'agy', rootFilePath: path, endedAt: this.options.now })
+    files.set(path, { log: { ...log, sourceId: this.source.id, cachedAt: this.options.now, ...unread }, run, isRoot: false, indexed: false })
   }
 
-  /** The run of a log, or of a folder of sub-agent logs, by its path alone; `null` when the path does not say. */
-  async #runOfPath(path: AbsPath): Promise<RunId | null> {
-    const relative = path.slice(this.source.rootPath.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
+  /** The run of a log, or of a folder of sub-agent logs, by its path alone; null when the path does not say. */
+  async #runOfPath(relative: string): Promise<RunId | null> {
     const conversation = /^brain\/([^/]+)/.exec(relative)?.[1]
     const agy = conversation === undefined ? undefined : agyLogPathOf(`brain/${conversation}/.system_generated/logs/transcript_full.jsonl`)?.session
     if (agy !== undefined && (this.source.runner === 'agy' || this.source.runner === 'mixed')) {
       const { rows } = await this.#agy()
-      const session = agyRunOf({ head: readAgyHead(rows.get(agy) ?? null, [], agy, null, rows) })
+      const session = agyRootOf(rows, agy)
       return session === null ? null : runIdOf('agy', session)
     }
     for (const log of [relative, `${relative}/agent-x.jsonl`, `${relative}/subagents/agent-x.jsonl`]) {

@@ -44,6 +44,17 @@ export interface LogFile {
   readonly cwds: readonly AbsPath[]
   /** The session names a folder `cwds` lacks, because it could not be read: never-copy holds the run back. */
   readonly hasUnreadCwd: boolean
+  /** An unreadable Antigravity path that could belong to any run in its source. */
+  readonly hasUnresolvedAgyLineage?: boolean
+  /** Copy exclusions from Claude sub-agent metadata left behind after its transcript vanished. */
+  readonly orphanMeta?: readonly {
+    readonly path: AbsPath
+    readonly cwds: readonly AbsPath[]
+    readonly unread: boolean
+    readonly sizeBytes?: number
+    readonly mtimeMs?: Instant
+    readonly copyDigest?: string
+  }[]
   /** Bytes of the `agent-<id>.meta.json` beside a Claude Code sub-agent file; 0 where there is none. */
   readonly metaBytes: number
   /** Scan-time mtime of that sidecar; null where there is none. */

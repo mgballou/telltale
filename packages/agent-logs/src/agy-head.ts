@@ -83,17 +83,17 @@ export const agySummariesById = (
   rows: readonly AgySummaryRow[],
 ): ReadonlyMap<string, AgySummaryRow> => new Map(rows.map((row) => [row.conversationId, row]))
 
-/**
- * The top-level session of the run `id` belongs to: up its row's parents to a session whose row
- * names none, or that has no row. `null` for parents that go round in a circle.
- */
-function agyRootOf(rows: ReadonlyMap<string, AgySummaryRow>, id: SessionId): SessionId | null {
+/** The root explicitly named by a complete, acyclic chain of summary rows. */
+export function agyRootOf(rows: ReadonlyMap<string, AgySummaryRow>, id: SessionId): SessionId | null {
   const seen = new Set<string>()
   let at = id
   while (!seen.has(at)) {
     seen.add(at)
-    const parent = sessionIdOrNull(rows.get(at)?.parentConversationId)
-    if (parent === null) return at
+    const row = rows.get(at)
+    if (row === undefined) return null
+    if (row.parentConversationId === '') return row.nestingDepth === 0 ? at : null
+    const parent = sessionIdOrNull(row.parentConversationId)
+    if (parent === null) return null
     at = parent
   }
   return null
