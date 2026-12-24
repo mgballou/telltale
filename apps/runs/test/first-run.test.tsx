@@ -81,7 +81,7 @@ function launch(profile: 'no-sources' | 'empty-folder' | 'fixture', holdRefresh 
   })
   render(<App reader={{ client, onNote: () => () => undefined }} />)
   return {
-    async finishScan() {
+    finishScan: async () => {
       release()
       await service.idle()
     },
@@ -114,7 +114,10 @@ it('keeps the loading dash until the first runs land', async () => {
   expect(screen.queryByText('No runs match active filters')).toBeNull()
   expect(screen.getByTestId('rail-cost').textContent).toBe('—')
   expect(screen.getByTestId('strip-caption').textContent).toBe('')
-  await act(() => { releaseView() })
+  await act(() => {
+    releaseView()
+    return Promise.resolve()
+  })
   expect(screen.getByTestId('galaxy-canvas').getAttribute('aria-label')).toMatch(/[1-9]\d* runs/)
   expect(screen.queryByText('Scanning logs…')).toBeNull()
 })
@@ -124,7 +127,10 @@ it('shows the empty state after a completed scan returns no runs', async () => {
   await screen.findByText('Scanning logs…')
   await act(finishScan)
   expect(screen.getByTestId('rail-cost').textContent).toBe('—')
-  await act(() => { releaseView() })
+  await act(() => {
+    releaseView()
+    return Promise.resolve()
+  })
   await screen.findByText('No runs match active filters')
   expect(screen.getByTestId('rail-cost').textContent).toBe('$0.00')
 })

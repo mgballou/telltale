@@ -488,7 +488,7 @@ describe('the app with the WSL reader', () => {
     const { root, roots } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
     const host = services(() => Promise.resolve(defaultsOf(root, roots)), disk, inProcessWsl(join(root, 'wsl-index.json')))
-    let announce = (_folders: readonly SourceFolder[]): void => undefined
+    let announce: (folders: readonly SourceFolder[]) => void = () => undefined
     let release = (): void => undefined
     let opening = (): void => undefined
     const gate = new Promise<void>((resolve) => { release = resolve })
@@ -537,7 +537,7 @@ describe('the app with the WSL reader', () => {
         ? Promise.reject(new Error(NO_WSL_READER))
         : Promise.resolve({ code: NO_NODE_EXIT, last: null, stderr: '', elapsedMs: 0 }),
     })
-    let announce = (_folders: readonly SourceFolder[]): void => undefined
+    let announce: (folders: readonly SourceFolder[]) => void = () => undefined
     const h = launch({
       ...host,
       onSources: (handler) => {
