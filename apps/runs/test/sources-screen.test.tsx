@@ -317,7 +317,7 @@ describe('the Sources screen', () => {
     await flush()
     expect(s.calls).toContainEqual({
       name: 'setStoragePolicy',
-      params: { keepCopy: false, excludePatterns: ['private/**'], purgeStoredCopy: false },
+      params: { keepCopy: false, excludePatterns: ['private/**'], purgeStoredCopy: false, previewed: { matchCount: 2, matchBytes: 48_200 } },
     })
   })
 
@@ -553,7 +553,7 @@ describe('the storage panel saves only the list it previewed', () => {
     expect(writes(s)).toEqual([])
     await userEvent.click(within(dialog).getByRole('button', { name: 'Delete copies and save' }))
     await flush()
-    expect(writes(s)).toEqual([{ keepCopy: false, excludePatterns: ['draft/**'], purgeStoredCopy: false }])
+    expect(writes(s)).toEqual([{ keepCopy: false, excludePatterns: ['draft/**'], purgeStoredCopy: false, previewed: { matchCount: 2, matchBytes: 48_200 } }])
   })
 
   it('writes nothing after a failed preview, by the button or by Enter', async () => {
@@ -585,7 +585,7 @@ describe('the storage panel saves only the list it previewed', () => {
     await flush()
     await userEvent.click(screen.getByRole('button', { name: SAVE_LIST }))
     await flush()
-    expect(writes(s)).toEqual([{ keepCopy: false, excludePatterns: ['quiet/**'], purgeStoredCopy: false }])
+    expect(writes(s)).toEqual([{ keepCopy: false, excludePatterns: ['quiet/**'], purgeStoredCopy: false, previewed: { matchCount: 0, matchBytes: 0 } }])
   })
 })
 
@@ -645,5 +645,109 @@ describe('the storage panel when a background copy fails', () => {
     expect(screen.getByTestId('storage-estimate').textContent).not.toContain('Copying')
     expect(screen.getByRole('checkbox', { name: /Keep a copy/ }).hasAttribute('disabled')).toBe(false)
     expect(screen.getByRole('alert').textContent).toContain('the storage disk is full')
+  })
+})
+
+describe('the storage panel when a preview goes stale', () => {
+  const COPYING = { keepCopy: true, excludePatterns: [], storedCopyBytes: 0 }
+
+  /** A reader that counts `stored` matches now, and refuses a save confirmed on another count. */
+  async function mountStale(refreshes: boolean) {
+    const s = scriptedClient([DANA_CLAUDE])
+    s.view = { ...s.view, storagePolicy: { ...s.view.storagePolicy, ...COPYING } }
+    const reader = { stored: 0, copying: false }
+    const count = () => ({ matchCount: reader.stored, matchBytes: reader.stored * 1000 })
+    const saved = s.client.setStoragePolicy
+    const client: ReaderClient = {
+      ...s.client,
+      previewStoragePolicy: () => Promise.resolve({ ok: true, value: count(), meta: META }),
+      setStoragePolicy: (params) => {
+        if (reader.copying) return Promise.resolve({ ok: false, error: { kind: 'copy-running' } })
+        if (params.previewed?.matchCount !== reader.stored) return Promise.resolve({ ok: false, error: { kind: 'preview-stale', current: count() } })
+        return saved(params)
+      },
+    }
+    render(<SourcesScreen client={client} clock={() => NOW} />)
+    await flush()
+    act(() => { s.emit({ kind: 'copy-progress', bytesDone: 0, bytesTotal: 2000 }) })
+    await userEvent.type(screen.getByRole('textbox', { name: NEVER }), 'draft/**')
+    await flush()
+    if (refreshes) reader.stored = 2
+    act(() => { s.emit({ kind: 'sources-changed' }) })
+    await flush()
+    return { s, reader }
+  }
+
+  it('asks before deleting when a copy lands after the pattern was previewed', async () => {
+    const { s } = await mountStale(true)
+    expect(screen.getByTestId('storage-preview').textContent).toContain('2 files')
+    await userEvent.click(screen.getByRole('button', { name: SAVE_LIST }))
+    await flush()
+    expect(writes(s)).toEqual([])
+    expect(screen.getByRole('dialog', { name: 'Delete matching stored copies?' }).textContent).toContain('2 files')
+  })
+
+  it('opens the dialog with the reader’s new count when it refuses a save, then saves on that count', async () => {
+    const { s, reader } = await mountStale(false)
+    reader.stored = 3 // The panel has heard nothing of these.
+    await userEvent.click(screen.getByRole('button', { name: SAVE_LIST }))
+    await flush()
+    expect(writes(s)).toEqual([])
+    const dialog = screen.getByRole('dialog', { name: 'Delete matching stored copies?' })
+    expect(dialog.textContent).toContain('3 files')
+
+    reader.stored = 4 // And one more while the dialog is open.
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete copies and save' }))
+    await flush()
+    expect(writes(s)).toEqual([])
+    expect(screen.getByRole('dialog').textContent).toContain('4 files')
+    expect(screen.getByRole('dialog').textContent).toContain('The stored copies changed. This is the new count.')
+
+    await userEvent.click(screen.getByRole('button', { name: 'Delete copies and save' }))
+    await flush()
+    expect(writes(s)).toEqual([
+      { keepCopy: true, excludePatterns: ['draft/**'], purgeStoredCopy: false, previewed: { matchCount: 4, matchBytes: 4000 } },
+    ])
+  })
+
+  it('says to wait when the reader refuses a save because a copy is running', async () => {
+    const { s, reader } = await mountStale(false)
+    reader.copying = true
+    await userEvent.click(screen.getByRole('button', { name: SAVE_LIST }))
+    await flush()
+    expect(writes(s)).toEqual([])
+    expect(screen.getByRole('alert').textContent).toBe('App storage is being updated. Save again when it finishes.')
+  })
+
+  it('drops a preview that answers after its list was saved', async () => {
+    const s = scriptedClient([DANA_CLAUDE])
+    const value = { matchCount: 2, matchBytes: 2000 }
+    const late: (() => void)[] = []
+    let hold = false
+    const saved = s.client.setStoragePolicy
+    const client: ReaderClient = {
+      ...s.client,
+      previewStoragePolicy: async () => {
+        if (hold) await new Promise<void>((resolve) => { late.push(resolve) })
+        return { ok: true, value, meta: META }
+      },
+      setStoragePolicy: async (params) => {
+        const reply = await saved(params)
+        s.emit({ kind: 'sources-changed' }) // The reader sends this before its reply.
+        return reply
+      },
+    }
+    render(<SourcesScreen client={client} clock={() => NOW} />)
+    await flush()
+    await userEvent.type(screen.getByRole('textbox', { name: NEVER }), 'draft/**')
+    await flush()
+    await userEvent.click(screen.getByRole('button', { name: SAVE_LIST }))
+    hold = true
+    await userEvent.click(screen.getByRole('button', { name: 'Delete copies and save' }))
+    await flush()
+    expect(late.length).toBeGreaterThan(0)
+    await act(async () => { for (const answer of late) answer(); await Promise.resolve() })
+    await flush()
+    expect(screen.queryByTestId('storage-preview')).toBeNull()
   })
 })

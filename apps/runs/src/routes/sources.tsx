@@ -42,6 +42,10 @@ export function errorText(error: ApiError, sources: readonly Source[]): string {
       return `That folder overlaps ${error.path}, which is already a source (${labelOf(error.sourceId)}).`
     case 'source-unreadable':
       return error.reason === 'not-found' ? `${error.path} was not found.` : `Runs cannot read ${error.path} (${error.reason}).`
+    case 'copy-running':
+      return 'App storage is being updated. Save again when it finishes.'
+    case 'preview-stale':
+      return 'The stored copies changed. Save again.'
     case 'scan-running':
       return 'A scan is reading that folder. Try again when it finishes.'
     case 'cancelled':
@@ -347,6 +351,7 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
         storedCopyBytes={view?.storagePolicy.storedCopyBytes ?? 0}
         copyProgress={copyProgress}
         copyError={copyError}
+        revision={refreshKey}
         onSaved={() => {
           setCopyError(null)
           refresh()

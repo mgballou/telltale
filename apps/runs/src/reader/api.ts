@@ -393,6 +393,8 @@ export interface StoragePolicyRequest {
   readonly excludePatterns: readonly string[]
   /** Required when keepCopy goes from true to false: delete what is stored, or keep it and stop adding. */
   readonly purgeStoredCopy: boolean
+  /** The preview the person saw for `excludePatterns`. The save is refused if it no longer holds; left out, nothing is checked. */
+  readonly previewed?: StoragePolicyPreview
 }
 /** A non-destructive count of the stored copies a proposed never-copy list will remove. */
 export interface StoragePolicyPreviewRequest { readonly excludePatterns: readonly string[] }
@@ -431,5 +433,7 @@ export type ApiError =
   | { readonly kind: 'scan-running'; readonly scanId: ScanId }
   | { readonly kind: 'stale-cursor'; readonly runId: RunId }
   | { readonly kind: 'storage-failed'; readonly why: string }
+  | { readonly kind: 'preview-stale'; readonly current: StoragePolicyPreview }  // `previewed` no longer matches; nothing was saved
+  | { readonly kind: 'copy-running' }              // `previewed` cannot be checked while copies change; nothing was saved
   | { readonly kind: 'cancelled' }
   | { readonly kind: 'internal'; readonly why: string }

@@ -681,6 +681,52 @@ describe('the source calls', () => {
     expect((await rows()).filter((row) => row.complete)).toHaveLength(saved.length)
   })
 
+  it('refuses a never-copy save whose preview is out of date, and one made while a copy runs', async () => {
+    const { defaults, root } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const base = nodeStorageDisk()
+    let started = (): void => undefined
+    let release = (): void => undefined
+    const copying = new Promise<void>((resolve) => { started = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const storageDisk: StorageDisk = {
+      ...base,
+      append: async (path, bytes) => {
+        started()
+        await gate
+        await base.append(path, bytes)
+      },
+    }
+    const store = await CopyStore.open(storageDisk, absPath(join(root, 'storage')))
+    const h = launch(services(defaults, disk), () => Promise.resolve(store))
+    await h.service.idle()
+    const excludePatterns = ['*.jsonl']
+    const before = await h.client.previewStoragePolicy({ excludePatterns })
+    if (!before.ok) throw new Error(JSON.stringify(before.error))
+    expect(before.value).toEqual({ matchCount: 0, matchBytes: 0 })
+
+    expect(await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).toMatchObject({ ok: true })
+    await copying
+    const save = { keepCopy: true, excludePatterns, purgeStoredCopy: false }
+    expect(await h.client.setStoragePolicy({ ...save, previewed: before.value })).toEqual({ ok: false, error: { kind: 'copy-running' } })
+    release()
+    await h.service.idle()
+    const stored = store.copies()
+    expect(stored.length).toBeGreaterThan(0)
+
+    const current = await h.client.previewStoragePolicy({ excludePatterns })
+    if (!current.ok) throw new Error(JSON.stringify(current.error))
+    expect(current.value.matchCount).toBeGreaterThan(0)
+    expect(await h.client.setStoragePolicy({ ...save, previewed: before.value })).toEqual({ ok: false, error: { kind: 'preview-stale', current: current.value } })
+    await h.service.idle()
+    expect(store.copies()).toEqual(stored)
+    expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { storagePolicy: { excludePatterns: [] } } })
+
+    expect(await h.client.setStoragePolicy({ ...save, previewed: current.value })).toMatchObject({ ok: true, value: { excludePatterns } })
+    await h.service.idle()
+    expect(store.matching(excludePatterns).stored).toEqual([])
+  })
+
   it('retries an acknowledged purge after the storage disk recovers and the profile reopens', async () => {
     const { defaults, root } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }

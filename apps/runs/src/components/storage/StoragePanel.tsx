@@ -6,7 +6,7 @@ import { Checkbox } from '@/components/primitives/checkbox'
 import { Input } from '@/components/primitives/input'
 import { Modal } from '@/components/primitives/modal'
 
-import type { ReaderClient, StoragePolicyPreview } from '../../reader/api'
+import type { ApiError, ReaderClient, StoragePolicyPreview } from '../../reader/api'
 import { formatBytes } from '../SourcesTable'
 
 export interface StoragePanelProps {
@@ -18,6 +18,8 @@ export interface StoragePanelProps {
   readonly copyProgress: { readonly bytesDone: number; readonly bytesTotal: number } | null
   /** Why the last background copy failed, or null. */
   readonly copyError: string | null
+  /** Changes whenever the stored copies may have. An unsaved list is then previewed again. */
+  readonly revision: number
   readonly onSaved: () => void
 }
 
@@ -30,6 +32,12 @@ interface PreviewedList {
 const withInput = (patterns: readonly string[], input: string): readonly string[] =>
   input.trim() === '' ? patterns : [...patterns, input.trim()]
 
+const saveError = (error: ApiError): string => {
+  if (error.kind === 'storage-failed' || error.kind === 'internal') return error.why
+  if (error.kind === 'copy-running') return 'App storage is being updated. Save again when it finishes.'
+  return 'Could not save the storage policy.'
+}
+
 const exactByteAmount = (bytes: number): string => `${bytes.toLocaleString('en-US')} B (${formatBytes(bytes)})`
 
 export function StoragePanel({
@@ -40,6 +48,7 @@ export function StoragePanel({
   storedCopyBytes,
   copyProgress,
   copyError,
+  revision,
   onSaved,
 }: StoragePanelProps) {
   const [draftKeepCopy, setDraftKeepCopy] = useState(keepCopy)
@@ -50,6 +59,8 @@ export function StoragePanel({
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [confirmingPattern, setConfirmingPattern] = useState(false)
+  /** The reader refused the count in the dialog, which now shows a newer one. */
+  const [recounted, setRecounted] = useState(false)
   const [confirmingDisable, setConfirmingDisable] = useState(false)
   const previewSequence = useRef(0)
   const savedPatternKey = excludePatterns.join('\0')
@@ -71,9 +82,12 @@ export function StoragePanel({
     setDraftPatterns(savedPatternKey === '' ? [] : savedPatternKey.split('\0'))
     setPatternInput('')
     setPreview(null)
+    // A preview still on its way was asked for the list before this one.
+    previewSequence.current += 1
+    setPreviewing(false)
   }, [savedPatternKey])
 
-  const askPreview = async (next: readonly string[]): Promise<void> => {
+  const askPreview = async (next: readonly string[], quiet = false): Promise<void> => {
     const result = checkExcludePatterns(next)
     const sequence = ++previewSequence.current
     if (!result.ok || next.some((pattern) => pattern.includes('\0')) || client === null) {
@@ -86,7 +100,7 @@ export function StoragePanel({
       setPreviewing(false)
       return
     }
-    setPreviewing(true)
+    if (!quiet) setPreviewing(true)
     const reply = await client.previewStoragePolicy({ excludePatterns: result.patterns })
     if (sequence !== previewSequence.current) return
     setPreviewing(false)
@@ -95,21 +109,52 @@ export function StoragePanel({
       setError(null)
     } else {
       setPreview(null)
+      setConfirmingPattern(false)
       setError(reply.error.kind === 'cancelled' ? null : reply.error.kind === 'storage-failed' || reply.error.kind === 'internal' ? reply.error.why : 'Could not preview this never-copy pattern.')
     }
   }
 
-  const save = async (purgeStoredCopy: boolean, patternsToSave: readonly string[]): Promise<void> => {
+  // A copy, a delete or a scan can change what the unsaved list matches. The old count stays up
+  // until the new one arrives; the reader refuses a save made on it.
+  useEffect(() => {
+    if (changedPatterns) void askPreview(candidatePatterns, true)
+  }, [revision])
+
+  const savePatterns = async (list: PreviewedList): Promise<void> => {
     if (client === null || busy) return
     setSaving(true)
     setError(null)
-    const reply = await client.setStoragePolicy({ keepCopy: draftKeepCopy, excludePatterns: patternsToSave, purgeStoredCopy })
+    const reply = await client.setStoragePolicy({ keepCopy: draftKeepCopy, excludePatterns: list.patterns, purgeStoredCopy: false, previewed: list.value })
     setSaving(false)
-    if (!reply.ok) {
-      setError(reply.error.kind === 'storage-failed' || reply.error.kind === 'internal' ? reply.error.why : 'Could not save the storage policy.')
+    if (!reply.ok && reply.error.kind === 'preview-stale') {
+      const { current } = reply.error
+      previewSequence.current += 1
+      setPreviewing(false)
+      setPreview({ patterns: list.patterns, value: current })
+      setRecounted(true)
+      setConfirmingPattern(current.matchCount > 0)
+      if (current.matchCount === 0) setError('The stored copies changed. Save again.')
       return
     }
     setConfirmingPattern(false)
+    if (!reply.ok) {
+      setError(saveError(reply.error))
+      return
+    }
+    setPreview(null)
+    onSaved()
+  }
+
+  const stopKeeping = async (purgeStoredCopy: boolean): Promise<void> => {
+    if (client === null || busy) return
+    setSaving(true)
+    setError(null)
+    const reply = await client.setStoragePolicy({ keepCopy: draftKeepCopy, excludePatterns, purgeStoredCopy })
+    setSaving(false)
+    if (!reply.ok) {
+      setError(saveError(reply.error))
+      return
+    }
     setConfirmingDisable(false)
     setPreview(null)
     onSaved()
@@ -130,7 +175,7 @@ export function StoragePanel({
       setSaving(false)
       if (!reply.ok) {
         setDraftKeepCopy(keepCopy)
-        setError(reply.error.kind === 'storage-failed' || reply.error.kind === 'internal' ? reply.error.why : 'Could not save the storage policy.')
+        setError(saveError(reply.error))
         return
       }
       onSaved()
@@ -139,8 +184,9 @@ export function StoragePanel({
 
   const commitPatterns = (): void => {
     if (client === null || previewed === null || busy || previewing) return
+    setRecounted(false)
     if (previewed.value.matchCount > 0) setConfirmingPattern(true)
-    else void save(false, previewed.patterns)
+    else void savePatterns(previewed)
   }
 
   const cancelDisable = (): void => {
@@ -248,13 +294,14 @@ export function StoragePanel({
         footer={
           <>
             <Button variant="ghost" onClick={() => { setConfirmingPattern(false) }}>Cancel</Button>
-            <Button variant="danger" disabled={busy || preview === null} loading={saving} onClick={() => { if (preview !== null) void save(false, preview.patterns) }}>Delete copies and save</Button>
+            <Button variant="danger" disabled={busy || preview === null} loading={saving} onClick={() => { if (preview !== null) void savePatterns(preview) }}>Delete copies and save</Button>
           </>
         }
       >
         <p className="px-[var(--rx-space-lg)] pb-[var(--rx-space-lg)] font-mono text-data text-rx-fg">
           {preview?.value.matchCount.toLocaleString('en-US') ?? 0} files · {exactByteAmount(preview?.value.matchBytes ?? 0)} would be deleted.
         </p>
+        {recounted ? <p className="px-[var(--rx-space-lg)] pb-[var(--rx-space-lg)] text-micro text-rx-dim" role="status">The stored copies changed. This is the new count.</p> : null}
       </Modal>
 
       <Modal
@@ -266,8 +313,8 @@ export function StoragePanel({
         footer={
           <>
             <Button variant="ghost" onClick={cancelDisable}>Keep copy enabled</Button>
-            <Button variant="default" disabled={busy} loading={saving} onClick={() => void save(false, excludePatterns)}>Keep existing copies</Button>
-            <Button variant="danger" disabled={busy} onClick={() => void save(true, excludePatterns)}>Delete stored copies</Button>
+            <Button variant="default" disabled={busy} loading={saving} onClick={() => void stopKeeping(false)}>Keep existing copies</Button>
+            <Button variant="danger" disabled={busy} onClick={() => void stopKeeping(true)}>Delete stored copies</Button>
           </>
         }
       >
