@@ -97,21 +97,39 @@ describe('record-perf paging and step detail', () => {
   const call = (name: string, ok: boolean, ms = 20): Record<string, unknown> => ({ call: name, ok, ms })
   const budgets = { getRecordSteps: 100, getStepDetail: 100 } as const
 
+  it('fails when every paging reply failed, though step detail succeeded', () => {
+    const { misses } = apiMisses([call('getRecordSteps', false), call('getRecordSteps', false), call('getStepDetail', true)], budgets, 2533)
+    expect(misses).toEqual(['getRecordSteps had no successful reply (2 failed)'])
+  })
+
+  it.each([1001, 2533])('requires paging for a run with %i steps', (steps) => {
+    const { misses, lines } = apiMisses([call('getStepDetail', true)], budgets, steps)
+    expect(misses).toEqual(['getRecordSteps had no successful reply (0 failed)'])
+    expect(lines).toContainEqual(['getRecordSteps', 'no successful reply (0 failed)'])
+  })
+
+  it.each(['getRecordSteps', 'getStepDetail'])('counts failed %s replies even with a fast success', (name) => {
+    const failures = Array.from({ length: 39 }, () => call(name, false))
+    const { misses, lines } = apiMisses([...failures, call('getRecordSteps', true), call('getStepDetail', true)], budgets, 2533)
+    expect(misses).toEqual([name + ' had 39 failed replies'])
+    expect(lines).toContainEqual([name, expect.stringContaining('1 successful, 39 failed, p95 20.0 ms')])
+  })
+
   it('fails when every step detail reply failed, though a paging reply succeeded', () => {
-    const { misses } = apiMisses([call('getRecordSteps', true), call('getStepDetail', false), call('getStepDetail', false)], budgets)
+    const { misses } = apiMisses([call('getRecordSteps', true), call('getStepDetail', false), call('getStepDetail', false)], budgets, 2533)
     expect(misses).toEqual(['getStepDetail had no successful reply (2 failed)'])
   })
 
   it('fails when the step table actions made no step detail call at all', () => {
-    expect(apiMisses([call('getRecordSteps', true)], budgets).misses).toEqual(['getStepDetail had no successful reply (0 failed)'])
+    expect(apiMisses([call('getRecordSteps', true)], budgets, 2533).misses).toEqual(['getStepDetail had no successful reply (0 failed)'])
   })
 
   it('lets a first page that held every row skip paging', () => {
-    expect(apiMisses([call('getStepDetail', true)], budgets).misses).toEqual([])
+    expect(apiMisses([call('getStepDetail', true)], budgets, 1000).misses).toEqual([])
   })
 
   it('fails a slow p95 over the successful replies', () => {
-    const { misses } = apiMisses([call('getStepDetail', true, 150), call('getRecordSteps', true)], budgets)
+    const { misses } = apiMisses([call('getStepDetail', true, 150), call('getRecordSteps', true)], budgets, 2533)
     expect(misses).toEqual(['getStepDetail p95 150 ms (budget 100)'])
   })
 })

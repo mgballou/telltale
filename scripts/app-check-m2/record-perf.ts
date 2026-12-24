@@ -194,14 +194,14 @@ export function heapMisses(heap: number | null, budget: number): string[] {
   return heap > budget ? [`reader worker heap ${mb(heap)} (budget ${(budget / 1e6).toLocaleString('en-US')} MB)`] : []
 }
 
-/**
- * The reply-time lines and budget misses for the paging and step-detail calls. Paging may make no
- * call, since a first page can hold every row; the step table actions always open a step, so
- * `getStepDetail` with no successful reply is a miss.
- */
+// Match FIRST_PAGE_STEPS in apps/runs/src/reader/record-view.ts.
+const FIRST_PAGE_STEPS = 1000
+
+/** Time successful replies only. Any failed reply or missing required call misses the budget. */
 export function apiMisses(
   got: readonly Record<string, unknown>[],
   budgets: { readonly getRecordSteps: number; readonly getStepDetail: number },
+  steps: number,
 ): { readonly lines: readonly (readonly [string, string])[]; readonly misses: string[] } {
   const lines: [string, string][] = []
   const misses: string[] = []
@@ -209,15 +209,20 @@ export function apiMisses(
     const budget = budgets[call]
     const ofCall = got.filter((c) => c['call'] === call)
     const times = ofCall.filter((c) => c['ok'] === true).map((c) => num(c['ms']))
-    if (times.length === 0) {
-      if (call === 'getStepDetail') {
-        lines.push([call, `no successful reply (${String(ofCall.length)} failed)`])
-        misses.push(`${call} had no successful reply (${String(ofCall.length)} failed)`)
-      } else lines.push([call, ofCall.length === 0 ? 'no call: the first page held every row' : `no successful reply (${String(ofCall.length)} failed)`])
+    if (call === 'getRecordSteps' && ofCall.length === 0 && steps <= FIRST_PAGE_STEPS) {
+      lines.push([call, 'no call: the first page held every row'])
       continue
     }
+    const failed = ofCall.length - times.length
+    if (times.length === 0) {
+      const reason = `no successful reply (${String(failed)} failed)`
+      lines.push([call, reason])
+      misses.push(`${call} had ${reason}`)
+      continue
+    }
+    if (failed > 0) misses.push(`${call} had ${String(failed)} failed ${failed === 1 ? 'reply' : 'replies'}`)
     const p95 = percentile(times, 0.95)
-    lines.push([call, `${String(times.length)} calls, p95 ${p95.toFixed(1)} ms, slowest ${Math.max(...times).toFixed(1)} ms (budget ${String(budget)} ms)`])
+    lines.push([call, `${String(times.length)} successful, ${String(failed)} failed, p95 ${p95.toFixed(1)} ms, slowest ${Math.max(...times).toFixed(1)} ms (budget ${String(budget)} ms)`])
     if (p95 > budget) misses.push(`${call} p95 ${p95.toFixed(0)} ms (budget ${String(budget)})`)
   }
   return { lines, misses }
@@ -412,7 +417,7 @@ async function run(ctx: CheckContext): Promise<void> {
       await sleep(120)
     }
     const got = [...(await calls(ctx, pagesSince)).filter((c) => c['call'] === 'getRecordSteps'), ...(await calls(ctx, since)).filter((c) => c['call'] === 'getStepDetail')]
-    const api = apiMisses(got, { getRecordSteps: BUDGET.stepsP95Ms, getStepDetail: BUDGET.detailP95Ms })
+    const api = apiMisses(got, { getRecordSteps: BUDGET.stepsP95Ms, getStepDetail: BUDGET.detailP95Ms }, busiest.steps)
     for (const [call, line] of api.lines) ctx.info(call, line)
     misses.push(...api.misses)
   })
