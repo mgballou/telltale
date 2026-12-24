@@ -22,7 +22,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import type { ReaderClient, ReaderEvent, SourcesView } from '../src/reader/api'
 import type { Port, ReaderHostServices, SourceFolder } from '../src/reader/bridge'
-import { serveBridge } from '../src/reader/bridge'
+import { serveBridge, workerBridge } from '../src/reader/bridge'
 import { readerClient } from '../src/reader/client'
 import type { ReaderNote, ReaderService, WslReaderPort } from '../src/reader/service'
 import type { DefaultRoot } from '../src/reader/sources'
@@ -31,7 +31,7 @@ import { runReaderWorker } from '../src/reader/worker-main'
 import { workerTransport } from '../src/reader/worker-transport'
 import type { WslJob, WslLine } from '../src/reader/wsl-job'
 import { EXIT, lineOf } from '../src/reader/wsl-job'
-import { appFormAccess, linuxPathOf, runJob } from '../wsl-reader/reader'
+import { appFormAccess, linuxPathOf, runJob, wslHost } from '../wsl-reader/reader'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FIXTURES = resolve(HERE, '..', '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs')
@@ -129,6 +129,37 @@ describe('linuxPathOf', () => {
     expect(linuxPathOf('/home/ada/x')).toBe('/home/ada/x')
     expect(linuxPathOf('C:\\Users\\ada')).toBeNull()
     expect(linuxPathOf('\\\\server\\share\\x')).toBeNull()
+  })
+})
+
+describe('wslHost', () => {
+  it('has no Antigravity rows where there is no database, and rejects one it cannot read', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runs-wsl-agy-'))
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true })
+    })
+    expect(await wslHost().agySummaries(absPath(unc(dir)))).toEqual([])
+    writeFileSync(join(dir, 'conversation_summaries.db'), 'not a database at all, just text')
+    await expect(wslHost().agySummaries(absPath(unc(dir)))).rejects.toThrow('cannot read')
+  })
+})
+
+describe('workerBridge', () => {
+  it('passes on that the Antigravity rows could not be read, not an empty list', async () => {
+    const { port1, port2 } = new MessageChannel()
+    cleanups.push(() => {
+      port1.close()
+      port2.close()
+    })
+    let answer = (): Promise<readonly AgySummaryRow[]> => Promise.reject(new Error('locked'))
+    const services: Pick<ReaderHostServices, 'agySummaries' | 'onSources'> = { agySummaries: () => answer(), onSources: () => () => undefined }
+    serveBridge(port2, services as ReaderHostServices)
+    const { host } = workerBridge(port1)
+    port1.start()
+    port2.start()
+    await expect(host.agySummaries(absPath('/home/dev/.gemini/antigravity-cli'))).rejects.toThrow('locked')
+    answer = () => Promise.resolve(AGY_ROWS)
+    expect(await host.agySummaries(absPath('/home/dev/.gemini/antigravity-cli'))).toEqual(AGY_ROWS)
   })
 })
 

@@ -9,6 +9,7 @@
 
 import { execFile } from 'node:child_process'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
 
@@ -78,8 +79,10 @@ function nodeHost(): ScanHost & { gitCalls: number } {
       })
     },
     agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
-      const read = readAgySummaries(join(root, AGY_SUMMARIES_FILE))
-      return Promise.resolve(read.kind === 'read' ? read.rows : [])
+      const path = join(root, AGY_SUMMARIES_FILE)
+      const read = readAgySummaries(path)
+      if (read.kind === 'read') return Promise.resolve(read.rows)
+      return existsSync(path) ? Promise.reject(new Error(read.why)) : Promise.resolve([])
     },
   }
   return host

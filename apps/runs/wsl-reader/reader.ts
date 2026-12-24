@@ -9,6 +9,7 @@
 // takes the index in whole with `ScanIndex.adoptSources`.
 
 import { execFile } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
 import type { AbsPath, AgySummaryRow, FileAccess, FileProblemReport, ScanHost, ScanIndexSnapshot, ScanProgress } from 'agent-logs'
@@ -112,8 +113,10 @@ export function wslHost(): ScanHost & { readonly calls: () => number } {
     agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
       const dir = linuxPathOf(root)
       if (dir === null) return Promise.resolve([])
-      const read = readAgySummaries(join(dir, AGY_SUMMARIES_FILE))
-      return Promise.resolve(read.kind === 'read' ? read.rows : [])
+      const path = join(dir, AGY_SUMMARIES_FILE)
+      const read = readAgySummaries(path)
+      if (read.kind === 'read') return Promise.resolve(read.rows)
+      return existsSync(path) ? Promise.reject(new Error(read.why)) : Promise.resolve([])
     },
   }
 }
