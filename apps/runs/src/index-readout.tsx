@@ -45,6 +45,7 @@ function countsOf(view: IndexView) {
     runs,
     visibleRuns,
     projects: view.projectGalaxies.length,
+    centers: view.projectGalaxies.map(({ project }) => ({ id: project.id, x: project.galaxyCenter.x, y: project.galaxyCenter.y })),
     days: view.dailyStrip.length,
     stripVisible: view.dailyStrip.reduce((n, d) => n + d.visibleRuns, 0),
     // Per day, for `app-check strip`: each day's start, all its runs and the shown ones.
@@ -105,7 +106,7 @@ export function IndexReadout({ reader }: { readonly reader: StartedReader | null
       const reply = await reader.client.getIndexView(request)
       const wallMs = performance.now() - t0
       const detail = reply.ok
-        ? { range: key, i, cached: i === count, ok: true, indexVersion: reply.meta.indexVersion, elapsed: reply.meta.elapsed, wallMs, bytes: JSON.stringify(reply.value).length, ...countsOf(reply.value) }
+        ? { range: key, asOf: Number(request.asOf), i, cached: i === count, ok: true, indexVersion: reply.meta.indexVersion, elapsed: reply.meta.elapsed, wallMs, bytes: JSON.stringify(reply.value).length, ...countsOf(reply.value) }
         : { range: key, i, cached: i === count, ok: false, error: reply.error, wallMs }
       performance.mark('runs:index-reply', { detail })
       last = reply.ok ? `${key}: ${String(countsOf(reply.value).runs)} runs, ${String(countsOf(reply.value).visibleRuns)} visible` : `${key}: ${reply.error.kind}`

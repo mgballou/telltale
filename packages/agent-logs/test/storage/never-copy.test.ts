@@ -1,0 +1,493 @@
+/**
+ * Never-copy sees every folder a session names, wherever the log keeps it, and an incremental
+ * scan excludes what a cold scan excludes. Each case ends with a real copy pass into an empty
+ * store: nothing of the run may land.
+ */
+
+import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { join, relative } from 'node:path'
+
+import { afterEach, describe, expect, it } from 'vitest'
+
+import type { AgySummaryRow } from '../../src/agy-head.js'
+import { FileAccessError } from '../../src/errors.js'
+import type { FileAccess } from '../../src/file-access.js'
+import { nodeFileAccess } from '../../src/node/file-access-node.js'
+import { nodeStorageDisk } from '../../src/node/storage-disk.js'
+import type { RunId } from '../../src/primitives.js'
+import { absPath, runId } from '../../src/primitives.js'
+import type { ScanHost } from '../../src/scan-index.js'
+import { ScanIndex, scanIndexSnapshotOf } from '../../src/scan-index.js'
+import type { CopyPlan } from '../../src/storage/plan.js'
+import { copyPlanOf } from '../../src/storage/plan.js'
+import { CopyStore } from '../../src/storage/store.js'
+import { AGY_ROWS, AGY_RUN, CLAUDE_MAIN, CLIENT, CODEX_RUN, filesUnder, hostWith, MAIN_ID, NOW, REPO, SLUG, world } from './fixture.js'
+import type { World } from './fixture.js'
+
+let open: World | null = null
+afterEach(() => {
+  open?.dispose()
+  open = null
+})
+const make = (): World => (open = world())
+
+const files = nodeFileAccess()
+const PATTERNS = ['acme-client']
+const ROOT_ID = '00000000-0000-4000-8000-0000000000e1'
+const SUB_ID = '00000000-0000-4000-8000-0000000000e2'
+
+const planOf = (w: World, index: ScanIndex, patterns: readonly string[] = PATTERNS): CopyPlan =>
+  copyPlanOf(index.snapshot(), w.sources, [{ folder: 'home', path: w.home }], patterns)
+
+const ofRun = (plan: CopyPlan, run: RunId): number => plan.files.filter((f) => f.runId === run).length
+
+/** Copies `plan` and returns the stored paths that hold `id`. */
+async function landed(w: World, plan: CopyPlan, id: string): Promise<readonly string[]> {
+  await (await CopyStore.open(nodeStorageDisk(), w.storage)).copy(files, plan)
+  return filesUnder(w.storage).map((p) => relative(w.storage, p)).filter((p) => p.includes(id))
+}
+
+const rootRow = (change: Partial<AgySummaryRow>): ScanHost =>
+  hostWith(AGY_ROWS.map((row) => (row.conversationId === ROOT_ID ? { ...row, ...change } : row)))
+
+const uri = (path: string): string => `file://${path}`
+
+const writeHistory = (w: World, lines: readonly Record<string, unknown>[]): void => {
+  writeFileSync(join(w.agy, 'history.jsonl'), lines.map((line) => `${JSON.stringify({ display: 'x', ...line })}\n`).join(''))
+}
+const named = (workspace: unknown, timestamp: number, conversationId = ROOT_ID): Record<string, unknown> => ({ workspace, timestamp, conversationId })
+
+describe('an Antigravity folder that changes while the transcript does not', () => {
+  it.each([true, false])('is caught from the summary row (contents verified: %s)', async (verifyCopyContents) => {
+    const w = make()
+    const index = await w.scan()
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(2)
+    const moved = rootRow({ workspaceUris: [uri(CLIENT)] })
+
+    await w.scan(index, { host: moved, verifyCopyContents })
+    const plan = planOf(w, index)
+    expect(plan).toEqual(planOf(w, await w.scan(undefined, { host: moved })))
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(await landed(w, plan, ROOT_ID)).toEqual([])
+  })
+
+  it('is caught from history.jsonl when no summary row names the session', async () => {
+    const w = make()
+    const host = hostWith([])
+    writeHistory(w, [named(REPO, 1)])
+    const index = await w.scan(undefined, { host })
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(1)
+    writeHistory(w, [named(CLIENT, 1)])
+
+    await w.scan(index, { host })
+    const plan = planOf(w, index)
+    expect(plan).toEqual(planOf(w, await w.scan(undefined, { host })))
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(await landed(w, plan, ROOT_ID)).toEqual([])
+  })
+
+  it('moves the run to its new project, and back out of the exclusion when the row says so', async () => {
+    const w = make()
+    const index = await w.scan(undefined, { host: rootRow({ workspaceUris: [uri(CLIENT)] }) })
+    const before = index.entry(AGY_RUN)?.projectId
+    await w.scan(index)
+    expect(index.entry(AGY_RUN)?.projectId).not.toBe(before)
+    expect(index.entries()).toEqual((await w.scan()).entries().map((e) => expect.objectContaining({ runId: e.runId, projectId: e.projectId }) as unknown))
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(2)
+  })
+
+  it('follows a sub-agent whose row names another parent', async () => {
+    const w = make()
+    const other = '00000000-0000-4000-8000-0000000000e9'
+    const logs = (id: string): string => join(w.agy, 'brain', id, '.system_generated', 'logs')
+    mkdirSync(logs(other), { recursive: true })
+    writeFileSync(join(logs(other), 'transcript_full.jsonl'), readFileSync(join(logs(ROOT_ID), 'transcript_full.jsonl')))
+    const extra: AgySummaryRow = { conversationId: other, workspaceUris: [uri(CLIENT)], parentConversationId: '', nestingDepth: 0, agentName: '' }
+    const index = await w.scan(undefined, { host: hostWith([...AGY_ROWS, extra]) })
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(2)
+
+    const moved = hostWith([...AGY_ROWS.map((r) => (r.conversationId === SUB_ID ? { ...r, parentConversationId: other } : r)), extra])
+    await w.scan(index, { host: moved })
+    const plan = planOf(w, index)
+    expect(plan).toEqual(planOf(w, await w.scan(undefined, { host: moved })))
+    expect(index.entry(runId(`agy:${other}`))?.fileFingerprints).toHaveLength(2)
+    expect(index.entry(AGY_RUN)?.fileFingerprints).toHaveLength(1)
+    expect(await landed(w, plan, SUB_ID)).toEqual([])
+  })
+
+  it('keeps the run whole but copies nothing while the summaries cannot be read', async () => {
+    const w = make()
+    const index = await w.scan()
+    const entries = index.entries()
+    await w.scan(index, { host: { ...hostWith([]), agySummaries: () => Promise.reject(new Error('locked')) } })
+    expect(index.entries()).toEqual(entries)
+    const plan = planOf(w, index)
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(plan.unchecked.files).toBe(2)
+    await w.scan(index)
+    expect(index.entries().map((e) => e.projectId)).toEqual(entries.map((e) => e.projectId))
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(2)
+  })
+})
+
+describe('Antigravity summaries that come back empty', () => {
+  it.each([
+    ['a folder history lacks', uri(CLIENT)],
+    ['a folder it could not read', 'remote://box/acme'],
+  ])('do not let a run out on what history says, even as its log grows: %s', async (_name, second) => {
+    const w = make()
+    writeHistory(w, [named(REPO, 1)])
+    const index = await w.scan(undefined, { host: rootRow({ workspaceUris: [uri(REPO), second] }) })
+    // The host answers [] for a database it cannot read; twice, so the first answer sticks.
+    for (let i = 0; i < 3; i += 1) {
+      if (i > 0) appendFileSync(join(w.agy, 'brain', ROOT_ID, '.system_generated', 'logs', 'transcript_full.jsonl'), '\n')
+      await w.scan(index, { host: hostWith([]) })
+      const plan = planOf(w, index)
+      expect(ofRun(plan, AGY_RUN)).toBe(0)
+      expect(await landed(w, plan, ROOT_ID)).toEqual([])
+    }
+    await w.scan(index)
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(2)
+  })
+})
+
+describe('an Antigravity history.jsonl that is there but cannot be read', () => {
+  it('holds every session back, whatever its row says', async () => {
+    const w = make()
+    mkdirSync(join(w.agy, 'history.jsonl'))
+    const plan = planOf(w, await w.scan())
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(plan.unchecked.files).toBe(2)
+  })
+})
+
+describe('an Antigravity session with several folders', () => {
+  it.each([
+    ['last', [uri(REPO), uri(CLIENT)]],
+    ['first', [uri(CLIENT), uri(REPO)]],
+  ])('is excluded when the matched one comes %s in its row', async (_where, workspaceUris) => {
+    const w = make()
+    const plan = planOf(w, await w.scan(undefined, { host: rootRow({ workspaceUris }) }))
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(plan.excluded.files).toBeGreaterThanOrEqual(2)
+    expect(await landed(w, plan, ROOT_ID)).toEqual([])
+  })
+
+  it('is excluded when a later history line names the matched one', async () => {
+    const w = make()
+    writeHistory(w, [named(REPO, 1), named(CLIENT, 2)])
+    const plan = planOf(w, await w.scan(undefined, { host: hostWith([]) }))
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(await landed(w, plan, ROOT_ID)).toEqual([])
+  })
+
+  it('is excluded when history names a folder its row does not', async () => {
+    const w = make()
+    writeHistory(w, [named(CLIENT, 2)])
+    const plan = planOf(w, await w.scan())
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(await landed(w, plan, ROOT_ID)).toEqual([])
+  })
+
+  it('is held back when one of its folders cannot be read as a path', async () => {
+    const w = make()
+    const plan = planOf(w, await w.scan(undefined, { host: rootRow({ workspaceUris: [uri(REPO), 'remote://box/acme'] }) }))
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(plan.unchecked.files).toBe(2)
+    expect(await landed(w, plan, ROOT_ID)).toEqual([])
+  })
+})
+
+const claudeLog = (w: World): string => join(w.claude, SLUG, `${MAIN_ID}.jsonl`)
+const codexLog = (w: World): string => {
+  const found = filesUnder(w.codex).find((p) => p.includes('0000000000d1'))
+  if (found === undefined) throw new Error('fixture Codex transcript is missing')
+  return found
+}
+const AT = '2026-11-30T11:00:00.000Z'
+
+describe('a folder on a line the parser does not accept, or does not take one from', () => {
+  it.each<[string, unknown]>([
+    ['an unknown type', { type: 'future-record', cwd: CLIENT }],
+    ['an unknown type that nests it', { type: 'future-record', context: { places: [{ cwd: CLIENT }] } }],
+    ['an assistant record with an invalid message', { type: 'assistant', sessionId: MAIN_ID, cwd: CLIENT, timestamp: AT, message: 7 }],
+    ['a record with no type', { cwd: CLIENT }],
+    ['an attachment that nests it', { type: 'attachment', sessionId: MAIN_ID, cwd: REPO, timestamp: AT, attachment: { type: 'x', place: { cwd: CLIENT } } }],
+    ['a system record that nests it', { type: 'system', sessionId: MAIN_ID, cwd: REPO, timestamp: AT, place: { worktreePath: CLIENT } }],
+  ])('excludes a Claude run: %s', async (_name, line) => {
+    const w = make()
+    appendFileSync(claudeLog(w), `${JSON.stringify(line)}\n`)
+    const plan = planOf(w, await w.scan())
+    expect(ofRun(plan, CLAUDE_MAIN)).toBe(0)
+    expect(plan.unchecked.files).toBe(0)
+    expect(await landed(w, plan, MAIN_ID)).toEqual([])
+  })
+
+  it.each<[string, unknown]>([
+    ['an unknown type', { type: 'future_context', payload: { cwd: CLIENT } }],
+    ['an unknown event', { type: 'event_msg', payload: { type: 'future_event', cwd: CLIENT } }],
+    ['an invalid turn_context', { type: 'turn_context', payload: { cwd: CLIENT, model: 7 } }],
+    ['a known event', { timestamp: AT, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { cwd: CLIENT } } }],
+    ['a workspace root in applied thread settings', { timestamp: AT, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { cwd: REPO, runtime_workspace_roots: [CLIENT] } } }],
+    ['an environment in world_state', { timestamp: AT, type: 'world_state', payload: { full: false, state: { environments: { environments: { local: { status: 'available', cwd: CLIENT } } } } } }],
+    ['an environment named by a file URI', { timestamp: AT, type: 'world_state', payload: { full: false, state: { environments: { environments: { local: { status: 'available', cwd: `file://${CLIENT}` } } } } } }],
+    ['a workspace root in turn_context', { timestamp: AT, type: 'turn_context', payload: { cwd: REPO, workspace_roots: [CLIENT] } }],
+    ['a completed message item', { timestamp: AT, type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', environment: { cwd: REPO, workspaceRoots: [CLIENT] } } } }],
+    ['a folder in a compacted record', { timestamp: AT, type: 'compacted', payload: { message: 'x', state: { cwd: CLIENT } } }],
+    ['a workspace root', { timestamp: AT, type: 'session_meta', payload: { cwd: REPO, runtime_workspace_roots: [REPO, CLIENT] } }],
+  ])('excludes a Codex run: %s', async (_name, line) => {
+    const w = make()
+    appendFileSync(codexLog(w), `${JSON.stringify(line)}\n`)
+    const plan = planOf(w, await w.scan())
+    expect(ofRun(plan, CODEX_RUN)).toBe(0)
+    expect(plan.unchecked.files).toBe(0)
+    expect(await landed(w, plan, '0000000000d1')).toEqual([])
+  })
+
+  it.each([
+    ['is not JSON', `{"type":"user","cwd":"${CLIENT}","mess\n`],
+    ['names a relative one', `${JSON.stringify({ type: 'user', sessionId: MAIN_ID, cwd: '../acme-client', timestamp: AT, message: { role: 'user', content: 'x' } })}\n`],
+  ])('holds the whole run back when the line %s, and copies it once there is no pattern', async (_name, line) => {
+    const w = make()
+    const sub = filesUnder(w.claude).find((p) => p.endsWith('agent-a0000000000000101.jsonl'))
+    if (sub === undefined) throw new Error('fixture sub-agent is missing')
+    appendFileSync(sub, line)
+    const index = await w.scan()
+    const plan = planOf(w, index)
+    expect(ofRun(plan, CLAUDE_MAIN)).toBe(0)
+    expect(plan.unchecked.files).toBeGreaterThan(1)
+    expect(await landed(w, plan, MAIN_ID)).toEqual([])
+    expect(ofRun(planOf(w, index, []), CLAUDE_MAIN)).toBeGreaterThan(1)
+  })
+
+  it('excludes a run whose sub-agent meta file names the matched folder', async () => {
+    const w = make()
+    const meta = filesUnder(w.claude).find((p) => p.endsWith('agent-a0000000000000101.meta.json'))
+    if (meta === undefined) throw new Error('fixture sidecar is missing')
+    writeFileSync(meta, JSON.stringify({ agentType: 'Explore', worktreePath: CLIENT }))
+    const plan = planOf(w, await w.scan())
+    expect(ofRun(plan, CLAUDE_MAIN)).toBe(0)
+    expect(await landed(w, plan, MAIN_ID)).toEqual([])
+  })
+
+  it('leaves out what tools were given and gave back, and what a session may only write to', async () => {
+    const w = make()
+    appendFileSync(codexLog(w), [
+      { timestamp: AT, type: 'response_item', payload: { type: 'mcp_tool_call', call_id: 'c', name: 't', arguments: { cwd: '../acme-client' } } },
+      { timestamp: AT, type: 'response_item', payload: { type: 'mcp_tool_call_output', call_id: 'c', output: { cwd: CLIENT } } },
+      { timestamp: AT, type: 'turn_context', payload: { cwd: REPO, sandbox_policy: { writable_roots: [CLIENT] } } },
+    ].map((line) => `${JSON.stringify(line)}\n`).join(''))
+    appendFileSync(claudeLog(w), `${JSON.stringify({
+      type: 'assistant', sessionId: MAIN_ID, cwd: REPO, timestamp: AT,
+      message: { id: 'm', role: 'assistant', model: 'claude-x', content: [{ type: 'tool_use', id: 't', name: 'T', input: { cwd: '../acme-client' } }] },
+    })}\n`)
+    const index = await w.scan()
+    expect(ofRun(planOf(w, index), CODEX_RUN)).toBeGreaterThan(0)
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBeGreaterThan(1)
+  })
+
+  it('does not hold a run back for a broken line that names no folder', async () => {
+    const w = make()
+    appendFileSync(claudeLog(w), '{"type":"user","mess\n')
+    expect(ofRun(planOf(w, await w.scan()), CLAUDE_MAIN)).toBeGreaterThan(1)
+  })
+})
+
+describe('a metadata-only scan', () => {
+  const next = (cwd: string): string =>
+    `${JSON.stringify({ type: 'system', sessionId: MAIN_ID, cwd, timestamp: AT })}\n`
+
+  it('resumes a grown log with a digest of all its lines, so it can be copied', async () => {
+    const w = make()
+    const index = await w.scan(undefined, { verifyCopyContents: false })
+    appendFileSync(claudeLog(w), next(REPO))
+    await w.scan(index, { verifyCopyContents: false })
+    const plan = planOf(w, index)
+    expect(plan).toEqual(planOf(w, await w.scan()))
+    expect(await landed(w, plan, `${MAIN_ID}.jsonl`)).toHaveLength(1)
+  })
+
+  it('catches an excluded folder in the lines it resumed on', async () => {
+    const w = make()
+    const index = await w.scan(undefined, { verifyCopyContents: false })
+    appendFileSync(claudeLog(w), `${JSON.stringify({ type: 'future-record', cwd: CLIENT })}\n`)
+    await w.scan(index, { verifyCopyContents: false })
+    const plan = planOf(w, index)
+    expect(ofRun(plan, CLAUDE_MAIN)).toBe(0)
+    expect(await landed(w, plan, MAIN_ID)).toEqual([])
+  })
+
+  it('never lets a rewritten start land, and the next copy scan excludes it', async () => {
+    const w = make()
+    const main = claudeLog(w)
+    const index = await w.scan(undefined, { verifyCopyContents: false })
+    const mtime = statSync(main).mtimeMs
+    writeFileSync(main, readFileSync(main, 'utf8').replaceAll(REPO, CLIENT) + next(REPO))
+    utimesSync(main, new Date(mtime + 2000), new Date(mtime + 2000))
+
+    await w.scan(index, { verifyCopyContents: false })
+    expect(await landed(w, planOf(w, index), `${MAIN_ID}.jsonl`)).toEqual([])
+    rmSync(w.storage, { recursive: true, force: true })
+    await w.scan(index)
+    const plan = planOf(w, index)
+    expect(plan).toEqual(planOf(w, await w.scan()))
+    expect(ofRun(plan, CLAUDE_MAIN)).toBe(0)
+    expect(await landed(w, plan, MAIN_ID)).toEqual([])
+  })
+})
+
+/** The disk, where `op` on a path ending in `end` is refused. */
+function refusing(op: 'stat' | 'list' | 'readRange', end: string): FileAccess {
+  const refuse = (at: string, path: string): Promise<never> | null =>
+    at === op && path.replaceAll('\\', '/').endsWith(end) ? Promise.reject(FileAccessError.permissionDenied(absPath(path))) : null
+  return {
+    stat: (path) => refuse('stat', path) ?? files.stat(path),
+    list: (dir) => refuse('list', dir) ?? files.list(dir),
+    readRange: (path, offset, length) => refuse('readRange', path) ?? files.readRange(path, offset, length),
+  }
+}
+
+/** The index as the next launch finds it. */
+const reloaded = (index: ScanIndex): ScanIndex => ScanIndex.fromSnapshot(scanIndexSnapshotOf(JSON.parse(JSON.stringify(index.snapshot()))))
+
+const SUB_LOG = 'agent-a0000000000000101.jsonl'
+const SUB_META = 'agent-a0000000000000101.meta.json'
+const AGY_SUB = `${SUB_ID}/.system_generated/logs/transcript_full.jsonl`
+
+describe('a file of a run that is there but cannot be read', () => {
+  it.each<[string, 'stat' | 'list' | 'readRange', string, RunId, string]>([
+    ['a sub-agent log that cannot be looked at', 'stat', SUB_LOG, CLAUDE_MAIN, MAIN_ID],
+    ['a sub-agent log that cannot be opened', 'readRange', SUB_LOG, CLAUDE_MAIN, MAIN_ID],
+    ['a folder of sub-agent logs that cannot be listed', 'list', `${MAIN_ID}/subagents`, CLAUDE_MAIN, MAIN_ID],
+    ['a meta file that cannot be looked at', 'stat', SUB_META, CLAUDE_MAIN, MAIN_ID],
+    ['a meta file that cannot be opened', 'readRange', SUB_META, CLAUDE_MAIN, MAIN_ID],
+    ['an Antigravity sub-agent log that cannot be looked at', 'stat', AGY_SUB, AGY_RUN, ROOT_ID],
+    ['an Antigravity sub-agent log that cannot be opened', 'readRange', AGY_SUB, AGY_RUN, ROOT_ID],
+  ])('holds the whole run back until it can be: %s', async (_name, op, end, run, id) => {
+    const w = make()
+    const whole = planOf(w, await w.scan())
+    expect(ofRun(whole, run)).toBeGreaterThan(1)
+    for (const verifyCopyContents of [true, false]) {
+      // Cold, and by an index that had read it before the refusal.
+      for (const index of [undefined, await w.scan()]) {
+        const held = await w.scan(index, { files: refusing(op, end), verifyCopyContents })
+        const plan = planOf(w, held)
+        const known = index !== undefined && op === 'readRange' && !verifyCopyContents
+        // A metadata-only scan opens no file whose size and time are the same.
+        if (!known) {
+          expect(ofRun(plan, run)).toBe(0)
+          expect(plan.unchecked.files).toBeGreaterThan(0)
+          expect(await landed(w, plan, id)).toEqual([])
+          await w.scan(held, { files: refusing(op, end), verifyCopyContents })
+          expect(ofRun(planOf(w, held), run)).toBe(0)
+          expect(planOf(w, reloaded(held))).toEqual(planOf(w, held))
+        }
+        await w.scan(held, { verifyCopyContents })
+        expect(planOf(w, held)).toEqual(whole)
+      }
+    }
+  })
+
+  it('holds a run back when a known sub-agent log grew and could not be opened', async () => {
+    const w = make()
+    const index = await w.scan(undefined, { verifyCopyContents: false })
+    const sub = filesUnder(w.claude).find((p) => p.endsWith(SUB_LOG))
+    if (sub === undefined) throw new Error('fixture sub-agent is missing')
+    appendFileSync(sub, `${JSON.stringify({ type: 'future-record', cwd: CLIENT })}\n`)
+    await w.scan(index, { files: refusing('readRange', SUB_LOG), verifyCopyContents: false })
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBe(0)
+    expect(await landed(w, planOf(w, index), MAIN_ID)).toEqual([])
+    await w.scan(index, { verifyCopyContents: false })
+    expect(planOf(w, index)).toEqual(planOf(w, await w.scan()))
+    expect(planOf(w, index).excluded.files).toBeGreaterThan(1)
+  })
+
+  it('lets a run go again when its known sub-agent log grew while it could not be looked at', async () => {
+    const w = make()
+    const index = await w.scan(undefined, { verifyCopyContents: false })
+    const sub = filesUnder(w.claude).find((p) => p.endsWith(SUB_LOG))
+    if (sub === undefined) throw new Error('fixture sub-agent is missing')
+    appendFileSync(sub, `${JSON.stringify({ type: 'system', sessionId: MAIN_ID, cwd: REPO, timestamp: AT })}\n`)
+    await w.scan(index, { files: refusing('stat', SUB_LOG), verifyCopyContents: false })
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBe(0)
+    await w.scan(index, { verifyCopyContents: false })
+    expect(planOf(w, index)).toEqual(planOf(w, await w.scan()))
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBeGreaterThan(1)
+  })
+
+  it.each([0, 1])('finishes the scan when the root log grew and a sub-agent log is refused after %i looks', async (looks) => {
+    const w = make()
+    const index = await w.scan()
+    appendFileSync(claudeLog(w), `${JSON.stringify({ type: 'system', sessionId: MAIN_ID, cwd: REPO, timestamp: AT })}\n`)
+    let left = looks
+    const refused = refusing('stat', SUB_LOG)
+    const late: FileAccess = { ...files, stat: (path) => (path.endsWith(SUB_LOG) && left-- > 0 ? files.stat(path) : refused.stat(path)) }
+    await w.scan(index, { files: late })
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBe(0)
+    expect(ofRun(planOf(w, index), CODEX_RUN)).toBeGreaterThan(0)
+  })
+
+  it('holds a run back while one of its files waits to be read into it', async () => {
+    const w = make()
+    const snapshot = (await w.scan()).snapshot()
+    const sub = snapshot.files.find((f) => f.path.endsWith(SUB_LOG))?.path
+    if (sub === undefined) throw new Error('fixture sub-agent is missing')
+    const entries = snapshot.entries.map((e) => ({ ...e, fileFingerprints: e.fileFingerprints.filter((f) => f.path !== sub) }))
+    const waiting = [{ path: sub, runId: CLAUDE_MAIN }]
+    expect(ofRun(copyPlanOf({ ...snapshot, entries, waiting }, w.sources, [{ folder: 'home', path: w.home }], PATTERNS), CLAUDE_MAIN)).toBe(0)
+  })
+
+  it('says once that a log cannot be read, and leaves other runs alone', async () => {
+    const w = make()
+    const index = ScanIndex.fromSnapshot(null)
+    const { problems } = await index.update(refusing('stat', SUB_LOG), hostWith(AGY_ROWS), w.sources, { now: NOW, mode: 'incremental' })
+    expect(problems.filter((p) => p.path.endsWith(SUB_LOG))).toHaveLength(1)
+    expect(ofRun(planOf(w, index), CODEX_RUN)).toBeGreaterThan(0)
+    expect(ofRun(planOf(w, index, []), CLAUDE_MAIN)).toBeGreaterThan(0)
+  })
+})
+
+describe('Antigravity, where the folder is easy to miss', () => {
+  it('counts the last history line before its newline is written', async () => {
+    const w = make()
+    writeHistory(w, [named(REPO, 1)])
+    appendFileSync(join(w.agy, 'history.jsonl'), JSON.stringify({ display: 'x', ...named(CLIENT, 2) }))
+    const plan = planOf(w, await w.scan())
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(await landed(w, plan, ROOT_ID)).toEqual([])
+  })
+
+  it('ties a sub-agent at depth 2 to its run', async () => {
+    const w = make()
+    const deep = '00000000-0000-4000-8000-0000000000e8'
+    const logs = (id: string): string => join(w.agy, 'brain', id, '.system_generated', 'logs')
+    mkdirSync(logs(deep), { recursive: true })
+    writeFileSync(join(logs(deep), 'transcript_full.jsonl'), readFileSync(join(logs(SUB_ID), 'transcript_full.jsonl')))
+    const row = (folder: string): AgySummaryRow => ({ conversationId: deep, workspaceUris: [uri(folder)], parentConversationId: SUB_ID, nestingDepth: 2, agentName: 'research' })
+    const index = await w.scan(undefined, { host: hostWith([...AGY_ROWS, row(REPO)]) })
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(3)
+    const moved = hostWith([...AGY_ROWS, row(CLIENT)])
+    for (const from of [index, undefined]) {
+      const plan = planOf(w, await w.scan(from, { host: moved }))
+      expect(ofRun(plan, AGY_RUN)).toBe(0)
+      expect(plan.excluded.files).toBeGreaterThanOrEqual(3)
+      expect(await landed(w, plan, ROOT_ID)).toEqual([])
+    }
+  })
+
+  it('leaves parents that go round in a circle tied to no run', async () => {
+    const w = make()
+    const host = hostWith([
+      { conversationId: ROOT_ID, workspaceUris: [uri(REPO)], parentConversationId: SUB_ID, nestingDepth: 1, agentName: '' },
+      { conversationId: SUB_ID, workspaceUris: [uri(REPO)], parentConversationId: ROOT_ID, nestingDepth: 1, agentName: '' },
+    ])
+    expect(ofRun(planOf(w, await w.scan(undefined, { host })), AGY_RUN)).toBe(0)
+  })
+
+  it('holds a cold scan back when the summaries cannot be read, whatever history says', async () => {
+    const w = make()
+    writeHistory(w, [named(REPO, 1)])
+    const host = { ...hostWith([]), agySummaries: () => Promise.reject(new Error('locked')) }
+    expect(ofRun(planOf(w, await w.scan(undefined, { host })), AGY_RUN)).toBe(0)
+  })
+})

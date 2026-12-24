@@ -146,6 +146,37 @@ describe('getIndexView: ranges and local days', () => {
     expect(counted).toEqual(['2026-11-01 00:00'])
   })
 
+  it('includes a run after Santiago skips midnight at the start of a seven day range', () => {
+    const asOf = Date.parse('2026-09-12T16:00:00Z')
+    const atTransition = entry('2026-09-06T04:30:00Z')
+    const v = view([atTransition], { range: '7d', timeZone: 'America/Santiago', asOf: instant(asOf) })
+    expect(totalCount(v)).toBe(1)
+    expect(visibleCount(v)).toBe(1)
+  })
+
+  it('keeps a late run visible in a brush spanning the Sydney fallback day', () => {
+    // Sydney's 2026 fallback day runs from 13:00Z Apr 4 to 14:00Z Apr 5.
+    const tz = 'Australia/Sydney'
+    const late = entry('2026-04-05T13:30:00Z') // 23:30 local on the 25-hour fallback day
+    const start = Date.parse('2026-04-04T13:00:00Z')
+    const end = Date.parse('2026-04-05T14:00:00Z')
+    const retained = view([late], {
+      range: 'all',
+      timeZone: tz,
+      asOf: instant(Date.parse('2026-04-05T12:00:00Z')),
+      brush: { start: instant(start), end: instant(end) },
+    })
+    expect(visibleCount(retained)).toBe(1)
+
+    const dropped = view([late], {
+      range: 'all',
+      timeZone: tz,
+      asOf: instant(Date.parse('2026-04-05T12:00:00Z')),
+      brush: { start: instant(start), end: instant(late.startedAt) },
+    })
+    expect(visibleCount(dropped)).toBe(0)
+  })
+
   it('steps over a date a zone skipped, and ends', () => {
     // Samoa skipped Friday, 30 Dec 2011, crossing the date line.
     const tz = 'Pacific/Apia'

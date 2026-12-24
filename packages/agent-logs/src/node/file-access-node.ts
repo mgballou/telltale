@@ -49,8 +49,10 @@ async function entryOf(dir: AbsPath, name: string, isDirectory: boolean, isSymli
   try {
     const info = await fsStat(join(dir, name))
     return { name, isDirectory: info.isDirectory() }
-  } catch {
-    return { name, isDirectory: false }
+  } catch (thrown) {
+    const code = errorCodeOf(thrown)
+    // A broken link, or one that leads back to itself, holds nothing. Any other failure may hide a folder of logs.
+    return { name, isDirectory: false, ...(code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP' ? {} : { unresolved: true }) }
   }
 }
 
