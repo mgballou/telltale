@@ -6,6 +6,7 @@
 // - Sorting. `sort` and `onSortChange` make it controlled; without `sort` the table keeps its own.
 //   A header click sorts by that column, a second click reverses it, and there is no unsorted step.
 //   A column sorts first descending when its key is a number (newest, biggest), else ascending.
+//   A row whose key is null (an unmeasured figure) stays last in both directions.
 // - Rows. Virtual or not, rows stay in one <table>. A virtual table pads the body with two spacer
 //   rows, so rows keep their keys and DOM as the window moves. A row is at least
 //   30px tall; a cell that wraps (a run's TITLE) makes it taller, and the virtualizer measures it.
@@ -29,7 +30,8 @@ export interface TableColumn<Row> {
   readonly align?: 'left' | 'right';
   readonly width?: string; // CSS grid/col width
   readonly sortable?: boolean;
-  readonly sortKey?: (row: Row) => string | number;
+  /** Null for a figure that was not measured: its row sorts last both ways. */
+  readonly sortKey?: (row: Row) => string | number | null;
   readonly renderCell: (row: Row) => ReactNode;
 }
 
@@ -54,8 +56,13 @@ export interface TableProps<Row> {
   readonly scrollTo?: { readonly index: number; readonly key: string } | null;
   /** The last row of a virtual table's window, for a caller that pages rows in. */
   readonly onLastVisible?: (index: number) => void;
-  /** Every row of a virtual table is `TABLE_ROW_HEIGHT`, so none is measured. */
+  /** Every row of a virtual table is `rowHeight`, so none is measured. */
   readonly fixedRows?: boolean;
+  /** The height of a row, when it is not `TABLE_ROW_HEIGHT`: 45 holds two lines. */
+  readonly rowHeight?: number;
+  /** Where a virtual table starts, read once as it mounts: a scroll offset `onScroll` gave. */
+  readonly initialScrollTop?: number;
+  readonly onScroll?: (scrollTop: number) => void;
 }
 
 /** The smallest row: 12px type at 1.4 line height, 5px padding above and below, one hairline. */
@@ -105,12 +112,13 @@ interface RowViewProps<Row extends RowData> {
   readonly tone: Tone
   readonly selected: boolean
   readonly hovered: boolean
+  readonly height: number | undefined
   readonly measure: ((el: Element | null) => void) | undefined
   readonly onClick: (rowId: string) => void
   readonly onEnter: (rowId: string) => void
 }
 
-function RowView<Row extends RowData>({ row, rowId, domId, index, columns, tone, selected, hovered, measure, onClick, onEnter }: RowViewProps<Row>) {
+function RowView<Row extends RowData>({ row, rowId, domId, index, columns, tone, selected, hovered, height, measure, onClick, onEnter }: RowViewProps<Row>) {
   return (
     <TableRow
       id={domId}
@@ -122,6 +130,7 @@ function RowView<Row extends RowData>({ row, rowId, domId, index, columns, tone,
       data-hovered={hovered ? 'true' : undefined}
       aria-rowindex={index + 2}
       aria-selected={selected}
+      style={height === undefined ? undefined : { height }}
       className={cn(
         'cursor-default hover:bg-rx-hover data-[hovered=true]:bg-rx-hover data-[selected=true]:bg-rx-hover',
         tone === 'wait' && 'text-wait',
@@ -170,7 +179,7 @@ function SortMark({ direction, sortable }: { direction: SortDirection | false; s
 }
 
 export function Table<Row extends RowData>(props: TableProps<Row>) {
-  const { columns, rows, getRowId, virtualize = false, rowTone, emptyMessage, loading = false, error = null } = props
+  const { columns, rows, getRowId, virtualize = false, rowTone, emptyMessage, loading = false, error = null, rowHeight = TABLE_ROW_HEIGHT } = props
   const uid = useId()
   const scrollRef = useRef<HTMLDivElement>(null)
 
@@ -183,8 +192,9 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
     const byKey: SortFn<Features, Row> = (a, b, id) => compareSortKeys(a.getValue<string | number>(id), b.getValue<string | number>(id))
     return columns.map((column) => ({
       id: column.id,
-      accessorFn: (row: Row) => column.sortKey?.(row) ?? 0,
+      accessorFn: (row: Row) => column.sortKey?.(row) ?? undefined,
       enableSorting: canSort(column),
+      sortUndefined: 'last',
       sortFn: byKey,
     }))
   }, [columns])
@@ -209,7 +219,7 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
 
   const requestSort = (column: TableColumn<Row>) => {
     if (!canSort(column)) return
-    const next = nextSort(sort, column, rows[0])
+    const next = nextSort(sort, column, rows.find((row) => column.sortKey?.(row) != null))
     if (props.sort === undefined) setOwnSort(next)
     props.onSortChange?.(next.columnId, next.direction)
   }
@@ -232,11 +242,14 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
     count: sortedRows.length,
     enabled: virtualize,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => TABLE_ROW_HEIGHT,
+    estimateSize: () => rowHeight,
     getItemKey,
     overscan: OVERSCAN,
     paddingStart: TABLE_HEADER_HEIGHT,
     scrollPaddingStart: TABLE_HEADER_HEIGHT,
+    // The first render has no measured viewport. A guess at one puts the spacers in the page, so
+    // the content is already tall enough when the virtualizer scrolls to the offset.
+    ...(props.initialScrollTop === undefined || props.initialScrollTop === 0 ? {} : { initialOffset: props.initialScrollTop, initialRect: { width: 0, height: window.innerHeight } }),
   })
 
   // Callbacks the memoized rows hold: stable identities that read the latest props through a ref.
@@ -265,7 +278,7 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
   const onKeyDown = (event: KeyboardEvent<HTMLTableElement>) => {
     const count = sortedRows.length
     if (count === 0 || loading) return
-    const page = Math.max(1, Math.floor(((scrollRef.current?.clientHeight ?? 0) - TABLE_HEADER_HEIGHT) / TABLE_ROW_HEIGHT) - 1)
+    const page = Math.max(1, Math.floor(((scrollRef.current?.clientHeight ?? 0) - TABLE_HEADER_HEIGHT) / rowHeight) - 1)
     let next: number
     switch (event.key) {
       case 'ArrowDown':
@@ -339,6 +352,7 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
         tone={rowTone?.(row.original) ?? 'default'}
         selected={row.id === active}
         hovered={props.hoveredRowId != null && row.id === props.hoveredRowId}
+        height={props.rowHeight}
         measure={virtualize && props.fixedRows !== true ? virtualizer.measureElement : undefined}
         onClick={onRowClickId}
         onEnter={onRowEnterId}
@@ -364,6 +378,9 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
       style={{ scrollPaddingTop: TABLE_HEADER_HEIGHT }}
       onMouseLeave={() => {
         props.onRowHover?.(null)
+      }}
+      onScroll={(event) => {
+        props.onScroll?.(event.currentTarget.scrollTop)
       }}
     >
       <ShadcnTable
@@ -414,7 +431,12 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
             })}
           </TableRow>
         </TableHeader>
-        <TableBody>
+        <TableBody
+          // Off the rows but still over the table: the sticky header, or the space below the last row.
+          onMouseLeave={() => {
+            props.onRowHover?.(null)
+          }}
+        >
           {loading
             ? Array.from({ length: TABLE_LOADING_ROWS }, (_, i) => (
                 <TableRow key={i} data-slot="table-loading-row" aria-hidden>

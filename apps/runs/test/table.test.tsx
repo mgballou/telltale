@@ -234,6 +234,19 @@ describe('Table keyboard and pointer', () => {
   })
 })
 
+describe('rows with no figure', () => {
+  it('stay last both ways, and do not decide which way a column first sorts', async () => {
+    const user = userEvent.setup()
+    const columns: TableColumn<Item>[] = [{ id: 'tokens', header: 'tokens', sortable: true, sortKey: (r) => (r.kind === undefined ? r.tokens : null), renderCell: (r) => r.name }]
+    render(<Table columns={columns} rows={[...ITEMS].reverse().slice(1)} getRowId={(r) => r.id} emptyMessage="none" />)
+    await user.click(within(header('tokens')).getByRole('button'))
+    expect(header('tokens').getAttribute('aria-sort')).toBe('descending')
+    expect(order()).toEqual(['b', 'a', 'd', 'c'])
+    await user.click(within(header('tokens')).getByRole('button'))
+    expect(order()).toEqual(['a', 'b', 'd', 'c'])
+  })
+})
+
 describe('Table states', () => {
   it('paints a wait row red with no dot, and marks an error row', () => {
     render(<Table columns={COLUMNS} rows={ITEMS} getRowId={(r) => r.id} rowTone={tone} emptyMessage="none" />)
