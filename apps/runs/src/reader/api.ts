@@ -30,7 +30,7 @@ import type {
   Wait,
 } from 'agent-logs'
 
-import type { DeliveryView, DeliveryViewRequest } from './delivery-types'
+import type { DeliveryView, DeliveryViewRequest } from './delivery-types.js'
 
 export interface ReaderCalls {
   getIndexView:     { params: IndexViewRequest;     result: IndexView }
