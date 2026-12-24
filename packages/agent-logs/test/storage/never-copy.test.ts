@@ -209,6 +209,8 @@ describe('a folder on a line the parser does not accept, or does not take one fr
     ['an unknown type that nests it', { type: 'future-record', context: { places: [{ cwd: CLIENT }] } }],
     ['an assistant record with an invalid message', { type: 'assistant', sessionId: MAIN_ID, cwd: CLIENT, timestamp: AT, message: 7 }],
     ['a record with no type', { cwd: CLIENT }],
+    ['an attachment that nests it', { type: 'attachment', sessionId: MAIN_ID, cwd: REPO, timestamp: AT, attachment: { type: 'x', place: { cwd: CLIENT } } }],
+    ['a system record that nests it', { type: 'system', sessionId: MAIN_ID, cwd: REPO, timestamp: AT, place: { worktreePath: CLIENT } }],
   ])('excludes a Claude run: %s', async (_name, line) => {
     const w = make()
     appendFileSync(claudeLog(w), `${JSON.stringify(line)}\n`)
@@ -223,6 +225,12 @@ describe('a folder on a line the parser does not accept, or does not take one fr
     ['an unknown event', { type: 'event_msg', payload: { type: 'future_event', cwd: CLIENT } }],
     ['an invalid turn_context', { type: 'turn_context', payload: { cwd: CLIENT, model: 7 } }],
     ['a known event', { timestamp: AT, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { cwd: CLIENT } } }],
+    ['a workspace root in applied thread settings', { timestamp: AT, type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { cwd: REPO, runtime_workspace_roots: [CLIENT] } } }],
+    ['an environment in world_state', { timestamp: AT, type: 'world_state', payload: { full: false, state: { environments: { environments: { local: { status: 'available', cwd: CLIENT } } } } } }],
+    ['an environment named by a file URI', { timestamp: AT, type: 'world_state', payload: { full: false, state: { environments: { environments: { local: { status: 'available', cwd: `file://${CLIENT}` } } } } } }],
+    ['a workspace root in turn_context', { timestamp: AT, type: 'turn_context', payload: { cwd: REPO, workspace_roots: [CLIENT] } }],
+    ['a completed message item', { timestamp: AT, type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', environment: { cwd: REPO, workspaceRoots: [CLIENT] } } } }],
+    ['a folder in a compacted record', { timestamp: AT, type: 'compacted', payload: { message: 'x', state: { cwd: CLIENT } } }],
     ['a workspace root', { timestamp: AT, type: 'session_meta', payload: { cwd: REPO, runtime_workspace_roots: [REPO, CLIENT] } }],
   ])('excludes a Codex run: %s', async (_name, line) => {
     const w = make()
@@ -257,6 +265,22 @@ describe('a folder on a line the parser does not accept, or does not take one fr
     const plan = planOf(w, await w.scan())
     expect(ofRun(plan, CLAUDE_MAIN)).toBe(0)
     expect(await landed(w, plan, MAIN_ID)).toEqual([])
+  })
+
+  it('leaves out what tools were given and gave back, and what a session may only write to', async () => {
+    const w = make()
+    appendFileSync(codexLog(w), [
+      { timestamp: AT, type: 'response_item', payload: { type: 'mcp_tool_call', call_id: 'c', name: 't', arguments: { cwd: '../acme-client' } } },
+      { timestamp: AT, type: 'response_item', payload: { type: 'mcp_tool_call_output', call_id: 'c', output: { cwd: CLIENT } } },
+      { timestamp: AT, type: 'turn_context', payload: { cwd: REPO, sandbox_policy: { writable_roots: [CLIENT] } } },
+    ].map((line) => `${JSON.stringify(line)}\n`).join(''))
+    appendFileSync(claudeLog(w), `${JSON.stringify({
+      type: 'assistant', sessionId: MAIN_ID, cwd: REPO, timestamp: AT,
+      message: { id: 'm', role: 'assistant', model: 'claude-x', content: [{ type: 'tool_use', id: 't', name: 'T', input: { cwd: '../acme-client' } }] },
+    })}\n`)
+    const index = await w.scan()
+    expect(ofRun(planOf(w, index), CODEX_RUN)).toBeGreaterThan(0)
+    expect(ofRun(planOf(w, index), CLAUDE_MAIN)).toBeGreaterThan(1)
   })
 
   it('does not hold a run back for a broken line that names no folder', async () => {
