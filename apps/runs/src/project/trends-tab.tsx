@@ -1,12 +1,11 @@
 // The Project drawer's Trends tab: runs, tokens and active hours per day or week, split by model
-// or source, under one crosshair. It asks `getProjectTrends` when it opens, when a control or the
-// range changes, and when the index does; the Totals tab never asks.
+// or source, under one crosshair. It asks `getProjectTrends` when it opens, its controls change,
+// or a refreshed project view supplies a new scope.
 //
 // The pointer or an arrow key picks a bucket. The line above the charts reads its figures, and
 // its runs go to the galaxy to be ringed. While a chart has the focus (a click or Tab), its bucket
 // stays picked as the pointer leaves, so the person can go and look at the ringed dots.
 
-import { instant, projectId } from 'agent-logs'
 import type { Instant } from 'agent-logs'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
@@ -17,7 +16,7 @@ import { Tabs } from '@/components/primitives/tabs'
 import { countText, durationText } from '@/lib/time-format'
 import { costLine, tokensText } from '@/lib/usage-format'
 
-import type { ProjectTrends, ReaderClient, TimeRangeKey, TrendBucket, TrendSlice } from '../reader/api'
+import type { ProjectTrends, ProjectViewRequest, ReaderClient, TrendBucket, TrendSlice } from '../reader/api'
 import { dayText } from '../strip/strip-layout'
 import { modelSwatchOf, SWATCH_TOKEN } from '../tokens/model-swatch'
 import { tokenValue } from '../tokens/tokens'
@@ -67,49 +66,39 @@ export function readoutOf(bucket: TrendBucket, granularity: Granularity, timeZon
 
 export interface TrendsTabProps {
   readonly client: ReaderClient | null
-  readonly id: string
-  readonly range: TimeRangeKey
+  readonly scope: ProjectViewRequest | null
   /** The picked bucket's runs, for the galaxy to ring; null when no bucket is picked. */
   readonly onBucketRuns: (runIds: ReadonlySet<string> | null) => void
 }
 
 const NO_BUCKETS: readonly TrendBucket[] = []
 
-export function TrendsTab({ client, id, range, onBucketRuns }: TrendsTabProps) {
+export function TrendsTab({ client, scope, onBucketRuns }: TrendsTabProps) {
   const [granularity, setGranularity] = useState<Granularity>('day')
   const [splitBy, setSplitBy] = useState<SplitBy>('model')
-  // A reply shows only under the controls that asked for it.
-  const asked = `${range} ${granularity} ${splitBy}`
-  const [shown, setShown] = useState<{ readonly asked: string; readonly trends: ProjectTrends } | null>(null)
-  const [failed, setFailed] = useState<{ readonly asked: string; readonly why: string } | null>(null)
+  // A reply shows only for the displayed project scope and the controls that asked for it.
+  const asked = useMemo(() => ({ scope, granularity, splitBy }), [scope, granularity, splitBy])
+  const [shown, setShown] = useState<{ readonly asked: typeof asked; readonly trends: ProjectTrends } | null>(null)
+  const [failed, setFailed] = useState<{ readonly asked: typeof asked; readonly why: string } | null>(null)
   const [picked, setPicked] = useState<Instant | null>(null)
   const stackRef = useRef<HTMLDivElement>(null)
-  const timeZone = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone, [])
+  const timeZone = scope?.timeZone ?? 'UTC'
 
   useEffect(() => {
-    if (client === null) return
-    let pending: AbortController | undefined
-    const ask = (): void => {
-      pending?.abort()
-      pending = new AbortController()
-      const { signal } = pending
-      performance.mark('runs:trends-ask', { detail: { range, granularity, splitBy } })
-      const scope = { projectId: projectId(id), range, asOf: instant(Date.now()), timeZone, hiddenSourceLabels: [], filters: [] }
-      void client.getProjectTrends({ ...scope, granularity, splitBy }, { signal }).then((reply) => {
-        if (signal.aborted) return
-        setFailed(reply.ok ? null : { asked, why: reply.error.kind })
-        if (reply.ok) setShown({ asked, trends: reply.value })
-      })
-    }
-    ask()
-    const stop = client.subscribe((event) => {
-      if (event.kind === 'index-changed') ask()
+    const { scope, granularity, splitBy } = asked
+    if (client === null || scope === null) return
+    const pending = new AbortController()
+    const { signal } = pending
+    performance.mark('runs:trends-ask', { detail: { range: scope.range, granularity, splitBy } })
+    void client.getProjectTrends({ ...scope, granularity, splitBy }, { signal }).then((reply) => {
+      if (signal.aborted) return
+      setFailed(reply.ok ? null : { asked, why: reply.error.kind })
+      if (reply.ok) setShown({ asked, trends: reply.value })
     })
     return () => {
-      pending?.abort()
-      stop()
+      pending.abort()
     }
-  }, [client, id, range, granularity, splitBy, timeZone, asked])
+  }, [client, asked])
 
   const trends = shown?.asked === asked ? shown.trends : null
   const error = failed?.asked === asked ? failed.why : null
@@ -133,8 +122,8 @@ export function TrendsTab({ client, id, range, onBucketRuns }: TrendsTabProps) {
     performance.clearMarks('runs:trends-page')
     // Figures only: no run id, title or source label.
     const buckets = trends.buckets.map((b) => ({ start: b.bucketStart, runs: b.runCount, tokens: b.tokensTotal, active: b.activeDuration, runIds: b.runIds.length }))
-    performance.mark('runs:trends-page', { detail: { range, granularity: trends.granularity, splitBy: trends.splitBy, buckets } })
-  }, [trends, range])
+    performance.mark('runs:trends-page', { detail: { range: scope?.range, granularity: trends.granularity, splitBy: trends.splitBy, buckets } })
+  }, [trends, scope])
 
   const bucket = error === null ? trends?.buckets.find((b) => b.bucketStart === picked) : undefined
   useEffect(() => {

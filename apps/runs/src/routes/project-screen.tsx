@@ -6,7 +6,7 @@ import { GalaxyField } from '../galaxy/galaxy-field'
 import type { ViewMeta } from '../galaxy/galaxy-scene'
 import { useRunTooltip } from '../galaxy/run-tooltip'
 import { Drawer } from '../project/drawer'
-import type { ProjectView, ReaderClient, TimeRangeKey } from '../reader/api'
+import type { ProjectView, ProjectViewRequest, ReaderClient, TimeRangeKey } from '../reader/api'
 import type { Navigate } from './index'
 
 interface ProjectProps {
@@ -18,6 +18,8 @@ interface ProjectProps {
 }
 
 interface Shown {
+  readonly client: ReaderClient
+  readonly request: ProjectViewRequest
   readonly view: ProjectView
   readonly meta: ViewMeta
 }
@@ -46,7 +48,8 @@ export function ProjectScreen({ client, id, range, navigate, onProject }: Projec
       pending?.abort()
       pending = new AbortController()
       const { signal } = pending
-      void reader.getProjectView({ ...scope, asOf: instant(Date.now()) }, { signal }).then((reply) => {
+      const request = { ...scope, asOf: instant(Date.now()) }
+      void reader.getProjectView(request, { signal }).then((reply) => {
         if (signal.aborted) return
         if (!reply.ok) {
           setError(reply.error.kind === 'not-found' ? 'Project not found.' : `Could not open project (${reply.error.kind}).`)
@@ -54,7 +57,7 @@ export function ProjectScreen({ client, id, range, navigate, onProject }: Projec
           return
         }
         setError(null)
-        setShown({ view: reply.value, meta: { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning } })
+        setShown({ client: reader, request, view: reply.value, meta: { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning } })
         onProject(reply.value.project)
       })
     }
@@ -68,7 +71,8 @@ export function ProjectScreen({ client, id, range, navigate, onProject }: Projec
     }
   }, [client, id, range, onProject])
 
-  const view = shown?.view.range === range ? shown.view : null
+  const current = shown?.client === client && shown.request.range === range ? shown : null
+  const view = current?.view ?? null
   useEffect(() => {
     if (view === null) return
     const { range, window, totals, byModel, byTool } = view
@@ -108,7 +112,7 @@ export function ProjectScreen({ client, id, range, navigate, onProject }: Projec
               ) : null}
             </GalaxyField>
           </div>
-          <Drawer view={view} trends={{ client, id, range, onBucketRuns: setBucketRuns }} />
+          <Drawer view={view} trends={{ client, scope: current?.request ?? null, onBucketRuns: setBucketRuns }} />
           {tooltip}
         </>
       )}

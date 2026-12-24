@@ -14,7 +14,7 @@ import type { GalaxyFieldState } from '../src/galaxy/galaxy-scene'
 import { DOTS_MAX, dotColors, unitsPerDot } from '../src/project/dot-chart'
 import type { DotChartState } from '../src/project/dot-chart'
 import { SOURCE_GRAYS } from '../src/project/trends-tab'
-import type { EventMessage, ProjectTrendsRequest, ReplyMessage } from '../src/reader/api'
+import type { EventMessage, ProjectTrendsRequest, ProjectViewRequest, ReplyMessage } from '../src/reader/api'
 import { readerClient } from '../src/reader/client'
 import { checkProjectTrendsRequest, projectTrendsOf } from '../src/reader/project-trends'
 import { checkProjectViewRequest, projectViewOf } from '../src/reader/project-view'
@@ -58,6 +58,7 @@ afterEach(() => {
 })
 
 interface Opened {
+  readonly views: ProjectViewRequest[]
   readonly asks: ProjectTrendsRequest[]
   readonly user: ReturnType<typeof userEvent.setup>
   readonly indexChanged: () => void
@@ -66,6 +67,7 @@ interface Opened {
 
 function open(entries: readonly ScanIndexEntry[]): Opened {
   window.history.replaceState(null, '', `#/project/${encodeURIComponent(WEB)}`)
+  const views: ProjectViewRequest[] = []
   const asks: ProjectTrendsRequest[] = []
   const failing = { now: false }
   const meta = { indexVersion: 1, scanning: false, elapsed: duration(1) }
@@ -81,6 +83,7 @@ function open(entries: readonly ScanIndexEntry[]): Opened {
       if (message.call === 'getProjectView') {
         const request = checkProjectViewRequest(message.params)
         if (!request.ok) throw new Error(request.error.kind)
+        views.push(request.value)
         const reply = projectViewOf(request.value, { entries, projects: PROJECTS })
         receive(reply.ok ? { id, ok: true, result: reply.value, meta } : { id, ...reply })
       } else if (message.call === 'getProjectTrends') {
@@ -98,6 +101,7 @@ function open(entries: readonly ScanIndexEntry[]): Opened {
   })
   render(<App reader={{ client, onNote: () => () => undefined }} />)
   return {
+    views,
     asks,
     failing,
     user: userEvent.setup(),
@@ -133,14 +137,59 @@ it('asks for trends only when the tab opens, a control changes or the index does
   await openTrends(opened)
   hover('runs', 28)
   expect(opened.asks.map((a) => [a.range, a.granularity, a.splitBy])).toEqual([['30d', 'day', 'model']])
+  vi.setSystemTime(NOW + DAY)
   await opened.user.click(screen.getByRole('tab', { name: 'per week' }))
   await opened.user.click(screen.getByRole('combobox', { name: 'Split by' }))
   await opened.user.click(screen.getByRole('option', { name: 'source' }))
+  for (const ask of opened.asks) expect(ask).toMatchObject({ asOf: NOW })
+
   await opened.user.click(screen.getByText('7d'))
+  await waitFor(() => {
+    expect(opened.asks).toHaveLength(4)
+  })
+  expect(opened.asks.at(-1)).toMatchObject({ range: '7d', asOf: NOW + DAY })
+
+  vi.setSystemTime(NOW + 2 * DAY)
   act(opened.indexChanged)
+  await waitFor(() => {
+    expect(opened.asks.at(-1)).toMatchObject({ range: '7d', asOf: NOW + 2 * DAY })
+  })
   expect(opened.asks.slice(1).map((a) => [a.range, a.granularity, a.splitBy])).toEqual([
     ['30d', 'week', 'model'], ['30d', 'week', 'source'], ['7d', 'week', 'source'], ['7d', 'week', 'source'],
   ])
+
+  await opened.user.click(screen.getByText('All'))
+  await waitFor(() => {
+    expect(opened.asks).toHaveLength(6)
+  })
+  expect(opened.asks.at(-1)).toMatchObject({ range: 'all', asOf: NOW + 2 * DAY })
+  await opened.user.click(screen.getByRole('tab', { name: 'Totals & runs' }))
+  vi.setSystemTime(NOW + 3 * DAY)
+  await openTrends(opened, 4)
+  expect(opened.asks.at(-1)).toMatchObject({ range: 'all', asOf: NOW + 2 * DAY })
+})
+
+it.each([
+  { range: '30d', before: '2026-11-21T23:59:00Z', after: '2026-11-22T00:01:00Z', run: '2026-10-23T12:00:00Z', buckets: 30 },
+  { range: '7d', before: '2026-11-21T23:59:00Z', after: '2026-11-22T00:01:00Z', run: '2026-11-15T12:00:00Z', buckets: 7 },
+  { range: '24h', before: '2026-11-21T23:59:00Z', after: '2026-11-22T00:01:00Z', run: '2026-11-21T00:00:00Z', buckets: 2 },
+])('keeps the displayed $range window when opening Trends after a rollover', async ({ range, before, after, run, buckets }) => {
+  vi.setSystemTime(new Date(before))
+  const opened = open([entry(Date.parse(run))])
+  if (range !== '30d') await opened.user.click(screen.getByText(range))
+  await screen.findByText('$1.00')
+  vi.setSystemTime(new Date(after))
+  await openTrends(opened, buckets)
+  expect(field().dots).toBe(1)
+  expect(drawn('runs').columns.map((column) => column.value)).toContain(1)
+  expect(opened.asks[0]).toMatchObject({ ...opened.views.at(-1), asOf: Date.parse(before) })
+
+  act(opened.indexChanged)
+  await waitFor(() => {
+    expect(field().dots).toBe(0)
+    expect(drawn('runs').columns.map((column) => column.value)).toEqual(Array<number>(buckets).fill(0))
+  })
+  expect(opened.asks.at(-1)).toMatchObject({ ...opened.views.at(-1), asOf: Date.parse(after) })
 })
 
 it('draws all 30 days with each chart on its own figures, and keeps a busy day on the chart', async () => {
