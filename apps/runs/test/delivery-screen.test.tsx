@@ -17,7 +17,7 @@ import type { DeliveryView } from '../src/reader/delivery-types'
 import { hashOf, parseHash } from '../src/routes'
 import { app, closeApps } from './delivery-app'
 import type { MadeLog } from './delivery-fixtures'
-import { CORRECTED, REFUSED, UNKNOWN } from './delivery-fixtures'
+import { CORRECTED, EXPORT_PR, REFUSED, UNKNOWN } from './delivery-fixtures'
 
 /** Node may define its own `localStorage`, so the tests bring a plain one. */
 let store: Map<string, string>
@@ -149,6 +149,85 @@ describe('the three made-up goals on the page', () => {
     await waitFor(() => { expect(screen.queryAllByTestId('delivery-step')).toEqual([]) })
     await user.click(screen.getByRole('button', { name: 'This run did the work' }))
     await waitFor(() => { expect(steps()).toHaveLength(1) })
+  })
+
+  it.each([
+    ['9c8b7a6', true],
+    [EXPORT_PR, true],
+    ['9c8b7a6', false],
+  ] as const)('does not transfer an unlinked use to %s (remove the attempt: %s)', async (link, removeAttempt) => {
+    const { page, show, user } = await open(UNKNOWN.logs, UNKNOWN.unlinked)
+    await answer('Unknown')
+    await user.click(screen.getByRole('button', { name: 'This run did the work' }))
+    await user.click(await screen.findByRole('button', { name: 'Record it' }))
+    await answer('Shipped')
+
+    page.unmount()
+    show()
+    await answer('Shipped')
+    await user.click(screen.getByText('Record what the logs do not show'))
+
+    if (removeAttempt) {
+      await user.click(screen.getByRole('button', { name: 'Remove: This run did the work' }))
+      await answer('Unknown')
+    }
+    await user.type(screen.getByLabelText('Pull request address or commit'), link + '{Enter}')
+    await waitFor(() => { expect(steps().map((step) => step.textContent)).toEqual([
+      expect.stringContaining('Attempt 1: Handed over 9c8b7a6'),
+      expect.stringContaining('Merge'),
+    ]) })
+    await answer('Unknown')
+    expect(screen.getByTestId('delivery-why').textContent).toContain('It was merged, which is not a use')
+
+    await user.click(screen.getByRole('button', { name: 'Remove the link to ' + link }))
+    if (removeAttempt) {
+      await user.click(await screen.findByRole('button', { name: 'This run did the work' }))
+      await waitFor(() => { expect(steps()).toHaveLength(1) })
+      await answer('Unknown')
+    } else {
+      await answer('Shipped')
+    }
+  })
+
+  it('shows the manually linked correction and use from both sides of the goal', async () => {
+    const disconnected = CORRECTED.logs.map((log) => ({ ...log, text: log.text.replace('1a2b3c4..5d6e7f8', 'ad12345..5d6e7f8') }))
+    const { page, show, user } = await open([...REFUSED.logs, ...disconnected], REFUSED.writer)
+    await answer('Not shipped')
+    await user.click(screen.getByText('Record what the logs do not show'))
+    await user.type(screen.getByLabelText('Pull request address or commit'), '5d6e7f8{Enter}')
+    await answer('Unknown')
+    await user.selectOptions(screen.getByLabelText('Where'), CORRECTED.checker)
+    await user.click(screen.getByRole('button', { name: 'Record it' }))
+    await answer('Shipped')
+    const chain = steps().map((step) => step.textContent)
+    expect(chain).toHaveLength(4)
+    expect(chain[2]).toContain('Attempt 2: Handed over 5d6e7f8')
+    page.unmount()
+
+    for (const runId of [REFUSED.refuser, CORRECTED.fixer, CORRECTED.checker]) {
+      window.history.replaceState(null, '', hashOf({ screen: 'delivery', runId }))
+      const other = show()
+      await answer('Shipped')
+      expect(steps().map((step) => step.textContent)).toEqual(chain)
+      other.unmount()
+    }
+
+    window.history.replaceState(null, '', hashOf({ screen: 'delivery', runId: REFUSED.refuser }))
+    const reviewer = show()
+    await answer('Shipped')
+    await user.click(screen.getByText('Record what the logs do not show'))
+    await user.click(screen.getByRole('button', { name: 'Remove the link to 5d6e7f8' }))
+    await answer('Not shipped')
+    expect(steps()).toHaveLength(2)
+    reviewer.unmount()
+
+    window.history.replaceState(null, '', hashOf({ screen: 'delivery', runId: CORRECTED.checker }))
+    show()
+    await answer('Shipped')
+    expect(steps().map((step) => step.textContent)).toEqual([
+      expect.stringContaining('Attempt 1: Handed over 5d6e7f8'),
+      expect.stringContaining('Use'),
+    ])
   })
 
   it('says when the window cannot store a record', async () => {

@@ -152,7 +152,7 @@ export function RecordForm({ view, runId, links, records, onLink, onRecord, onRe
           {links.map((l) => {
             const name = l.link.kind === 'pull-request' ? l.link.address : l.link.kind === 'commit' ? l.link.commit : l.link.runId
             return (
-              <li key={name} className="flex flex-wrap items-center gap-3 text-data text-rx-dim [overflow-wrap:anywhere]">
+              <li key={JSON.stringify(l)} className="flex flex-wrap items-center gap-3 text-data text-rx-dim [overflow-wrap:anywhere]">
                 Linked {name}
                 <Button size="sm" ariaLabel={`Remove the link to ${name}`} onClick={() => { onRemoveLink(l) }}>Remove</Button>
               </li>

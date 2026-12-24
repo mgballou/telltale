@@ -10,7 +10,7 @@ import { SIGN } from '../delivery/chain'
 import type { Tone } from '../delivery/chain'
 import { ChainList, TONE_CLASS } from '../delivery/chain-list'
 import { totalsText } from '../delivery/figures'
-import { loadSaved, recordsFor, storeSaved } from '../delivery/goal-store'
+import { isKeyed, isLocalRecord, loadSaved, recordsFor, storeSaved } from '../delivery/goal-store'
 import type { Saved } from '../delivery/goal-store'
 import { RecordForm } from '../delivery/record-form'
 import { useDelivery } from '../delivery/use-delivery'
@@ -105,14 +105,20 @@ export function DeliveryScreen({ client, runId, onOpenRun }: DeliveryScreenProps
               <RecordForm
                 view={view}
                 runId={runId}
-                links={saved.links.filter((l) => l.openedFrom === runId)}
+                links={state.kind === 'view' ? state.links : []}
                 records={recordsFor(saved, runId, view)}
                 onLink={(link) => { save({ ...saved, links: [...saved.links, { openedFrom: runId, link }] }) }}
                 onRecord={(record) => {
-                  save({ ...saved, records: [...saved.records, { openedFrom: runId, record, pullRequests: view.pullRequests, commits: view.commits }] })
+                  const records = record.kind === 'attempt' && !isKeyed(view)
+                    ? saved.records.filter((r) => !isLocalRecord(r, runId))
+                    : saved.records
+                  save({ ...saved, records: [...records, { openedFrom: runId, record, pullRequests: view.pullRequests, commits: view.commits }] })
                 }}
                 onRemoveLink={(link) => { save({ ...saved, links: saved.links.filter((l) => l !== link) }) }}
-                onRemoveRecord={(record) => { save({ ...saved, records: saved.records.filter((r) => r !== record) }) }}
+                onRemoveRecord={(record) => {
+                  const removesLocalAttempt = record.record.kind === 'attempt' && isLocalRecord(record, runId)
+                  save({ ...saved, records: saved.records.filter((r) => r !== record && !(removesLocalAttempt && isLocalRecord(r, runId))) })
+                }}
               />
               {unsaved ? <p role="alert" className="px-4 pb-4 text-data text-bad">This window could not store that. It is lost when you leave this page.</p> : null}
             </details>

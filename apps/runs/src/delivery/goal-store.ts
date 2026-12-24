@@ -3,7 +3,7 @@
 //
 // The reader keeps no goals. The records stay in the app's own web storage, on this machine.
 // A record is kept with the pull requests and commits its goal had, so it is found again from
-// any run of that goal. A link belongs to the run it was added from.
+// any run of that goal. A link joins the run it was added from to a pull request or commit.
 
 import { instant, sameCommit } from 'agent-logs'
 import type { RunId } from 'agent-logs'
@@ -51,8 +51,10 @@ export function readSaved(text: string | null): Saved {
   if (!isObject(raw)) return NOTHING_SAVED
   const items = (value: unknown) => (Array.isArray(value) ? value.filter(isObject) : [])
   return {
-    links: items(raw['links']).flatMap(({ openedFrom, link }) =>
-      typeof openedFrom === 'string' ? goalOf([link], []).links.map((l) => ({ openedFrom, link: l })) : []),
+    links: items(raw['links']).flatMap(({ openedFrom, link }) => {
+      const [source, target] = goalOf([{ kind: 'run', runId: openedFrom }, link], []).links
+      return source?.kind === 'run' && target !== undefined ? [{ openedFrom: source.runId, link: target }] : []
+    }),
     records: items(raw['records']).flatMap(({ openedFrom, record, pullRequests, commits }) =>
       typeof openedFrom === 'string'
         ? goalOf([], [record]).records.map((r) => ({ openedFrom, record: r, pullRequests: textsIn(pullRequests), commits: textsIn(commits) }))
@@ -78,17 +80,38 @@ export function storeSaved(saved: Saved): boolean {
   }
 }
 
-const isKeyed = (keys: GoalKeys): boolean => keys.pullRequests.length > 0 || keys.commits.length > 0
+export const isKeyed = (keys: GoalKeys): boolean => keys.pullRequests.length > 0 || keys.commits.length > 0
 
 const sameGoal = (a: GoalKeys, b: GoalKeys): boolean =>
   a.pullRequests.some((p) => b.pullRequests.includes(p)) || a.commits.some((c) => b.commits.some((d) => sameCommit(c, d)))
 
-/**
- * The records of the goal with these keys. A record saved when its goal had no pull request or
- * commit is found only from the run it was saved from.
- */
+export function hasLink(keys: GoalKeys, link: GoalLink): boolean {
+  if (link.kind === 'pull-request') return keys.pullRequests.includes(link.address)
+  return link.kind === 'commit' && keys.commits.some((commit) => sameCommit(commit, link.commit))
+}
+
+export function keysAsLinks(keys: GoalKeys): readonly GoalLink[] {
+  return [
+    ...keys.pullRequests.map((address): GoalLink => ({ kind: 'pull-request', address })),
+    ...keys.commits.map((commit): GoalLink => ({ kind: 'commit', commit })),
+  ]
+}
+
+export const isLocalRecord = (record: SavedRecord, runId: string): boolean =>
+  record.openedFrom === runId && !isKeyed(record)
+
+/** An unkeyed use or review needs the unkeyed attempt it was recorded against. */
 export function recordsFor(saved: Saved, openedFrom: string, keys: GoalKeys): readonly SavedRecord[] {
-  return saved.records.filter((r) => (isKeyed(r) ? sameGoal(r, keys) : r.openedFrom === openedFrom))
+  if (isKeyed(keys)) {
+    return saved.records.filter((savedRecord) => {
+      const { record } = savedRecord
+      return sameGoal(savedRecord, keys) && (
+        record.kind !== 'use' || record.commit === null || hasLink(keys, { kind: 'commit', commit: record.commit })
+      )
+    })
+  }
+  const local = saved.records.filter((record) => isLocalRecord(record, openedFrom))
+  return local.some(({ record }) => record.kind === 'attempt') ? local : []
 }
 
 /**
@@ -99,8 +122,8 @@ export function linksNaming(saved: Saved, runId: RunId): readonly GoalLink[] {
   const naming = saved.records.filter((r) => r.record.runId === runId && isKeyed(r))
   const [first] = naming
   if (first === undefined || !naming.every((r) => sameGoal(first, r))) return []
-  return [
-    ...first.pullRequests.map((address): GoalLink => ({ kind: 'pull-request', address })),
-    ...first.commits.map((commit): GoalLink => ({ kind: 'commit', commit })),
-  ]
+  // Seed a named use with the result it tried. The reader and live manual links can
+  // find the rest of the goal without restoring a link that has since been removed.
+  const commit = first.record.kind === 'use' ? first.record.commit : null
+  return commit === null ? keysAsLinks(first) : [{ kind: 'commit', commit }]
 }

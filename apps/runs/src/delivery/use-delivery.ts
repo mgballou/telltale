@@ -1,6 +1,5 @@
 // `getDeliveryView` for the goal one run belongs to, with what the person recorded about it.
-// The first ask finds the goal's pull requests and commits; when records are kept for those, a
-// second ask includes them. It asks again when the index or the records change.
+// Resolve log and manual links before selecting records. Refresh when the index or storage changes.
 
 import { instant, runId as runIdOf } from 'agent-logs'
 import type { RunId } from 'agent-logs'
@@ -8,12 +7,12 @@ import { useEffect, useState } from 'react'
 
 import type { ApiError, ReaderClient } from '../reader/api'
 import type { DeliveryView, GoalLink, GoalRecord } from '../reader/delivery-types'
-import { linksNaming, recordsFor } from './goal-store'
-import type { Saved } from './goal-store'
+import { hasLink, isKeyed, keysAsLinks, linksNaming, recordsFor } from './goal-store'
+import type { Saved, SavedLink } from './goal-store'
 
 export type DeliveryState =
   | { readonly kind: 'loading' }
-  | { readonly kind: 'view'; readonly view: DeliveryView }
+  | { readonly kind: 'view'; readonly view: DeliveryView; readonly links: readonly SavedLink[] }
   | { readonly kind: 'error'; readonly text: string }
 
 const LOADING: DeliveryState = { kind: 'loading' }
@@ -28,19 +27,52 @@ async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: 
   const ask = (links: readonly GoalLink[], records: readonly GoalRecord[]) =>
     client.getDeliveryView({ goal: { asked: null, links, records }, asOf: instant(Date.now()) }, { signal })
 
-  let links: readonly GoalLink[] = [{ kind: 'run', runId }, ...saved.links.filter((l) => l.openedFrom === runId).map((l) => l.link)]
+  const active = new Set(saved.links.filter((link) => link.openedFrom === runId))
+  const links: GoalLink[] = [{ kind: 'run', runId }, ...[...active].map(({ link }) => link)]
   let reply = await ask(links, [])
   if (!reply.ok) return { kind: 'error', text: errorText(reply.error) }
-  const { pullRequests, commits, gaps } = reply.value
-  const named = pullRequests.length + commits.length + gaps.length === 0 ? linksNaming(saved, runId) : []
-  if (named.length > 0) {
-    links = [...links, ...named]
+  if (!isKeyed(reply.value) && reply.value.gaps.length === 0) {
+    const named = linksNaming(saved, runId)
+    if (named.length > 0) {
+      links.push(...named)
+      reply = await ask(links, [])
+      if (!reply.ok) return { kind: 'error', text: errorText(reply.error) }
+    }
+  }
+
+  // Follow manual links in both directions, expanding through the reader after each pass.
+  // A run that only mentioned the goal or also belongs to another PR cannot lend it links.
+  const followed = new Set<string>([runId])
+  for (;;) {
+    const view = reply.value
+    const participants = new Set<string>(view.runs
+      .filter((run) => !run.servesOtherGoals && run.roles.some((role) => role !== 'mention'))
+      .map((run) => run.runId))
+    const origins = new Set(saved.links
+      .filter(({ openedFrom, link }) => !followed.has(openedFrom) && (participants.has(openedFrom) || hasLink(view, link)))
+      .map(({ openedFrom }) => openedFrom))
+    if (origins.size === 0) break
+    let grew = false
+    for (const origin of origins) {
+      followed.add(origin)
+      const group = saved.links.filter(({ openedFrom }) => openedFrom === origin)
+      const targets = group.map(({ link }) => link)
+      const source = await ask([{ kind: 'run', runId: runIdOf(origin) }, ...targets], [])
+      // A stored link can outlive its source log.
+      if (!source.ok && source.error.kind === 'not-found') continue
+      if (!source.ok) return { kind: 'error', text: errorText(source.error) }
+      for (const link of group) active.add(link)
+      links.push(...targets, ...keysAsLinks(source.value))
+      grew = true
+    }
+    if (!grew) break
     reply = await ask(links, [])
     if (!reply.ok) return { kind: 'error', text: errorText(reply.error) }
   }
+
   const records = recordsFor(saved, runId, reply.value)
   if (records.length > 0) reply = await ask(links, records.map((r) => r.record))
-  return reply.ok ? { kind: 'view', view: reply.value } : { kind: 'error', text: errorText(reply.error) }
+  return reply.ok ? { kind: 'view', view: reply.value, links: [...active] } : { kind: 'error', text: errorText(reply.error) }
 }
 
 export function useDelivery(client: ReaderClient | null, runId: string, saved: Saved): DeliveryState {
