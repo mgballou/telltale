@@ -3,7 +3,7 @@
 // Node `MessageChannel`, over the package's fictional fixture runs copied to a temp folder.
 // Only the window's services are stand-ins: Node's fs for Rust, a table for git.
 
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { open, readdir, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -133,7 +133,10 @@ function nodeServices(
     async read(path, offset, length) {
       counted.reads += 1
       if (options.readDelayMs !== undefined) await sleep(options.readDelayMs)
-      const handle = await open(path, 'r')
+      const handle = await open(path, 'r').catch((thrown: unknown) => {
+        // Rust names the reason (`ReadError::of_io`), and the scan tells a missing file from a failed read by it.
+        throw Object.assign(new Error(String(thrown)), { reason: existsSync(path) ? 'io' : 'not-found' })
+      })
       try {
         const buffer = new Uint8Array(length)
         const { bytesRead } = await handle.read(buffer, 0, length, offset)
@@ -314,7 +317,8 @@ describe('the reader', () => {
     // Every file's stat came from its folder listing, except the two agy transcripts: the walk
     // finds each at a fixed path inside its conversation folder and stats it without a listing.
     // The third is agy's history.jsonl, asked for because a session's folders can change there.
-    expect(services.counted.stats).toBe(3)
+    // Then one per source, to see that its root is still there.
+    expect(services.counted.stats).toBe(3 + folders.length)
     expect(h.service.runCount).toBe(3 + EXTRA_RUNS)
     expect(snapshot.bytes).toBe(saved)
     await sleep(10)

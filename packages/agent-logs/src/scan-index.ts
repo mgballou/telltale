@@ -38,6 +38,20 @@
  * **Galaxy layout.** A project's `galaxyCenter` is set once, the first time the
  * index holds a run of it, and saved in the snapshot's `layout`; `galaxy-layout.ts` holds
  * the rule. A snapshot without a `layout` (an older one) has its projects placed on load.
+ * A project missing from the index is proved gone only when every source finishes in one round
+ * (`RoundOptions`): each scan ran to its end, reached everything it asked for, and still had its
+ * root folder. A scan of one source proves nothing, since a log may have moved to or from another.
+ * Until then its slot stays, at the size it last had; then the slot is free.
+ * `snapshot().unfinished` carries that across a launch. Every call a scan makes counts, through
+ * `watchedFiles` and the `ScanHost`'s rejections, so a new read needs no rule of its own. A run
+ * filed while git or Antigravity's records could not be asked may be under the wrong project,
+ * so its root file waits in the snapshot and the next scan reads it again.
+ *
+ * **One run in two places.** A folder and a copy of it can both be sources, and one source can
+ * hold two copies of a log. A run has one entry, read from one root file; the other copies wait.
+ * When that entry goes, a waiting root is the run's only log, so the next scan of its source reads
+ * it though it has not changed. Until it is read into an entry, its source is unfinished. That
+ * holds for a root the assembler refused too: its project is there, only not in the index.
  *
  * **Repricing.** A snapshot written under another `PRICES_VERSION` is
  * repriced on load or adoption from each entry's `tokensBySession`. Codex entries are
@@ -61,7 +75,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 
 import type { GalaxySlot } from './galaxy-layout.js'
-import { galaxyRadius, placeGalaxies } from './galaxy-layout.js'
+import { galaxyRadius, placeGalaxies, runsOfRadius } from './galaxy-layout.js'
 import type { AgyHistory, AgySummaryRow } from './agy-head.js'
 import { agyFoldersOf, agyHistoryFolders, agyLogPathOf, agySummariesById, readAgyHead } from './agy-head.js'
 import { agyRunOf, agySessionFile } from './assemble/agy.js'
@@ -74,6 +88,7 @@ import { claudeLogPathOf } from './claude-head.js'
 import { codexLogPathOf } from './codex-head.js'
 import type { FileAccessReason } from './errors.js'
 import type { JsonRecord } from './head.js'
+import { readFact } from './head.js'
 import { FileAccessError } from './errors.js'
 import { parseAgyLine } from './events/agy.js'
 import { parseClaudeLine } from './events/claude.js'
@@ -156,10 +171,19 @@ export interface ScanIndexSnapshot {
   /** Sub-agent files whose root is not indexed. */
   readonly waiting: readonly WaitingFile[]
   /**
-   * Every galaxy center the index has given out, by project, including projects whose
-   * runs have all gone, so their place stays theirs. Absent in older snapshots.
+   * The galaxy centers in use, by project. A project with no run here keeps its row while
+   * a source that may still hold it is `unfinished`. Absent in older snapshots.
    */
   readonly layout?: readonly GalaxyLayoutRow[]
+  /** Present only while some source is unfinished: a scan of it stopped, failed or has not ended. */
+  readonly unfinished?: UnfinishedScan
+}
+
+/** What a snapshot written before every source finished must remember for the layout. */
+export interface UnfinishedScan {
+  readonly sources: readonly SourceId[]
+  /** Projects holding fewer runs now than when their sources last finished, at that count. */
+  readonly runs: readonly { readonly projectId: ProjectId; readonly runs: number }[]
 }
 
 /** One project's galaxy center in a snapshot. */
@@ -202,6 +226,13 @@ const isEntry = (v: unknown): v is ScanIndexEntry =>
   isObject(v['costEstimate'])
 const isWaiting = (v: unknown): v is WaitingFile => isObject(v) && strings(v, 'path')
 
+const isRunCount = (v: unknown): v is UnfinishedScan['runs'][number] =>
+  isObject(v) && strings(v, 'projectId') && Number.isFinite(v['runs'])
+const unfinishedOf = (v: unknown): UnfinishedScan | null =>
+  isObject(v) && Array.isArray(v['sources']) && Array.isArray(v['runs'])
+    ? { sources: v['sources'].filter((id): id is SourceId => typeof id === 'string'), runs: v['runs'].filter(isRunCount) }
+    : null
+
 /**
  * A parsed snapshot file's value as a `ScanIndexSnapshot`, or `null` when its
  * top level is not one. A row that fails its check is dropped, and its run
@@ -215,6 +246,7 @@ export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
   if (!Array.isArray(files) || !Array.isArray(projects) || !Array.isArray(entries) || !Array.isArray(waiting)) {
     return null
   }
+  const unfinished = unfinishedOf(value['unfinished'])
   return {
     format,
     pricesVersion,
@@ -223,6 +255,7 @@ export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
     entries: entries.filter(isEntry),
     waiting: waiting.filter(isWaiting),
     ...(Array.isArray(layout) ? { layout: layout.filter(isLayoutRow) } : {}),
+    ...(unfinished === null ? {} : { unfinished }),
   }
 }
 
@@ -261,9 +294,16 @@ export interface ScanUpdate {
 
 /** What the index needs from outside the package. Node runs `git`; Tauri asks Rust. */
 export interface ScanHost {
-  /** `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; `null` when it fails. */
+  /**
+   * `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; `null` when git gives none.
+   * Rejects when git could not be asked, so the run is read again at the next scan.
+   */
   gitCommonDir(cwd: AbsPath): Promise<AbsPath | null>
-  /** `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when there is none. Rejects when it cannot be read, so its sessions are held back. */
+  /**
+   * `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when there is
+   * none. Rejects when it is there but cannot be read, so its sessions are held back from a copy
+   * and a run that needs them is read again at the next scan.
+   */
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
 }
 
@@ -293,8 +333,25 @@ export interface SourceRelabel {
   readonly changedProjectIds: readonly ProjectId[]
 }
 
-export interface ScanOptions {
+/**
+ * Rounds: slots of absent projects are freed only when every source has finished in one round,
+ * since a log can move between two of them. Calls that give the same id are one round; a call that
+ * gives none is a round of its own.
+ */
+export interface RoundOptions {
+  readonly round?: string
+}
+
+export interface AdoptOptions extends RoundOptions {
+  /** False for a snapshot that may be older than the sources: they then count as unfinished. Defaults to true. */
+  readonly current?: boolean
+  readonly retain?: ((rootFilePath: AbsPath) => boolean) | undefined
+}
+
+export interface ScanOptions extends RoundOptions {
   readonly now: Instant
+  /** True when `files` may lack logs it should have, as when the stored copies cannot be read. No source then finishes. */
+  readonly partial?: boolean
   /** `incremental` may reuse classifications; `full` forgets everything first. */
   readonly mode: 'incremental' | 'full'
   /**
@@ -324,6 +381,8 @@ interface FileState {
   isRoot: boolean
   /** In its run's entry. A file not yet in one is placed but unread: it waits, or its run failed. */
   indexed: boolean
+  /** The assembler refused this root as it is now. Never saved: another build may accept it. */
+  refused?: boolean
 }
 
 interface WarmSession {
@@ -398,6 +457,33 @@ function runnerAt(relative: string, runner: Source['runner']): RunnerKind | null
   }
 }
 
+/** Failures that say what is at a path: no log. Any other leaves that unknown. */
+const ANSWERS: ReadonlySet<FileAccessReason> = new Set<FileAccessReason>(['not-found', 'not-a-directory', 'not-a-file'])
+
+/**
+ * `files`, with each path it could not reach added to `unreached`. The scan's own handling of a
+ * failure stays where it is; this only makes sure that none goes unnoticed.
+ */
+function watchedFiles(files: FileAccess, unreached: Set<AbsPath>): FileAccess {
+  const watch = async <T>(path: AbsPath, call: Promise<T>): Promise<T> => {
+    try {
+      return await call
+    } catch (thrown) {
+      if (!(thrown instanceof FileAccessError && ANSWERS.has(thrown.reason))) unreached.add(path)
+      throw thrown
+    }
+  }
+  return {
+    stat: (path) => watch(path, files.stat(path)),
+    list: async (dir) => {
+      const entries = await watch(dir, files.list(dir))
+      for (const entry of entries) if (entry.unresolved === true) unreached.add(joinPath(dir, entry.name))
+      return entries
+    },
+    readRange: (path, offset, length) => watch(path, files.readRange(path, offset, length)),
+  }
+}
+
 class Discovery {
   readonly found = new Map<AbsPath, Found>()
 
@@ -405,7 +491,7 @@ class Discovery {
   readonly source: Source
   readonly problems: FileProblemReport[]
   readonly signal: AbortSignal | undefined
-  /** Folders that are there but could not be listed. */
+  /** Folder listings reported as failures, including a missing source root. */
   readonly unlisted: AbsPath[] = []
 
   /* Plain fields, not parameter properties: Node's type stripping, which app-check uses, refuses those. */
@@ -494,20 +580,21 @@ class Discovery {
   }
 }
 
+const AGY_SUMMARIES = 'conversation_summaries.db'
+
 /** What an Antigravity root says of its sessions' folders and parents. */
 interface AgyIndex {
   readonly rows: ReadonlyMap<string, AgySummaryRow>
   readonly history: AgyHistory
   /** One of the two is there and could not be read, so no session's folders are all known. */
   readonly unread: boolean
+  readonly rowsUnread: boolean
 }
 
 async function agyIndexOf(files: FileAccess, host: ScanHost, root: AbsPath): Promise<AgyIndex> {
-  let unread = false
-  const rows = await host.agySummaries(root).catch(() => {
-    unread = true
-    return []
-  })
+  const answer = await host.agySummaries(root).catch(() => null)
+  const rowsUnread = answer === null
+  let unread = rowsUnread
   const path = joinPath(root, 'history.jsonl')
   const lines: string[] = []
   try {
@@ -528,7 +615,7 @@ async function agyIndexOf(files: FileAccess, host: ScanHost, root: AbsPath): Pro
   } catch {
     unread = true
   }
-  return { rows: agySummariesById(rows), history: agyHistoryFolders(lines), unread }
+  return { rows: agySummariesById(answer ?? []), history: agyHistoryFolders(lines), unread, rowsUnread }
 }
 
 /** `agySessionFile` over an `AgyIndex`. */
@@ -650,8 +737,19 @@ export class ScanIndex {
   readonly #warm = new Map<RunId, WarmRun>()
   readonly #projects = new Map<ProjectId, ProjectState>()
   readonly #cwdProject = new Map<AbsPath, ProjectId>()
-  /** Every center given out, kept for good. */
+  /** Where runs of a `cwd` go while git cannot be asked about it. Never saved, and asked again. */
+  readonly #guessedProject = new Map<AbsPath, ProjectId>()
+  /** Centers in use: one per project here, and those of absent projects not yet proved gone. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
+  /** Sources whose last scan did not end, or missed something, so a run missing from them may still exist. */
+  readonly #unfinished = new Set<SourceId>()
+  /** Runs per project when every source was last finished, or more if more were seen since. */
+  readonly #layoutRuns = new Map<ProjectId, number>()
+  /** Every source known here, scanned or not. */
+  #sources = new Set<SourceId>()
+  #round: string | null = null
+  /** Sources that have finished in this round. */
+  readonly #answered = new Set<SourceId>()
   #repriced = 0
 
   private constructor() {
@@ -660,17 +758,14 @@ export class ScanIndex {
 
   /**
    * A snapshot with another format starts empty, which forces a full scan. It keeps the
-   * snapshot's galaxy centers, which are given out for good, so no galaxy moves.
+   * snapshot's centers until every source has finished and tells which projects remain.
    */
   static fromSnapshot(snapshot: ScanIndexSnapshot | null): ScanIndex {
     const index = new ScanIndex()
     if (snapshot === null) return index
-    if (snapshot.format !== SCAN_INDEX_FORMAT) {
-      for (const row of snapshot.layout ?? []) index.#layout.set(row.projectId, { x: row.x, y: row.y })
-      return index
-    }
-    index.#load(snapshot)
-    index.#place()
+    if (snapshot.format === SCAN_INDEX_FORMAT) index.#load(snapshot)
+    index.#loadLayout(snapshot)
+    index.#place(false)
     return index
   }
 
@@ -807,6 +902,8 @@ export class ScanIndex {
 
   snapshot(): ScanIndexSnapshot {
     const waiting: WaitingFile[] = []
+    const byId = (a: { readonly projectId: ProjectId }, b: { readonly projectId: ProjectId }): number =>
+      a.projectId < b.projectId ? -1 : a.projectId > b.projectId ? 1 : 0
     for (const [path, state] of this.#files) {
       if (!state.indexed) waiting.push({ path, runId: state.run })
     }
@@ -819,12 +916,44 @@ export class ScanIndex {
       waiting,
       layout: [...this.#layout]
         .map(([projectId, slot]) => ({ projectId, x: slot.x, y: slot.y }))
-        .sort((a, b) => (a.projectId < b.projectId ? -1 : a.projectId > b.projectId ? 1 : 0)),
+        .sort(byId),
+      ...(this.#unfinished.size === 0
+        ? {}
+        : { unfinished: { sources: [...this.#unfinished].sort(), runs: this.#missingRuns().sort(byId) } }),
     }
   }
 
-  /** Gives a center to every project that holds a run and has none yet. */
-  #place(): void {
+  /** A scan of source `id` ended and missed nothing. */
+  #finish(id: SourceId): void {
+    this.#unfinished.delete(id)
+    this.#answered.add(id)
+  }
+
+  /** The projects that held more runs when their sources last finished than they do now. */
+  #missingRuns(): { readonly projectId: ProjectId; readonly runs: number }[] {
+    const now = new Map<ProjectId, number>()
+    for (const e of this.#entries.values()) now.set(e.projectId, (now.get(e.projectId) ?? 0) + 1)
+    return [...this.#layoutRuns]
+      .filter(([id, runs]) => this.#layout.has(id) && runs > (now.get(id) ?? 0))
+      .map(([projectId, runs]) => ({ projectId, runs }))
+  }
+
+  /** Starts a round, unless `round` is the one under way. */
+  #enterRound(round: string | undefined): void {
+    if (round !== undefined && round === this.#round) return
+    this.#round = round ?? null
+    this.#answered.clear()
+  }
+
+  /**
+   * Gives a center to every project that holds a run and has none yet. With `settle`, and no
+   * source unfinished, it first frees the slots of projects that hold no run. A source with a
+   * root file that no entry was read from is unfinished, whatever its last scan said. While a
+   * project is absent, so is each source that has not finished in this round: its log may have
+   * moved there since that source was last read.
+   */
+  #place(settle: boolean): void {
+    if (settle) for (const state of this.#files.values()) if (this._lacksEntry(state)) this.#unfinished.add(state.log.sourceId)
     const runs = new Map<ProjectId, number>()
     const firstSeen = new Map<ProjectId, number>()
     for (const e of this.#entries.values()) {
@@ -833,11 +962,20 @@ export class ScanIndex {
       const seen = firstSeen.get(e.projectId)
       if (seen === undefined || at < seen) firstSeen.set(e.projectId, at)
     }
+    if (settle && [...this.#layout.keys()].some((id) => !runs.has(id))) {
+      for (const id of this.#sources) if (!this.#answered.has(id)) this.#unfinished.add(id)
+    }
+    if (settle && this.#unfinished.size === 0) {
+      for (const id of this.#layout.keys()) if (!runs.has(id)) this.#layout.delete(id)
+      this.#layoutRuns.clear()
+    }
+    // Runs an unfinished source has yet to give back still count, so a newcomer clears the whole hull.
+    for (const [id, count] of runs) this.#layoutRuns.set(id, Math.max(this.#layoutRuns.get(id) ?? 0, count))
     const fresh = [...runs.keys()]
       .filter((id) => !this.#layout.has(id))
       .map((id) => ({ id, firstSeen: firstSeen.get(id) ?? 0, runs: runs.get(id) ?? 0 }))
     if (fresh.length === 0) return
-    const placed = [...this.#layout].map(([id, slot]) => ({ slot, runs: runs.get(id) ?? 0 }))
+    const placed = [...this.#layout].map(([id, slot]) => ({ slot, runs: this.#layoutRuns.get(id) ?? 0 }))
     for (const [id, slot] of placeGalaxies(placed, fresh)) this.#layout.set(id, slot)
   }
 
@@ -877,10 +1015,13 @@ export class ScanIndex {
       this.#files.set(wait.path, {
         log,
         run: wait.runId ?? existing?.run ?? null,
-        isRoot: existing?.isRoot ?? false,
+        isRoot: existing?.isRoot ?? !log.isSubAgentFile,
         indexed: false,
       })
     }
+    // An entry taken here may replace one read from another copy of the log, which then waits.
+    const named = new Set([...this.#entries.values()].flatMap((e) => e.fileFingerprints.map((fp) => fp.path)))
+    for (const [path, state] of this.#files) if (state.indexed && !named.has(path)) state.indexed = false
     return taken
   }
 
@@ -891,7 +1032,34 @@ export class ScanIndex {
       this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
       for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
     }
+  }
+
+  /** Takes the snapshot's centers, and what is needed to tell an absent project from a removed one. */
+  #loadLayout(snapshot: ScanIndexSnapshot): void {
     for (const row of snapshot.layout ?? []) this.#layout.set(row.projectId, { x: row.x, y: row.y })
+    for (const id of snapshot.unfinished?.sources ?? []) this.#unfinished.add(id)
+    for (const row of snapshot.unfinished?.runs ?? []) this.#layoutRuns.set(row.projectId, row.runs)
+    for (const row of [...snapshot.files, ...snapshot.entries]) this.#sources.add(row.sourceId)
+    for (const id of this.#unfinished) this.#sources.add(id)
+    if (snapshot.format !== SCAN_INDEX_FORMAT) {
+      // Its entries are not read, so every source has yet to answer, but its projects' radii still
+      // say how large each hull was.
+      for (const id of this.#sources) this.#unfinished.add(id)
+      for (const p of snapshot.projects) {
+        const runs = runsOfRadius(p.galaxyRadius)
+        if (runs > (this.#layoutRuns.get(p.id) ?? 0)) this.#layoutRuns.set(p.id, runs)
+      }
+    }
+  }
+
+  /**
+   * Names every source there is: after a load, and whenever the list changes. A slot whose project
+   * is absent waits for each of them, and a snapshot alone cannot name a source that had no run in
+   * it. Sources not named are gone.
+   */
+  expectSources(ids: readonly SourceId[]): void {
+    this.#sources = new Set(ids)
+    for (const id of [...this.#unfinished]) if (!this.#sources.has(id)) this.#unfinished.delete(id)
   }
 
   /**
@@ -904,31 +1072,41 @@ export class ScanIndex {
     sources: readonly Source[],
     options: ScanOptions,
   ): Promise<ScanUpdate> {
+    this.#enterRound(options.round)
+    for (const { id } of sources) {
+      this.#sources.add(id)
+      this.#unfinished.add(id)
+      this.#answered.delete(id)
+    }
     if (options.mode === 'full') this.#forget(sources)
     const changed = new Set<RunId>()
     const removed = new Set<RunId>()
     const projectsTouched = new Set<ProjectId>()
     const problems: FileProblemReport[] = []
     const newest = new Map<RunId, number>()
+    const finished: SourceId[] = []
 
     try {
       for (const source of sources) {
-        await new SourceScan(this, files, host, source, options, problems, {
+        const whole = await new SourceScan(this, files, host, source, options, problems, {
           changed,
           removed,
           projectsTouched,
           newest,
         }).run()
+        if (whole) finished.push(source.id)
       }
+      options.signal?.throwIfAborted()
     } catch (thrown) {
       if (options.signal?.aborted === true) this.#forgetUnfinished()
       // A project first seen before the scan stopped keeps its runs, so it needs its center now,
       // not at the next scan: `projects()` would put it at the origin until then.
-      this.#place()
+      this.#place(false)
       throw thrown
     }
     this.#coolDown(newest)
-    this.#place()
+    for (const id of finished) this.#finish(id)
+    this.#place(true)
 
     for (const [path, state] of this.#files) {
       if (state.indexed || (state.run !== null && this.#entries.has(state.run))) continue
@@ -984,8 +1162,11 @@ export class ScanIndex {
   /**
    * Drops every file and run of source `id` (`removeSource`). Projects left with
    * no run stay known but out of `projects()`, so a source added back finds them again.
+   * Their galaxy slots wait only for the sources left, one of which may hold the logs now. With
+   * `keepSlots`, for a removal that may not be the person's, the source itself still counts as
+   * unfinished, until a later `expectSources`.
    */
-  removeSource(id: SourceId): SourceRemoval {
+  removeSource(id: SourceId, options: { readonly keepSlots: boolean } = { keepSlots: false }): SourceRemoval {
     const removedRunIds: RunId[] = []
     const projects = new Set<ProjectId>()
     let removedFiles = 0
@@ -1001,6 +1182,13 @@ export class ScanIndex {
       removedRunIds.push(runId)
       projects.add(entry.projectId)
     }
+    if (options.keepSlots) this.#unfinished.add(id)
+    else {
+      this.#unfinished.delete(id)
+      this.#sources.delete(id)
+    }
+    this.#enterRound(undefined)
+    this.#place(true)
     return { removedRunIds, changedProjectIds: [...projects].sort(), removedFiles }
   }
 
@@ -1032,17 +1220,24 @@ export class ScanIndex {
    * its Codex runs are unmeasured until a scan rereads them. Projects merge: a cwd takes the
    * snapshot's answer, and a project keeps the cwds it already knew.
    *
+   * Pass `current: false` for a snapshot that may be older than the sources: a project it
+   * lacks then keeps its galaxy center until a scan of them finishes.
+   *
    * A run the snapshot lacks stays when `retain` answers true for its root file: the app
    * holds a copy of it, which the other reader, reading only the originals, cannot see.
    */
-  adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[], retain?: (rootFilePath: AbsPath) => boolean): ScanUpdate {
+  adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[], options: AdoptOptions = {}): ScanUpdate {
     const empty: ScanUpdate = { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems: [] }
     if (snapshot.format !== SCAN_INDEX_FORMAT) return empty
     const wanted = new Set(ids)
     const before = new Map<RunId, ScanIndexEntry>()
     for (const [id, entry] of this.#entries) if (wanted.has(entry.sourceId)) before.set(id, entry)
     const theirs = new Set(snapshot.entries.map((e) => e.runId))
-    const kept = [...before.values()].filter((e) => !theirs.has(e.runId) && retain?.(e.rootFilePath) === true)
+    // A log the snapshot reads into another run is not a run it lacks.
+    const read = new Set(snapshot.entries.flatMap((e) => e.fileFingerprints.map((f) => f.path)))
+    const kept = [...before.values()].filter(
+      (e) => !theirs.has(e.runId) && !read.has(e.rootFilePath) && options.retain?.(e.rootFilePath) === true,
+    )
     const keptFiles = kept.flatMap((e) => e.fileFingerprints).flatMap((f) => this.#files.get(f.path) ?? [])
 
     for (const [path, state] of [...this.#files]) if (wanted.has(state.log.sourceId)) this.#files.delete(path)
@@ -1059,7 +1254,10 @@ export class ScanIndex {
       } else {
         for (const cwd of p.worktreePaths) known.cwds.add(cwd)
       }
-      for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
+      for (const cwd of p.worktreePaths) {
+        this.#cwdProject.set(cwd, p.id)
+        this.#guessedProject.delete(cwd)
+      }
     }
 
     for (const entry of kept) {
@@ -1068,8 +1266,19 @@ export class ScanIndex {
     }
     for (const state of keptFiles) this.#files.set(state.log.path, state)
 
+    this.#enterRound(options.round)
     // The snapshot's own layout is another index's: centers here are this index's to give.
-    this.#place()
+    // Whether the sources finished is the snapshot's to say: a cancelled reader saves part of one.
+    const unfinished = new Set(snapshot.unfinished?.sources)
+    for (const id of ids) {
+      this.#sources.add(id)
+      if (options.current !== false && !unfinished.has(id)) this.#finish(id)
+      else {
+        this.#unfinished.add(id)
+        this.#answered.delete(id)
+      }
+    }
+    this.#place(true)
 
     const changed: RunId[] = []
     const removed: RunId[] = []
@@ -1104,6 +1313,7 @@ export class ScanIndex {
       this.#warm.clear()
       this.#projects.clear()
       this.#cwdProject.clear()
+      this.#guessedProject.clear()
       return
     }
     for (const [path, state] of [...this.#files]) if (ids.has(state.log.sourceId)) this.#files.delete(path)
@@ -1152,12 +1362,20 @@ export class ScanIndex {
     return this.#warm
   }
 
+  /** @internal True for a root file whose run is not in the index: its log is there, but no entry says so. */
+  _lacksEntry(state: FileState): boolean {
+    return state.isRoot && state.run !== null && !this.#entries.has(state.run)
+  }
+
   /** @internal Asks the host about every `cwd` not yet placed, all at once. */
   async _resolveCwds(host: ScanHost, cwds: Iterable<AbsPath>): Promise<void> {
     const unknown = [...new Set(cwds)].filter((cwd) => !this.#cwdProject.has(cwd))
-    const common = await Promise.all(unknown.map((cwd) => host.gitCommonDir(cwd).catch(() => null)))
+    const answers = await Promise.all(
+      unknown.map((cwd) => host.gitCommonDir(cwd).then((common) => ({ asked: true, common }), () => ({ asked: false, common: null }))),
+    )
     unknown.forEach((cwd, i) => {
-      const repoRoot = projectRootOf(cwd, common[i] ?? null)
+      const { asked, common } = answers[i] ?? { asked: false, common: null }
+      const repoRoot = projectRootOf(cwd, common)
       let id: ProjectId
       try {
         id = projectId(repoRoot)
@@ -1169,14 +1387,24 @@ export class ScanIndex {
         project = { id, name: lastSegment(repoRoot), repoRoot, cwds: new Set() }
         this.#projects.set(id, project)
       }
+      if (!asked) {
+        this.#guessedProject.set(cwd, id)
+        return
+      }
+      this.#guessedProject.delete(cwd)
       project.cwds.add(cwd)
       this.#cwdProject.set(cwd, id)
     })
   }
 
+  /** @internal True while git has not answered for `cwd`, so its project is a guess. */
+  _isGuessed(cwd: AbsPath): boolean {
+    return this.#guessedProject.has(cwd)
+  }
+
   /** @internal The project of a run whose root ran in `cwd`. Call `_resolveCwds` first. */
   _projectOf(cwd: AbsPath | null): Project {
-    const id = cwd === null ? UNASSIGNED : (this.#cwdProject.get(cwd) ?? UNASSIGNED)
+    const id = cwd === null ? UNASSIGNED : (this.#cwdProject.get(cwd) ?? this.#guessedProject.get(cwd) ?? UNASSIGNED)
     let state = this.#projects.get(id)
     if (state === undefined) {
       state = { id: UNASSIGNED, name: 'unassigned', repoRoot: null, cwds: new Set() }
@@ -1251,6 +1479,10 @@ class SourceScan {
   readonly #unreadable = new Set<AbsPath>()
   #found: ReadonlyMap<AbsPath, Found> = new Map()
   #agyRead: Promise<AgyIndex> | null = null
+  /** Every path this scan could not reach, whatever asked for it: any one leaves the source unfinished. */
+  readonly #unreached = new Set<AbsPath>()
+  /** A run was filed on a guess, and will be read again. */
+  #misfiled = false
   #filesDone = 0
   #filesTotal: number | null = null
   #bytesDone = 0
@@ -1276,7 +1508,7 @@ class SourceScan {
     tallies: Tallies,
   ) {
     this.index = index
-    this.files = files
+    this.files = watchedFiles(files, this.#unreached)
     this.host = host
     this.source = source
     this.options = options
@@ -1288,7 +1520,8 @@ class SourceScan {
     return this.options.signal
   }
 
-  async run(): Promise<void> {
+  /** Resolves to false when the scan missed something, so a run or project missing now may still exist. */
+  async run(): Promise<boolean> {
     this.#emit(true)
     const discovery = new Discovery(this.files, this.source, this.problems, this.#signal)
     this.#found = await discovery.run()
@@ -1318,8 +1551,8 @@ class SourceScan {
     const drop = (path: AbsPath, state: FileState): void => {
       files.delete(path)
       if (state.run === null || !entries.has(state.run)) return
-      // A root still waiting to be read again takes its run with it too.
-      if (state.isRoot) this.#removeRun(state.run)
+      // A root still waiting to be read again takes its run with it too; another copy's root does not.
+      if (state.isRoot) this.#removeRunReadFrom(state.run, path)
       else if (state.indexed) {
         dirty.add(state.run)
         cold.add(state.run)
@@ -1345,8 +1578,13 @@ class SourceScan {
       const same = sameMetadata && (!verify || await this.#matchesDigest(path, info.sizeBytes, state.log.scanDigest))
       const run = state?.run ?? null
       const inRun = run !== null && entries.has(run)
-      /* new; placed in a run but never read into it; or waiting and changed */
-      if (state === undefined || (inRun && !state.indexed) || (!inRun && !same)) {
+      /* new; placed in a run but never read into it; waiting and changed; or a root whose run lost its entry */
+      if (
+        state === undefined ||
+        (inRun && !state.indexed) ||
+        (!inRun && !same) ||
+        (this.index._lacksEntry(state) && state.refused !== true)
+      ) {
         fresh.push(path)
         continue
       }
@@ -1384,6 +1622,9 @@ class SourceScan {
       const isRoot = head.head.lineage.kind !== 'sub-agent'
       const info = this.#stats.get(path)
       if (info === undefined) continue
+      // A sub-agent filed as a run of its own while its parent could not be looked up.
+      const held = files.get(path)
+      if (held?.isRoot === true && held.run !== null && (held.run !== run || !isRoot)) this.#removeRunReadFrom(held.run, path)
       files.set(path, {
         log: { ...head.file, sizeBytes: info.sizeBytes, mtimeMs: info.mtimeMs, byteOffset: 0 },
         run,
@@ -1429,13 +1670,37 @@ class SourceScan {
         if (this.#signal?.aborted === true) throw thrown
         const [rootPath] = plan.paths
         if (thrown instanceof FileAccessError) this.#cannotRead(thrown.path, thrown.reason)
-        else if (rootPath !== undefined) this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
+        else if (rootPath !== undefined) {
+          const state = files.get(rootPath)
+          // Refused as it is, unless part of it could not be read: then the next scan tries again.
+          if (state !== undefined && this.index._lacksEntry(state) && !plan.paths.some((path) => this.#unreached.has(path))) state.refused = true
+          this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
+        }
         // The run keeps its last entry, which knows nothing of what its files name now.
         if (rootPath !== undefined && entries.has(plan.run)) await this.#holdBack(rootPath)
       }
     }
     for (const path of this.#unreadable) await this.#holdBack(path)
     this.#emit(true)
+    // A root can be reachable again at the final stat even though discovery missed its logs.
+    if (discovery.unlisted.length > 0) return false
+    if (this.#unreached.size > 0 || this.#misfiled || this.options.partial === true) return false
+    if (this.#agyRead !== null && (await this.#agyRead).unread) return false
+    return this.#hasRoot()
+  }
+
+  /**
+   * True when the source's folder is there now. A missing one reads as a folder of no logs, and
+   * so does every folder under a drive or share that went away, whenever in the scan it did.
+   * Stored copies stand in for the logs they hold, not for the rest of the folder.
+   */
+  async #hasRoot(): Promise<boolean> {
+    try {
+      const root = await this.files.stat(this.source.rootPath)
+      return root?.isDirectory === true && root.stored !== true
+    } catch {
+      return false
+    }
   }
 
   #cannotRead(path: AbsPath, reason: FileAccessReason): void {
@@ -1459,7 +1724,7 @@ class SourceScan {
     const entry = run === null ? undefined : this.index._entries.get(run)
     if (run === null || entry === undefined) return
     const log = logOfFingerprint({ path, sizeBytes: 0, mtimeMs: UNREAD_MTIME, byteOffset: 0 }, entry)
-    files.set(path, { log: { ...log, hasUnreadCwd: true, cachedAt: this.options.now }, run, isRoot: false, indexed: false })
+    files.set(path, { log: { ...log, sourceId: this.source.id, hasUnreadCwd: true, cachedAt: this.options.now }, run, isRoot: false, indexed: false })
   }
 
   /** The run of a log, or of a folder of sub-agent logs, by its path alone; `null` when the path does not say. */
@@ -1533,12 +1798,16 @@ class SourceScan {
     return reassemble ? 'folders' : null
   }
 
-  /** With no summaries to read, a log that is read again keeps the folders `#agyMoved` kept for it. */
+  /** With no summaries to read, a log that is read again keeps the folders `#agyMoved` kept for it, and so its project. */
   async #withHeldFolders(path: AbsPath, head: SessionFile): Promise<SessionFile> {
     const held = this.index._files.get(path)?.log
     if (held === undefined || (await this.#agy()).rows.size > 0) return head
     const cwds = [...new Set([...head.file.cwds, ...held.cwds])]
-    return { ...head, file: { ...head.file, cwds, hasUnreadCwd: head.file.hasUnreadCwd || held.hasUnreadCwd } }
+    const [first] = held.cwds
+    return {
+      head: first === undefined ? head.head : { ...head.head, cwd: readFact(first) },
+      file: { ...head.file, cwds, hasUnreadCwd: head.file.hasUnreadCwd || held.hasUnreadCwd },
+    }
   }
 
   async #canRead(path: AbsPath, size: number): Promise<boolean> {
@@ -1573,10 +1842,14 @@ class SourceScan {
 
   #plan(run: RunId, cold: boolean): Plan | null {
     const files = this.index._files
+    const entry = this.index._entries.get(run)
+    // Another source's copy holds the run, and only that source's scan can read it.
+    if (entry !== undefined && entry.sourceId !== this.source.id) return null
     let root: AbsPath | null = null
     const subs: AbsPath[] = []
     for (const [path, state] of files) {
-      if (state.run !== run || (!state.isRoot && !state.indexed && this.#unreadable.has(path))) continue
+      if (state.run !== run || state.log.sourceId !== this.source.id) continue
+      if (!state.isRoot && !state.indexed && this.#unreadable.has(path)) continue
       if (state.isRoot && root === null) root = path
       else subs.push(path)
     }
@@ -1681,18 +1954,24 @@ class SourceScan {
 
   /** Read once per update, and only when the source holds an `agy` file. */
   #agy(): Promise<AgyIndex> {
-    this.#agyRead ??= agyIndexOf(this.files, this.host, this.source.rootPath)
+    this.#agyRead ??= agyIndexOf(this.files, this.host, this.source.rootPath).then((agy) => {
+      if (agy.rowsUnread) this.#problem(joinPath(this.source.rootPath, AGY_SUMMARIES), { kind: 'unreadable', reason: 'io' })
+      return agy
+    })
     return this.#agyRead
   }
 
   /* -------------------------------------------------------- assembling -- */
 
   async #assembleCold(plan: Plan): Promise<void> {
-    const heads = plan.heads ?? (await this.#headsOf(plan))
+    // With no head for the root there is no project to file the run under: the next scan tries again.
+    const heads = plan.heads
     const [rootPath] = plan.paths
     const root = rootPath === undefined ? undefined : heads?.get(rootPath)
     if (heads === null || root === undefined) return
     const project = this.index._projectOf(plan.cwd)
+    // An `agy` run filed without its rows needs no mark: every scan compares its place with them.
+    const guess = plan.cwd !== null && this.index._isGuessed(plan.cwd)
     const assembler = new RunAssembler(root, {
       sourceId: this.source.id,
       sourceLabel: this.source.label,
@@ -1712,7 +1991,7 @@ class SourceScan {
       sessions.set(path, { session: head.head.sessionId, lines: fed.lines, hash: fed.hash })
       logs.set(path, this.#logAfter(head.file, path, fed, null))
     }
-    this.#commit(plan, assembler, project, sessions, logs)
+    this.#commit(plan, assembler, project, sessions, logs, guess)
   }
 
   async #resume(plan: Plan): Promise<void> {
@@ -1740,7 +2019,8 @@ class SourceScan {
       warm.sessions.set(path, { session: head.head.sessionId, lines: fed.lines, hash: fed.hash })
       logs.set(path, this.#logAfter(head.file, path, fed, null))
     }
-    this.#commit(plan, warm.assembler, warm.project, warm.sessions, logs)
+    // A run filed on a guess has a root that is not indexed, so it is never resumed.
+    this.#commit(plan, warm.assembler, warm.project, warm.sessions, logs, false)
   }
 
   #feed(
@@ -1785,11 +2065,15 @@ class SourceScan {
     project: Project,
     sessions: Map<AbsPath, WarmSession>,
     logs: ReadonlyMap<AbsPath, LogFile>,
+    guess: boolean,
   ): void {
     const files = this.index._files
     const [rootPath] = plan.paths
+    if (guess) this.#misfiled = true
     for (const [path, log] of logs) {
-      files.set(path, { log, run: plan.run, isRoot: path === rootPath, indexed: sessions.has(path) })
+      const isRoot = path === rootPath
+      // A root not marked as indexed is read again by the next scan, and its run with it.
+      files.set(path, { log, run: plan.run, isRoot, indexed: sessions.has(path) && !(isRoot && guess) })
     }
     // A file whose head did not fit the run was left out of it: the next scan reads its head again.
     for (const path of plan.paths) {
@@ -1815,6 +2099,11 @@ class SourceScan {
     this.tallies.newest.set(plan.run, fingerprints.reduce((n, f) => Math.max(n, f.mtimeMs), 0))
     if (RESUMABLE.has(plan.runner)) this.index._warm.set(plan.run, { assembler, project, sessions })
     else this.index._warm.delete(plan.run)
+  }
+
+  /** Removes `run` if its entry was read from the root file `path`. Another copy's entry stays. */
+  #removeRunReadFrom(run: RunId | null, path: AbsPath): void {
+    if (run !== null && this.index._entries.get(run)?.rootFilePath === path) this.#removeRun(run)
   }
 
   #removeRun(run: RunId): void {
