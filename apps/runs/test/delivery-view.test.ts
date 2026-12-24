@@ -187,9 +187,29 @@ describe('three made-up goals through the reader', () => {
     ['an unrelated branch', 'git push origin docs', 'docs', 'aaaaaaa'],
     ['a dry run', 'git push --dry-run', 'retry', '1a2b3c4'],
   ])('keeps the refusal after a push for %s', async (_, push, branch, from) => {
-    const a = await app([...REFUSED.logs, proposedFix(push, branch, from), CORRECTED.logs[1]])
+    const a = await app([...REFUSED.logs, proposedFix(push, `   ${from}..5d6e7f8  ${branch} -> ${branch}`), CORRECTED.logs[1]])
     const view = await a.ask(CORRECTED.goal)
     expect(view).toMatchObject({ status: 'not-shipped', commits: ['1a2b3c4'], totals: { retries: { value: 0 } } })
+  })
+
+  it.each([
+    ['git fetch origin && git push origin docs', 'From example.org:example-org/example-app\n   1a2b3c4..5d6e7f8  retry -> origin/retry\nEverything up-to-date'],
+    ["bash -c 'git push --dry-run origin retry' && git push origin docs", '   1a2b3c4..5d6e7f8  retry -> retry\nEverything up-to-date'],
+  ])('keeps the refusal when push output shares a call with %s', async (command, output) => {
+    const a = await app([...REFUSED.logs, proposedFix(command, output), CORRECTED.logs[1]])
+    const view = await a.ask(CORRECTED.goal)
+    expect(view).toMatchObject({ status: 'not-shipped', commits: ['1a2b3c4'], attempts: [{ number: 1 }], totals: { retries: { value: 0 } } })
+  })
+
+  it.each(['worked', 'failed'] as const)('keeps a refusal when the writer records a use that %s', async (result) => {
+    const a = await app(REFUSED.logs)
+    for (const at of [null, instant(Date.parse('2026-11-10T09:00:05Z')), instant(Date.parse('2026-11-10T09:10:00Z'))]) {
+      const view = await a.ask({
+        ...REFUSED.goal,
+        records: [{ kind: 'use', runId: REFUSED.writer, at, result, commit: '1a2b3c4' }],
+      })
+      expect(view).toMatchObject({ status: 'not-shipped', gaps: [], totals: { retries: { value: 0 } } })
+    }
   })
 
   it('ignores a failed use by the writer', async () => {
@@ -292,6 +312,23 @@ describe('what does not ship', () => {
       attempts: [{ number: 1, commit: 'bbbbbb2' }],
       totals: { retries: { value: 0 } },
     })
+  })
+
+  it('ignores an untimed use by a maker whose attempt was recorded with a time', () => {
+    const maker = entry(0).runId
+    const reviewer = run(2, [reviewed(2, 'changes-requested')])
+    const view = ask([reviewer], [
+      worked(maker),
+      { kind: 'attempt', runId: maker, at: at(1) },
+    ])
+    expect(view).toMatchObject({ status: 'not-shipped', gaps: [] })
+  })
+
+  it('does not count a future fixer’s use as a separate check', () => {
+    const maker = run(0, [opened(0)])
+    const fixer = run(1, [pushed(2, 'aaaaaa1', 'bbbbbb2')])
+    const view = ask([maker, fixer], [worked(fixer.runId, null, 'aaaaaa1')])
+    expect(view).toMatchObject({ status: 'unknown', attempts: [{ uses: [{ counts: { kind: 'no' } }] }, { uses: [] }] })
   })
 
   it('a result that failed when used, until a later attempt', () => {

@@ -234,7 +234,7 @@ function linksOf(goal: DeliveryViewRequest['goal'], entries: ReadonlyMap<RunId, 
 type GoalEvent =
   | { readonly kind: 'work'; readonly at: Instant; readonly runId: RunId; readonly commit: string | null }
   | (Omit<DeliveryReview, 'separate'> & { readonly kind: 'review' })
-  | (Omit<DeliveryUse, 'counts'> & { readonly kind: 'use' })
+  | (Omit<DeliveryUse, 'counts'> & { readonly kind: 'use'; readonly maker: boolean })
 
 interface Events {
   readonly events: readonly GoalEvent[]
@@ -274,8 +274,8 @@ function eventsOf(goal: DeliveryViewRequest['goal'], entries: ReadonlyMap<RunId,
   }
 
   for (const record of goal.records) {
-    const entry = record.runId === null ? undefined : entries.get(record.runId)
-    const at = record.at ?? (record.kind === 'use' ? entry?.startedAt : entry?.endedAt)
+    if (record.kind === 'use') continue
+    const at = record.at ?? entries.get(record.runId)?.endedAt
     if (at === undefined) {
       gaps.push(`A recorded ${record.kind} names a run that is not in the index, and gives no time`)
       continue
@@ -283,22 +283,33 @@ function eventsOf(goal: DeliveryViewRequest['goal'], entries: ReadonlyMap<RunId,
     if (record.kind === 'attempt') {
       // The log's own marks say which commit and when, so a record adds only a time it gives.
       if (record.at !== null || !events.some((e) => e.kind === 'work' && e.runId === record.runId)) events.push({ kind: 'work', at, runId: record.runId, commit: null })
-    } else if (record.kind === 'review') {
+    } else {
       const same = (e: GoalEvent): boolean => e.kind === 'review' && e.runId === record.runId && e.answer === record.answer && e.at === at
       if (events.some((e) => same(e) && e.kind === 'review' && e.confirmed)) continue
       events = events.filter((e) => !same(e))
       events.push({ kind: 'review', at, runId: record.runId, answer: record.answer, confirmed: true, source: 'recorded' })
-    } else {
-      events.push({ kind: 'use', at, runId: record.runId, result: record.result, commit: record.commit })
     }
   }
-  events.sort((a, b) => a.at - b.at || ORDER[a.kind] - ORDER[b.kind])
-  // A use from before the first attempt used something else. With no attempt in any log, it stands.
-  const firstWork = events.find((e) => e.kind === 'work')
-  if (firstWork !== undefined && events.some((e) => e.kind === 'use' && e.at < firstWork.at)) {
-    gaps.push('A recorded use is older than the first attempt')
-    events = events.filter((e) => e.kind !== 'use' || e.at >= firstWork.at)
+  const work = events.filter((event) => event.kind === 'work')
+  const makers = new Set(work.map((event) => event.runId))
+  const firstWork = work.reduce((first, event) => Math.min(first, event.at), Infinity)
+  let earlyUse = false
+  for (const record of goal.records) {
+    if (record.kind !== 'use') continue
+    const { runId, result, commit } = record
+    const maker = runId !== null && makers.has(runId)
+    const at = record.at ?? (runId === null ? undefined : entries.get(runId)?.startedAt)
+    if (at === undefined) {
+      if (!maker) gaps.push('A recorded use names a run that is not in the index, and gives no time')
+    } else if (firstWork !== Infinity && at < firstWork) {
+      // Only a separate check can make the delivery uncertain.
+      if (!maker) earlyUse = true
+    } else {
+      events.push({ kind: 'use', at, runId, result, commit, maker })
+    }
   }
+  if (earlyUse) gaps.push('A recorded use is older than the first attempt')
+  events.sort((a, b) => a.at - b.at || ORDER[a.kind] - ORDER[b.kind])
   return { events, merges: merges.sort((a, b) => a.at - b.at), mentions }
 }
 
@@ -338,8 +349,7 @@ function attemptsOf(events: readonly GoalEvent[]): readonly Draft[] {
       draft.reviews.push({ runId: by, at, answer, confirmed, source, separate: !draft.runIds.includes(by) })
       continue
     }
-    const { runId: by, at, result, commit } = event
-    const maker = by !== null && drafts.some((d) => d.runIds.includes(by))
+    const { runId: by, at, result, commit, maker } = event
     const why =
       maker
         ? 'The run that used it also made it, so this is not a separate check'

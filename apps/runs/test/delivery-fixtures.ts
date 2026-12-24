@@ -130,14 +130,14 @@ export const CORRECTED = {
   checker: checker.runId,
 }
 
-export function proposedFix(push: string, branch: string, from: string): MadeLog {
+export function proposedFix(push: string, output: string): MadeLog {
   return codexLog({
     n: '703',
     start: '2026-11-11T09:00:00Z',
     prompt: 'Update the upload retry.',
     commands: [
       [`gh pr checkout ${RETRY_PR}`, ''],
-      [push, `   ${from}..5d6e7f8  ${branch} -> ${branch}`],
+      [push, output],
     ],
   })
 }

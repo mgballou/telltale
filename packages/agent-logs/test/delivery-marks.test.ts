@@ -96,7 +96,7 @@ describe('delivery marks', () => {
   })
 
   it('reads a push without inferring its pull request from a checkout', () => {
-    const push: Call = ['git push 2>&1 | tail -3', 'To github.com:acme/tools.git\n   1a2b3c4..5d6e7f8  retry -> retry\n']
+    const push: Call = ['git push 2>&1', 'To github.com:acme/tools.git\n   1a2b3c4..5d6e7f8  retry -> retry\n']
     expect(marks([push])).toEqual([{ kind: 'pushed', from: '1a2b3c4', to: '5d6e7f8', pullRequest: null }])
     expect(marks([[`gh pr checkout ${PR}`, ''], push]).at(-1)).toMatchObject({ kind: 'pushed', pullRequest: null })
     expect(marks([OPEN, push]).at(-1)).toMatchObject({ kind: 'pushed', pullRequest: null })
@@ -118,6 +118,29 @@ describe('delivery marks', () => {
   it('does not reuse dry-run output for another push in the same call', () => {
     expect(marks([['git push --dry-run origin retry && git push origin docs', '   1a2b3c4..5d6e7f8  retry -> retry']])).toEqual([])
   })
+
+  it.each([
+    'git pull && git push',
+    'git push; git fetch',
+    'git fetch & git push',
+    'git fetch || git push',
+    'git push 2>&1 | tail -3',
+    'git push 2> >(git fetch)',
+    'MODE=$(git fetch >&2) git push',
+    'git push --dry-ru?',
+    'git push --dry-{run,run}',
+    'git push <<EOF\n$(git fetch >&2)\nEOF',
+  ])('does not attribute shared output to a push: %s', (command) => {
+    expect(marks([[command, '   1a2b3c4..5d6e7f8  retry -> retry']])).toEqual([])
+  })
+
+  it.each(['git push # update', "bash -lc 'git push'", '/bin/bash -lc git push', 'timeout 60 git -C repo push'])(
+    'reads a range from an isolated push: %s',
+    (command) => {
+      expect(marks([[command, '   1a2b3c4..5d6e7f8  retry -> retry']]))
+        .toEqual([{ kind: 'pushed', from: '1a2b3c4', to: '5d6e7f8', pullRequest: null }])
+    },
+  )
 
   it('drops the old end of a push to main, which any goal may have landed', () => {
     expect(marks([['git push', '   1a2b3c4..5d6e7f8  HEAD -> main']])).toEqual([{ kind: 'pushed', from: null, to: '5d6e7f8', pullRequest: null }])

@@ -15,6 +15,8 @@ type Joint = '&&' | '||' | '|' | ';' | '&' | 'end'
 
 export interface ShellCommand {
   readonly words: readonly string[]
+  /** Whether the call has a single command with no shell expansion that can supply output or arguments. */
+  readonly isolatesOutput: boolean
   /**
    * True when a zero exit of the whole line proves this command ran and exited zero: it
    * reaches the end through `&&` alone, and no `||` stands before it.
@@ -217,8 +219,14 @@ export function shellCommandsOf(text: string): readonly ShellCommand[] {
   const line = text.replace(/^\s*(?:\S*\/)?(?:ba|z|da)?sh\s+-\w*c\s+(?!['"])/, '')
   const pieces = piecesOf(line)
   const only = pieces[0]
+  // The tokenizer discards heredocs and substitutions and does not evaluate expansions.
+  // Those can supply their own output or turn an argument into a dry-run flag.
+  const isolatesOutput = pieces.length === 1 && only?.after === 'end' && !/[$`<*?{[]/.test(line)
   if (pieces.length === 1 && only?.words.length === 3 && SHELL.test(only.words[0] ?? '') && /^-\w*c$/.test(only.words[1] ?? '')) {
-    return shellCommandsOf(only.words[2] ?? '')
+    return shellCommandsOf(only.words[2] ?? '').map((command) => ({
+      ...command,
+      isolatesOutput: isolatesOutput && command.isolatesOutput,
+    }))
   }
   return pieces.map((piece, i) => {
     let proven = pieces.slice(i).every((p) => p.after === '&&' || p.after === 'end')
@@ -227,6 +235,6 @@ export function shellCommandsOf(text: string): readonly ShellCommand[] {
       if (joint === ';' || joint === '&') break
       if (joint === '||') proven = false
     }
-    return { words: programOf(piece.words), provenByExit: proven }
+    return { words: programOf(piece.words), provenByExit: proven, isolatesOutput }
   })
 }
