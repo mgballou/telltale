@@ -4,7 +4,7 @@
  * store: nothing of the run may land.
  */
 
-import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
@@ -413,6 +413,152 @@ describe('a metadata-only scan', () => {
     expect(filesUnder(w.storage).some((p) => p.endsWith('.partial'))).toBe(false)
   })
 
+  it.each(['rename', 'read', 'snapshot', 'manifest', 'stale-sidecar', 'late-root', 'late-rewrite'] as const)(
+    'preserves the previous run after %s', async (fault) => {
+      const w = make()
+      const disk = nodeStorageDisk()
+      const index = await w.scan()
+      const onlyRun = (): CopyPlan => {
+        const plan = planOf(w, index)
+        return { ...plan, files: plan.files.filter((file) => file.runId === CLAUDE_MAIN) }
+      }
+      const store = await CopyStore.open(disk, w.storage)
+      await store.copy(files, onlyRun())
+      const root = absPath(claudeLog(w))
+      const meta = absPath(filesUnder(w.claude).find((p) => p.endsWith(SUB_META)) ?? '')
+      const saved = [root, meta].map((path) => readFileSync(path))
+      appendFileSync(root, next(REPO))
+      if (fault !== 'stale-sidecar') appendFileSync(meta, ' ')
+      await w.scan(index)
+      const plan = onlyRun()
+      if (fault === 'stale-sidecar') writeFileSync(meta, JSON.stringify({ worktreePath: CLIENT }))
+      let renames = 0
+      let snapshotted = false
+      let appended = false
+      const snapshot = absPath(join(w.temp, 'snapshot'))
+      const copying = await CopyStore.open({
+        ...disk,
+        rename(from, to) {
+          if (!to.endsWith('manifest.json')) renames += 1
+          if ((fault === 'rename' && !to.endsWith('manifest.json') && renames === 2) ||
+              (fault === 'manifest' && to.endsWith('manifest.json') && renames === 2)) {
+            return Promise.reject(new Error('fixture write refusal'))
+          }
+          return disk.rename(from, to)
+        },
+      }, w.storage)
+      const access: FileAccess = {
+        ...files,
+        readRange(path, offset, length) {
+          if (path === meta && fault === 'read') return refusing('readRange', SUB_META).readRange(path, offset, length)
+          if (path === meta && (fault === 'late-root' || fault === 'late-rewrite') && !appended) {
+            appended = true
+            if (fault === 'late-root') appendFileSync(root, next(CLIENT))
+            else {
+              const mtime = new Date(Math.round(statSync(root).mtimeMs))
+              writeFileSync(root, readFileSync(root, 'utf8').replace('example-app', 'private-app'))
+              utimesSync(root, mtime, mtime)
+            }
+          }
+          return files.readRange(path, offset, length)
+        },
+      }
+      const result = copying.copy(access, plan, {
+        onProgress(progress) {
+          if (fault === 'snapshot' && progress.bytesDone === 0 && !snapshotted) {
+            snapshotted = true
+            cpSync(w.storage, snapshot, { recursive: true })
+          }
+        },
+      })
+      if (fault === 'rename' || fault === 'manifest') await expect(result).rejects.toThrow('fixture write refusal')
+      else if (fault === 'snapshot') await result
+      else expect((await result).copiedFiles).toBe(0)
+      const reopened = await CopyStore.open(disk, fault === 'snapshot' ? snapshot : w.storage)
+      for (const [i, path] of [root, meta].entries()) {
+        const copy = reopened.copyOf(path)
+        expect(copy).not.toBeNull()
+        if (copy !== null) expect(Buffer.from(await reopened.readCopy(copy, 0, copy.sizeBytes))).toEqual(saved[i])
+      }
+    },
+  )
+
+  it.each(['new-sidecar', 'orphan-sidecar'])('holds back a replacement after a %s edit', async (kind) => {
+    const w = make()
+    const meta = filesUnder(w.claude).find((path) => path.endsWith(SUB_META))
+    if (meta === undefined) throw new Error('fixture sidecar missing')
+    if (kind === 'new-sidecar') rmSync(meta)
+    else rmSync(meta.replace(/\.meta\.json$/, '.jsonl'))
+    const index = await w.scan()
+    const store = await CopyStore.open(nodeStorageDisk(), w.storage)
+    await store.copy(files, planOf(w, index))
+    const root = absPath(claudeLog(w))
+    const before = store.copyOf(root)
+    appendFileSync(root, next(REPO))
+    const plan = planOf(w, await w.scan(index))
+    expect(ofRun(plan, CLAUDE_MAIN)).toBeGreaterThan(0)
+    writeFileSync(meta, JSON.stringify({ worktreePath: CLIENT }))
+    const result = await store.copy(files, plan)
+    expect(result.skipped).toContainEqual({ original: meta, why: 'changed' })
+    expect(store.copyOf(root)).toEqual(before)
+    expect(ofRun(planOf(w, await w.scan()), CLAUDE_MAIN)).toBe(0)
+  })
+
+  it('keeps a second store from staging over the first store', async () => {
+    const w = make()
+    const disk = nodeStorageDisk()
+    const index = await w.scan()
+    const onlyRun = (): CopyPlan => {
+      const plan = planOf(w, index)
+      return { ...plan, files: plan.files.filter((file) => file.runId === CLAUDE_MAIN) }
+    }
+    const first = await CopyStore.open(disk, w.storage)
+    await first.copy(files, onlyRun())
+    const root = absPath(claudeLog(w))
+    const meta = absPath(filesUnder(w.claude).find((p) => p.endsWith(SUB_META)) ?? '')
+    appendFileSync(root, next(REPO))
+    appendFileSync(meta, ' ')
+    await w.scan(index)
+    const plan = onlyRun()
+    const stop = new AbortController()
+    let markCreated!: () => void
+    let resumeSecond!: () => void
+    const created = new Promise<void>((resolve) => { markCreated = resolve })
+    const resume = new Promise<void>((resolve) => { resumeSecond = resolve })
+    const second = await CopyStore.open({
+      ...disk,
+      async create(path, bytes) {
+        await disk.create(path, bytes)
+        if (path.includes(MAIN_ID + '.jsonl') && path.endsWith('.partial')) {
+          markCreated()
+          await resume
+        }
+      },
+    }, w.storage)
+    let concurrent: Promise<unknown> | undefined
+    try {
+      const result = await first.copy({
+        ...files,
+        async readRange(path, offset, length) {
+          if (path === meta && concurrent === undefined) {
+            concurrent = second.copy(files, plan, { signal: stop.signal }).catch((error: unknown) => error)
+            await Promise.race([created, new Promise<void>((resolve) => setTimeout(resolve, 100))])
+          }
+          return files.readRange(path, offset, length)
+        },
+      }, plan)
+      expect(result.copiedFiles).toBe(2)
+    } finally {
+      stop.abort()
+      resumeSecond()
+      await concurrent
+    }
+    const reopened = await CopyStore.open(disk, w.storage)
+    const copy = reopened.copyOf(root)
+    expect(copy).not.toBeNull()
+    if (copy !== null) expect(Buffer.from(await reopened.readCopy(copy, 0, copy.sizeBytes))).toEqual(readFileSync(root))
+  })
+
   it('never lets a rewritten start land, and the next copy scan excludes it', async () => {
     const w = make()
     const main = claudeLog(w)
@@ -570,6 +716,33 @@ describe('Antigravity, where the folder is easy to miss', () => {
       if (present) expect(plan.excluded.files).toBeGreaterThanOrEqual(3)
       expect(await landed(w, plan, ROOT_ID)).toEqual([])
     }
+  })
+
+  it.each(['stat', 'readRange', 'list'] as const)('holds a cold source back for an unresolved child when %s is refused', async (method) => {
+    const w = make()
+    const deep = '00000000-0000-4000-8000-0000000000e8'
+    const dir = join(w.agy, 'brain', deep, '.system_generated', 'logs')
+    mkdirSync(dir, { recursive: true })
+    const child = join(dir, 'transcript_full.jsonl')
+    writeFileSync(child, readFileSync(join(w.agy, 'brain', SUB_ID, '.system_generated', 'logs', 'transcript_full.jsonl')))
+    const host = hostWith([
+      ...AGY_ROWS.filter((row) => row.conversationId !== SUB_ID),
+      { conversationId: deep, workspaceUris: [uri(CLIENT)], parentConversationId: SUB_ID, nestingDepth: 2, agentName: 'research' },
+    ])
+    const access = refusing(method, method === 'list' ? join(deep, '.system_generated', 'logs') : relative(w.agy, child))
+    const sources = w.sources.map((source) => method === 'list' && source.runner === 'agy' ? { ...source, runner: 'mixed' as const } : source)
+    const index = ScanIndex.fromSnapshot(null)
+    await index.update(access, host, sources, { now: NOW, mode: 'incremental' })
+    const plan = planOf(w, index)
+    expect(ofRun(plan, AGY_RUN)).toBe(0)
+    expect(ofRun(plan, CODEX_RUN)).toBeGreaterThan(0)
+    expect(await landed(w, plan, ROOT_ID)).toEqual([])
+    expect(planOf(w, reloaded(index))).toEqual(plan)
+    const resolved = hostWith([...AGY_ROWS, {
+      conversationId: deep, workspaceUris: [uri(REPO)], parentConversationId: SUB_ID, nestingDepth: 2, agentName: 'research',
+    }])
+    await index.update(files, resolved, sources, { now: NOW, mode: 'incremental' })
+    expect(ofRun(planOf(w, index), AGY_RUN)).toBe(3)
   })
 
   it('leaves parents that go round in a circle tied to no run', async () => {

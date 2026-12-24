@@ -31,8 +31,14 @@ export interface StoredCopy {
   readonly complete: boolean
 }
 
-export function encodeManifest(copies: Iterable<StoredCopy>): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify({ format: MANIFEST_FORMAT, copies: [...copies] }))
+interface Manifest {
+  readonly copies: readonly StoredCopy[]
+  /** Unpublished or superseded files to remove before the next mutation. */
+  readonly cleanup: readonly string[]
+}
+
+export function encodeManifest(copies: Iterable<StoredCopy>, cleanup: readonly string[]): Uint8Array {
+  return new TextEncoder().encode(JSON.stringify({ format: MANIFEST_FORMAT, copies: [...copies], cleanup }))
 }
 
 const isRow = (v: unknown): v is StoredCopy => {
@@ -51,7 +57,7 @@ const isRow = (v: unknown): v is StoredCopy => {
 }
 
 /** `null` when the bytes are not a manifest of this format. */
-export function decodeManifest(bytes: Uint8Array): readonly StoredCopy[] | null {
+export function decodeManifest(bytes: Uint8Array): Manifest | null {
   let parsed: unknown
   try {
     parsed = JSON.parse(new TextDecoder().decode(bytes))
@@ -60,5 +66,8 @@ export function decodeManifest(bytes: Uint8Array): readonly StoredCopy[] | null 
   }
   if (!isRecord(parsed)) return null
   const copies = parsed['copies']
-  return parsed['format'] === MANIFEST_FORMAT && Array.isArray(copies) && copies.every(isRow) ? copies : null
+  const cleanup = parsed['cleanup'] ?? []
+  if (parsed['format'] !== MANIFEST_FORMAT || !Array.isArray(copies) || !copies.every(isRow) ||
+      !Array.isArray(cleanup) || !cleanup.every((path): path is string => typeof path === 'string')) return null
+  return { copies, cleanup }
 }

@@ -24,6 +24,14 @@ import type { StorageHome } from './layout.js'
 import { storedPathOf } from './layout.js'
 import { neverCopyMatcher } from './patterns.js'
 
+export interface CopyCheck {
+  readonly original: AbsPath
+  readonly sizeBytes: number
+  readonly mtimeMs: Instant | null
+  readonly copyDigest: string | null
+  readonly sourceSizeBytes?: number
+}
+
 export interface CopyFile {
   readonly original: AbsPath
   readonly sourceId: SourceId
@@ -42,6 +50,8 @@ export interface CopyFile {
   readonly metaBytes: number
   readonly metaMtimeMs: Instant | null
   readonly metaDigest: string | null
+  /** Sidecars that inform the exclusion decision but have no file to publish. */
+  readonly metadataChecks?: readonly CopyCheck[]
 }
 
 export interface CopyTally {
@@ -115,7 +125,7 @@ export function copyPlanOf(
   for (const f of placed) {
     if (logMatches(f.log, matches)) matched.add(unitOf(f))
     // Without a parent chain, any root in this source could contain the agent's answer.
-    if (excludePatterns.length > 0 && f.log.runner === 'agy' && f.log.isSubAgentFile && f.runId === null) {
+    if (excludePatterns.length > 0 && f.log.runner === 'agy' && (f.log.hasUnresolvedAgyLineage === true || (f.log.isSubAgentFile && f.runId === null))) {
       uncertainAgy.add(f.log.sourceId)
     }
     const unreadFolder = f.log.hasUnreadCwd || f.log.orphanMeta?.some((meta) => meta.unread) === true
@@ -141,6 +151,16 @@ export function copyPlanOf(
     const source = bySource.get(log.sourceId)
     if (source === undefined) continue
     estimatedCopyBytes += bytes
+    const metadataChecks: CopyCheck[] = []
+    if (log.runner === 'claude_code' && log.isSubAgentFile && log.metaBytes === 0) {
+      metadataChecks.push({ original: claudeMetaPathOf(log.path), sizeBytes: 0, mtimeMs: null, copyDigest: emptyDigest })
+    }
+    for (const meta of log.orphanMeta ?? []) {
+      metadataChecks.push({
+        original: meta.path, sizeBytes: meta.sizeBytes ?? 0,
+        mtimeMs: meta.mtimeMs ?? null, copyDigest: meta.copyDigest ?? null,
+      })
+    }
     files.push({
       original: log.path,
       sourceId: log.sourceId,
@@ -155,6 +175,7 @@ export function copyPlanOf(
       metaBytes: log.metaBytes,
       metaMtimeMs: log.metaMtimeMs,
       metaDigest: log.metaDigest,
+      ...(metadataChecks.length > 0 ? { metadataChecks } : {}),
     })
   }
   files.sort((a, b) => (a.original < b.original ? -1 : a.original > b.original ? 1 : 0))

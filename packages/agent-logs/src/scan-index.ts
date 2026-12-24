@@ -1222,7 +1222,7 @@ const rescanPending = (entry: ScanIndexEntry): ScanIndexEntry => ({
 })
 
 /** A `LogFile` rebuilt from an entry's fingerprint when the snapshot's `files` lacks it. */
-const logOfFingerprint = (fp: FileFingerprint, entry: ScanIndexEntry): LogFile => ({
+const logOfFingerprint = (fp: FileFingerprint, entry: Pick<ScanIndexEntry, 'sourceId' | 'runner' | 'rootFilePath' | 'endedAt'>): LogFile => ({
   path: fp.path,
   sourceId: entry.sourceId,
   runner: entry.runner,
@@ -1449,24 +1449,27 @@ class SourceScan {
   /** Refresh separately from transcript folders so removing a leftover sidecar clears its exclusion. */
   async #orphanMeta(discovery: Discovery): Promise<void> {
     if (this.source.runner !== 'claude_code' && this.source.runner !== 'mixed') return
-    const byRun = new Map<RunId, (NamedFolders & { path: AbsPath })[]>()
+    const byRun = new Map<RunId, NonNullable<LogFile['orphanMeta']>[number][]>()
     for (const [transcript, run] of discovery.sidecars) {
       if (this.#stats.has(transcript)) continue
       this.#signal?.throwIfAborted()
       const path = claudeMetaPathOf(transcript)
-      let folders: NamedFolders = { cwds: [], unread: true }
+      let meta: NonNullable<LogFile['orphanMeta']>[number] = { path, cwds: [], unread: true }
       try {
         const info = await this.files.stat(path)
         if (info !== null && !info.isDirectory) {
           const bytes = await this.files.readRange(path, 0, info.sizeBytes)
-          if (bytes.length === info.sizeBytes) folders = foldersOfText(new TextDecoder().decode(bytes))
+          if (bytes.length === info.sizeBytes) meta = {
+            path, ...foldersOfText(new TextDecoder().decode(bytes)),
+            sizeBytes: info.sizeBytes, mtimeMs: info.mtimeMs, copyDigest: bytesToHex(sha256(bytes)),
+          }
         }
       } catch (thrown) {
         if (!(thrown instanceof FileAccessError)) throw thrown
         this.#problem(path, { kind: 'unreadable', reason: thrown.reason })
       }
       const held = byRun.get(run) ?? []
-      held.push({ path, ...folders })
+      held.push(meta)
       byRun.set(run, held)
     }
     for (const state of this.index._files.values()) {
@@ -1489,20 +1492,25 @@ class SourceScan {
   async #holdBack(path: AbsPath): Promise<void> {
     const files = this.index._files
     const state = files.get(path)
+    const relative = path.slice(this.source.rootPath.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
+    const agy = (this.source.runner === 'agy' || this.source.runner === 'mixed') && /^brain(?:\/|$)/.test(relative)
+    const run = agy || state === undefined ? await this.#runOfPath(relative) : state.run
+    const entry = run === null ? undefined : this.index._entries.get(run)
+    const unresolved = agy && (entry === undefined || (state !== undefined && state.run !== run))
+    const unread = { hasUnreadCwd: true, ...(unresolved ? { hasUnresolvedAgyLineage: true } : {}) }
     if (state !== undefined) {
-      state.log = { ...state.log, mtimeMs: UNREAD_MTIME, hasUnreadCwd: true }
+      state.log = { ...state.log, ...unread, mtimeMs: UNREAD_MTIME }
       return
     }
-    const run = await this.#runOfPath(path)
-    const entry = run === null ? undefined : this.index._entries.get(run)
-    if (run === null || entry === undefined) return
-    const log = logOfFingerprint({ path, sizeBytes: 0, mtimeMs: UNREAD_MTIME, byteOffset: 0 }, entry)
-    files.set(path, { log: { ...log, hasUnreadCwd: true, cachedAt: this.options.now }, run, isRoot: false, indexed: false })
+    if (entry === undefined && !unresolved) return
+    const log = logOfFingerprint({
+      path, sizeBytes: this.#stats.get(path)?.sizeBytes ?? 0, mtimeMs: UNREAD_MTIME, byteOffset: 0,
+    }, entry ?? { sourceId: this.source.id, runner: 'agy', rootFilePath: path, endedAt: this.options.now })
+    files.set(path, { log: { ...log, ...unread }, run, isRoot: false, indexed: false })
   }
 
-  /** The run of a log, or of a folder of sub-agent logs, by its path alone; `null` when the path does not say. */
-  async #runOfPath(path: AbsPath): Promise<RunId | null> {
-    const relative = path.slice(this.source.rootPath.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
+  /** The run of a log, or of a folder of sub-agent logs, by its path alone; null when the path does not say. */
+  async #runOfPath(relative: string): Promise<RunId | null> {
     const conversation = /^brain\/([^/]+)/.exec(relative)?.[1]
     const agy = conversation === undefined ? undefined : agyLogPathOf(`brain/${conversation}/.system_generated/logs/transcript_full.jsonl`)?.session
     if (agy !== undefined && (this.source.runner === 'agy' || this.source.runner === 'mixed')) {
