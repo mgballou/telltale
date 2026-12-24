@@ -82,6 +82,37 @@ function ioCode(thrown: unknown): unknown {
   return thrown instanceof Error && 'code' in thrown ? thrown.code : null
 }
 
+async function hasGitMarker(dir: string): Promise<boolean> {
+  try {
+    await lstat(join(dir, '.git'))
+    return true
+  } catch (thrown) {
+    if (ioCode(thrown) === 'ENOENT') return false
+    throw thrown
+  }
+}
+
+/** Git can also silently skip an inner repository and return the outer one. */
+async function reportedCommonDir(dir: string, output: string): Promise<AbsPath> {
+  const firstLine = output.indexOf('\n')
+  const bare = output.slice(0, firstLine)
+  // Git omits --show-cdup for a bare repository.
+  const newline = bare === 'true' ? firstLine : output.indexOf('\n', firstLine + 1)
+  const relativeRoot = bare === 'true' ? '' : output.slice(firstLine + 1, newline)
+  const common = output.slice(newline + 1).replace(/\n$/, '')
+  if (newline < 0 || (bare !== 'true' && bare !== 'false') || !/^(?:\.\.\/)*$/.test(relativeRoot) || !common.startsWith('/')) {
+    throw new Error('Git returned an invalid common directory')
+  }
+  if (relativeRoot !== '') {
+    let current = await realpath(dir)
+    for (let i = 0; i < relativeRoot.length; i += '../'.length) {
+      if (await hasGitMarker(current)) throw new Error('Git skipped a nested .git marker')
+      current = dirname(current)
+    }
+  }
+  return absPath(common)
+}
+
 /** Verify Git's no-repository answer. Discovery can silently skip inaccessible metadata. */
 async function noRepository(dir: string, code: number, diagnostic: string): Promise<boolean> {
   let device: number
@@ -97,11 +128,7 @@ async function noRepository(dir: string, code: number, diagnostic: string): Prom
   if (code !== 128 || (diagnostic !== NO_REPOSITORY && !boundary)) return false
   let current = await realpath(dir)
   for (;;) {
-    const marker = await lstat(join(current, '.git')).catch((thrown: unknown) => {
-      if (ioCode(thrown) === 'ENOENT') return null
-      throw thrown
-    })
-    if (marker !== null) return false
+    if (await hasGitMarker(current)) return false
     const parent = dirname(current)
     if (parent === current || (boundary && (await stat(parent)).dev !== device)) return true
     current = parent
@@ -136,11 +163,10 @@ export function wslHost(): ScanHost & { readonly calls: () => number } {
         return await new Promise((resolve, reject) => {
           execFile(
             'git',
-            ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+            ['-C', dir, 'rev-parse', '--is-bare-repository', '--show-cdup', '--path-format=absolute', '--git-common-dir'],
             { timeout: 10_000, env: { ...process.env, LC_ALL: 'C' } },
             (error, stdout, stderr) => {
-              const out = stdout.trim()
-              if (error === null) resolve(out.length > 0 ? absPath(out) : null)
+              if (error === null) reportedCommonDir(dir, stdout).then(resolve, reject)
               // With no git installed there is no answer to wait for.
               else if (error.code === 'ENOENT') resolve(null)
               else if (typeof error.code === 'number') {

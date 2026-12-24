@@ -153,12 +153,15 @@ describe('wslHost', () => {
     const repo = join(dir, 'repo')
     const worktree = join(dir, 'worktree')
     const ordinary = join(dir, 'ordinary')
+    const bare = join(dir, 'bare.git')
     mkdirSync(ordinary)
+    execFileSync('git', ['init', '-q', '--bare', bare])
     execFileSync('git', ['init', '-q', repo])
     execFileSync('git', ['-C', repo, '-c', 'user.name=Example', '-c', 'user.email=example@example.test', 'commit', '-qm', 'Fixture', '--allow-empty'])
     execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '--detach', worktree])
     const host = wslHost()
     expect(await host.gitCommonDir(absPath(ordinary))).toBeNull()
+    expect(await host.gitCommonDir(absPath(bare))).toBe(bare)
     expect(await host.gitCommonDir(absPath(worktree))).toBe(join(repo, '.git'))
     const metadata = join(worktree, '.git')
     chmodSync(metadata, 0)
@@ -180,6 +183,17 @@ describe('wslHost', () => {
       chmodSync(gitDir, 0o755)
     }
     expect(await host.gitCommonDir(absPath(child))).toBe(gitDir)
+
+    const nested = join(child, 'nested')
+    execFileSync('git', ['init', '-q', nested])
+    const nestedGitDir = join(nested, '.git')
+    chmodSync(nestedGitDir, 0)
+    try {
+      await expect(host.gitCommonDir(absPath(nested))).rejects.toThrow('Git skipped a nested .git marker')
+    } finally {
+      chmodSync(nestedGitDir, 0o755)
+    }
+    expect(await host.gitCommonDir(absPath(nested))).toBe(nestedGitDir)
   })
 
   it('accepts a missing folder or missing git and rejects an unexplained exit or signal', async () => {
