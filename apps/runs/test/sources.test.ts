@@ -39,7 +39,7 @@ import {
   watchFocus,
   withSource,
 } from '../src/reader/sources'
-import { defaultRootsOf } from '../src/reader/tauri-services'
+import { defaultRootsOf, tauriServices } from '../src/reader/tauri-services'
 import { runReaderWorker } from '../src/reader/worker-main'
 import { workerTransport } from '../src/reader/worker-transport'
 
@@ -437,6 +437,96 @@ describe('the source calls', () => {
     expect((await view(again)).sources).toEqual([])
     expect(probes).toBe(0)
     expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { sources: [] } })
+  })
+
+  it('does not discover on saved-folder echoes or restore a folder after removal', async () => {
+    const { defaults } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const roots = defaults.slice(0, 1)
+    await launch(services(roots, disk)).service.idle()
+
+    let probes = 0
+    let release = (): void => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const saved = launch({
+      ...services(roots, disk),
+      sourceDefaults: async () => {
+        probes += 1
+        await gate
+        return { machineName: MACHINE, roots }
+      },
+    })
+    await saved.service.idle()
+    const [source] = (await view(saved)).sources
+    if (source === undefined) throw new Error('missing saved source')
+    expect(await saved.client.removeSource({ sourceId: source.id, deleteStoredCopy: false })).toMatchObject({ ok: true })
+    release()
+    // A second bridge call follows the release of any outstanding discovery reply.
+    await view(saved)
+    await saved.service.idle()
+    expect((await view(launch(services(roots, disk)))).sources).toEqual([])
+    expect(probes).toBe(0)
+  })
+
+  it('adopts a newly opened legacy folder without adopting removed folders from the same event', async () => {
+    const { defaults } = home()
+    const [saved, legacy] = defaults
+    if (saved === undefined || legacy === undefined) throw new Error('missing fixture roots')
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    await launch(services([saved], disk)).service.idle()
+    let release = (): void => undefined
+    let probeStarted = (): void => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const started = new Promise<void>((resolve) => { probeStarted = resolve })
+    const host = {
+      ...services(defaults, disk),
+      sourceDefaults: async () => {
+        probeStarted()
+        await gate
+        return { machineName: MACHINE, roots: defaults }
+      },
+    }
+    const h = launch(host)
+    await h.service.idle()
+    await host.openFolder(absPath(legacy.path), legacy.runner)
+    await started
+    expect(await h.client.removeSource({ sourceId: sourceIdOf(saved.path), deleteStoredCopy: false })).toMatchObject({ ok: true })
+    const from = h.seen.length
+    release()
+    await h.next('sources-changed', from)
+    expect((await view(h)).sources.map((source) => source.id)).toEqual([sourceIdOf(legacy.path)])
+  })
+
+  it('retries discovery on the next launch after the bridge rejects the probe', async () => {
+    const { defaults } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const failed = launch({
+      ...services(defaults, disk),
+      sourceDefaults: () => Promise.reject(new Error('discovery unavailable')),
+    })
+    expect((await view(failed)).sources).toEqual([])
+    expect((await view(launch(services(defaults, disk)))).sources).toHaveLength(3)
+  })
+
+  it.each(['machine_name', 'wsl_sources'])('propagates a rejected %s request through the Tauri adapter', async (failed) => {
+    const host = tauriServices((command) => command === failed
+      ? Promise.reject(new Error('discovery unavailable'))
+      : Promise.resolve(command === 'machine_name' ? null : []))
+    await expect(host.sourceDefaults()).rejects.toThrow('discovery unavailable')
+  })
+
+  it('rejects incomplete discovery of a running distro but skips a stopped distro', async () => {
+    const distro = { distro: 'Fixture', home: null, isDefault: true, running: true, roots: [] }
+    const host = (running: boolean) => tauriServices((command) => Promise.resolve(
+      command === 'machine_name' ? null : [{ ...distro, running }],
+    ))
+    await expect(host(true).sourceDefaults()).rejects.toThrow('running WSL distro')
+    await expect(host(false).sourceDefaults()).resolves.toEqual({ machineName: null, roots: [] })
+  })
+
+  it('accepts a successful empty Tauri probe without a machine name', async () => {
+    const host = tauriServices((command) => Promise.resolve(command === 'machine_name' ? null : []))
+    await expect(host.sourceDefaults()).resolves.toEqual({ machineName: null, roots: [] })
   })
 
   it('groups defaults by distro when more than one supplies folders', async () => {
