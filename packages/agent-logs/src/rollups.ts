@@ -39,6 +39,7 @@ export function costEstimateOf(byModel: readonly ModelCostPart[]): CostEstimate 
   let pricedSum = 0
   let hasPriced = false
   const unpricedSet = new Set<string>()
+  const unpricedReasons = new Set<string>()
 
   for (const part of byModel) {
     const priced =
@@ -50,6 +51,7 @@ export function costEstimateOf(byModel: readonly ModelCostPart[]): CostEstimate 
       hasPriced = true
     } else {
       unpricedSet.add(priced.model)
+      unpricedReasons.add(unpricedWhy(priced.model, part.tokens))
     }
   }
 
@@ -62,7 +64,7 @@ export function costEstimateOf(byModel: readonly ModelCostPart[]): CostEstimate 
   }
 
   const unpricedModels = [...unpricedSet]
-  const why = `no published rate for ${unpricedModels.join(', ')}`
+  const why = rollupWhy(unpricedModels, unpricedReasons)
   if (!hasPriced) {
     return {
       kind: 'unpriced',
@@ -94,13 +96,27 @@ function resolveTableVersion(parts: readonly CostEstimate[]): string {
 
 const NO_RATE = 'no published rate for '
 
+/** The reason an estimate is incomplete when an existing model's write TTL is absent. */
+export function unpricedWhy(model: string, tokens: TokenSums): string {
+  return (tokens.cacheWriteUnknownTokens ?? 0) > 0
+    ? `cache-write retention window not recorded for ${model}`
+    : `${NO_RATE}${model}`
+}
+
 /**
  * One `why` for a rollup that is not fully priced: the models with no published rate, then
  * every other distinct reason a part gave, such as a part with no token usage.
  */
 function rollupWhy(models: readonly string[], whys: ReadonlySet<string>): string {
   const reasons = new Set<string>()
-  if (models.length > 0) reasons.add(`${NO_RATE}${models.join(', ')}`)
+  const rateReasons = [...whys].flatMap((why) => why.split('; ')).filter((why) => why.startsWith(NO_RATE))
+  const withoutRates = models.filter((model) => {
+    const hasRateReason = rateReasons.some(
+      (why) => why.slice(NO_RATE.length).split(', ').includes(model),
+    )
+    return hasRateReason
+  })
+  if (withoutRates.length > 0) reasons.add(`${NO_RATE}${withoutRates.join(', ')}`)
   for (const why of whys) {
     for (const reason of why.split('; ')) if (reason !== '' && !reason.startsWith(NO_RATE)) reasons.add(reason)
   }
