@@ -4,8 +4,8 @@
  * store: nothing of the run may land.
  */
 
-import { appendFileSync, cpSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { appendFileSync, chmodSync, cpSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -204,6 +204,64 @@ const codexLog = (w: World): string => {
   if (found === undefined) throw new Error('fixture Codex transcript is missing')
   return found
 }
+
+describe('storage lookup and cleanup', () => {
+  const canRefuseDirectoryAccess = process.platform !== 'win32' && process.getuid?.() !== 0
+  const lookupCases = (['copy', 'remove', 'real permission refusal'] as const)
+    .filter((test) => test !== 'real permission refusal' || canRefuseDirectoryAccess)
+  it.each(lookupCases)('keeps a saved run after a lookup refusal during %s', async (mutation) => {
+    const w = make()
+    const disk = nodeStorageDisk()
+    const store = await CopyStore.open(disk, w.storage)
+    await store.copy(files, planOf(w, await w.scan()))
+    const original = absPath(claudeLog(w))
+    const saved = store.copyOf(original)
+    const codex = store.copyOf(absPath(codexLog(w)))
+    if (saved === null || codex === null) throw new Error('fixture copies are missing')
+    const bytes = readFileSync(join(w.storage, saved.stored))
+    rmSync(original)
+    appendFileSync(codexLog(w), '\n')
+    const dir = dirname(join(w.storage, saved.stored))
+    const checkedDisk = mutation === 'real permission refusal' ? disk : {
+      ...disk,
+      entry(path: Parameters<typeof disk.entry>[0]) {
+        if (path === dir) return Promise.reject(new Error('fixture lookup refusal'))
+        return disk.entry(path)
+      },
+    }
+    const plan = planOf(w, await w.scan())
+    if (mutation === 'real permission refusal') chmodSync(dir, 0o600)
+    try {
+      const unavailable = await CopyStore.open(checkedDisk, w.storage)
+      expect(unavailable.copyOf(original)).toBeNull()
+      if (mutation === 'remove') await unavailable.remove([codex.stored])
+      else await unavailable.copy(files, { ...plan, files: plan.files.filter((file) => file.runId === CODEX_RUN) })
+    } finally {
+      if (mutation === 'real permission refusal') chmodSync(dir, 0o700)
+    }
+    const reopened = await CopyStore.open(disk, w.storage)
+    expect(reopened.copyOf(original)).toEqual(saved)
+    expect(readFileSync(join(w.storage, saved.stored))).toEqual(bytes)
+  })
+
+  it.each(['', '.partial'] as const)('preserves an unlisted destination%s when staging fails and on retry', async (suffix) => {
+    const w = make()
+    const plan = planOf(w, await w.scan())
+    const root = plan.files.find((file) => file.original === claudeLog(w))
+    if (root === undefined) throw new Error('fixture transcript is missing')
+    const occupied = join(w.storage, root.stored + suffix)
+    mkdirSync(dirname(occupied), { recursive: true })
+    writeFileSync(occupied, 'unlisted fixture')
+    const store = await CopyStore.open(nodeStorageDisk(), w.storage)
+    const onlyRoot = { ...plan, files: [root] }
+    expect((await store.copy(refusing('readRange', root.original), onlyRoot)).copiedFiles).toBe(0)
+    expect(readFileSync(occupied, 'utf8')).toBe('unlisted fixture')
+    expect((await store.copy(files, onlyRoot)).copiedFiles).toBe(1)
+    expect(store.copyOf(root.original)?.stored).not.toBe(root.stored)
+    expect(readFileSync(occupied, 'utf8')).toBe('unlisted fixture')
+  })
+})
+
 const AT = '2026-11-30T11:00:00.000Z'
 
 describe('a folder on a line the parser does not accept, or does not take one from', () => {
@@ -744,6 +802,36 @@ describe('Antigravity, where the folder is easy to miss', () => {
     await index.update(files, resolved, sources, { now: NOW, mode: 'incremental' })
     expect(ofRun(planOf(w, index), AGY_RUN)).toBe(3)
   })
+
+  it.each(['stat', 'readRange', 'missing child', 'missing directory', 'resolved parent'] as const)(
+    'holds back an Antigravity child with %s',
+    async (fault) => {
+      const w = make()
+      const middle = '00000000-0000-4000-8000-0000000000e8'
+      const deep = '00000000-0000-4000-8000-0000000000e9'
+      const logs = (id: string): string => join(w.agy, 'brain', id, '.system_generated', 'logs')
+      const child = join(logs(deep), 'transcript_full.jsonl')
+      const inaccessible = fault === 'stat' || fault === 'readRange'
+      if (fault !== 'missing directory' && fault !== 'resolved parent') mkdirSync(logs(deep), { recursive: true })
+      if (inaccessible) writeFileSync(child, readFileSync(join(logs(SUB_ID), 'transcript_full.jsonl')))
+      const host = hostWith([
+        ...AGY_ROWS.filter((row) => fault === 'resolved parent' || row.conversationId !== SUB_ID),
+        ...(inaccessible ? [{ conversationId: middle, workspaceUris: [uri(REPO)], parentConversationId: SUB_ID, nestingDepth: 2, agentName: 'research' }] : []),
+        { conversationId: deep, workspaceUris: [uri(CLIENT)], parentConversationId: inaccessible ? middle : SUB_ID, nestingDepth: inaccessible ? 3 : 2, agentName: 'research' },
+      ])
+      const access = inaccessible ? refusing(fault, relative(w.agy, child)) : files
+      for (const from of [undefined, await w.scan()]) {
+        const index = await w.scan(from, { host, files: access })
+        const plan = planOf(w, index)
+        expect(ofRun(plan, AGY_RUN)).toBe(0)
+        expect(ofRun(plan, CODEX_RUN)).toBeGreaterThan(0)
+        expect(await landed(w, plan, ROOT_ID)).toEqual([])
+        expect(planOf(w, reloaded(index))).toEqual(plan)
+        await w.scan(index)
+        expect(ofRun(planOf(w, index), AGY_RUN)).toBe(2)
+      }
+    },
+  )
 
   it('leaves parents that go round in a circle tied to no run', async () => {
     const w = make()

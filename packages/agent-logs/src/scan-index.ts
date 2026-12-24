@@ -77,7 +77,7 @@ import { bytesToHex } from '@noble/hashes/utils.js'
 import type { GalaxySlot } from './galaxy-layout.js'
 import { galaxyRadius, placeGalaxies, runsOfRadius } from './galaxy-layout.js'
 import type { AgyHistory, AgySummaryRow } from './agy-head.js'
-import { agyFoldersOf, agyHistoryFolders, agyLogPathOf, agySummariesById, readAgyHead } from './agy-head.js'
+import { agyFoldersOf, agyHistoryFolders, agyLogPathOf, agyRootOf, agySummariesById, readAgyHead } from './agy-head.js'
 import { agyRunOf, agySessionFile } from './assemble/agy.js'
 import { claudeSessionFile } from './assemble/claude.js'
 import { codexRunOf, codexSessionFile } from './assemble/codex.js'
@@ -1688,6 +1688,17 @@ class SourceScan {
       }
     }
     await this.#orphanMeta(discovery)
+    if (this.#agyRead !== null) {
+      const { rows } = await this.#agyRead
+      // Summary rows can outlive transcripts or be published before them.
+      for (const row of rows.values()) {
+        if (row.parentConversationId === '' && row.nestingDepth === 0) continue
+        const relative = `brain/${row.conversationId}/.system_generated/logs/transcript_full.jsonl`
+        if (agyLogPathOf(relative) === null) continue
+        const path = joinPath(this.source.rootPath, relative)
+        if (!this.#stats.has(path)) this.#unreadable.add(path)
+      }
+    }
     for (const path of this.#unreadable) await this.#holdBack(path)
     this.#emit(true)
     // A root can be reachable again at the final stat even though discovery missed its logs.
@@ -1761,7 +1772,7 @@ class SourceScan {
     const agy = (this.source.runner === 'agy' || this.source.runner === 'mixed') && /^brain(?:\/|$)/.test(relative)
     const run = agy || state === undefined ? await this.#runOfPath(relative) : state.run
     const entry = run === null ? undefined : this.index._entries.get(run)
-    const unresolved = agy && (entry === undefined || (state !== undefined && state.run !== run))
+    const unresolved = agy && (entry?.sourceId !== this.source.id || (state !== undefined && state.run !== run))
     const unread = { hasUnreadCwd: true, ...(unresolved ? { hasUnresolvedAgyLineage: true } : {}) }
     if (state !== undefined) {
       state.log = { ...state.log, ...unread, mtimeMs: UNREAD_MTIME }
@@ -1780,7 +1791,7 @@ class SourceScan {
     const agy = conversation === undefined ? undefined : agyLogPathOf(`brain/${conversation}/.system_generated/logs/transcript_full.jsonl`)?.session
     if (agy !== undefined && (this.source.runner === 'agy' || this.source.runner === 'mixed')) {
       const { rows } = await this.#agy()
-      const session = agyRunOf({ head: readAgyHead(rows.get(agy) ?? null, [], agy, null, rows) })
+      const session = agyRootOf(rows, agy)
       return session === null ? null : runIdOf('agy', session)
     }
     for (const log of [relative, `${relative}/agent-x.jsonl`, `${relative}/subagents/agent-x.jsonl`]) {

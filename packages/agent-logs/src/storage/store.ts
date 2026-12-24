@@ -110,8 +110,10 @@ async function writing<T>(step: () => Promise<T>): Promise<T> {
 export class CopyStore {
   readonly #disk: StorageDisk
   readonly #root: AbsPath
-  /** By original path. */
+  /** Committed manifest rows, by original path. */
   #rows = new Map<string, StoredCopy>()
+  /** Committed copies that failed this handle's disk check. */
+  #unavailable = new Set<StoredCopy>()
   /** Folders of the originals, rebuilt after a change. */
   #folders: ReadonlyMap<string, ReadonlyMap<string, boolean>> | null = null
   #cleanup: readonly string[] = []
@@ -142,23 +144,29 @@ export class CopyStore {
     store.#cleanup = manifest.cleanup
     for (const row of manifest.copies) storedParts(row.stored)
     for (const row of manifest.copies) {
+      store.#rows.set(keyOf(row.original), row)
+      if (!row.complete) continue
       const found = await guardedPath(disk, root, row.stored).catch(() => null)
-      // Older manifests can contain an incomplete row.
-      const complete = row.complete && found?.entry?.kind === 'file' && found.entry.sizeBytes === row.sizeBytes
-      store.#rows.set(keyOf(row.original), { ...row, complete })
+      if (found?.entry?.kind !== 'file' || found.entry.sizeBytes !== row.sizeBytes) {
+        store.#unavailable.add(row)
+      }
     }
     return store
   }
 
+  #isAvailable(row: StoredCopy): boolean {
+    return row.complete && !this.#unavailable.has(row)
+  }
+
   /** Every file listed, whole or not. */
   copies(): readonly StoredCopy[] {
-    return [...this.#rows.values()]
+    return [...this.#rows.values()].map((row) => this.#unavailable.has(row) ? { ...row, complete: false } : row)
   }
 
   /** `StoragePolicy.storedCopyBytes`: the bytes of the whole copies. */
   get storedCopyBytes(): number {
     let bytes = 0
-    for (const row of this.#rows.values()) if (row.complete) bytes += row.sizeBytes
+    for (const row of this.#rows.values()) if (this.#isAvailable(row)) bytes += row.sizeBytes
     return bytes
   }
 
@@ -167,7 +175,7 @@ export class CopyStore {
   /** The whole copy of `original`, or `null`. */
   copyOf(original: AbsPath): StoredCopy | null {
     const row = this.#rows.get(keyOf(original))
-    return row?.complete === true ? row : null
+    return row !== undefined && this.#isAvailable(row) ? row : null
   }
 
   /** What the copies' originals held in `dir`, or `null` when none was under it. */
@@ -190,7 +198,7 @@ export class CopyStore {
   #foldersOf(): ReadonlyMap<string, ReadonlyMap<string, boolean>> {
     const folders = new Map<string, Map<string, boolean>>()
     for (const row of this.#rows.values()) {
-      if (!row.complete) continue
+      if (!this.#isAvailable(row)) continue
       const parts = keyOf(row.original).split('/')
       for (let i = parts.length - 1; i > 0; i -= 1) {
         const dir = parts.slice(0, i).join('/')
@@ -215,7 +223,7 @@ export class CopyStore {
 
   async #copy(files: FileAccess, plan: CopyPlan, options: CopyOptions): Promise<CopyResult> {
     const skipped: SkippedFile[] = (plan.unread ?? []).map((original) => ({ original, why: 'unreadable' }))
-    const groups = this.#jobs(plan)
+    const groups = await this.#jobs(plan)
     const bytesTotal = [...groups.values()].flatMap((group) => group.jobs).reduce((sum, job) => sum + (job.write ? job.row.sizeBytes : 0), 0)
     const progress = this.#progress(bytesTotal, options)
     progress.start()
@@ -261,27 +269,38 @@ export class CopyStore {
     return { copiedFiles, copiedBytes, skipped }
   }
 
-  #jobs(plan: CopyPlan): Map<string, Group> {
+  async #jobs(plan: CopyPlan): Promise<Map<string, Group>> {
     const groups = new Map<string, Group>()
-    const taken = new Set([...this.#rows.values()].map((row) => keyOf(row.stored).toLowerCase()))
-    const place = (wanted: string): string => {
+    const pathKey = (path: string): string => keyOf(path).toLowerCase()
+    const listed = [MANIFEST_NAME, ...[...this.#rows.values()].map((row) => row.stored)]
+    const taken = new Set(listed.flatMap((path) => [pathKey(path), pathKey(path + PARTIAL)]))
+    const free = async (stored: string): Promise<boolean> => {
+      for (const path of [stored, stored + PARTIAL]) {
+        if (taken.has(pathKey(path))) return false
+        const found = await writing(() => guardedPath(this.#disk, this.#root, path))
+        if (found.entry !== null) return false
+      }
+      return true
+    }
+    const place = async (wanted: string): Promise<string> => {
       let stored = wanted
-      for (let n = 2; taken.has(keyOf(stored).toLowerCase()); n += 1) {
+      for (let n = 2; !await free(stored); n += 1) {
         stored = wanted.replace(/(\.meta\.json|\.[^./]*)?$/, (ext) => `~${String(n)}${ext}`)
       }
-      taken.add(keyOf(stored).toLowerCase())
+      taken.add(pathKey(stored))
+      taken.add(pathKey(stored + PARTIAL))
       return stored
     }
-    const consider = (group: Group, file: CopyFile, stored: string, check: CopyCheck): void => {
+    const consider = async (group: Group, file: CopyFile, stored: string, check: CopyCheck): Promise<void> => {
       const { original, sizeBytes, mtimeMs, copyDigest } = check
       const previous = this.#rows.get(keyOf(original))
       const cwds = [...new Set([...(previous?.cwds ?? []), ...file.cwds])]
       const runId = file.runId ?? previous?.runId ?? null
-      const write = previous?.complete !== true || previous.sizeBytes !== sizeBytes ||
+      const write = previous === undefined || !this.#isAvailable(previous) || previous.sizeBytes !== sizeBytes ||
         previous.mtimeMs !== mtimeMs || previous.copyDigest !== copyDigest
       const row: StoredCopy = {
         original, sourceId: file.sourceId, runner: file.runner, runId, cwds, complete: true,
-        stored: write ? place(stored) : previous.stored,
+        stored: write ? await place(stored) : previous.stored,
         sizeBytes, mtimeMs: mtimeMs ?? instant(0), ...(copyDigest === null ? {} : { copyDigest }),
       }
       group.jobs.push({ row, check, write, previous })
@@ -291,9 +310,9 @@ export class CopyStore {
       const key = file.runId ?? this.#rows.get(keyOf(file.original))?.runId ?? file.original
       const group = groups.get(key) ?? { jobs: [], checks: [] }
       groups.set(key, group)
-      consider(group, file, file.stored, file)
+      await consider(group, file, file.stored, file)
       if (file.runner === 'claude_code' && SUB_AGENT.test(file.original) && file.metaBytes > 0) {
-        consider(group, file, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, {
+        await consider(group, file, `${file.stored.slice(0, -'.jsonl'.length)}.meta.json`, {
           original: claudeMetaPathOf(file.original),
           sizeBytes: file.metaBytes, mtimeMs: file.metaMtimeMs, copyDigest: file.metaDigest,
         })
@@ -427,7 +446,7 @@ export class CopyStore {
       units.add(runs.get(log.path) ?? keyOf(log.path))
     }
     const found = [...this.#rows.values()].filter((row) => units.has(unitOf(row)))
-    const whole = found.filter((row) => row.complete)
+    const whole = found.filter((row) => this.#isAvailable(row))
     return {
       stored: found.map((row) => row.stored).sort(),
       files: whole.length,
@@ -456,7 +475,7 @@ export class CopyStore {
           await removeStoredFile(this.#disk, this.#root, `${row.stored}${PARTIAL}`)
           await removeStoredFile(this.#disk, this.#root, row.stored)
           this.#delete(row.original)
-          if (!row.complete) continue
+          if (!this.#isAvailable(row)) continue
           gone.files += 1
           gone.bytes += row.sizeBytes
         }
@@ -507,6 +526,7 @@ export class CopyStore {
       // Another handle may have committed since this one was opened.
       const current = await CopyStore.open(this.#disk, this.#root)
       this.#rows = current.#rows
+      this.#unavailable = current.#unavailable
       this.#cleanup = current.#cleanup
       this.#folders = null
       await this.#clearPending()
