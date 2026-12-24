@@ -395,10 +395,13 @@ export type Priced =
   | { readonly kind: 'priced'; readonly dollars: Dollars }
   | { readonly kind: 'unpriced'; readonly model: string }
 
+/** Writes of unknown retention cannot be priced, unless the row charges nothing for either window. */
+const windowMatters = (rate: ModelRate, usage: TokenSums): boolean =>
+  (usage.cacheWriteUnknownTokens ?? 0) > 0 && !(rate.cacheWrite5m === 0 && rate.cacheWrite1h === 0)
+
 export function priceUsage(model: string, usage: TokenSums): Priced {
   const rate = rateFor(model)
-  if ((usage.cacheWriteUnknownTokens ?? 0) > 0) return { kind: 'unpriced', model }
-  if (rate === null || (rate.changes?.length ?? 0) > 0) return { kind: 'unpriced', model }
+  if (rate === null || (rate.changes?.length ?? 0) > 0 || windowMatters(rate, usage)) return { kind: 'unpriced', model }
   return priceAtRate(rate, usage)
 }
 
@@ -418,8 +421,7 @@ export function rateAt(rate: ModelRate, at: Instant): ModelRate {
 /** What one model's tokens cost at the time of the call, for a rate that may change. */
 export function priceUsageAt(model: string, usage: TokenSums, at: Instant): Priced {
   const rate = rateFor(model)
-  if ((usage.cacheWriteUnknownTokens ?? 0) > 0) return { kind: 'unpriced', model }
-  if (rate === null) return { kind: 'unpriced', model }
+  if (rate === null || windowMatters(rate, usage)) return { kind: 'unpriced', model }
   return priceAtRate(rateAt(rate, at), usage)
 }
 

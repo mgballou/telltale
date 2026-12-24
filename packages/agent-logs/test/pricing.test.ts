@@ -109,6 +109,15 @@ describe('the rate table is the published one, and an id it does not hold is a f
     ).toEqual({ kind: 'unpriced', model: 'gpt-5.6-sol' })
   })
 
+  it('prices writes of unknown retention where the table charges nothing for either window', () => {
+    const read = usage({ inputTokens: MILLION })
+    const withWrites = { ...read, cacheWriteUnknownTokens: MILLION }
+    expect(priceUsageAt('gpt-6.2-sol', withWrites, instant(0))).toEqual(priceUsageAt('gpt-6.2-sol', read, instant(0)))
+    expect(priceUsage('gpt-6.2-sol', withWrites)).toEqual(priceUsage('gpt-6.2-sol', read))
+    expect(priceUsage('gpt-6.2-sol', withWrites).kind).toBe('priced')
+    expect(priceUsage('gpt-9-sol', withWrites)).toEqual({ kind: 'unpriced', model: 'gpt-9-sol' })
+  })
+
   it.each([
     'gemini-4-hydrogen-tiered-high',
     'codex-auto-review',
