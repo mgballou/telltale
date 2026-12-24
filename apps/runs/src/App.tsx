@@ -1,3 +1,4 @@
+import type { Project } from 'agent-logs'
 import { invoke } from '@tauri-apps/api/core'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
@@ -9,6 +10,7 @@ import type { Navigate, RecordNames, Route } from './routes'
 import { CanvasBench } from './routes/canvas-bench'
 import { IndexScreen } from './routes/index-screen'
 import type { IndexSearch } from './routes/index-screen'
+import { ProjectScreen } from './routes/project-screen'
 import { RecordScreen } from './routes/record-screen'
 import { Gallery } from './routes/gallery'
 import { SourcesScreen } from './routes/sources'
@@ -104,6 +106,7 @@ interface ScreenProps {
   readonly range: TimeRangeKey
   readonly profile: ProfileInfo | null
   readonly reader: StartedReader | null
+  readonly onProject: (project: Project | null) => void
   readonly onRecordNames: (names: RecordNames | null) => void
   readonly chips: readonly FilterChip[]
   readonly onChips: (update: (chips: readonly FilterChip[]) => readonly FilterChip[]) => void
@@ -115,7 +118,7 @@ const NO_HIDDEN_LABELS: readonly string[] = []
 const NO_CHIPS: readonly FilterChip[] = []
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
-function Screen({ route, navigate, range, profile, reader, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
+function Screen({ route, navigate, range, profile, reader, onProject, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
   const filters = useMemo(() => filtersOf(chips), [chips])
   const barChips = useMemo(() => chips.map((c) => ({ id: c.id, label: c.label, title: c.filter.value })), [chips])
   switch (route.screen) {
@@ -146,12 +149,16 @@ function Screen({ route, navigate, range, profile, reader, onRecordNames, chips,
             onChips(() => NO_CHIPS)
           }}
           search={search}
+          onOpenProject={(projectId) => {
+            navigate({ screen: 'project', projectId })
+          }}
           onView={onView}
         />
       )
     case 'record':
       return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} />
     case 'project':
+      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} filters={filters} navigate={navigate} onProject={onProject} />
     case 'compare':
       return <ComingScreen screen={route.screen} />
   }
@@ -164,7 +171,8 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const profile = useProfile()
   const [route, navigate] = useRoute()
   const [range, setRange] = useState<TimeRangeKey>('30d')
-  // The Record screen names its project and title for the breadcrumb once getRecordView answers.
+  const [fromProject, setFromProject] = useState<{ projectId: string; runId: string } | null>(null)
+  const [project, setProject] = useState<Project | null>(null)
   const [recordNames, setRecordNames] = useState<RecordNames | null>(null)
   const onRecordNames = useCallback((names: RecordNames | null) => {
     setRecordNames(names)
@@ -211,6 +219,12 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
     }
   }, [paletteOpen, openSearch])
 
+  // Only a run opened from the project galaxy has a project to return to.
+  const navigateScreen = useCallback<Navigate>((next) => {
+    setFromProject(route.screen === 'project' && next.screen === 'record' ? { projectId: route.projectId, runId: next.runId } : null)
+    navigate(next)
+  }, [route, navigate])
+
   const addChip = (chip: FilterChip): void => {
     setChips((c) => withChip(c, chip))
     setPaletteOpen(false)
@@ -219,13 +233,25 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   }
 
   return (
-    <AppShell appName={APP_NAME} route={route} navigate={navigate} client={client} range={range} onRangeChange={setRange} recordNames={recordNames} onOpenSearch={openSearch}>
+    <AppShell
+      appName={APP_NAME}
+      route={route}
+      navigate={navigate}
+      client={client}
+      range={range}
+      onRangeChange={setRange}
+      projectName={route.screen === 'project' && project?.id === route.projectId ? project.name : undefined}
+      recordProjectId={route.screen === 'record' && fromProject?.runId === route.runId ? fromProject.projectId : null}
+      recordNames={recordNames}
+      onOpenSearch={openSearch}
+    >
       <Screen
         route={route}
-        navigate={navigate}
+        navigate={navigateScreen}
         range={range}
         profile={profile}
         reader={reader}
+        onProject={setProject}
         onRecordNames={onRecordNames}
         chips={chips}
         onChips={setChips}
@@ -243,7 +269,7 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         onQueryChange={setQuery}
         onSelectRun={(row) => {
           setPaletteOpen(false)
-          // The only jump from anywhere straight to a run.
+          setFromProject(null)
           navigate({ screen: 'record', runId: row.runId })
         }}
         onSelectFile={(hit) => {

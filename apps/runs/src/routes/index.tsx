@@ -152,11 +152,10 @@ export interface RecordNames {
 /**
  * The breadcrumb for each screen. The Project name and the Run title
  * come from the screen's own call: Record's from `record` once its `getRecordView` answers,
- * and Project's once that screen has its call. Until then the segment names the screen.
- * Record's project segment leads to the Index until the Project screen is built. No segment
+ * and Project's from getProjectView. Until then the segment names the screen. No segment
  * carries a leading `>` or `<`.
  */
-export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordNames | null = null): readonly BreadcrumbSegment[] {
+export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordNames | null = null, projectName?: string): readonly BreadcrumbSegment[] {
   const toIndex = (): void => {
     navigate({ screen: 'index' })
   }
@@ -165,7 +164,7 @@ export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordN
     case 'index':
       return [{ label: 'All projects' }]
     case 'project':
-      return [allProjects, { label: 'Project' }]
+      return [allProjects, { label: projectName ?? 'Project' }]
     case 'record':
       return record !== null && record.runId === route.runId
         ? [allProjects, { label: record.project, onClick: toIndex }, { label: record.title }]
