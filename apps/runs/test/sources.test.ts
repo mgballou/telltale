@@ -409,7 +409,7 @@ const labelsIn = (disk: Disk, id: SourceId): readonly string[] => {
 }
 
 describe('the source calls', () => {
-  it.each(['copy', 'retain', 'delete', 'record', 'restart'] as const)('handles a scoped WSL open for %s', async (action) => {
+  it.each(['copy', 'retain', 'delete', 'record', 'restart', 'notification-retain', 'notification-delete'] as const)('handles a scoped WSL open for %s', async (action) => {
     const { defaults } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
     const seed = launch(services(defaults, disk))
@@ -454,10 +454,17 @@ describe('the source calls', () => {
     let releaseClose: (() => void) | undefined
     const closing = new Promise<void>((resolve) => { startClose = resolve })
     const closeGate = new Promise<void>((resolve) => { releaseClose = resolve })
+    const delayNotification = action === 'notification-retain' || action === 'notification-delete'
+    let releaseDefaults: (() => void) | undefined
+    const defaultsGate = new Promise<void>((resolve) => { releaseDefaults = resolve })
     const h = launch({
       ...host,
+      sourceDefaults: async () => {
+        if (delayNotification) await defaultsGate
+        return host.sourceDefaults()
+      },
       openFolder: async (path, runner) => {
-        if (action !== 'copy' && path === virtualRoot) {
+        if (action !== 'copy' && !delayNotification && path === virtualRoot) {
           startOpen?.()
           await gate
         }
@@ -475,6 +482,36 @@ describe('the source calls', () => {
     expect(h.notes.some((note) => note.kind === 'wsl-scanned' && note.outcome === 'done')).toBe(true)
     expect((await view(h)).storagePolicy.estimatedCopyBytes).toBeGreaterThan(0)
     expect(mapped.opened).toBe(false)
+    if (delayNotification) {
+      expect(await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).toMatchObject({ ok: true })
+      await h.service.idle()
+      const store = await copies()
+      const saved = store.copies()
+      expect(saved.some((row) => row.complete)).toBe(true)
+      expect(await host.sources()).toHaveLength(1)
+      const deleteStoredCopy = action === 'notification-delete'
+      expect(await h.client.removeSource({ sourceId: virtualId, deleteStoredCopy })).toMatchObject({ ok: true })
+      await h.service.idle()
+      expect((await view(h)).sources).toEqual([])
+      expect(await host.sources()).toEqual([])
+      expect(store.copies()).toEqual(deleteStoredCopy ? [] : saved)
+      expect(saved.every((row) => existsSync(join(storageRoot, row.stored)) === !deleteStoredCopy)).toBe(true)
+
+      releaseDefaults?.()
+      // This call also waits for the defaults probe, behind the pending folder notification.
+      const missing = absPath(join(dirname(localRoot), 'missing-source'))
+      expect(await h.client.addSource({ rootPath: missing, label: null })).toMatchObject({ ok: false })
+      await h.service.idle()
+      expect((await view(h)).sources).toEqual([])
+      expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { sources: [] } })
+
+      expect(await h.client.addSource({ rootPath: absPath(virtualRoot), label: null })).toMatchObject({ ok: true })
+      await h.service.idle()
+      expect((await view(h)).sources.map((source) => source.id)).toEqual([virtualId])
+      const readded = readSourcesConfig(disk.config)
+      expect(readded.state === 'loaded' && readded.config.removedWslSources).toBeUndefined()
+      return
+    }
     if (action === 'record') {
       const index = await h.client.getIndexView({ range: 'all', brush: null, asOf: instant(Date.parse('2026-12-03T12:00:00Z')), timeZone: 'UTC', hiddenSourceLabels: [], filters: [] })
       const row = index.ok ? index.value.projectGalaxies[0]?.runs[0]?.row : undefined
@@ -643,7 +680,7 @@ describe('the source calls', () => {
     expect(survivors.every((copy) => existsSync(join(storageRoot, copy.stored)))).toBe(true)
   })
 
-  it('returns a storage error when preview cannot read the manifest', async () => {
+  it.each(['root lookup', 'manifest read'])('retries storage in the same worker after a refused %s', async (failure) => {
     const { defaults, root } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
     const storageRoot = absPath(join(root, 'storage'))
@@ -657,15 +694,49 @@ describe('the source calls', () => {
     if (row === undefined) throw new Error('fixture copy missing')
     const request = { excludePatterns: [row.original] }
     const normal = await h.client.previewStoragePolicy(request)
-    expect(normal.ok && normal.value.matchCount).toBeGreaterThan(0)
+    if (!normal.ok) throw new Error('fixture preview failed')
+    expect(normal.value.matchCount).toBeGreaterThan(0)
+    const enable = { keepCopy: true, excludePatterns: [], purgeStoredCopy: false }
+    expect(await h.client.setStoragePolicy({ ...enable, keepCopy: false })).toMatchObject({ ok: true })
+    await h.service.idle()
 
-    const reopened = launch(services(defaults, disk), () => CopyStore.open({
-      ...base,
-      readRange: () => Promise.reject(new Error('manifest read refused')),
-    }, storageRoot))
+    let refuse = true
+    let rootLookups = 0
+    let manifestReads = 0
+    const why = `storage ${failure} refused`
+    const reopened = launch({
+      ...services(defaults, disk),
+      storageRoot: () => {
+        rootLookups += 1
+        return refuse && failure === 'root lookup' ? Promise.reject(new Error(why)) : Promise.resolve(storageRoot)
+      },
+      storageDisk: {
+        ...base,
+        readRange: (path, offset, length) => {
+          manifestReads += 1
+          return refuse && failure === 'manifest read' ? Promise.reject(new Error(why)) : base.readRange(path, offset, length)
+        },
+      },
+    })
     await reopened.service.idle()
-    expect(await reopened.client.previewStoragePolicy(request)).toMatchObject({ ok: false, error: { kind: 'storage-failed', why: 'manifest read refused' } })
+    expect(await reopened.client.previewStoragePolicy(request)).toMatchObject({ ok: false, error: { kind: 'storage-failed', why } })
     expect(existsSync(join(storageRoot, row.stored))).toBe(true)
+
+    refuse = false
+    const attempts = rootLookups
+    const previews = await Promise.all([
+      reopened.client.previewStoragePolicy(request),
+      reopened.client.previewStoragePolicy(request),
+    ])
+    const expected = { ok: true, value: normal.value }
+    expect(previews).toMatchObject([expected, expected])
+    expect(rootLookups).toBe(attempts + 1)
+    expect(manifestReads).toBeGreaterThan(0)
+    expect(await reopened.client.setStoragePolicy(enable)).toMatchObject({ ok: true, value: { keepCopy: true } })
+    await reopened.service.idle()
+    const afterCopy = rootLookups
+    expect(await reopened.client.previewStoragePolicy(request)).toMatchObject(expected)
+    expect(rootLookups).toBe(afterCopy)
   })
 
   it.each(['settings', 'startup'])('keeps newer exclusions while a %s purge unlinks copies', async (phase) => {

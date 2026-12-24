@@ -34,7 +34,7 @@ export interface SourcesConfig {
   readonly sources: readonly SourceEntry[]
   /** Removed sources whose stored copies still need deletion. */
   readonly pendingSourceDeletions?: readonly SourceId[]
-  /** Ignore native folder notifications from opens that outlived removal, even after a reload. */
+  /** Ignore native registrations of removed WSL sources until they are explicitly added again. */
   readonly removedWslSources?: readonly SourceId[]
   /** Persisted choices only; estimates and byte totals are recomputed from the index and store. */
   readonly storagePolicy?: { readonly keepCopy: boolean; readonly excludePatterns: readonly string[]; readonly purgeStoredCopy?: boolean }

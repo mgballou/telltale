@@ -1153,7 +1153,8 @@ export class ReaderService {
     this.#added.delete(id)
     this.#openedWslSources.delete(id)
     let config = withoutSource(this.#config, id)
-    if (this.#openingWslSources.has(id)) {
+    // A native notification can still be waiting on the defaults probe after its open finishes.
+    if (normalizedRoot(entry.rootPath).startsWith('\\\\wsl.localhost\\')) {
       config = { ...config, removedWslSources: [...(config.removedWslSources ?? []), id] }
     }
     if (deleteStoredCopy && config.pendingSourceDeletions?.includes(id) !== true) {
