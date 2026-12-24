@@ -548,6 +548,8 @@ export class ScanIndex {
   readonly #cwdProject = new Map<AbsPath, ProjectId>()
   /** Centers for projects still present in the index. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
+  /** Saved centers from an older snapshot have no source ownership to reconcile yet. */
+  readonly #unresolvedLayout = new Set<ProjectId>()
   /** Last complete run counts keep a temporarily absent project at its reserved hull size. */
   readonly #layoutRuns = new Map<ProjectId, number>()
   /** Projects whose source rows can be temporarily absent while their source is scanning. */
@@ -566,11 +568,16 @@ export class ScanIndex {
     const index = new ScanIndex()
     if (snapshot === null) return index
     if (snapshot.format !== SCAN_INDEX_FORMAT) {
-      for (const row of snapshot.layout ?? []) index.#layout.set(row.projectId, { x: row.x, y: row.y })
+      for (const row of snapshot.layout ?? []) {
+        index.#layout.set(row.projectId, { x: row.x, y: row.y })
+        index.#unresolvedLayout.add(row.projectId)
+      }
       return index
     }
     index.#load(snapshot)
-    index.#place(true)
+    // A snapshot may record an interrupted full rescan: missing entries do not prove that
+    // their saved centers belong to removed projects. A completed scan can release them.
+    index.#place()
     return index
   }
 
@@ -709,11 +716,12 @@ export class ScanIndex {
     }
     if (releaseMissing) {
       for (const id of this.#layout.keys()) {
-        if (runs.has(id) || this.#scanningProjects.has(id)) continue
+        if (runs.has(id) || this.#scanningProjects.has(id) || this.#unresolvedLayout.has(id)) continue
         this.#layout.delete(id)
         this.#layoutRuns.delete(id)
       }
     }
+    for (const id of runs.keys()) this.#unresolvedLayout.delete(id)
     for (const [id, count] of runs) {
       const previous = this.#layoutRuns.get(id) ?? 0
       this.#layoutRuns.set(id, this.#scanningProjects.has(id) ? Math.max(previous, count) : count)
