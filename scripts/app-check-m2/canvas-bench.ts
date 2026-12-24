@@ -147,7 +147,7 @@ interface Gpu {
 }
 
 /** SystemInfo.getInfo over the browser's DevTools session: the GPU and what it accelerates. */
-async function gpuInfo(ctx: CheckContext): Promise<Gpu> {
+export async function gpuInfo(ctx: CheckContext): Promise<Gpu> {
   const browser = ctx.page.context().browser()
   if (browser === null) throw new Error('No browser behind the page')
   const cdp = await browser.newBrowserCDPSession()
