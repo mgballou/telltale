@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { absPath, SCAN_INDEX_FORMAT, scanIndexSnapshotOf } from 'agent-logs'
+import { absPath, instant, SCAN_INDEX_FORMAT, scanIndexSnapshotOf } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, ScanHost } from 'agent-logs'
 import { nodeFileAccess } from 'agent-logs/node'
 import { build } from 'esbuild'
@@ -526,6 +526,95 @@ describe('the app with the WSL reader', () => {
     const saved = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
     expect(saved?.format).toBe(SCAN_INDEX_FORMAT)
     expect(saved?.entries).toHaveLength(4)
+  })
+
+  it('after a format change, a local scan that ends before the WSL one moves no galaxy, and frees a removed one at the end', async () => {
+    const { root, roots } = home()
+    const claudeDir = join(root, '.claude', 'projects')
+    const main = readFileSync(join(FIXTURES, 'claude', '-home-dev-projects-example-app', '00000000-0000-4000-8000-000000000101.jsonl'), 'utf8')
+    /** A local run on `day` in a project of its own; returns its file. */
+    const localRun = (cwd: string, session: string, day: string): string => {
+      const file = join(claudeDir, cwd.replaceAll('/', '-'), `00000000-0000-4000-8000-${session}.jsonl`)
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, main.replaceAll('000000000101', session).replaceAll(JSON.stringify(REPO), JSON.stringify(cwd)).replaceAll('2026-11-20', day))
+      return file
+    }
+    const [removed, added, inWsl] = ['removed', 'added', 'in-wsl'].map((n) => `/home/dev/projects/${n}`) as [string, string, string]
+    const removedFile = localRun(removed, '000000000301', '2026-11-18')
+    for (const path of filesUnder(join(root, '.codex'))) {
+      writeFileSync(path, readFileSync(path, 'utf8').replaceAll(JSON.stringify(REPO), JSON.stringify(inWsl)))
+    }
+
+    // Claude Code is on this PC and Codex is in WSL.
+    const defaults = (): Promise<readonly DefaultRoot[]> =>
+      Promise.resolve([{ path: claudeDir, runner: 'claude_code', host: null }, ...defaultsOf(root, roots.filter((r) => r.runner === 'codex'))])
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const local = nodeFileAccess()
+    const windowOver = (wsl: WslReaderPort): ReaderHostServices => ({
+      ...services(defaults, disk, wsl),
+      stat: (p) => local.stat(p),
+      read: (p, offset, length) => local.readRange(p, offset, length),
+      list: async (p) =>
+        Promise.all(
+          (await local.list(p)).map(async (e) => {
+            const info = await local.stat(absPath(join(p, e.name)))
+            return { ...e, sizeBytes: info?.sizeBytes ?? 0, mtimeMs: info?.mtimeMs ?? 0 }
+          }),
+        ),
+    })
+    const centers = async (h: Harness): Promise<Record<string, { x: number; y: number }>> => {
+      const reply = await h.client.getIndexView({ range: 'all', brush: null, asOf: instant(Date.parse('2026-11-30T00:00:00Z')), timeZone: 'UTC', hiddenSourceLabels: [], filters: [] })
+      if (!reply.ok) throw new Error(JSON.stringify(reply.error))
+      return Object.fromEntries(reply.value.projectGalaxies.map(({ project }) => [project.id, project.galaxyCenter]))
+    }
+    const savedSlots = (): string[] =>
+      scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))?.layout?.map((r) => String(r.projectId)) ?? []
+
+    const reader = inProcessWsl(join(root, 'wsl-index.json'))
+    /** A launch whose WSL scan waits for `answer`. */
+    const launchGated = (): { h: Harness; answer: () => void } => {
+      let answer: () => void = () => undefined
+      const gate = new Promise<void>((done) => (answer = done))
+      const h = launch(
+        windowOver({
+          scan: async (...args) => {
+            await gate
+            return reader.scan(...args)
+          },
+          stop: (distro) => reader.stop(distro),
+          readIndex: (distro) => reader.readIndex(distro),
+        }),
+      )
+      return { h, answer }
+    }
+    /** Settles when the local scan has ended: it gives its projects their centers then, and `id` one off the origin. */
+    const localDone = (h: Harness, id: string): Promise<void> =>
+      expect.poll(async () => (await centers(h))[id] ?? { x: 0, y: 0 }, { timeout: 4000 }).not.toEqual({ x: 0, y: 0 })
+
+    const { h: first, answer: answerFirst } = launchGated()
+    await localDone(first, REPO)
+    answerFirst()
+    await first.service.idle()
+    const before = await centers(first)
+    expect(Object.keys(before).sort()).toEqual([REPO, inWsl, removed].sort())
+    expect(before[removed]).toEqual({ x: 0, y: 0 })
+
+    const old = JSON.parse(new TextDecoder().decode(disk.snapshot)) as Record<string, unknown>
+    disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: SCAN_INDEX_FORMAT - 1 }))
+    rmSync(removedFile)
+    localRun(added, '000000000302', '2026-11-22')
+
+    // The removed project's slot at the origin stays taken until WSL has answered too.
+    const { h, answer } = launchGated()
+    await localDone(h, added)
+    const midway = await centers(h)
+    expect(Object.keys(midway).sort()).toEqual([REPO, added].sort())
+    answer()
+    await h.service.idle()
+
+    const after = await centers(h)
+    expect(after).toEqual({ [REPO]: before[REPO], [inWsl]: before[inWsl], [added]: midway[added] })
+    expect(savedSlots().sort()).toEqual([REPO, added, inWsl].sort())
   })
 
   it('a reader that cannot start never swaps the runs the app holds for an older file of fewer', async () => {

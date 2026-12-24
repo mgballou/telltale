@@ -459,6 +459,7 @@ export class ReaderService {
     }
 
     const saved = new Set(this.#config.sources.map((e) => e.id))
+    this.#index.expectSources([...saved])
     let pruned = 0
     for (const id of this.#index.sourceSummaries().keys()) {
       if (saved.has(id)) continue
@@ -1207,7 +1208,7 @@ export class ReaderService {
       const wanted = new Set<SourceId>(ids)
       if (!this.#index.entries().some((e) => wanted.has(e.sourceId))) {
         const saved = await port.readIndex(distro).then(snapshotOf, () => null)
-        if (saved !== null) return { ...this.#index.adoptSources(saved, ids), problems }
+        if (saved !== null) return { ...this.#index.adoptSources(saved, ids, { current: false }), problems }
       }
       return { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems }
     }
@@ -1259,7 +1260,7 @@ export class ReaderService {
       return await unreachable(`its index could not be read: ${reasonOf(thrown)}`)
     }
     if (snapshot === null) return unreachable('its index is not a snapshot')
-    const adopted = this.#index.adoptSources(snapshot, ids)
+    const adopted = this.#index.adoptSources(snapshot, ids, { current: last.type !== 'busy' })
     if (last.type === 'busy') {
       // Another reader holds the distro's index (an app opened twice): take what it last saved.
       note('busy', `pid ${String(last.pid)}`)

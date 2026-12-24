@@ -35,6 +35,9 @@
  * **Galaxy layout.** A project's `galaxyCenter` is set once, the first time the
  * index holds a run of it, and saved in the snapshot's `layout`; `galaxy-layout.ts` holds
  * the rule. A snapshot without a `layout` (an older one) has its projects placed on load.
+ * A project missing from the index is proved gone only when no source is unfinished: each one's
+ * last scan ran to its end and could list its folders. Until then its slot stays, at the size
+ * it last had; then the slot is free. `snapshot().unfinished` carries that across a launch.
  *
  * **Repricing.** A snapshot written under another `PRICES_VERSION` is
  * repriced on load from each entry's `tokensBySession`, without a file read.
@@ -53,7 +56,7 @@
  */
 
 import type { GalaxySlot } from './galaxy-layout.js'
-import { galaxyRadius, placeGalaxies } from './galaxy-layout.js'
+import { galaxyRadius, placeGalaxies, runsOfRadius } from './galaxy-layout.js'
 import type { AgySummaryRow } from './agy-head.js'
 import { agyHistoryCwds, agyLogPathOf, agySummariesById } from './agy-head.js'
 import { agyRunOf, agySessionFile } from './assemble/agy.js'
@@ -137,10 +140,19 @@ export interface ScanIndexSnapshot {
   /** Sub-agent files whose root is not indexed. */
   readonly waiting: readonly WaitingFile[]
   /**
-   * Every galaxy center the index has given out, by project, including projects whose
-   * runs have all gone, so their place stays theirs. Absent in older snapshots.
+   * The galaxy centers in use, by project. A project with no run here keeps its row while
+   * a source that may still hold it is `unfinished`. Absent in older snapshots.
    */
   readonly layout?: readonly GalaxyLayoutRow[]
+  /** Present only while some source is unfinished: a scan of it stopped, failed or has not ended. */
+  readonly unfinished?: UnfinishedScan
+}
+
+/** What a snapshot written before every source finished must remember for the layout. */
+export interface UnfinishedScan {
+  readonly sources: readonly SourceId[]
+  /** Projects holding fewer runs now than when their sources last finished, at that count. */
+  readonly runs: readonly { readonly projectId: ProjectId; readonly runs: number }[]
 }
 
 /** One project's galaxy center in a snapshot. */
@@ -181,6 +193,13 @@ const isEntry = (v: unknown): v is ScanIndexEntry =>
   isObject(v['costEstimate'])
 const isWaiting = (v: unknown): v is WaitingFile => isObject(v) && strings(v, 'path')
 
+const isRunCount = (v: unknown): v is UnfinishedScan['runs'][number] =>
+  isObject(v) && strings(v, 'projectId') && Number.isFinite(v['runs'])
+const unfinishedOf = (v: unknown): UnfinishedScan | null =>
+  isObject(v) && Array.isArray(v['sources']) && Array.isArray(v['runs'])
+    ? { sources: v['sources'].filter((id): id is SourceId => typeof id === 'string'), runs: v['runs'].filter(isRunCount) }
+    : null
+
 /**
  * A parsed snapshot file's value as a `ScanIndexSnapshot`, or `null` when its
  * top level is not one. A row that fails its check is dropped, and its run
@@ -194,6 +213,7 @@ export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
   if (!Array.isArray(files) || !Array.isArray(projects) || !Array.isArray(entries) || !Array.isArray(waiting)) {
     return null
   }
+  const unfinished = unfinishedOf(value['unfinished'])
   return {
     format,
     pricesVersion,
@@ -202,6 +222,7 @@ export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
     entries: entries.filter(isEntry),
     waiting: waiting.filter(isWaiting),
     ...(Array.isArray(layout) ? { layout: layout.filter(isLayoutRow) } : {}),
+    ...(unfinished === null ? {} : { unfinished }),
   }
 }
 
@@ -368,6 +389,8 @@ function runnerAt(relative: string, runner: Source['runner']): RunnerKind | null
 
 class Discovery {
   readonly found = new Map<AbsPath, Found>()
+  /** False once a folder that may hold logs could not be listed. A folder that is gone holds none. */
+  whole = true
 
   readonly files: FileAccess
   readonly source: Source
@@ -390,6 +413,7 @@ class Discovery {
     } catch (thrown) {
       if (!(thrown instanceof FileAccessError)) throw thrown
       const quiet = !isRoot && (thrown.reason === 'not-found' || thrown.reason === 'not-a-directory')
+      if (thrown.reason !== 'not-found' && thrown.reason !== 'not-a-directory') this.whole = false
       if (!quiet) {
         this.problems.push({
           sourceId: this.source.id,
@@ -547,14 +571,12 @@ export class ScanIndex {
   readonly #warm = new Map<RunId, WarmRun>()
   readonly #projects = new Map<ProjectId, ProjectState>()
   readonly #cwdProject = new Map<AbsPath, ProjectId>()
-  /** Centers for projects still present in the index. */
+  /** Centers in use: one per project here, and those of absent projects not yet proved gone. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
-  /** Saved centers from an older snapshot have no source ownership to reconcile yet. */
-  readonly #unresolvedLayout = new Set<ProjectId>()
-  /** Last complete run counts keep a temporarily absent project at its reserved hull size. */
+  /** Sources whose last scan has not ended cleanly, so a run missing from them may still exist. */
+  readonly #unfinished = new Set<SourceId>()
+  /** Runs per project when every source was last finished, or more if more were seen since. */
   readonly #layoutRuns = new Map<ProjectId, number>()
-  /** Projects whose source rows can be temporarily absent while their source is scanning. */
-  readonly #scanningProjects = new Map<ProjectId, number>()
   #repriced = 0
 
   private constructor() {
@@ -563,22 +585,14 @@ export class ScanIndex {
 
   /**
    * A snapshot with another format starts empty, which forces a full scan. It keeps the
-   * snapshot's centers until the scan tells us which projects remain.
+   * snapshot's centers until every source has finished and tells which projects remain.
    */
   static fromSnapshot(snapshot: ScanIndexSnapshot | null): ScanIndex {
     const index = new ScanIndex()
     if (snapshot === null) return index
-    if (snapshot.format !== SCAN_INDEX_FORMAT) {
-      for (const row of snapshot.layout ?? []) {
-        index.#layout.set(row.projectId, { x: row.x, y: row.y })
-        index.#unresolvedLayout.add(row.projectId)
-      }
-      return index
-    }
-    index.#load(snapshot)
-    // A snapshot may record an interrupted full rescan: missing entries do not prove that
-    // their saved centers belong to removed projects. A completed scan can release them.
-    index.#place()
+    if (snapshot.format === SCAN_INDEX_FORMAT) index.#load(snapshot)
+    index.#loadLayout(snapshot)
+    index.#place(false)
     return index
   }
 
@@ -706,6 +720,8 @@ export class ScanIndex {
 
   snapshot(): ScanIndexSnapshot {
     const waiting: WaitingFile[] = []
+    const byId = (a: { readonly projectId: ProjectId }, b: { readonly projectId: ProjectId }): number =>
+      a.projectId < b.projectId ? -1 : a.projectId > b.projectId ? 1 : 0
     for (const [path, state] of this.#files) {
       if (!state.indexed) waiting.push({ path, runId: state.run })
     }
@@ -718,12 +734,27 @@ export class ScanIndex {
       waiting,
       layout: [...this.#layout]
         .map(([projectId, slot]) => ({ projectId, x: slot.x, y: slot.y }))
-        .sort((a, b) => (a.projectId < b.projectId ? -1 : a.projectId > b.projectId ? 1 : 0)),
+        .sort(byId),
+      ...(this.#unfinished.size === 0
+        ? {}
+        : { unfinished: { sources: [...this.#unfinished].sort(), runs: this.#missingRuns().sort(byId) } }),
     }
   }
 
-  /** Gives each active project a center and releases the slots of projects no longer in the index. */
-  #place(releaseMissing = false): void {
+  /** The projects that held more runs when their sources last finished than they do now. */
+  #missingRuns(): { readonly projectId: ProjectId; readonly runs: number }[] {
+    const now = new Map<ProjectId, number>()
+    for (const e of this.#entries.values()) now.set(e.projectId, (now.get(e.projectId) ?? 0) + 1)
+    return [...this.#layoutRuns]
+      .filter(([id, runs]) => this.#layout.has(id) && runs > (now.get(id) ?? 0))
+      .map(([projectId, runs]) => ({ projectId, runs }))
+  }
+
+  /**
+   * Gives a center to every project that holds a run and has none yet. With `settle`, and no
+   * source unfinished, it first frees the slots of projects that hold no run.
+   */
+  #place(settle: boolean): void {
     const runs = new Map<ProjectId, number>()
     const firstSeen = new Map<ProjectId, number>()
     for (const e of this.#entries.values()) {
@@ -732,28 +763,17 @@ export class ScanIndex {
       const seen = firstSeen.get(e.projectId)
       if (seen === undefined || at < seen) firstSeen.set(e.projectId, at)
     }
-    if (releaseMissing) {
-      for (const id of this.#layout.keys()) {
-        if (runs.has(id) || this.#scanningProjects.has(id) || this.#unresolvedLayout.has(id)) continue
-        this.#layout.delete(id)
-        this.#layoutRuns.delete(id)
-      }
+    if (settle && this.#unfinished.size === 0) {
+      for (const id of this.#layout.keys()) if (!runs.has(id)) this.#layout.delete(id)
+      this.#layoutRuns.clear()
     }
-    for (const id of runs.keys()) this.#unresolvedLayout.delete(id)
-    for (const [id, count] of runs) {
-      const previous = this.#layoutRuns.get(id) ?? 0
-      this.#layoutRuns.set(id, this.#scanningProjects.has(id) ? Math.max(previous, count) : count)
-    }
+    // Runs an unfinished source has yet to give back still count, so a newcomer clears the whole hull.
+    for (const [id, count] of runs) this.#layoutRuns.set(id, Math.max(this.#layoutRuns.get(id) ?? 0, count))
     const fresh = [...runs.keys()]
       .filter((id) => !this.#layout.has(id))
       .map((id) => ({ id, firstSeen: firstSeen.get(id) ?? 0, runs: runs.get(id) ?? 0 }))
     if (fresh.length === 0) return
-    const placed = [...this.#layout].map(([id, slot]) => ({
-      slot,
-      runs: this.#scanningProjects.has(id)
-        ? Math.max(runs.get(id) ?? 0, this.#layoutRuns.get(id) ?? 0)
-        : runs.get(id) ?? this.#layoutRuns.get(id) ?? 0,
-    }))
+    const placed = [...this.#layout].map(([id, slot]) => ({ slot, runs: this.#layoutRuns.get(id) ?? 0 }))
     for (const [id, slot] of placeGalaxies(placed, fresh)) this.#layout.set(id, slot)
   }
 
@@ -778,7 +798,38 @@ export class ScanIndex {
       this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
       for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
     }
+  }
+
+  /** Takes the snapshot's centers, and what is needed to tell an absent project from a removed one. */
+  #loadLayout(snapshot: ScanIndexSnapshot): void {
     for (const row of snapshot.layout ?? []) this.#layout.set(row.projectId, { x: row.x, y: row.y })
+    for (const id of snapshot.unfinished?.sources ?? []) this.#unfinished.add(id)
+    for (const row of snapshot.unfinished?.runs ?? []) this.#layoutRuns.set(row.projectId, row.runs)
+    if (snapshot.format !== SCAN_INDEX_FORMAT) {
+      // Its entries are not read, but its projects' radii still say how large each hull was.
+      for (const p of snapshot.projects) {
+        const runs = runsOfRadius(p.galaxyRadius)
+        if (runs > (this.#layoutRuns.get(p.id) ?? 0)) this.#layoutRuns.set(p.id, runs)
+      }
+    } else if (snapshot.unfinished !== undefined || !this.#hasAbsentProject()) return
+    // An older snapshot does not say why a project is absent, so every source it knew has to answer.
+    for (const row of [...snapshot.files, ...snapshot.entries]) this.#unfinished.add(row.sourceId)
+  }
+
+  /** True when a slot belongs to a project with no run here. */
+  #hasAbsentProject(): boolean {
+    const present = new Set([...this.#entries.values()].map((e) => e.projectId))
+    return [...this.#layout.keys()].some((id) => !present.has(id))
+  }
+
+  /**
+   * Names every source there is, once after a load and before the first scan. While a slot's
+   * project is absent, each of them must finish a scan before that slot is freed: the snapshot
+   * alone cannot name a source whose runs were all missing from it. Sources not named are gone.
+   */
+  expectSources(ids: readonly SourceId[]): void {
+    if (this.#hasAbsentProject()) for (const id of ids) this.#unfinished.add(id)
+    for (const id of [...this.#unfinished]) if (!ids.includes(id)) this.#unfinished.delete(id)
   }
 
   /**
@@ -791,45 +842,34 @@ export class ScanIndex {
     sources: readonly Source[],
     options: ScanOptions,
   ): Promise<ScanUpdate> {
-    const sourceIds = new Set(sources.map((source) => source.id))
-    const scanningProjects = [...new Set([...this.#entries.values()]
-      .filter((entry) => sourceIds.has(entry.sourceId))
-      .map((entry) => entry.projectId))]
-    for (const id of scanningProjects) this.#scanningProjects.set(id, (this.#scanningProjects.get(id) ?? 0) + 1)
+    for (const source of sources) this.#unfinished.add(source.id)
     if (options.mode === 'full') this.#forget(sources)
     const changed = new Set<RunId>()
     const removed = new Set<RunId>()
     const projectsTouched = new Set<ProjectId>()
     const problems: FileProblemReport[] = []
     const newest = new Map<RunId, number>()
+    const finished: SourceId[] = []
 
     try {
       for (const source of sources) {
-        await new SourceScan(this, files, host, source, options, problems, {
+        const whole = await new SourceScan(this, files, host, source, options, problems, {
           changed,
           removed,
           projectsTouched,
           newest,
         }).run()
+        if (whole) finished.push(source.id)
       }
     } catch (thrown) {
       if (options.signal?.aborted === true) this.#forgetUnfinished()
       // A project first seen before the scan stopped keeps its runs, so it needs its center now,
       // not at the next scan: `projects()` would put it at the origin until then.
-      this.#place()
-      for (const id of scanningProjects) {
-        const count = this.#scanningProjects.get(id) ?? 0
-        if (count <= 1) this.#scanningProjects.delete(id)
-        else this.#scanningProjects.set(id, count - 1)
-      }
+      this.#place(false)
       throw thrown
     }
     this.#coolDown(newest)
-    for (const id of scanningProjects) {
-      const count = this.#scanningProjects.get(id) ?? 0
-      if (count <= 1) this.#scanningProjects.delete(id)
-      else this.#scanningProjects.set(id, count - 1)
-    }
+    for (const id of finished) this.#unfinished.delete(id)
     this.#place(true)
 
     for (const [path, state] of this.#files) {
@@ -903,6 +943,7 @@ export class ScanIndex {
       removedRunIds.push(runId)
       projects.add(entry.projectId)
     }
+    this.#unfinished.delete(id)
     this.#place(true)
     return { removedRunIds, changedProjectIds: [...projects].sort(), removedFiles }
   }
@@ -933,8 +974,15 @@ export class ScanIndex {
    * Rows of other sources in `snapshot` are ignored. A snapshot of another `format`
    * holds nothing usable and changes nothing. Projects merge: a cwd takes the
    * snapshot's answer, and a project keeps the cwds it already knew.
+   *
+   * Pass `current: false` for a snapshot that may be older than the sources: a project it
+   * lacks then keeps its galaxy center until a scan of them finishes.
    */
-  adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[]): ScanUpdate {
+  adoptSources(
+    snapshot: ScanIndexSnapshot,
+    ids: readonly SourceId[],
+    options: { readonly current: boolean } = { current: true },
+  ): ScanUpdate {
     const empty: ScanUpdate = { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems: [] }
     if (snapshot.format !== SCAN_INDEX_FORMAT) return empty
     const wanted = new Set(ids)
@@ -976,17 +1024,13 @@ export class ScanIndex {
     }
 
     // The snapshot's own layout is another index's: centers here are this index's to give.
-    // An adoption can overlap a scan that temporarily cleared another source's entries.
-    // Release only slots belonging to projects removed from the adopted sources; pruning
-    // every currently absent project here would discard those in-progress scan slots.
-    const activeProjects = new Set([...this.#entries.values()].map((entry) => entry.projectId))
-    for (const entry of before.values()) {
-      if (!activeProjects.has(entry.projectId) && !this.#scanningProjects.has(entry.projectId)) {
-        this.#layout.delete(entry.projectId)
-        this.#layoutRuns.delete(entry.projectId)
-      }
+    // Whether the sources finished is the snapshot's to say: a cancelled reader saves part of one.
+    const unfinished = new Set(snapshot.unfinished?.sources)
+    for (const id of ids) {
+      if (options.current && !unfinished.has(id)) this.#unfinished.delete(id)
+      else this.#unfinished.add(id)
     }
-    this.#place()
+    this.#place(true)
 
     const changed: RunId[] = []
     const removed: RunId[] = []
@@ -1187,9 +1231,12 @@ class SourceScan {
     return this.options.signal
   }
 
-  async run(): Promise<void> {
+  /** Resolves to false when a folder or file could not be reached, so a run missing now may still exist. */
+  async run(): Promise<boolean> {
     this.#emit(true)
-    this.#found = await new Discovery(this.files, this.source, this.problems, this.#signal).run()
+    const discovery = new Discovery(this.files, this.source, this.problems, this.#signal)
+    this.#found = await discovery.run()
+    let whole = discovery.whole
     this.#filesTotal = this.#found.size
 
     const unreadable = new Set<AbsPath>()
@@ -1201,6 +1248,7 @@ class SourceScan {
       } catch (thrown) {
         if (!(thrown instanceof FileAccessError)) throw thrown
         unreadable.add(found.path)
+        whole = false
         this.#problem(found.path, { kind: 'unreadable', reason: thrown.reason })
       }
     }
@@ -1301,6 +1349,7 @@ class SourceScan {
         this.index._warm.delete(plan.run)
         if (this.#signal?.aborted === true) throw thrown
         if (thrown instanceof FileAccessError) {
+          if (thrown.reason !== 'not-found') whole = false
           this.#problem(thrown.path, { kind: 'unreadable', reason: thrown.reason })
         } else {
           const [rootPath] = plan.paths
@@ -1309,6 +1358,7 @@ class SourceScan {
       }
     }
     this.#emit(true)
+    return whole
   }
 
   /* ---------------------------------------------------------- planning -- */
