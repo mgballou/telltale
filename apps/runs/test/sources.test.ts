@@ -423,6 +423,32 @@ describe('the source calls', () => {
     expect(await labels()).toEqual([MACHINE])
   })
 
+  it('remembers even an empty discovery and skips the probe on restart', async () => {
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    expect((await view(launch(services([], disk)))).sources).toEqual([])
+    let probes = 0
+    const again = launch({
+      ...services([], disk),
+      sourceDefaults: () => {
+        probes += 1
+        return Promise.resolve({ machineName: MACHINE, roots: [] })
+      },
+    })
+    expect((await view(again)).sources).toEqual([])
+    expect(probes).toBe(0)
+    expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { sources: [] } })
+  })
+
+  it('groups defaults by distro when more than one supplies folders', async () => {
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const roots = home().defaults.map((root, i) => ({
+      ...root, host: { kind: 'wsl' as const, distro: i === 0 ? 'First' : 'Second', home: '/fixture' },
+    }))
+    const h = launch(services(roots, disk))
+    await h.service.idle()
+    expect((await view(h)).sources.map((s) => s.label)).toEqual(['First', 'Second', 'Second'])
+  })
+
   it('a fresh profile starts with the defaults, scans them on launch, and lists them with their counts', async () => {
     const { defaults } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }

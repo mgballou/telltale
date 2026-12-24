@@ -362,7 +362,7 @@ export class ReaderService {
   #machineName: string | null = null
   /** Hosts of the WSL distros, from the default roots, for a folder added later. */
   #hosts: readonly SourceHost[] = []
-  /** The window's probe of the machine and its WSL distros; asked once, and not waited on at launch. */
+  /** The window's probe of the machine and its WSL distros; needed at first launch or to add a folder. */
   #defaults: Promise<SourceDefaults> | null = null
   /** How each source's last finished scan went. */
   readonly #health = new Map<SourceId, SourceHealth>()
@@ -429,16 +429,16 @@ export class ReaderService {
     } catch {
       read = { state: 'unreadable' }
     }
-    // A saved list needs nothing from the probe to show, so a launch never waits on `wsl.exe` for it.
-    const probe = this.#probe()
-    const defaults: SourceDefaults = read.state === 'loaded' ? { machineName: null, roots: [] } : await probe
     let config = read.state === 'loaded' ? read.config : EMPTY_CONFIG
     let added = 0
-    if (read.state !== 'loaded') {
+    if (read.state === 'none') {
+      const defaults = await this.#probe()
+      const distros = new Set(defaults.roots.flatMap(({ host }) => host?.kind === 'wsl' ? [host.distro] : []))
       for (const root of defaults.roots) {
+        const label = distros.size > 1 && root.host?.kind === 'wsl' ? root.host.distro : defaultLabelOf(root.path, defaults.machineName)
         const next = withSource(
           config,
-          { rootPath: absPath(root.path), runner: root.runner, label: defaultLabelOf(root.path, this.#machineName), host: root.host },
+          { rootPath: absPath(root.path), runner: root.runner, label, host: root.host },
           this.ports.now(),
         )
         if (!next.ok) continue
@@ -456,9 +456,9 @@ export class ReaderService {
     this.#setConfig(config)
     const held = await port.opened().catch((): readonly SourceFolder[] => [])
     const adopted = this.#adoptInto(held)
-    // A fresh profile whose probe found nothing saves nothing, so the next launch probes again.
+    // A saved list, even an empty one, records that discovery has already run.
     // A config this build cannot read is left on disk, not replaced by the defaults.
-    const fresh = read.state === 'none' && added > 0
+    const fresh = read.state === 'none'
     if (fresh || adopted.length > 0 || (read.state === 'loaded' && read.dropped > 0)) {
       await this.#writeConfig().catch(() => undefined)
     }
