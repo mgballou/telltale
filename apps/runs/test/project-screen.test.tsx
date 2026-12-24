@@ -45,6 +45,7 @@ function openProject(entries: ScanIndexEntry[], id: string = WEB) {
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ setTransform: vi.fn() } as unknown as CanvasRenderingContext2D)
   vi.stubGlobal('ResizeObserver', class {
     observe = vi.fn()
+    unobserve = vi.fn()
     disconnect = vi.fn()
   })
   window.history.replaceState(null, '', `#/project/${encodeURIComponent(id)}`)

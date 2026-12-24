@@ -1,10 +1,12 @@
 import type { Project } from 'agent-logs'
 import { invoke } from '@tauri-apps/api/core'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { RefObject } from 'react'
 
 import { APP_NAME } from './app-name'
 import type { CompareView, IndexView } from './reader/api'
 import type { StartedReader } from './reader/start-reader'
+import type { RunsTablePlace } from './project/runs-table'
 import { useRoute } from './routes'
 import type { Navigate, RecordNames, Route } from './routes'
 import { CompareScreen } from './routes/compare-screen'
@@ -108,6 +110,7 @@ interface ScreenProps {
   readonly profile: ProfileInfo | null
   readonly reader: StartedReader | null
   readonly onProject: (project: Project | null) => void
+  readonly runsPlace: RefObject<RunsTablePlace | null>
   readonly onCompareProject: (project: CompareView['scopeProject']) => void
   readonly onRecordNames: (names: RecordNames | null) => void
   readonly chips: readonly FilterChip[]
@@ -119,7 +122,7 @@ interface ScreenProps {
 const NO_CHIPS: readonly FilterChip[] = []
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
-function Screen({ route, navigate, range, profile, reader, onProject, onCompareProject, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
+function Screen({ route, navigate, range, profile, reader, onProject, runsPlace, onCompareProject, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
   const filters = useMemo(() => filtersOf(chips), [chips])
   const barChips = useMemo(() => chips.map((c) => ({ id: c.id, label: c.label, title: c.filter.value })), [chips])
   switch (route.screen) {
@@ -159,7 +162,7 @@ function Screen({ route, navigate, range, profile, reader, onProject, onCompareP
     case 'record':
       return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} />
     case 'project':
-      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} navigate={navigate} onProject={onProject} />
+      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} navigate={navigate} onProject={onProject} runsPlace={runsPlace} />
     case 'compare':
       return <CompareScreen client={reader?.client ?? null} route={route} navigate={navigate} onProject={onCompareProject} />
   }
@@ -174,6 +177,12 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const [range, setRange] = useState<TimeRangeKey>('30d')
   const [project, setProject] = useState<Project | null>(null)
   const [recordNames, setRecordNames] = useState<RecordNames | null>(null)
+  // Project unmounts while a run is open. Its runs table finds its sort and scroll here on the way
+  // back; any other screen forgets them, so the next visit opens newest first.
+  const runsPlace = useRef<RunsTablePlace | null>(null)
+  useEffect(() => {
+    if (route.screen !== 'project' && route.screen !== 'record') runsPlace.current = null
+  }, [route.screen])
   const onRecordNames = useCallback((names: RecordNames | null) => {
     setRecordNames(names)
   }, [])
@@ -251,6 +260,7 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         profile={profile}
         reader={reader}
         onProject={setProject}
+        runsPlace={runsPlace}
         onCompareProject={setScopeProject}
         onRecordNames={onRecordNames}
         chips={chips}
