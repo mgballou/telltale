@@ -14,9 +14,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { absPath, PRICES_VERSION, SCAN_INDEX_FORMAT, scanIndexSnapshotOf } from 'agent-logs'
+import { absPath, CopyStore, copyPlanOf, PRICES_VERSION, SCAN_INDEX_FORMAT, scanIndexSnapshotOf } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, ScanHost } from 'agent-logs'
-import { nodeFileAccess } from 'agent-logs/node'
+import { nodeFileAccess, nodeStorageDisk } from 'agent-logs/node'
 import { build } from 'esbuild'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 
@@ -341,6 +341,7 @@ function services(
   defaults: () => Promise<readonly DefaultRoot[]>,
   disk: Disk,
   wsl: WslReaderPort | undefined,
+  files?: ReturnType<typeof appFormAccess>,
 ): ReaderHostServices & { readonly reads: string[] } {
   const reads: string[] = []
   const refuse = (path: string): Promise<never> => {
@@ -348,11 +349,12 @@ function services(
     return Promise.reject(Object.assign(new Error('not read in the window'), { reason: 'io' }))
   }
   let open: readonly SourceFolder[] = []
+  const scoped = (path: AbsPath) => open.some((folder) => path.startsWith(folder.path + '/') || path.startsWith(folder.path + '\\'))
   return {
     reads,
-    stat: (p) => refuse(p),
+    stat: (p) => files !== undefined && scoped(p) ? files.stat(p) : refuse(p),
     list: (p) => refuse(p),
-    read: (p) => refuse(p),
+    read: (p, offset, length) => files !== undefined && scoped(p) ? files.readRange(p, offset, length) : refuse(p),
     gitCommonDirs: (cwds) => Promise.resolve(cwds.map(() => null)),
     agySummaries: () => Promise.resolve([]),
     readSnapshot: () => Promise.resolve(disk.snapshot.slice()),
@@ -427,7 +429,7 @@ interface Harness {
   readonly notes: ReaderNote[]
 }
 
-function launch(s: ReaderHostServices): Harness {
+function launch(s: ReaderHostServices, store?: CopyStore): Harness {
   const { port1, port2 } = new MessageChannel()
   cleanups.push(() => {
     port1.close()
@@ -439,7 +441,7 @@ function launch(s: ReaderHostServices): Harness {
   serveBridge(windowSide, s, (note) => notes.push(note))
   const client = readerClient(workerTransport(windowSide))
   client.subscribe((event) => seen.push(event))
-  const service = runReaderWorker(port1)
+  const service = runReaderWorker(port1, undefined, store === undefined ? undefined : () => Promise.resolve(store))
   port1.start()
   port2.start()
   return { client, service, seen, notes }
@@ -455,12 +457,14 @@ describe('the app with the WSL reader', () => {
   const defaultsOf = (root: string, roots: ReturnType<typeof home>['roots']): readonly DefaultRoot[] =>
     roots.map((r) => ({ path: r.path, runner: r.runner, host: { kind: 'wsl', distro: DISTRO, home: root } }))
 
-  it('a fresh profile scans its WSL sources in WSL and reads none of their files itself', async () => {
+  it('a fresh profile scans in WSL and opens scoped folders only when copying starts', async () => {
     const { root, roots } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
     const wsl = inProcessWsl(join(root, 'wsl-index.json'))
-    const window = services(() => Promise.resolve(defaultsOf(root, roots)), disk, wsl)
-    const h = launch(window)
+    const window = services(() => Promise.resolve(defaultsOf(root, roots)), disk, wsl, appFormAccess(nodeFileAccess()))
+    const storageRoot = absPath(join(root, 'storage'))
+    const store = await CopyStore.open(nodeStorageDisk(), storageRoot)
+    const h = launch(window, store)
     await h.service.ready
     await h.service.idle()
 
@@ -481,6 +485,18 @@ describe('the app with the WSL reader', () => {
     // The app's own snapshot holds the runs under the app's paths.
     const saved = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
     expect(saved?.entries).toHaveLength(4)
+    if (saved === null) throw new Error('missing snapshot')
+    const plan = copyPlanOf(saved, v.sources, [], [])
+    expect(plan.estimatedCopyBytes).toBeGreaterThan(0)
+    expect((await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).ok).toBe(true)
+    await h.service.idle()
+    expect(store.storedCopyBytes).toBe(plan.estimatedCopyBytes)
+    for (const file of plan.files) expect(store.copyOf(file.original)).not.toBeNull()
+    for (const row of store.copies()) {
+      const path = linuxPathOf(row.original)
+      if (path === null) throw new Error('unexpected source path')
+      expect(readFileSync(join(storageRoot, row.stored))).toEqual(readFileSync(path))
+    }
   })
 
   it('a rescan of one WSL source keeps the others in the reader\'s index, so a rescan of all reads nothing', async () => {

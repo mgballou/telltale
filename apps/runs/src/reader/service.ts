@@ -739,7 +739,8 @@ export class ReaderService {
     const plan = this.#copyPlan(saved.excludePatterns)
     const copies = await this.#copies()
     return {
-      ...saved,
+      keepCopy: saved.keepCopy,
+      excludePatterns: saved.excludePatterns,
       estimatedCopyBytes: plan.estimatedCopyBytes,
       storedCopyBytes: copies?.storedCopyBytes ?? 0,
     }
@@ -760,7 +761,7 @@ export class ReaderService {
     if (!(this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY).keepCopy) return
     this.#queueCopy(async () => {
       const policy = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
-      if (!policy.keepCopy) return
+      if (!policy.keepCopy || policy.purgeStoredCopy) return
       const copies = await this.#requireCopies()
       const wslSources = this.#config.sources.filter((source) => this.#readInWsl(source))
       for (const source of wslSources) {
@@ -786,7 +787,7 @@ export class ReaderService {
     })
   }
 
-  /** Replays policy deletions whose queued disk operation did not finish before shutdown. */
+  /** Apply saved deletions after earlier copies settle, including on restart. */
   #reconcileStoragePolicy(): void {
     this.#queueCopy(async () => {
       const policy = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
@@ -797,10 +798,12 @@ export class ReaderService {
         : copies.matching(policy.excludePatterns, this.#index.snapshot()).stored
       if (stored.length > 0) await copies.remove(stored)
       if (policy.purgeStoredCopy) {
-        const next = { keepCopy: policy.keepCopy, excludePatterns: policy.excludePatterns }
-        this.#setConfig({ ...this.#config, storagePolicy: next })
+        // Settings can change while unlinking. Only clear the completed request.
+        const { keepCopy, excludePatterns } = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
+        this.#setConfig({ ...this.#config, storagePolicy: { keepCopy, excludePatterns } })
         await this.#writeConfig()
       }
+      this.ports.emit({ kind: 'sources-changed' })
     })
   }
 
@@ -1075,34 +1078,20 @@ export class ReaderService {
 
   /** Drops the source from the config and its runs from the index; never touches the folder (api `removeSource`). */
   async #setStoragePolicy(request: StoragePolicyRequest): Promise<Answer<'setStoragePolicy'>> {
+    await this.#requireCopies()
     const previous = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
-    const copies = await this.#requireCopies()
-    const matches = copies.matching(request.excludePatterns, this.#index.snapshot())
-    const stored = !request.keepCopy && request.purgeStoredCopy
-      ? copies.copies().map((row) => row.stored)
-      : matches.stored
-    const next = { keepCopy: request.keepCopy, excludePatterns: request.excludePatterns, ...(request.purgeStoredCopy && !request.keepCopy ? { purgeStoredCopy: true } : {}) }
+    const { keepCopy, excludePatterns } = request
+    // A later preference save cannot cancel a purge still waiting on storage.
+    const pending = previous.purgeStoredCopy || (!keepCopy && request.purgeStoredCopy)
+    const next = { keepCopy, excludePatterns, ...(pending ? { purgeStoredCopy: true } : {}) }
     this.#setConfig({ ...this.#config, storagePolicy: next })
     try {
       await this.#writeConfig()
     } catch (thrown) {
-      this.#setConfig({ ...this.#config, storagePolicy: previous })
+      if (this.#config.storagePolicy === next) this.#setConfig({ ...this.#config, storagePolicy: previous })
       throw thrown
     }
-    if (stored.length > 0 || request.purgeStoredCopy || request.excludePatterns.length > 0) {
-      this.#queueCopy(async () => {
-        const policy = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
-        const targets = policy.purgeStoredCopy
-          ? copies.copies().map((row) => row.stored)
-          : copies.matching(policy.excludePatterns, this.#index.snapshot()).stored
-        if (targets.length > 0) await copies.remove(targets)
-        if (policy.purgeStoredCopy) {
-          this.#setConfig({ ...this.#config, storagePolicy: { keepCopy: policy.keepCopy, excludePatterns: policy.excludePatterns } })
-          await this.#writeConfig()
-        }
-        this.ports.emit({ kind: 'sources-changed' })
-      })
-    }
+    if (pending || excludePatterns.length > 0) this.#reconcileStoragePolicy()
     this.ports.emit({ kind: 'sources-changed' })
     if (request.keepCopy) this.#copyEligible()
     return { ok: true, value: await this.#storageViewPolicy() }

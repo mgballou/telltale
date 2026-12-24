@@ -495,50 +495,150 @@ describe('the source calls', () => {
     expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { storagePolicy: { keepCopy: false } } })
   })
 
-  it('deletes copies registered after a queued purge, exclusion, or source removal', async () => {
-    for (const operation of ['purge', 'exclude', 'remove-source'] as const) {
-      const { defaults, root } = home()
-      const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
-      const storageRoot = join(root, 'app-data', 'storage')
-      let opened: CopyStore | undefined
-      const store = async (): Promise<CopyStore> => {
-        opened ??= await CopyStore.open(nodeStorageDisk(), absPath(storageRoot))
-        return opened
-      }
-      let release = (): void => undefined
-      let markStarted = (): void => undefined
-      const stopped = new Promise<void>((resolve) => { release = resolve })
-      const started = new Promise<void>((resolve) => { markStarted = resolve })
-      const gate = { root: defaults[0]?.path ?? '', wait: stopped, start: markStarted, active: false }
-      const h = launch(services(defaults, disk, new Set(), gate), store)
-      await h.service.idle()
-      gate.active = true
-      const enable = await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })
-      expect(enable.ok).toBe(true)
-      await started
-      if (operation === 'purge') {
-        expect(await h.client.setStoragePolicy({ keepCopy: false, excludePatterns: [], purgeStoredCopy: true })).toMatchObject({ ok: true })
-      } else if (operation === 'exclude') {
-        expect(await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: ['.claude'], purgeStoredCopy: false })).toMatchObject({ ok: true })
-      } else {
-        const current = await view(h)
-        const source = current.sources.find((candidate) => candidate.rootPath === defaults[0]?.path)
-        if (source === undefined) throw new Error('fixture source missing')
-        expect(await h.client.removeSource({ sourceId: source.id, deleteStoredCopy: true })).toMatchObject({ ok: true })
-      }
+  it.each(['settings', 'startup'])('keeps newer exclusions while a %s purge unlinks copies', async (phase) => {
+    const { defaults, root } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const storageRoot = absPath(join(root, 'storage'))
+    const base = nodeStorageDisk()
+    let pause = false
+    let start = (): void => undefined
+    let release = (): void => undefined
+    const started = new Promise<void>((resolve) => { start = resolve })
+    const wait = new Promise<void>((resolve) => { release = resolve })
+    const store = await CopyStore.open({
+      ...base,
+      removeFile: async (path) => {
+        if (pause) {
+          start()
+          await wait
+        }
+        await base.removeFile(path)
+      },
+    }, storageRoot)
+    const openProfile = () => launch(services(defaults, disk), () => Promise.resolve(store))
+    let h = openProfile()
+    await h.service.idle()
+    await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })
+    await h.service.idle()
+    const paths = store.copies().map((row) => join(storageRoot, row.stored))
+    expect(paths.length).toBeGreaterThan(0)
+    const purge = { keepCopy: false, excludePatterns: [], purgeStoredCopy: true }
+    pause = true
+    if (phase === 'startup') {
+      const saved = readSourcesConfig(disk.config)
+      if (saved.state !== 'loaded') throw new Error('missing config')
+      disk.config = encodeSourcesConfig({ ...saved.config, storagePolicy: purge })
+      h = openProfile()
+    } else {
+      expect((await h.client.setStoragePolicy(purge)).ok).toBe(true)
+    }
+    await started
+    const latest = { keepCopy: false, excludePatterns: ['private-folder'] }
+    expect((await h.client.setStoragePolicy({ ...latest, purgeStoredCopy: false })).ok).toBe(true)
+    release()
+    await h.service.idle()
+    expect((await CopyStore.open(base, storageRoot)).copies()).toEqual([])
+    expect(paths.filter(existsSync)).toEqual([])
+    const saved = readSourcesConfig(disk.config)
+    expect(saved.state === 'loaded' && saved.config.storagePolicy).toEqual(latest)
+  })
+
+  it('copies and purges local logs without opening a WSL folder with no candidates', async () => {
+    const { defaults, root } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const path = String.raw`\\wsl.localhost\Test\home\dev\.claude\projects`
+    const host = services([...defaults, {
+      path, runner: 'claude_code', host: { kind: 'wsl', distro: 'Test', home: '/home/dev' },
+    }], disk, new Set(), undefined, undefined, {
+      scan: () => Promise.reject(new Error('offline')),
+      stop: () => Promise.resolve(),
+      readIndex: () => Promise.reject(new Error('offline')),
+    })
+    const store = await CopyStore.open(nodeStorageDisk(), absPath(join(root, 'storage')))
+    let release = (): void => undefined
+    const wait = new Promise<void>((resolve) => { release = resolve })
+    const h = launch({
+      ...host,
+      openFolder: (folder, runner) => folder === path ? wait.then(() => []) : host.openFolder(folder, runner),
+    }, () => Promise.resolve(store))
+    await h.service.idle()
+    expect((await view(h)).sources.some((source) => source.rootPath === path)).toBe(true)
+    try {
+      expect((await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).ok).toBe(true)
+      await expect.poll(() => store.storedCopyBytes).toBeGreaterThan(0)
+      expect((await h.client.setStoragePolicy({ keepCopy: false, excludePatterns: [], purgeStoredCopy: true })).ok).toBe(true)
+      await expect.poll(() => store.copies().length).toBe(0)
+    } finally {
       release()
       await h.service.idle()
-      if (opened === undefined) throw new Error('copy store did not open')
-      const reopened = await CopyStore.open(nodeStorageDisk(), absPath(storageRoot))
-      if (operation === 'purge') expect(reopened.copies()).toEqual([])
-      if (operation === 'exclude') {
-        expect(reopened.copies().some((row) => row.original.includes('/.claude/'))).toBe(false)
-        expect(reopened.copies().some((row) => row.complete)).toBe(true)
+    }
+  })
+
+  it.each(['purge', 'exclude', 'remove-source', 'save-after-purge', 'disable'])('handles %s behind a gated copy', async (operation) => {
+    const { defaults, root } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const storageRoot = join(root, 'app-data', 'storage')
+    let opened: CopyStore | undefined
+    const store = async (): Promise<CopyStore> => {
+      opened ??= await CopyStore.open(nodeStorageDisk(), absPath(storageRoot))
+      return opened
+    }
+    let release = (): void => undefined
+    let markStarted = (): void => undefined
+    const stopped = new Promise<void>((resolve) => { release = resolve })
+    const started = new Promise<void>((resolve) => { markStarted = resolve })
+    const gate = { root: defaults[0]?.path ?? '', wait: stopped, start: markStarted, active: false }
+    const h = launch(services(defaults, disk, new Set(), gate), store)
+    await h.service.idle()
+    const snapshot = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    if (snapshot === null) throw new Error('missing snapshot')
+    const { sources } = await view(h)
+    const plan = copyPlanOf(snapshot, sources, [], [])
+    const firstPatterns = operation === 'disable' ? ['.codex'] : []
+    const first = copyPlanOf(snapshot, sources, [], firstPatterns)
+    if (operation === 'disable') expect(first.files.length).toBeLessThan(plan.files.length)
+    gate.active = true
+    const enable = await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: firstPatterns, purgeStoredCopy: false })
+    expect(enable.ok).toBe(true)
+    await started
+    if (operation === 'disable') {
+      expect((await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).ok).toBe(true)
+      expect((await h.client.setStoragePolicy({ keepCopy: false, excludePatterns: [], purgeStoredCopy: false })).ok).toBe(true)
+    } else if (operation === 'purge' || operation === 'save-after-purge') {
+      expect(await h.client.setStoragePolicy({ keepCopy: false, excludePatterns: [], purgeStoredCopy: true })).toMatchObject({ ok: true })
+      if (operation === 'save-after-purge') {
+        expect((await h.client.setStoragePolicy({ keepCopy: false, excludePatterns: ['private-folder'], purgeStoredCopy: false })).ok).toBe(true)
       }
-      if (operation === 'remove-source') {
-        expect(reopened.copies().some((row) => row.sourceId === sourceIdOf(defaults[0]?.path ?? ''))).toBe(false)
-        expect(reopened.copies().some((row) => row.complete)).toBe(true)
-      }
+    } else if (operation === 'exclude') {
+      expect(await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: ['.claude'], purgeStoredCopy: false })).toMatchObject({ ok: true })
+    } else {
+      const current = await view(h)
+      const source = current.sources.find((candidate) => candidate.rootPath === defaults[0]?.path)
+      if (source === undefined) throw new Error('fixture source missing')
+      expect(await h.client.removeSource({ sourceId: source.id, deleteStoredCopy: true })).toMatchObject({ ok: true })
+    }
+    release()
+    await h.service.idle()
+    if (opened === undefined) throw new Error('copy store did not open')
+    const reopened = await CopyStore.open(nodeStorageDisk(), absPath(storageRoot))
+    if (operation === 'save-after-purge') {
+      expect(readSourcesConfig(disk.config)).toMatchObject({ config: { storagePolicy: { excludePatterns: ['private-folder'] } } })
+    }
+    for (const file of plan.files) {
+      const retained = operation === 'disable' ? first.files.some((entry) => entry.original === file.original)
+        : (operation === 'exclude' || operation === 'remove-source') && !file.original.includes('/.claude/')
+      expect(existsSync(join(storageRoot, file.stored)), file.stored).toBe(retained)
+    }
+    const onDisk = [...filesUnder(storageRoot)].map((path) => relative(storageRoot, path)).sort()
+    expect(onDisk).toEqual(['manifest.json', ...reopened.copies().map((row) => row.stored)].sort())
+    if (operation === 'purge' || operation === 'save-after-purge') expect(reopened.copies()).toEqual([])
+    if (operation === 'exclude') {
+      expect(reopened.copies().some((row) => row.original.includes('/.claude/'))).toBe(false)
+      expect(reopened.copies().some((row) => row.complete)).toBe(true)
+    }
+    if (operation === 'remove-source') {
+      expect(reopened.copies().some((row) => row.sourceId === sourceIdOf(defaults[0]?.path ?? ''))).toBe(false)
+      expect(reopened.copies().some((row) => row.complete)).toBe(true)
     }
   })
 
