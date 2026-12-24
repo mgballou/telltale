@@ -3,10 +3,11 @@ import { invoke } from '@tauri-apps/api/core'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 
 import { APP_NAME } from './app-name'
-import type { IndexView } from './reader/api'
+import type { CompareView, IndexView } from './reader/api'
 import type { StartedReader } from './reader/start-reader'
-import { ComingScreen, useRoute } from './routes'
+import { useRoute } from './routes'
 import type { Navigate, RecordNames, Route } from './routes'
+import { CompareScreen } from './routes/compare-screen'
 import { CanvasBench } from './routes/canvas-bench'
 import { IndexScreen } from './routes/index-screen'
 import type { IndexSearch } from './routes/index-screen'
@@ -107,6 +108,7 @@ interface ScreenProps {
   readonly profile: ProfileInfo | null
   readonly reader: StartedReader | null
   readonly onProject: (project: Project | null) => void
+  readonly onCompareProject: (project: CompareView['scopeProject']) => void
   readonly onRecordNames: (names: RecordNames | null) => void
   readonly chips: readonly FilterChip[]
   readonly onChips: (update: (chips: readonly FilterChip[]) => readonly FilterChip[]) => void
@@ -118,7 +120,7 @@ const NO_HIDDEN_LABELS: readonly string[] = []
 const NO_CHIPS: readonly FilterChip[] = []
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
-function Screen({ route, navigate, range, profile, reader, onProject, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
+function Screen({ route, navigate, range, profile, reader, onProject, onCompareProject, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
   const filters = useMemo(() => filtersOf(chips), [chips])
   const barChips = useMemo(() => chips.map((c) => ({ id: c.id, label: c.label, title: c.filter.value })), [chips])
   switch (route.screen) {
@@ -160,7 +162,7 @@ function Screen({ route, navigate, range, profile, reader, onProject, onRecordNa
     case 'project':
       return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} filters={filters} navigate={navigate} onProject={onProject} />
     case 'compare':
-      return <ComingScreen screen={route.screen} />
+      return <CompareScreen client={reader?.client ?? null} route={route} navigate={navigate} onProject={onCompareProject} />
   }
 }
 
@@ -177,6 +179,8 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
     setRecordNames(names)
   }, [])
 
+  const [scopeProject, setScopeProject] = useState<CompareView['scopeProject']>(null)
+  const compareProject = route.screen === 'compare' && scopeProject?.id === route.projectId ? scopeProject?.name : undefined
   const client = reader?.client ?? null
 
   // The search palette and the filter chips its picks add.
@@ -235,6 +239,7 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
       onRangeChange={setRange}
       projectName={route.screen === 'project' && project?.id === route.projectId ? project.name : undefined}
       recordProjectId={route.screen === 'record' ? route.returnProjectId ?? null : null}
+      compareProject={compareProject}
       recordNames={recordNames}
       onOpenSearch={openSearch}
     >
@@ -245,6 +250,7 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         profile={profile}
         reader={reader}
         onProject={setProject}
+        onCompareProject={setScopeProject}
         onRecordNames={onRecordNames}
         chips={chips}
         onChips={setChips}

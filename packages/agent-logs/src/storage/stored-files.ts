@@ -22,7 +22,7 @@ export function withStoredCopies(files: FileAccess, copies: StoredCopies): FileA
     async stat(path: AbsPath): Promise<FileStat | null> {
       const found = await files.stat(path)
       if (found !== null) return found
-      return copies.statCopyOf(path) ?? (copies.entriesIn(path) === null ? null : { sizeBytes: 0, mtimeMs: instant(0), isDirectory: true })
+      return copies.statCopyOf(path) ?? (copies.entriesIn(path) === null ? null : { sizeBytes: 0, mtimeMs: instant(0), isDirectory: true, stored: true })
     },
 
     async list(dir: AbsPath): Promise<readonly DirEntry[]> {

@@ -1,16 +1,18 @@
 // `layout`: every project keeps its galaxy center. It starts from the profile the last
-// `scan --cold` left, so its launch is a relaunch over your real logs, and reads the centers
-// from the snapshot the app saves.
+// `scan --cold` left, or writes the spec dataset into its scratch profile for a fictional run.
+// It reads centers from the snapshot the app saves.
 //
 //   node scripts/app-check.mjs scan --cold --timeout 300    once, to leave a profile
 //   node scripts/app-check.mjs layout --timeout 120
+//   node scripts/app-check.mjs layout --spec-dataset --timeout 300    the fictional 1,070-run corpus
 //
 // 1. After a rescan: per project, its center, its radius and the gap to the nearest hull,
 //    written as numbers to `layout.csv` in the output folder. No two hulls overlap.
 // 2. A folder of the package's fictional fixture runs is added, a new project: every earlier
 //    center is unchanged to the last digit, and the new one is clear of every hull.
 // 3. The window reloads, so the reader starts again from the snapshot, and the fixture folder is
-//    removed so the app saves again: every slot, the fixture project's too, reads back the same.
+//    removed. After a rescan of the remaining sources, existing centers stay put and the removed
+//    project's slot is free in the saved layout.
 //
 // Project ids are your folder paths, so it prints counts and numbers only, never an id.
 
@@ -21,6 +23,7 @@ import { fileURLToPath } from 'node:url'
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import { invokeError, isRecord, marksFrom, seedWarmProfile, sleep, SNAPSHOT } from '../app-check-m1/scan.ts'
+import { prepareCorpusProfile } from './corpus-check.ts'
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs', 'claude')
 const fixtureRoot = (profile: string): string => join(profile, 'fixture', '.claude', 'projects')
@@ -29,6 +32,45 @@ interface Field {
   readonly centers: ReadonlyMap<string, { readonly x: number; readonly y: number }>
   readonly runs: ReadonlyMap<string, number>
   readonly mtimeMs: number
+}
+
+type Center = { readonly x: number; readonly y: number }
+
+function assertSameCenters(expected: ReadonlyMap<string, Center>, actual: ReadonlyMap<string, Center>, label: string): void {
+  if (actual.size !== expected.size) throw new Error(`${label}: ${String(expected.size)} live centers expected, ${String(actual.size)} found`)
+  for (const [id, center] of expected) {
+    const now = actual.get(id)
+    if (now?.x !== center.x || now.y !== center.y) throw new Error(`${label}: a live center moved`)
+  }
+}
+
+async function liveCenters(ctx: CheckContext): Promise<Map<string, Center>> {
+  await ctx.page.evaluate("window.location.hash = '#/readouts'")
+  await ctx.page.getByTestId('index-readout').waitFor({ timeout: 20_000 })
+  await ctx.page.getByTestId('index-range').fill('all')
+  await ctx.page.getByTestId('index-hidden').fill('')
+  await ctx.page.getByTestId('index-brush').fill('')
+  await ctx.page.getByTestId('index-zone').fill('')
+  await ctx.page.getByTestId('index-times').fill('1')
+  const from = (await marksFrom(ctx, 'runs:index-reply', 0)).length
+  await ctx.page.getByTestId('index-run').click()
+  const deadline = Date.now() + ctx.timeoutSeconds * 1000
+  for (;;) {
+    const replies = await marksFrom(ctx, 'runs:index-reply', from)
+    const reply = replies.find((mark) => mark.detail['ok'] === true && Array.isArray(mark.detail['centers']))
+    if (reply !== undefined) {
+      const centers = new Map<string, Center>()
+      for (const row of reply.detail['centers'] as unknown[]) {
+        if (!isRecord(row) || typeof row['id'] !== 'string' || typeof row['x'] !== 'number' || typeof row['y'] !== 'number') {
+          throw new Error('getIndexView returned an invalid live center')
+        }
+        centers.set(row['id'], { x: row['x'], y: row['y'] })
+      }
+      return centers
+    }
+    if (Date.now() > deadline) throw new Error('getIndexView did not return live centers')
+    await sleep(100)
+  }
 }
 
 function fieldOf(profile: string): Field | null {
@@ -90,6 +132,28 @@ async function rescanAndRead(ctx: CheckContext, after: number, ready: (f: Field)
   }
 }
 
+/** Wait for the full rescan's completion event, which the reader emits after saving. */
+export async function rescanAfterRemoval(ctx: CheckContext): Promise<Field> {
+  const event = 'runs:reader-event'
+  const from = (await marksFrom(ctx, event, 0)).length
+  await ctx.page.getByTestId('rescan-full').click({ timeout: 20_000 })
+  const deadline = Date.now() + ctx.timeoutSeconds * 1000
+  for (;;) {
+    const marks = await marksFrom(ctx, event, from)
+    const started = marks.find(({ detail }) => detail['kind'] === 'scan-started' && detail['mode'] === 'full')
+    const finished = started === undefined ? undefined : marks.find(({ detail }) =>
+      detail['kind'] === 'scan-finished' && detail['scanId'] === started.detail['scanId'])
+    if (finished !== undefined) {
+      if (finished.detail['outcome'] !== 'done') throw new Error('The full rescan after fixture removal did not succeed')
+      const field = fieldOf(ctx.profile)
+      if (field === null) throw new Error('No saved layout after the full rescan')
+      return field
+    }
+    if (Date.now() > deadline) throw new Error('The full rescan after fixture removal did not finish')
+    await sleep(250)
+  }
+}
+
 async function openPage(ctx: CheckContext): Promise<void> {
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -105,12 +169,15 @@ async function openPage(ctx: CheckContext): Promise<void> {
 }
 
 export default defineCheck({
-  description: 'Every project keeps its galaxy center through a rescan, a new project and a reload.',
-  prepare(profile) {
-    seedWarmProfile(profile, ['--warm'])
+  description: 'Every project keeps its galaxy center through a rescan, a new project and a reload; --spec-dataset uses fictional runs.',
+  flags: ['--spec-dataset'],
+  prepare(profile, args) {
+    if (args.includes('--spec-dataset')) prepareCorpusProfile(profile, args)
+    else seedWarmProfile(profile, ['--warm'])
     cpSync(FIXTURES, fixtureRoot(profile), { recursive: true })
   },
   async run(ctx) {
+    let postAddLiveCenters: Map<string, Center> | undefined
     await ctx.step('the app is up on Sources', () => openPage(ctx))
     // Let the launch rescan end, so the click below starts a scan of its own.
     await sleep(8000)
@@ -149,21 +216,50 @@ export default defineCheck({
         if (!(gap > 0)) throw new Error(`The new project's hull is ${gap.toFixed(2)} from the nearest`)
         ctx.info('new project: gap to the nearest hull', `${gap.toFixed(2)} world units`)
       }
+      const live = await liveCenters(ctx)
+      assertSameCenters(field.centers, live, 'after adding the fixture project')
+      postAddLiveCenters = live
       ctx.info('new projects', String(fresh.length))
       return field
     })
 
-    await ctx.step('after a reload, removing the fixture folder saves every slot as it was', async () => {
-      await ctx.page.reload()
-      await openPage(ctx)
-      // The app saves the index only when it changes, so make it change: remove the fixture
-      // source. Its project keeps its slot, and every other center must read back the same.
+    await ctx.step('after a reload, removing the fixture and rescanning releases its slot', async () => {
+      const reloadedAt = Date.now()
+      const deadline = reloadedAt + ctx.timeoutSeconds * 1000
+      await ctx.page.evaluate("window.location.hash = '#/readouts'")
+      await ctx.page.reload({ timeout: 30_000 })
+      await ctx.page.getByTestId('scan-readout').waitFor({ timeout: 30_000 })
+      let scanEvents = await marksFrom(ctx, 'runs:reader-event', 0)
+      while (!scanEvents.some((mark) => mark.detail['kind'] === 'scan-finished')) {
+        if (Date.now() > deadline) throw new Error('The reader did not finish its launch rescan after the reload')
+        await sleep(250)
+        scanEvents = await marksFrom(ctx, 'runs:reader-event', 0)
+      }
+      ctx.timing('reload to the launch rescan finishing', Date.now() - reloadedAt)
+      if (postAddLiveCenters === undefined) throw new Error('No live centers were captured after adding the fixture project')
+      const afterReloadLiveCenters = await liveCenters(ctx)
+      assertSameCenters(postAddLiveCenters, afterReloadLiveCenters, 'after the reload launch scan')
+      const fixtureProject = [...postAddLiveCenters.keys()].find((pid) => !first.centers.has(pid))
+      if (fixtureProject === undefined) throw new Error('No added fixture project was present in the live centers')
+      const fixtureCenter = afterReloadLiveCenters.get(fixtureProject)
+      if (fixtureCenter === undefined) throw new Error('The fixture project has no live center after reload')
+      const shifted = new Map(afterReloadLiveCenters)
+      shifted.set(fixtureProject, { x: fixtureCenter.x + 1, y: fixtureCenter.y })
+      let shiftRejected = false
+      try {
+        assertSameCenters(postAddLiveCenters, shifted, 'fixture-only live-center shift')
+      } catch {
+        shiftRejected = true
+      }
+      if (!shiftRejected) throw new Error('The live-center comparison accepted a fixture-only shift')
+      ctx.info('live-center shift negative control', 'a fixture-only shift was rejected; the saved snapshot was untouched')
+
+      // Removal drops the fixture runs. The next full round checks the remaining sources
+      // before the app can release the fixture's slot.
       const id = fixtureSourceId(ctx.profile)
       await ctx.page.evaluate("window.location.hash = '#/readouts'")
       await ctx.page.getByTestId('sources-id').fill(id)
       // The reload's launch rescan refuses a remove until it ends: try again until it takes.
-      const reloadedAt = Date.now()
-      const deadline = Date.now() + ctx.timeoutSeconds * 1000
       for (;;) {
         await ctx.page.getByTestId('sources-remove').click()
         await sleep(300)
@@ -173,25 +269,31 @@ export default defineCheck({
         await sleep(1000)
       }
       ctx.timing('reload to the launch rescan letting a remove through', Date.now() - reloadedAt)
-      const scanLine = /scan done in [\d.]+ s/.exec(await ctx.page.getByTestId('scan-readout').innerText())
-      if (scanLine !== null) ctx.info('launch rescan after the reload', scanLine[0])
+      const launchFinish = scanEvents.find((mark) => mark.detail['kind'] === 'scan-finished')
+      if (launchFinish !== undefined) {
+        ctx.info('launch rescan after the reload', `${String(launchFinish.detail['outcome'])} in ${(Number(launchFinish.detail['elapsed']) / 1000).toFixed(1)} s`)
+      }
       for (const m of await marksFrom(ctx, 'runs:reader-note', 0)) {
         if (m.detail['kind'] !== 'wsl-scanned') continue
         const d = m.detail
         ctx.info('WSL reader after the reload', `${String(d['outcome'])}: ${String(d['ms'])} ms in all, ${String(d['scanMs'])} ms scanning, ${String(d['filesRead'])} files read`)
       }
-      let field = fieldOf(ctx.profile)
-      while (field === null || field.mtimeMs <= added.mtimeMs || [...field.runs.keys()].length === [...added.runs.keys()].length) {
+      let removed = fieldOf(ctx.profile)
+      while (removed === null || removed.mtimeMs <= added.mtimeMs || removed.runs.size === added.runs.size) {
         if (Date.now() > deadline) throw new Error('No snapshot was saved after the fixture source was removed')
         await sleep(500)
-        field = fieldOf(ctx.profile)
+        removed = fieldOf(ctx.profile)
       }
-      if (field.centers.size !== added.centers.size) throw new Error(`${String(added.centers.size)} slots before, ${String(field.centers.size)} after`)
-      for (const [pid, c] of added.centers) {
+      const field = await rescanAfterRemoval(ctx)
+      const fixtureProjects = [...added.centers.keys()].filter((pid) => !first.centers.has(pid))
+      if (field.centers.size !== first.centers.size) throw new Error(`${String(first.centers.size)} retained slots expected, ${String(field.centers.size)} after`)
+      for (const [pid, c] of first.centers) {
         const now = field.centers.get(pid)
-        if (now?.x !== c.x || now.y !== c.y) throw new Error('A center moved across the reload')
+        if (now?.x !== c.x || now.y !== c.y) throw new Error('A center moved after fixture removal')
       }
-      ctx.info('slots compared after the reload', `${String(field.centers.size)}, of which ${String(field.centers.size - field.runs.size)} hold no runs now`)
+      if (fixtureProjects.some((pid) => field.centers.has(pid))) throw new Error('A removed fixture project kept its layout slot')
+      assertSameCenters(new Map([...first.centers].filter(([pid]) => first.runs.has(pid))), await liveCenters(ctx), 'after removing the fixture and rescanning')
+      ctx.info('slots compared after the reload', `${String(field.centers.size)} retained; ${String(fixtureProjects.length)} removed-project slots released`)
     })
   },
 })

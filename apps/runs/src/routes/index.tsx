@@ -4,7 +4,7 @@
 //   #/                 Index
 //   #/project/<id>     Project
 //   #/run/<id>         Record
-//   #/compare          Compare
+//   #/compare[/<id>]   Compare, optionally with ?a=start,end&b=start,end
 //   #/sources          Sources
 //
 // `#/gallery`, `#/type-sheet` and `#/canvas-bench` are for checks, not users; nothing in the top
@@ -16,6 +16,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 
+import { periodQuery, readPeriods } from '../compare/address'
+import type { Periods } from '../compare/address'
 import type { BreadcrumbSegment } from '../shell/top-bar'
 import { CANVAS_BENCH_ROUTE } from './canvas-bench-ids'
 import { GALLERY_ROUTE } from './gallery-ids'
@@ -30,7 +32,7 @@ export type Route =
   | { readonly screen: 'index' }
   | { readonly screen: 'project'; readonly projectId: string }
   | { readonly screen: 'record'; readonly runId: string; readonly returnProjectId?: string }
-  | { readonly screen: 'compare' }
+  | { readonly screen: 'compare'; readonly projectId?: string; readonly periods?: Periods }
   | { readonly screen: 'sources' }
   | { readonly screen: 'gallery' }
   | { readonly screen: 'type-sheet' }
@@ -60,6 +62,14 @@ export function parseHash(hash: string): Route {
   if (hash === TYPE_SHEET_ROUTE) return { screen: 'type-sheet' }
   if (hash === READOUTS_ROUTE) return { screen: 'readouts' }
   if (hash === CANVAS_BENCH_ROUTE) return { screen: 'canvas-bench' }
+  const [path = '', query = ''] = hash.split('?')
+  if (path === '#/compare' || path.startsWith('#/compare/')) {
+    const raw = path.slice('#/compare/'.length)
+    const projectId = segment(raw) ?? ''
+    if (raw.includes('/') || (raw !== '' && !projectId) || projectId.trim() !== projectId) return START_ROUTE
+    const periods = readPeriods(query)
+    return { screen: 'compare', ...(projectId && { projectId }), ...(periods && { periods }) }
+  }
   const parts = hash.replace(/^#/, '').split('/')
   // A hash always starts with '/', so parts[0] is ''.
   if (parts[0] !== '' || parts.length < 2) return START_ROUTE
@@ -68,8 +78,6 @@ export function parseHash(hash: string): Route {
   switch (head) {
     case '':
       return parts.length === 2 ? { screen: 'index' } : START_ROUTE
-    case 'compare':
-      return id === '' ? { screen: 'compare' } : START_ROUTE
     case 'sources':
       return id === '' ? { screen: 'sources' } : START_ROUTE
     case 'project': {
@@ -94,7 +102,7 @@ export function hashOf(route: Route): string {
     case 'record':
       return `#/run/${encodeURIComponent(route.runId)}`
     case 'compare':
-      return '#/compare'
+      return '#/compare' + (route.projectId ? '/' + encodeURIComponent(route.projectId) : '') + periodQuery(route.periods)
     case 'sources':
       return '#/sources'
     case 'gallery':
@@ -167,10 +175,10 @@ export interface RecordNames {
 /**
  * The breadcrumb for each screen. The Project name and the Run title
  * come from the screen's own call: Record's from `record` once its `getRecordView` answers,
- * and Project's from getProjectView. Until then the segment names the screen. No segment
+ * Project's from getProjectView, and Compare's from its scoped view. Until then the segment names the screen. No segment
  * carries a leading `>` or `<`.
  */
-export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordNames | null = null, projectName?: string): readonly BreadcrumbSegment[] {
+export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordNames | null = null, projectName?: string, compareProject?: string): readonly BreadcrumbSegment[] {
   const toIndex = (): void => {
     navigate({ screen: 'index' })
   }
@@ -185,6 +193,11 @@ export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordN
         ? [allProjects, { label: record.project, onClick: toIndex }, { label: record.title }]
         : [allProjects, { label: 'Project' }, { label: 'Run' }]
     case 'compare':
+      if (route.projectId && compareProject) {
+        const projectId = route.projectId
+        const onClick = (): void => { navigate({ screen: 'project', projectId }) }
+        return [allProjects, { label: compareProject, onClick }, { label: 'Compare periods' }]
+      }
       return [allProjects, { label: 'Compare periods' }]
     case 'sources':
       return [allProjects, { label: 'Sources' }]
