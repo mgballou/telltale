@@ -88,7 +88,7 @@ describe('an Antigravity folder that changes while the transcript does not', () 
 
   it('moves the run to its new project, and back out of the exclusion when the row says so', async () => {
     const w = make()
-    const index = await w.scan(undefined, { host: rootRow({ workspaceUris: [uri(CLIENT)] }) })
+    const index = await w.scan(undefined, { host: rootRow({ workspaceUris: [uri(`${CLIENT}/work`)] }) })
     const before = index.entry(AGY_RUN)?.projectId
     await w.scan(index)
     expect(index.entry(AGY_RUN)?.projectId).not.toBe(before)

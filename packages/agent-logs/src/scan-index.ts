@@ -30,7 +30,8 @@
  * loaded at the next launch holds entries, not assemblers, so a run that grew
  * between launches is assembled again from its files.
  *
- * **Projects** fold worktrees: `ScanHost.gitCommonDir` is called once
+ * **Projects** fold worktrees and group confirmed git-less folders by parent.
+ * `ScanHost.gitCommonDir` is called once
  * per distinct `cwd`, in one batch per update, and a `cwd` the snapshot
  * already placed is never asked again. A run's project comes from its root's
  * `cwd`; a run with none goes to `unassigned`.
@@ -441,8 +442,8 @@ const lastSegment = (path: string): string =>
 function parentFolderOf(path: AbsPath): AbsPath {
   if (/^\\\\[^\\/]+[\\/][^\\/]+[\\/]?$/.test(path)) return path
   const isRoot = path === '/' || /^[A-Za-z]:[\\/]$/.test(path)
-  const trimmed = isRoot ? path : path.replace(/[\\/]+$/, '')
   const isPosix = path.startsWith('/')
+  const trimmed = isRoot ? path : path.replace(isPosix ? /\/+$/ : /[\\/]+$/, '')
   const parentOf = (value: string): string | null => {
     const separator = isPosix ? value.lastIndexOf('/') : Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'))
     if (separator < 0) return null
@@ -1402,7 +1403,7 @@ export class ScanIndex {
     unknown.forEach((cwd, i) => {
       const { asked, common } = answers[i] ?? { asked: false, common: null }
       const inferredRoot = projectRootOf(cwd, common)
-      const repoRoot = common === null && inferredRoot === cwd ? parentFolderOf(cwd) : inferredRoot
+      const repoRoot = asked && common === null && inferredRoot === cwd ? parentFolderOf(cwd) : inferredRoot
       let id: ProjectId
       try {
         id = projectId(repoRoot)
