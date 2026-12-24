@@ -922,6 +922,91 @@ describe('ScanIndex: adoptSources (the WSL reader)', () => {
     expect(readSince(files, mark)).toEqual([])
     expect(after.changedRunIds).toEqual([])
   })
+
+  /** The fixture tree with a positive-write Sol root, and the index an older reader saved of it: writes inside input, run priced. */
+  async function olderReader(): Promise<{ readonly files: MemoryFileAccess; readonly stale: ScanIndexSnapshot }> {
+    const files = tree()
+    files.put(codexRootFile, readFileSync(fixtureCodexRootFile, 'utf8')
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => line.includes('"response_id":"resp-d1-2"')
+        ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+        : line)
+      .join('\n'))
+    const reader = ScanIndex.fromSnapshot(null)
+    await update(reader, files, host())
+    const saved = roundTrip(reader.snapshot())
+    const stale: ScanIndexSnapshot = {
+      ...saved,
+      pricesVersion: '2026-01-01',
+      entries: saved.entries.map((entry) => ({
+        ...entry,
+        costEstimate: { kind: 'priced' as const, dollars: dollars(0.01), priceTableVersion: '2026-01-01' },
+        tokensBySession: entry.tokensBySession.map((session) => session.map((part) => {
+          const { cacheWriteUnknownTokens = 0, ...tokens } = part.tokens
+          return { ...part, tokens: { ...tokens, inputTokens: tokens.inputTokens + cacheWriteUnknownTokens } }
+        })),
+      })),
+    }
+    return { files, stale }
+  }
+
+  const PENDING = { kind: 'unmeasured', priceTableVersion: PRICES_VERSION, why: 'Codex usage rescan pending after pricing migration' }
+  const codexWaiting = (snapshot: ScanIndexSnapshot): number => snapshot.waiting.filter((w) => w.runId === CODEX_RUN).length
+
+  it.each(['an empty index', 'an entry already pending'] as const)('adopts an older Codex index over %s as pending, and the next update rereads it', async (over) => {
+    const { files, stale } = await olderReader()
+    const app = ScanIndex.fromSnapshot(over === 'an empty index' ? null : stale)
+    const adopted = app.adoptSources(roundTrip(stale), SOURCES.map((s) => s.id))
+    expect(adopted.changedRunIds.includes(CODEX_RUN)).toBe(over === 'an empty index')
+
+    // The same rule as loading that snapshot: Codex waits, every other runner is repriced.
+    expect(app.entry(CODEX_RUN)?.costEstimate).toEqual(PENDING)
+    expect(app.entries()).toEqual(ScanIndex.fromSnapshot(stale).entries())
+    expect(app.entry(CLAUDE_MAIN)?.costEstimate.kind).toBe('priced')
+    const saved = roundTrip(app.snapshot())
+    expect(saved.entries.find((e) => e.runId === CODEX_RUN)?.costEstimate).toEqual(PENDING)
+    expect(codexWaiting(saved)).toBe(3)
+
+    const fresh = await freshEntry(files, CODEX_RUN)
+    for (const index of [app, ScanIndex.fromSnapshot(saved)]) {
+      const mark = files.reads.length
+      await update(index, files, host())
+      const reread = readSince(files, mark)
+      expect(reread).toContain(codexRootFile)
+      expect(reread.every((path) => path.startsWith(codexDir))).toBe(true)
+      expect(index.entry(CODEX_RUN)).toEqual(fresh)
+      expect(index.entry(CODEX_RUN)?.costEstimate).toMatchObject({
+        kind: 'unpriced',
+        why: 'cache-write retention window not recorded for gpt-5.6-sol',
+      })
+      expect(codexWaiting(index.snapshot())).toBe(0)
+    }
+  })
+
+  it('keeps the pending markers of an adopted snapshot that was upgraded but not yet reread', async () => {
+    const { files, stale } = await olderReader()
+    // The other reader loaded the old index, was stopped before Codex, and saved at the current prices.
+    const upgraded = roundTrip(ScanIndex.fromSnapshot(stale).snapshot())
+    expect(upgraded.pricesVersion).toBe(PRICES_VERSION)
+
+    const app = ScanIndex.fromSnapshot(null)
+    app.adoptSources(upgraded, [CODEX])
+    expect(app.entry(CODEX_RUN)?.costEstimate).toEqual(PENDING)
+    expect(codexWaiting(app.snapshot())).toBe(3)
+    await update(app, files, host())
+    expect(app.entry(CODEX_RUN)).toEqual(await freshEntry(files, CODEX_RUN))
+  })
+
+  it('removes an adopted pending run whose root is gone by the next update', async () => {
+    const { files, stale } = await olderReader()
+    const app = ScanIndex.fromSnapshot(null)
+    app.adoptSources(stale, [CODEX])
+    files.remove(codexRootFile)
+    const result = await update(app, files, host())
+    expect(result.removedRunIds).toEqual([CODEX_RUN])
+    expect(app.snapshot().entries.map((e) => e.runId)).not.toContain(CODEX_RUN)
+  })
 })
 
 describe('ScanIndex: galaxy layout', () => {
