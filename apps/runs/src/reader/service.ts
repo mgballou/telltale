@@ -812,18 +812,22 @@ export class ReaderService {
       const policy = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
       if (!policy.keepCopy || policy.purgeStoredCopy) return
       const copies = await this.#requireCopies()
-      const plan = this.#copyPlan(policy.excludePatterns)
       // Opening a share can hang. Leave roots with no eligible files untouched.
-      const candidates = new Set(plan.files.map((file) => file.sourceId))
+      const candidates = new Set(this.#copyPlan(policy.excludePatterns).files.map((file) => file.sourceId))
       for (const source of this.#config.sources) {
         if (candidates.has(source.id)) await this.#openWslSource(source.id)
       }
+      // Policy, source membership, and pending deletions can change while a share opens.
+      const current = this.#config.storagePolicy ?? DEFAULT_STORAGE_POLICY
+      if (!current.keepCopy || current.purgeStoredCopy) return
+      const plan = this.#copyPlan(current.excludePatterns)
+      // A later copy task can open sources that became eligible during this one.
+      const eligible = plan.files.filter((file) => candidates.has(file.sourceId))
+      if (eligible.length === 0) return
       const controller = new AbortController()
       const files = this.ports.files({ signal: controller.signal, mode: 'incremental' })
       try {
-        // The folder open can outlast source removal.
-        const saved = new Set(this.#config.sources.map((source) => source.id))
-        await copies.copy(files, { ...plan, files: plan.files.filter((file) => saved.has(file.sourceId)) }, {
+        await copies.copy(files, { ...plan, files: eligible }, {
           clock: this.ports.clock,
           onProgress: ({ bytesDone, bytesTotal }) => {
             this.ports.emit({ kind: 'copy-progress', bytesDone, bytesTotal })

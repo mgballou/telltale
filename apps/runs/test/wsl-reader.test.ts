@@ -8,7 +8,7 @@
 // test runs the real bundle under Node.
 
 import { execFileSync, spawn } from 'node:child_process'
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -602,6 +602,62 @@ describe('the app with the WSL reader', () => {
       if (path === null) throw new Error('unexpected source path')
       expect(readFileSync(join(storageRoot, row.stored))).toEqual(readFileSync(path))
     }
+  })
+
+  it.each([
+    { change: 'disable copying', policy: { keepCopy: false, excludePatterns: [], purgeStoredCopy: false } },
+    { change: 'purge copies', policy: { keepCopy: false, excludePatterns: [], purgeStoredCopy: true } },
+    { change: 'exclude the source', policy: { keepCopy: true, excludePatterns: ['.claude'], purgeStoredCopy: false } },
+  ])('does not write WSL content when asked to $change during a folder open', async ({ policy }) => {
+    const { root, roots } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const wsl = inProcessWsl(join(root, 'wsl-index.json'))
+    const window = services(
+      () => Promise.resolve(defaultsOf(root, roots.filter((source) => source.runner === 'claude_code'))),
+      disk, wsl, appFormAccess(nodeFileAccess()),
+    )
+    let markOpening = (): void => undefined
+    let releaseOpen = (): void => undefined
+    const opening = new Promise<void>((resolve) => { markOpening = resolve })
+    const held = new Promise<void>((resolve) => { releaseOpen = resolve })
+    const storageRoot = absPath(join(root, 'storage'))
+    const storageDisk = nodeStorageDisk()
+    const writes: number[] = []
+    const h = launch({
+      ...window,
+      openFolder: async (path, runner) => {
+        markOpening()
+        await held
+        return window.openFolder(path, runner)
+      },
+      storageRoot: () => Promise.resolve(storageRoot),
+      storageDisk: {
+        ...storageDisk,
+        append: (path, bytes) => storageDisk.append(path, bytes).then(() => { writes.push(bytes.byteLength) }),
+      },
+    })
+    await h.service.ready
+    await h.service.idle()
+
+    try {
+      const enabled = await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })
+      expect(enabled).toMatchObject({ ok: true, value: { keepCopy: true } })
+      if (!enabled.ok) throw new Error('copying was not enabled')
+      expect(enabled.value.estimatedCopyBytes).toBeGreaterThan(0)
+      await opening
+      expect(await h.client.setStoragePolicy(policy)).toMatchObject({
+        ok: true,
+        value: { keepCopy: policy.keepCopy, excludePatterns: policy.excludePatterns, storedCopyBytes: 0 },
+      })
+      expect(existsSync(storageRoot)).toBe(false)
+    } finally {
+      releaseOpen()
+    }
+
+    await h.service.idle()
+    const reopened = await CopyStore.open(storageDisk, storageRoot)
+    expect(writes).toHaveLength(0)
+    expect(reopened.copies()).toEqual([])
   })
 
   it('a rescan of one WSL source keeps the others in the reader\'s index, so a rescan of all reads nothing', async () => {
