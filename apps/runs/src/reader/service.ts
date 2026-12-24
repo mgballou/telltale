@@ -987,10 +987,10 @@ export class ReaderService {
     await this.#writeConfig()
     await this.ports.sources.closeFolder(entry.rootPath).catch(() => undefined)
     const removal = this.#index.removeSource(id)
-    if (removal.removedRunIds.length > 0 || removal.removedFiles > 0) {
-      this.#changed(removal.changedProjectIds, removal.removedRunIds)
-      void this.#serial(() => this.#save())
-    }
+    const removedData = removal.removedRunIds.length > 0 || removal.removedFiles > 0
+    if (removedData) this.#changed(removal.changedProjectIds, removal.removedRunIds)
+    // Removing the last source can release slots even if an earlier scan dropped all its logs.
+    if (removedData || this.#config.sources.length === 0) await this.#serial(() => this.#save())
     this.ports.emit({ kind: 'sources-changed' })
     return { ok: true, value: { removedRunCount: removal.removedRunIds.length, freedBytes: 0 } }
   }

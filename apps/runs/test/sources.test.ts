@@ -691,6 +691,45 @@ describe('the source calls', () => {
     },
   )
 
+  it.each([false, true])('saves slots released by removing the last missing source (relaunch: %s)', async (relaunch) => {
+    const { defaults } = home()
+    const source = defaults.find((candidate) => candidate.runner === 'claude_code')
+    if (source === undefined) throw new Error('No Claude Code fixture source')
+    const live = join(source.path, '-home-dev-projects-example-app', '00000000-0000-4000-8000-000000000101.jsonl')
+    const log = readFileSync(live, 'utf8')
+    const earlier = join(source.path, '-home-dev-projects-anchor', '00000000-0000-4000-8000-000000000301.jsonl')
+    mkdirSync(dirname(earlier), { recursive: true })
+    writeFileSync(earlier, log.replaceAll('000000000101', '000000000301').replaceAll(REPO, '/home/dev/projects/anchor').replaceAll('2026-11-20', '2026-11-18'))
+
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const saved = () => scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    const h = launch(services([source], disk))
+    await h.service.idle()
+    const before = saved()?.layout
+    expect(before).toHaveLength(2)
+    expect(before?.find((slot) => slot.projectId === REPO)).not.toMatchObject({ x: 0, y: 0 })
+
+    rmSync(source.path, { recursive: true })
+    await h.client.rescanSources({ sourceIds: null, mode: 'full' })
+    await h.service.idle()
+    expect(saved()).toMatchObject({ entries: [], files: [], layout: before })
+    expect(await h.client.removeSource({ sourceId: sourceIdOf(source.path), deleteStoredCopy: false })).toMatchObject({
+      ok: true, value: { removedRunCount: 0 },
+    })
+    await h.service.idle()
+    expect(saved()?.layout).toEqual([])
+
+    const active = relaunch ? launch(services([], disk)) : h
+    await active.service.idle()
+    expect((await view(active)).sources).toHaveLength(0)
+    expect(saved()?.layout).toEqual([])
+    mkdirSync(dirname(live), { recursive: true })
+    writeFileSync(live, log)
+    expect(await active.client.addSource({ rootPath: source.path, label: null })).toMatchObject({ ok: true })
+    await active.service.idle()
+    expect(saved()?.layout).toEqual([{ projectId: REPO, x: 0, y: 0 }])
+  })
+
   it('cancelling during the final source stat keeps the saved slot until a completed scan', async () => {
     const { defaults } = home()
     const source = defaults.find((candidate) => candidate.runner === 'claude_code')
