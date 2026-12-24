@@ -1,11 +1,11 @@
-import { agyHistoryCwds, agyLogPathOf, joinPath, readLines } from 'agent-logs'
-import type { AbsPath, FileAccess, SessionId } from 'agent-logs'
+import { agyHistoryFolders, agyLogPathOf, joinPath, readLines } from 'agent-logs'
+import type { AbsPath, AgyHistory, FileAccess } from 'agent-logs'
 
-/** `cwd` by session from `<agy root>/history.jsonl`; none when the file is missing. */
+/** The folders by session from `<agy root>/history.jsonl`; none when the file is missing. */
 export async function readAgyHistory(
   files: FileAccess,
   agyRoot: AbsPath,
-): Promise<ReadonlyMap<SessionId, AbsPath>> {
+): Promise<AgyHistory> {
   const lines: string[] = []
   try {
     for await (const chunk of readLines(files, joinPath(agyRoot, 'history.jsonl'), 0)) {
@@ -14,7 +14,7 @@ export async function readAgyHistory(
   } catch {
     return new Map()
   }
-  return agyHistoryCwds(lines)
+  return agyHistoryFolders(lines)
 }
 
 /** `brain/<cid>/.system_generated/logs/transcript_full.jsonl` for each session folder that has one. */

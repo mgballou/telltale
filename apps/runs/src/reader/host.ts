@@ -5,7 +5,8 @@
 //
 // Every reply is checked here before it is trusted; a reply of the wrong shape reads as
 // a failure. A failure rejects: null and [] are answers, and a scan that took one for the
-// other would file runs under the wrong project and free the right one's place in the galaxy.
+// other would file runs under the wrong project, free the right one's place in the galaxy and
+// let never-copy take an unread database for an empty one.
 
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { absPath, isAbsolutePath } from 'agent-logs'
@@ -302,8 +303,8 @@ export class AppScanHost implements ScanHost {
 
   async agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
     const read = await this.readAgy(root)
-    if (read === null) throw new Error('agy_summaries gave no usable reply')
-    if (read.database === 'unreadable') throw new Error(read.reason ?? 'the database could not be read')
+    if (read === null) throw new Error('agy_summaries gave no usable reply: the database could not be read')
+    if (read.database === 'unreadable') throw new Error(`agy_summaries: the database could not be read: ${read.reason ?? 'no reason given'}`)
     return read.rows
   }
 

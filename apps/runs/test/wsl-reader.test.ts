@@ -8,7 +8,7 @@
 // test runs the real bundle under Node.
 
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -22,7 +22,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import type { ReaderClient, ReaderEvent, SourcesView } from '../src/reader/api'
 import type { Port, ReaderHostServices, SourceFolder } from '../src/reader/bridge'
-import { serveBridge } from '../src/reader/bridge'
+import { serveBridge, workerBridge } from '../src/reader/bridge'
 import { readerClient } from '../src/reader/client'
 import type { ReaderNote, ReaderService, WslReaderPort } from '../src/reader/service'
 import type { DefaultRoot } from '../src/reader/sources'
@@ -142,6 +142,7 @@ describe('wslHost', () => {
     expect(await wslHost().agySummaries(root)).toEqual([])
     writeFileSync(join(dir, 'conversation_summaries.db'), 'not a database at all, just text')
     await expect(wslHost().agySummaries(root)).rejects.toThrow('conversation_summaries.db')
+    await expect(wslHost().agySummaries(root)).rejects.toThrow('cannot read')
   })
 
   it('takes git’s refusal, or no git at all, as no repository, and rejects when git never answers', async () => {
@@ -162,6 +163,25 @@ describe('wslHost', () => {
     // A signal ends it, as the ten-second limit does.
     writeFileSync(join(dir, 'git'), '#!/bin/sh\nkill -TERM $$\n', { mode: 0o755 })
     await expect(wslHost().gitCommonDir(absPath(REPO))).rejects.toThrow()
+  })
+})
+
+describe('workerBridge', () => {
+  it('passes on that the Antigravity rows could not be read, not an empty list', async () => {
+    const { port1, port2 } = new MessageChannel()
+    cleanups.push(() => {
+      port1.close()
+      port2.close()
+    })
+    let answer = (): Promise<readonly AgySummaryRow[]> => Promise.reject(new Error('locked'))
+    const services: Pick<ReaderHostServices, 'agySummaries' | 'onSources'> = { agySummaries: () => answer(), onSources: () => () => undefined }
+    serveBridge(port2, services as ReaderHostServices)
+    const { host } = workerBridge(port1)
+    port1.start()
+    port2.start()
+    await expect(host.agySummaries(absPath('/home/dev/.gemini/antigravity-cli'))).rejects.toThrow('locked')
+    answer = () => Promise.resolve(AGY_ROWS)
+    expect(await host.agySummaries(absPath('/home/dev/.gemini/antigravity-cli'))).toEqual(AGY_ROWS)
   })
 })
 
@@ -677,6 +697,42 @@ describe('the app with the WSL reader', () => {
     answer()
     await h.service.idle()
     expect(await centers(h)).toEqual({ [REPO]: before[REPO], [inWsl]: before[inWsl] })
+    expect(savedSlots().sort()).toEqual([REPO, inWsl].sort())
+  })
+
+  it.each(['at once', 'after a launch while WSL is down'] as const)('a project whose log is in WSL and in a local copy keeps its place when the copy goes, relaunched %s', async (when) => {
+    const { root, removedFile, reader, windowOver, launchGated, firstCenters, centers, savedSlots } = split()
+    await firstCenters()
+    const copy = join(root, 'copy', '.codex', 'sessions')
+    cpSync(join(root, '.codex', 'sessions'), copy, { recursive: true })
+
+    const h = launch(windowOver(reader))
+    await h.service.idle()
+    const added = await h.client.addSource({ rootPath: absPath(copy), label: null })
+    if (!added.ok) throw new Error(JSON.stringify(added.error))
+    await h.service.idle()
+    await h.client.rescanSources({ sourceIds: null, mode: 'incremental' })
+    await h.service.idle()
+    await h.client.rescanSources({ sourceIds: [added.value.source.id], mode: 'incremental' })
+    await h.service.idle()
+    const before = await centers(h)
+    expect(before[removed]).toEqual({ x: 0, y: 0 })
+    expect(before[inWsl]).toBeDefined()
+
+    rmSync(removedFile)
+    rmSync(copy, { recursive: true })
+    mkdirSync(copy)
+    if (when !== 'at once') {
+      const down = launch(windowOver({ ...reader, scan: () => Promise.resolve({ code: -1, last: null, stderr: '', elapsedMs: 1 }), readIndex: () => Promise.reject(new Error('WSL is down')) }))
+      await down.service.idle()
+      expect(savedSlots()).toContain(inWsl)
+    }
+    // The local scan ends well before the WSL one.
+    const { h: next, answer } = launchGated()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    answer()
+    await next.service.idle()
+    expect(await centers(next)).toEqual({ [REPO]: before[REPO], [inWsl]: before[inWsl] })
     expect(savedSlots().sort()).toEqual([REPO, inWsl].sort())
   })
 

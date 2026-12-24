@@ -13,7 +13,7 @@ import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 
 import type { AbsPath, AgySummaryRow, FileAccess, FileProblemReport, ScanHost, ScanIndexSnapshot, ScanProgress } from 'agent-logs'
-import { absPath, FileAccessError, instant, ScanIndex, scanIndexSnapshotOf } from 'agent-logs'
+import { absPath, FileAccessError, instant, ScanIndex, scanIndexSnapshotOf, sourceId } from 'agent-logs'
 import { AGY_SUMMARIES_FILE, readAgySummaries } from 'agent-logs/node'
 
 import type { WslDone, WslJob, WslLine } from '../src/reader/wsl-job'
@@ -220,6 +220,7 @@ export async function runJob(job: WslJob, deps: ReaderDeps): Promise<'done' | 'c
     // A scan of one source keeps the distro's others, so the next scan of all reads nothing new.
     const named = new Set([...sources.map((s) => String(s.id)), ...job.keep])
     for (const id of index.sourceSummaries().keys()) if (!named.has(id)) index.removeSource(id)
+    index.expectSources([...sources.map((s) => s.id), ...job.keep.map(sourceId)])
 
     let lastProgress = Number.NEGATIVE_INFINITY
     const t1 = clock()
@@ -231,6 +232,7 @@ export async function runJob(job: WslJob, deps: ReaderDeps): Promise<'done' | 'c
       const update = await index.update(files, deps.host, sources, {
         now: instant(deps.now()),
         mode: job.mode,
+        verifyCopyContents: false,
         clock,
         ...(deps.signal === undefined ? {} : { signal: deps.signal }),
         onProgress: (progress: ScanProgress) => {

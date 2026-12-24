@@ -178,7 +178,11 @@ describe('AppScanHost.agySummaries', () => {
 
     const failed = new AppScanHost(WSL, () => Promise.reject(new Error('boom')))
     await expect(failed.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).rejects.toThrow('no usable reply')
+    await expect(failed.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).rejects.toThrow('could not be read')
     expect(failed.lastAgyRead).toBeNull()
+
+    const locked = new AppScanHost(WSL, () => Promise.resolve({ ...agyReply, database: 'unreadable', rows: [], reason: 'locked' }))
+    await expect(locked.agySummaries(absPath('/home/ada/.gemini/antigravity-cli'))).rejects.toThrow('could not be read')
   })
 
   it('refuses a reply with an unknown database state', () => {

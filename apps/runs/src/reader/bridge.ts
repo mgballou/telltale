@@ -564,7 +564,7 @@ export function workerBridge(port: Port): WorkerBridge {
         }),
       agySummaries: async (root) => {
         const rows = await ask({ op: 'agy', root })
-        if (!Array.isArray(rows)) throw new Error('the window sent no summary rows')
+        if (!Array.isArray(rows)) throw new Error('agy: the reply is not a list of rows')
         return rows.filter(isAgyRow)
       },
     },

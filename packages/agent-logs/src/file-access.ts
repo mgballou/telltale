@@ -13,6 +13,8 @@ export interface FileStat {
   readonly sizeBytes: number
   readonly mtimeMs: Instant
   readonly isDirectory: boolean
+  /** A folder that is gone, known only from the stored copies of logs it held. */
+  readonly stored?: true
 }
 
 export interface DirEntry {

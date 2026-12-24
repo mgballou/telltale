@@ -3,7 +3,7 @@
  *
  * **The rule.** A project gets its center once, the first time the index holds a run
  * of it, and keeps it while it remains in the index: no later scan, filter, range or
- * new project moves it. Once every source has finished a scan without it, its slot is free
+ * new project moves it. Once every source has finished in one round without it, its slot is free
  * for a later addition (`ScanIndex` decides when). Projects
  * placed in the same pass go in the order they were first seen (their earliest run's
  * start, ties by id), so the same set gives the same field in any input order. Each one

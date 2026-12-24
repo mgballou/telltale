@@ -61,7 +61,7 @@ pub struct AgySummaries {
     pub copy_ms: f64,
     /// Time to open the copy and read every row.
     pub query_ms: f64,
-    /// Rows with no `conversation_id`, or a `workspace_uris` that is not a list of strings.
+    /// Rows with no `conversation_id`, which are left out.
     pub skipped_rows: u32,
 }
 
@@ -119,8 +119,12 @@ fn read_rows(db: &Path) -> rusqlite::Result<(Vec<AgySummaryRow>, u32)> {
     while let Some(row) = cursor.next()? {
         let id: Option<String> = row.get(0)?;
         let uris: Option<String> = row.get(1)?;
-        let workspace_uris = uris.and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok());
-        let (Some(conversation_id), Some(workspace_uris)) = (id, workspace_uris) else {
+        // Kept with no folders, as the Node reader keeps it: never-copy then holds the session
+        // back, where a missing row would leave it to `history.jsonl`.
+        let workspace_uris = uris
+            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+            .unwrap_or_default();
+        let Some(conversation_id) = id else {
             skipped += 1;
             continue;
         };
@@ -271,13 +275,20 @@ mod tests {
 
         let got = read_agy_summaries(&root, &temp);
         assert_eq!(got.database, AgyDatabase::Read, "{:?}", got.reason);
-        assert_eq!(got.skipped_rows, 1);
+        assert_eq!(got.skipped_rows, 0);
         assert!(got.copied_bytes > 0);
         let mut rows = got.rows;
         rows.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
         assert_eq!(
             rows,
             vec![
+                AgySummaryRow {
+                    conversation_id: "c-bad".into(),
+                    workspace_uris: vec![],
+                    parent_conversation_id: String::new(),
+                    nesting_depth: 0,
+                    agent_name: String::new(),
+                },
                 AgySummaryRow {
                     conversation_id: "c-child".into(),
                     workspace_uris: vec!["file:///home/ada/projects/orchard".into()],
