@@ -39,7 +39,7 @@ import {
   watchFocus,
   withSource,
 } from '../src/reader/sources'
-import { defaultRootsOf } from '../src/reader/tauri-services'
+import { defaultRootsOf, RoutedScanHost } from '../src/reader/tauri-services'
 import { runReaderWorker } from '../src/reader/worker-main'
 import { workerTransport } from '../src/reader/worker-transport'
 
@@ -589,6 +589,48 @@ describe('the source calls', () => {
     if (!reply.ok) expect(reply.error).toMatchObject({ kind: 'scan-running', scanId: started.kind === 'scan-started' ? started.scanId : '' })
     await h.service.idle()
   })
+
+  it.each(['git timed out', 'git is not installed or not on PATH'])(
+    'retries both sibling repositories through the desktop bridge after a reload when %s',
+    async (failure) => {
+      const { root, defaults } = home()
+      const used = defaults.filter((d) => d.runner === 'claude_code' || d.runner === 'codex')
+      const repos = ['C:/projects/alpha', 'C:/projects/beta'] as const
+      const cwds = ['C:/trees/alpha', 'C:/trees/beta']
+      for (const [i, folder] of ['.claude', '.codex'].entries()) {
+        for (const file of filesUnder(join(root, folder))) {
+          writeFileSync(file, readFileSync(file, 'utf8').replaceAll(JSON.stringify(REPO), JSON.stringify(cwds[i])))
+        }
+      }
+      const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+      const snapshot = () => scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+      let down = true
+      const asked: string[] = []
+      const host = new RoutedScanHost(() => [], (command, args) => {
+        const batch = args?.['cwds']
+        if (command !== 'git_common_dirs' || !Array.isArray(batch)) return Promise.reject(new Error('unexpected command'))
+        asked.push(...batch.map(String))
+        if (down) return Promise.reject(new Error(failure))
+        return Promise.resolve({ dirs: batch.map((cwd: unknown) => `${String(cwd).replace('/trees/', '/projects/')}/.git`), elapsedMs: 1 })
+      })
+      const start = () => launch({ ...services(used, disk), gitCommonDirs: (cwds) => host.gitCommonDirs(cwds) }).service.idle()
+      await start()
+      expect(asked.sort()).toEqual(cwds)
+      const before = snapshot()
+      expect(before?.entries).toHaveLength(2)
+      expect(before?.projects.flatMap((p) => p.worktreePaths)).toEqual([])
+
+      down = false
+      asked.length = 0
+      await start()
+      expect(asked.sort()).toEqual(cwds)
+      const after = snapshot()
+      expect(after?.entries).toHaveLength(2)
+      expect(after?.entries.find((e) => e.runner === 'claude_code')?.projectId).toBe(repos[0])
+      expect(after?.entries.find((e) => e.runner === 'codex')?.projectId).toBe(repos[1])
+      expect(after?.projects.flatMap((p) => p.worktreePaths).sort()).toEqual(cwds)
+    },
+  )
 
   it.each(['rows', 'git', 'rows, sent as no list', 'git, for one folder'] as const)(
     'a failed lookup in the window (%s) reaches the index: the project keeps its place, and the next rescan puts its runs back',

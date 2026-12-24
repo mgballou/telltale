@@ -137,7 +137,13 @@ export function decodeGitBatch(value: unknown, expected: number): GitBatch {
   if (dirs.length !== expected) {
     throw new HostReplyError(command, `${String(dirs.length)} answers for ${String(expected)} folders`)
   }
-  return { dirs: dirs.map(pathOrNull), elapsedMs: numberField(command, fields, 'elapsedMs') }
+  const answers = Array.from(dirs, (value) => {
+    if (value === null) return null
+    const path = pathOrNull(value)
+    if (path === null) throw new HostReplyError(command, 'expected an absolute Git directory or null')
+    return path
+  })
+  return { dirs: answers, elapsedMs: numberField(command, fields, 'elapsedMs') }
 }
 
 function decodeAgyRow(value: unknown): AgySummaryRow | null {
@@ -235,9 +241,6 @@ interface Waiting {
   readonly reject: (why: Error) => void
 }
 
-/** What `git.rs` says when `git.exe` would not start. With no git, no folder has a repository to name. */
-const NO_GIT = 'git is not installed or not on PATH'
-
 const errorOf = (thrown: unknown): Error => (thrown instanceof Error ? thrown : new Error(String(thrown)))
 
 /**
@@ -292,10 +295,7 @@ export class AppScanHost implements ScanHost {
     } catch (thrown) {
       // Nothing is remembered, so a later call retries.
       const why = errorOf(thrown)
-      for (const w of batch) {
-        if (why.message.includes(NO_GIT)) w.resolve(null)
-        else w.reject(why)
-      }
+      for (const w of batch) w.reject(why)
       return
     }
     for (const w of batch) w.resolve(this.known.get(w.cwd) ?? null)
