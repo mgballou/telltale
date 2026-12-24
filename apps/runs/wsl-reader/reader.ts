@@ -96,9 +96,10 @@ async function hasGitMarker(dir: string): Promise<boolean> {
 async function reportedCommonDir(dir: string, output: string): Promise<AbsPath> {
   const firstLine = output.indexOf('\n')
   const bare = output.slice(0, firstLine)
-  // Git omits --show-cdup for a bare repository.
-  const newline = bare === 'true' ? firstLine : output.indexOf('\n', firstLine + 1)
-  const relativeRoot = bare === 'true' ? '' : output.slice(firstLine + 1, newline)
+  // Git omits --show-cdup in bare repositories and inside the Git directory.
+  const hasCdup = bare === 'false' && output[firstLine + 1] !== '/'
+  const newline = hasCdup ? output.indexOf('\n', firstLine + 1) : firstLine
+  const relativeRoot = hasCdup ? output.slice(firstLine + 1, newline) : ''
   const common = output.slice(newline + 1).replace(/\n$/, '')
   if (newline < 0 || (bare !== 'true' && bare !== 'false') || !/^(?:\.\.\/)*$/.test(relativeRoot) || !common.startsWith('/')) {
     throw new Error('Git returned an invalid common directory')
