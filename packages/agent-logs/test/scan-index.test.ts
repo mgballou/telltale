@@ -1154,6 +1154,39 @@ describe('openRun', () => {
     }
   })
 
+  it.each([CLAUDE_MAIN, CODEX_RUN, AGY_RUN])('reads multiple transcripts in flight for %s', async (id) => {
+    const files = tree()
+    if (id === CLAUDE_MAIN) {
+      const child = new TextDecoder().decode(await files.readRange(claudeSubFile, 0, 1024 * 1024))
+      for (let i = 0; i < 20; i += 1) {
+        const agent = `a000000000000${String(200 + i)}`
+        files.put(absPath(claudeSubFile.replace('a0000000000000101', agent)), child.replaceAll('a0000000000000101', agent))
+      }
+    }
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const expected = await index.openRun(files, host(), id, SOURCES, { now: T0 })
+    let active = 0
+    let peak = 0
+    const opened = await index.openRun({
+      ...files,
+      async readRange(path, offset, length) {
+        if (length !== 1024 * 1024) return files.readRange(path, offset, length)
+        active += 1
+        peak = Math.max(peak, active)
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 1))
+          return await files.readRange(path, offset, length)
+        } finally {
+          active -= 1
+        }
+      },
+    }, host(), id, SOURCES, { now: T0 })
+    expect(opened).toEqual(expected)
+    expect(peak).toBeGreaterThan(1)
+    expect(peak).toBeLessThanOrEqual(16)
+  })
+
   it('says missing when the root file is gone, and not-found for an unknown run', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
