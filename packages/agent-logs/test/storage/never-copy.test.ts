@@ -4,7 +4,7 @@
  * store: nothing of the run may land.
  */
 
-import { appendFileSync, chmodSync, cpSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, cpSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
@@ -285,6 +285,34 @@ describe('storage lookup and cleanup', () => {
     }
     expect(filesUnder(w.storage)).not.toContain(oldPath)
     expect(readFileSync(partial, 'utf8')).toBe('unlisted fixture')
+  })
+
+  it.each(['remove', 'replace'] as const)('leaves no bytes of an interrupted legacy copy on %s', async (mutation) => {
+    const w = make()
+    const original = absPath(claudeLog(w))
+    const plan = planOf(w, await w.scan())
+    const onlyRoot = { ...plan, files: plan.files.filter((file) => file.original === original) }
+    await (await CopyStore.open(nodeStorageDisk(), w.storage)).copy(files, onlyRoot)
+    // As the older writer left it: the row is saved as incomplete before the partial is written,
+    // and the stop came after the append and before the rename.
+    const list = join(w.storage, 'manifest.json')
+    const saved = JSON.parse(readFileSync(list, 'utf8')) as { copies: { stored: string }[] }
+    const stored = saved.copies[0]?.stored
+    if (stored === undefined) throw new Error('fixture copy is missing')
+    const partial = join(w.storage, `${stored}.partial`)
+    renameSync(join(w.storage, stored), partial)
+    writeFileSync(list, JSON.stringify({ format: 1, copies: saved.copies.map((row) => ({ ...row, complete: false })) }))
+
+    const store = await CopyStore.open(nodeStorageDisk(), w.storage)
+    if (mutation === 'replace') {
+      expect((await store.copy(files, onlyRoot)).copiedFiles).toBe(1)
+      expect(filesUnder(w.storage)).not.toContain(partial)
+    }
+    const found = store.matching([original])
+    expect(found.stored).toHaveLength(1)
+    await store.remove(found.stored)
+    expect((await CopyStore.open(nodeStorageDisk(), w.storage)).matching([original]).stored).toEqual([])
+    expect(filesUnder(w.storage)).toEqual([list])
   })
 
   it.each(['', '.partial'] as const)('preserves an unlisted destination%s when staging fails and on retry', async (suffix) => {

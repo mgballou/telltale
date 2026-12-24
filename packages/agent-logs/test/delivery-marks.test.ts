@@ -115,6 +115,27 @@ describe('delivery marks', () => {
     expect(marks([[`git push ${flag} origin retry`, '   1a2b3c4..5d6e7f8  retry -> retry']])).toEqual([])
   })
 
+  it.each([
+    'git push --dry-run>/dev/null',
+    'git push -n>/dev/null',
+    'git push --dry-run>>push.log',
+    'git push --dry-run>&2',
+    'git push --dry-run&>/dev/stdout',
+    "bash -c 'git push --dry-run>/dev/null'",
+  ])('sees the dry-run flag before an attached redirection: %s', (command) => {
+    expect(marks([[command, '   1a2b3c4..5d6e7f8  retry -> retry']])).toEqual([])
+  })
+
+  it.each([
+    ['git push origin>/dev/null', ['git', 'push', 'origin', '>/dev/null']],
+    ['git push&>>push.log', ['git', 'push', '&>>push.log']],
+    ['git push 2>&1', ['git', 'push', '2>&1']],
+    ['git push 2>>push.log', ['git', 'push', '2>>push.log']],
+    ['git commit -m "a>b" c\\>d', ['git', 'commit', '-m', 'a>b', 'c>d']],
+  ])('keeps a redirection apart from the word before it: %s', (command, words) => {
+    expect(shellCommandsOf(command).map((c) => c.words)).toEqual([words])
+  })
+
   it('does not reuse dry-run output for another push in the same call', () => {
     expect(marks([['git push --dry-run origin retry && git push origin docs', '   1a2b3c4..5d6e7f8  retry -> retry']])).toEqual([])
   })
