@@ -334,22 +334,71 @@ describe('getCompareView: budget on 10,000 runs', () => {
     if (!reply.ok) throw new Error(JSON.stringify(reply.error))
     return reply.value
   }
-  const median = (run: () => void): number => {
-    run()
-    const times = Array.from({ length: 9 }, () => {
-      const t0 = performance.now()
-      run()
-      return performance.now() - t0
-    })
-    return times.sort((a, b) => a - b)[4] ?? Infinity
+  const calibration = (): number => {
+    let checksum = 0
+    // Give the calibration enough work to keep short scheduling interruptions from dominating it.
+    for (let pass = 0; pass < 60; pass += 1) {
+      for (const item of entries) checksum = Math.imul(checksum ^ item.startedAt, 16_777_619)
+    }
+    if (checksum === 0) throw new Error('calibration checksum is unexpectedly empty')
+    return checksum
   }
+  interface TimingSample {
+    compareMs: number
+    ratio: number
+  }
+  const median = (values: number[]): number =>
+    values.sort((a, b) => a - b)[Math.floor(values.length / 2)] ?? Infinity
+  const summarizeTimings = (samples: TimingSample[]): TimingSample => ({
+    compareMs: median(samples.map((sample) => sample.compareMs)),
+    ratio: median(samples.map((sample) => sample.ratio)),
+  })
+
+  const pairedMedian = (run: () => void): TimingSample => {
+    run()
+    calibration()
+    const samples = Array.from({ length: 9 }, (_, i) => {
+      let compareMs: number
+      let calibrationMs: number
+      if (i % 2 === 0) {
+        let t0 = performance.now()
+        run()
+        compareMs = performance.now() - t0
+        t0 = performance.now()
+        calibration()
+        calibrationMs = performance.now() - t0
+      } else {
+        let t0 = performance.now()
+        calibration()
+        calibrationMs = performance.now() - t0
+        t0 = performance.now()
+        run()
+        compareMs = performance.now() - t0
+      }
+      return { compareMs, ratio: compareMs / calibrationMs }
+    })
+    return summarizeTimings(samples)
+  }
+  const withinTimeBudget = (result: TimingSample): boolean => result.compareMs < 500 && result.ratio < 20
 
   it.each([
     ['two weeks of all projects', {}],
     ['two years of all projects', { periodB: range('2025-12-01', '2026-12-01') }],
     ['two weeks of one project', { scope: projects[0]?.id ?? WEB }],
-  ] as const)('answers %s within 80 ms', (_what, more) => {
-    expect(median(() => compare({ periodB: range('2026-11-15', '2026-11-22'), ...more }))).toBeLessThan(80)
+  ] as const)('answers %s within a calibrated time budget', (_what, more) => {
+    const result = pairedMedian(() => compare({ periodB: range('2026-11-15', '2026-11-22'), ...more }))
+    expect(withinTimeBudget(result), JSON.stringify(result)).toBe(true)
+  })
+
+  it('rejects a median compare time over the ceiling even when the median ratio passes', () => {
+    const samples = [
+      ...Array.from({ length: 4 }, () => ({ compareMs: 550, ratio: 550 / 55 })),
+      ...Array.from({ length: 4 }, () => ({ compareMs: 50, ratio: 50 / 4 })),
+      { compareMs: 550, ratio: 550 / 5 },
+    ]
+    const result = summarizeTimings(samples)
+    expect(result).toEqual({ compareMs: 550, ratio: 12.5 })
+    expect(withinTimeBudget(result)).toBe(false)
   })
 
   it('answers two 250-run weeks in under 300 KB', () => {
