@@ -287,6 +287,31 @@ describe('ScanIndex: a second scan', () => {
     expect(entry).toEqual(await freshEntry(files, CODEX_RUN))
   })
 
+  it('keeps cache writes from an equal-total legacy row appended after a warm scan', async () => {
+    const files = tree()
+    const legacyFile = absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`)
+    const sourceText = readFileSync(join(FIXTURES, 'codex', '2026', '11', '20', legacyFile.split('/').at(-1) ?? ''), 'utf8')
+      .replaceAll('gpt-6-luna', 'gpt-5.6-sol')
+    files.put(legacyFile, sourceText, T0)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    const duplicate = sourceText.split('\n').find((line) => line.includes('"type":"token_count"') && line.includes('"total_tokens":6290'))
+    if (duplicate === undefined) throw new Error('missing legacy usage row')
+    const appended = duplicate
+      .replaceAll('"cached_input_tokens":2000', '"cached_input_tokens":1944')
+      .replaceAll('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+      .replace('"timestamp":"2026-11-20T10:00:34.000Z"', '"timestamp":"2026-11-20T10:00:35.000Z"') + '\n'
+    files.append(legacyFile, appended, later(1000))
+
+    await update(index, files, host())
+    const incremental = index.entry(CODEX_RUN)
+    const fresh = await freshEntry(files, CODEX_RUN)
+    expect(incremental).toEqual(fresh)
+    expect(incremental?.tokensBySession.flat(1).some((part) => (part.tokens.cacheWriteUnknownTokens ?? 0) > 0)).toBe(true)
+    expect(incremental?.costEstimate).toMatchObject({ kind: 'unpriced', why: 'cache-write retention window not recorded for gpt-5.6-sol' })
+  })
+
   it('reads an appended Claude Code sub-agent file from its offset, and the entry matches a fresh scan', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
@@ -467,6 +492,8 @@ describe('ScanIndex: repricing', () => {
     const upgraded = ScanIndex.fromSnapshot(stale)
     const claude = SOURCES.filter((item) => item.runner === 'claude_code')
     await upgraded.update(files, host(), claude, { now: T0, mode: 'incremental' })
+    expect(upgraded.entry(CODEX_RUN)?.costEstimate.kind).not.toBe('priced')
+    expect(upgraded.snapshot().entries.find((entry) => entry.runId === CODEX_RUN)?.costEstimate.kind).not.toBe('priced')
 
     const relaunched = ScanIndex.fromSnapshot(roundTrip(upgraded.snapshot()))
     const mark = files.reads.length
@@ -484,6 +511,8 @@ describe('ScanIndex: repricing', () => {
 
   it('removes a Codex run whose root disappeared during its first upgrade scan', async () => {
     const files = tree()
+    files.remove(codexSubFile)
+    files.remove(absPath(`${codexDir}/rollout-2026-11-20T10-00-30-00000000-0000-4000-8000-0000000000d3.jsonl`))
     const first = ScanIndex.fromSnapshot(null)
     await update(first, files, host())
     const saved = roundTrip(first.snapshot())

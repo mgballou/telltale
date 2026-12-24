@@ -719,8 +719,18 @@ export class ScanIndex {
     for (const stored of snapshot.entries) {
       const entry = reprice ? repriced(stored) : stored
       const requiresUsageRescan = reprice && entry.runner === 'codex'
+      const pendingEntry = requiresUsageRescan && stored.costEstimate.kind === 'unpriced'
+        ? {
+            ...entry,
+            costEstimate: {
+              kind: 'unmeasured' as const,
+              priceTableVersion: PRICES_VERSION,
+              why: 'Codex usage rescan pending after pricing migration',
+            },
+          }
+        : entry
       if (reprice) this.#repriced += 1
-      this.#entries.set(entry.runId, entry)
+      this.#entries.set(pendingEntry.runId, pendingEntry)
       for (const fp of entry.fileFingerprints) {
         const log = logs.get(fp.path) ?? logOfFingerprint(fp, entry)
         this.#files.set(fp.path, {

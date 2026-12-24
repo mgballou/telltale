@@ -228,7 +228,7 @@ describe('assembleCodexRun', () => {
     expect(total(assembler.tokenCheck().stepTokens)).toBe(total(baselineAssembler.tokenCheck().stepTokens))
   })
 
-  it.each(['first', 'second'] as const)('keeps legacy writes when the duplicate count is on the %s row', async (writeRow) => {
+  it.each(['first', 'second'] as const)('keeps legacy cache buckets when the duplicate count is on the %s row', async (cacheRow) => {
     const files = nodeFileAccess()
     const legacyPath = CODEX_PATHS[2]
     if (legacyPath === undefined) throw new Error('no legacy Codex rollout fixture')
@@ -238,10 +238,13 @@ describe('assembleCodexRun', () => {
       .map((line, index) => ({ line, index }))
       .filter(({ line }) => line.includes('"type":"token_count"') && line.includes('"total_tokens":3050'))
     expect(duplicate).toHaveLength(2)
-    const target = duplicate[writeRow === 'first' ? 0 : 1]
-    if (target === undefined) throw new Error('missing duplicate legacy usage row')
-    const writeIndex = target.index
-    lines[writeIndex] = target.line.replaceAll('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+    const noCacheIndex = duplicate[cacheRow === 'first' ? 1 : 0]?.index
+    const cacheIndex = duplicate[cacheRow === 'first' ? 0 : 1]?.index
+    if (noCacheIndex === undefined || cacheIndex === undefined) throw new Error('missing duplicate legacy usage rows')
+    lines[noCacheIndex] = lines[noCacheIndex]?.replaceAll(',"cached_input_tokens":2000,"cache_write_input_tokens":0', '') ?? ''
+    lines[cacheIndex] = lines[cacheIndex]
+      ?.replaceAll('"cached_input_tokens":2000', '"cached_input_tokens":56')
+      .replaceAll('"cache_write_input_tokens":0', '"cache_write_input_tokens":56') ?? ''
     const changed = lines.join('\n').replace('"model":"gpt-6-luna"', '"model":"gpt-5.6-sol"')
     const withWrites: FileAccess = {
       ...files,
@@ -261,7 +264,11 @@ describe('assembleCodexRun', () => {
     const run = (await assembleCodexRun(withWrites, root, [legacy], OPTIONS('full'))).finish()
     const guardian = run.subAgents.find((agent) => agent.id === D3)
     expect(run.run.tokensTotal).toBe(baseline.run.tokensTotal)
-    expect(guardian?.tokens).toMatchObject({ kind: 'measured', tokens: { cacheWriteUnknownTokens: 56 } })
+    expect(guardian?.tokens).toMatchObject({ kind: 'measured', tokens: { cacheReadTokens: 2056, cacheWriteUnknownTokens: 56 } })
+    if (guardian?.tokens.kind === 'measured') {
+      const { inputTokens, outputTokens, cacheReadTokens, cacheWrite5mTokens, cacheWrite1hTokens, cacheWriteUnknownTokens = 0 } = guardian.tokens.tokens
+      expect(inputTokens + outputTokens + cacheReadTokens + cacheWrite5mTokens + cacheWrite1hTokens + cacheWriteUnknownTokens).toBe(6290)
+    }
     expect(guardian?.costEstimate).toMatchObject({
       kind: 'unpriced',
       why: 'cache-write retention window not recorded for gpt-5.6-sol',
