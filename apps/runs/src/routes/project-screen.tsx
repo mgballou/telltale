@@ -6,14 +6,13 @@ import { GalaxyField } from '../galaxy/galaxy-field'
 import type { ViewMeta } from '../galaxy/galaxy-scene'
 import { useRunTooltip } from '../galaxy/run-tooltip'
 import { Drawer } from '../project/drawer'
-import type { IndexFilter, ProjectView, ReaderClient, TimeRangeKey } from '../reader/api'
+import type { ProjectView, ReaderClient, TimeRangeKey } from '../reader/api'
 import type { Navigate } from './index'
 
 interface ProjectProps {
   readonly client: ReaderClient | null
   readonly id: string
   readonly range: TimeRangeKey
-  readonly filters: readonly IndexFilter[]
   readonly navigate: Navigate
   readonly onProject: (project: Project | null) => void
 }
@@ -23,7 +22,7 @@ interface Shown {
   readonly meta: ViewMeta
 }
 
-export function ProjectScreen({ client, id, range, filters, navigate, onProject }: ProjectProps) {
+export function ProjectScreen({ client, id, range, navigate, onProject }: ProjectProps) {
   const [shown, setShown] = useState<Shown | null>(null)
   const [error, setError] = useState<string | null>(null)
   const { onHoverRun, tooltip } = useRunTooltip()
@@ -40,7 +39,7 @@ export function ProjectScreen({ client, id, range, filters, navigate, onProject 
       setError('Project not found.')
       return
     }
-    const scope = { projectId: project, range, filters, hiddenSourceLabels: [], timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
+    const scope = { projectId: project, range, filters: [], hiddenSourceLabels: [], timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
     let pending: AbortController | undefined
     function refresh(reader: ReaderClient): void {
       pending?.abort()
@@ -66,7 +65,7 @@ export function ProjectScreen({ client, id, range, filters, navigate, onProject 
       pending?.abort()
       stop()
     }
-  }, [client, id, range, filters, onProject])
+  }, [client, id, range, onProject])
 
   const view = shown?.view.range === range ? shown.view : null
   useEffect(() => {
