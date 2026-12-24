@@ -11,7 +11,8 @@
 // 2. A folder of the package's fictional fixture runs is added, a new project: every earlier
 //    center is unchanged to the last digit, and the new one is clear of every hull.
 // 3. The window reloads, so the reader starts again from the snapshot, and the fixture folder is
-//    removed so the app saves again: existing centers stay put and the removed project's slot is free.
+//    removed. After a rescan of the remaining sources, existing centers stay put and the removed
+//    project's slot is free in the saved layout.
 //
 // Project ids are your folder paths, so it prints counts and numbers only, never an id.
 
@@ -131,6 +132,28 @@ async function rescanAndRead(ctx: CheckContext, after: number, ready: (f: Field)
   }
 }
 
+/** Wait for the full rescan's completion event, which the reader emits after saving. */
+export async function rescanAfterRemoval(ctx: CheckContext): Promise<Field> {
+  const event = 'runs:reader-event'
+  const from = (await marksFrom(ctx, event, 0)).length
+  await ctx.page.getByTestId('rescan-full').click({ timeout: 20_000 })
+  const deadline = Date.now() + ctx.timeoutSeconds * 1000
+  for (;;) {
+    const marks = await marksFrom(ctx, event, from)
+    const started = marks.find(({ detail }) => detail['kind'] === 'scan-started' && detail['mode'] === 'full')
+    const finished = started === undefined ? undefined : marks.find(({ detail }) =>
+      detail['kind'] === 'scan-finished' && detail['scanId'] === started.detail['scanId'])
+    if (finished !== undefined) {
+      if (finished.detail['outcome'] !== 'done') throw new Error('The full rescan after fixture removal did not succeed')
+      const field = fieldOf(ctx.profile)
+      if (field === null) throw new Error('No saved layout after the full rescan')
+      return field
+    }
+    if (Date.now() > deadline) throw new Error('The full rescan after fixture removal did not finish')
+    await sleep(250)
+  }
+}
+
 async function openPage(ctx: CheckContext): Promise<void> {
   for (let attempt = 1; ; attempt += 1) {
     try {
@@ -200,7 +223,7 @@ export default defineCheck({
       return field
     })
 
-    await ctx.step('after a reload, removing the fixture folder releases its slot', async () => {
+    await ctx.step('after a reload, removing the fixture and rescanning releases its slot', async () => {
       const reloadedAt = Date.now()
       const deadline = reloadedAt + ctx.timeoutSeconds * 1000
       await ctx.page.evaluate("window.location.hash = '#/readouts'")
@@ -231,8 +254,8 @@ export default defineCheck({
       if (!shiftRejected) throw new Error('The live-center comparison accepted a fixture-only shift')
       ctx.info('live-center shift negative control', 'a fixture-only shift was rejected; the saved snapshot was untouched')
 
-      // The app saves the index only when it changes, so make it change: remove the fixture
-      // source. Its project releases its slot, and every other center must read back the same.
+      // Removal drops the fixture runs. The next full round checks the remaining sources
+      // before the app can release the fixture's slot.
       const id = fixtureSourceId(ctx.profile)
       await ctx.page.evaluate("window.location.hash = '#/readouts'")
       await ctx.page.getByTestId('sources-id').fill(id)
@@ -255,12 +278,13 @@ export default defineCheck({
         const d = m.detail
         ctx.info('WSL reader after the reload', `${String(d['outcome'])}: ${String(d['ms'])} ms in all, ${String(d['scanMs'])} ms scanning, ${String(d['filesRead'])} files read`)
       }
-      let field = fieldOf(ctx.profile)
-      while (field === null || field.mtimeMs <= added.mtimeMs || [...field.runs.keys()].length === [...added.runs.keys()].length) {
+      let removed = fieldOf(ctx.profile)
+      while (removed === null || removed.mtimeMs <= added.mtimeMs || removed.runs.size === added.runs.size) {
         if (Date.now() > deadline) throw new Error('No snapshot was saved after the fixture source was removed')
         await sleep(500)
-        field = fieldOf(ctx.profile)
+        removed = fieldOf(ctx.profile)
       }
+      const field = await rescanAfterRemoval(ctx)
       const fixtureProjects = [...added.centers.keys()].filter((pid) => !first.centers.has(pid))
       if (field.centers.size !== first.centers.size) throw new Error(`${String(first.centers.size)} retained slots expected, ${String(field.centers.size)} after`)
       for (const [pid, c] of first.centers) {
@@ -268,6 +292,7 @@ export default defineCheck({
         if (now?.x !== c.x || now.y !== c.y) throw new Error('A center moved after fixture removal')
       }
       if (fixtureProjects.some((pid) => field.centers.has(pid))) throw new Error('A removed fixture project kept its layout slot')
+      assertSameCenters(new Map([...first.centers].filter(([pid]) => first.runs.has(pid))), await liveCenters(ctx), 'after removing the fixture and rescanning')
       ctx.info('slots compared after the reload', `${String(field.centers.size)} retained; ${String(fixtureProjects.length)} removed-project slots released`)
     })
   },
