@@ -33,6 +33,7 @@ import type {
   ScanId,
   ScanStatus,
   ScanTicket,
+  StoragePolicyPreview,
   StoragePolicyRequest,
 } from './api'
 import type { SourceFolder, SourceRunner } from './bridge'
@@ -816,7 +817,9 @@ export class ReaderService {
     const previous = this.#copyTask ?? Promise.resolve()
     const queued = previous
       .then(work)
-      .catch(() => undefined)
+      .catch((thrown: unknown) => {
+        this.ports.emit({ kind: 'copy-failed', why: reasonOf(thrown) })
+      })
       .finally(() => {
         if (this.#copyTask === queued) this.#copyTask = null
       })
@@ -1063,7 +1066,12 @@ export class ReaderService {
       case 'getSourcesView': {
         const request = checkNoParams(params)
         if (!request.ok) return request
-        return { ok: true, value: sourcesViewOf(this.#view(), await this.#storageViewPolicy()) }
+        const { stored } = await this.#copies()
+        const storedCopyBytesBySource: Record<string, number> = {}
+        for (const row of stored?.copies() ?? []) {
+          if (row.complete) storedCopyBytesBySource[row.sourceId] = (storedCopyBytesBySource[row.sourceId] ?? 0) + row.sizeBytes
+        }
+        return { ok: true, value: sourcesViewOf(this.#view(), await this.#storageViewPolicy(), storedCopyBytesBySource) }
       }
       case 'addSource': {
         const request = checkAddSource(params)
@@ -1083,9 +1091,7 @@ export class ReaderService {
       case 'previewStoragePolicy': {
         const request = checkStoragePolicyPreview(params)
         if (!request.ok) return request
-        const copies = await this.#requireCopies()
-        const matched = copies.matching(request.value.excludePatterns, this.#index.snapshot())
-        return { ok: true, value: { matchCount: matched.files, matchBytes: matched.bytes } }
+        return { ok: true, value: this.#previewOf(await this.#requireCopies(), request.value.excludePatterns) }
       }
       case 'setStoragePolicy': {
         const request = checkStoragePolicy(params)
@@ -1170,14 +1176,35 @@ export class ReaderService {
     return { ok: true, value: this.#viewOf(id) }
   }
 
+  #previewOf(copies: ReaderCopies, patterns: readonly string[]): StoragePolicyPreview {
+    const matched = copies.matching(patterns, this.#index.snapshot())
+    return { matchCount: matched.files, matchBytes: matched.bytes }
+  }
+
   async #setStoragePolicy(request: StoragePolicyRequest): Promise<Answer<'setStoragePolicy'>> {
-    await this.#requireCopies()
-    await this.#writeConfig((current) => {
+    const copies = await this.#requireCopies()
+    if (request.previewed === undefined) return this.#saveStoragePolicy(request, copies)
+    // A running copy can store files the preview did not count, and the save would then delete them.
+    if (this.#copyTask !== null) return { ok: false, error: { kind: 'copy-running' } }
+    const saving = this.#saveStoragePolicy(request, copies)
+    // No copy starts under the old list between the check and the save.
+    this.#queueCopy(() => saving.then(() => undefined, () => undefined))
+    return saving
+  }
+
+  async #saveStoragePolicy(request: StoragePolicyRequest, copies: ReaderCopies): Promise<Answer<'setStoragePolicy'>> {
+    const { previewed } = request
+    const stale = await this.#writeConfigResult<StoragePolicyPreview | null>((current) => {
+      if (previewed !== undefined) {
+        const now = this.#previewOf(copies, request.excludePatterns)
+        if (now.matchCount !== previewed.matchCount || now.matchBytes !== previewed.matchBytes) return { config: current, result: now }
+      }
       const { keepCopy, excludePatterns } = request
       // A later preference save cannot cancel a purge still waiting on storage.
       const pending = current.storagePolicy?.purgeStoredCopy === true || (!keepCopy && request.purgeStoredCopy)
-      return { ...current, storagePolicy: { keepCopy, excludePatterns, ...(pending ? { purgeStoredCopy: true } : {}) } }
+      return { config: { ...current, storagePolicy: { keepCopy, excludePatterns, ...(pending ? { purgeStoredCopy: true } : {}) } }, result: null }
     })
+    if (stale !== null) return { ok: false, error: { kind: 'preview-stale', current: stale } }
     this.#reconcileStoragePolicy()
     this.ports.emit({ kind: 'sources-changed' })
     if (request.keepCopy) this.#copyEligible()

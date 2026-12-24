@@ -15,6 +15,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { About } from '@/components/about'
 import { Button } from '@/components/primitives/button'
 import { SourcesTable } from '@/components/SourcesTable'
+import { StoragePanel } from '@/components/storage/StoragePanel'
 
 import type { ApiError, ReaderClient, ReaderEvent, SourcesView } from '../reader/api'
 import { normalizedRoot } from '../reader/sources/id'
@@ -41,6 +42,10 @@ export function errorText(error: ApiError, sources: readonly Source[]): string {
       return `That folder overlaps ${error.path}, which is already a source (${labelOf(error.sourceId)}).`
     case 'source-unreadable':
       return error.reason === 'not-found' ? `${error.path} was not found.` : `Runs cannot read ${error.path} (${error.reason}).`
+    case 'copy-running':
+      return 'App storage is being updated. Save again when it finishes.'
+    case 'preview-stale':
+      return 'The stored copies changed. Save again.'
     case 'scan-running':
       return 'A scan is reading that folder. Try again when it finishes.'
     case 'cancelled':
@@ -147,6 +152,8 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
   const [rescanAllAsked, setRescanAllAsked] = useState(false)
   const [rescanning, setRescanning] = useState<ReadonlySet<SourceId>>(new Set())
   const [adding, setAdding] = useState(false)
+  const [copyProgress, setCopyProgress] = useState<{ readonly bytesDone: number; readonly bytesTotal: number } | null>(null)
+  const [copyError, setCopyError] = useState<string | null>(null)
   const [now, setNow] = useState(clock)
   const rootErrors = useRootErrors(client)
   const [refreshKey, setRefreshKey] = useState(0)
@@ -209,6 +216,16 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
           return
         case 'sources-changed':
         case 'index-changed':
+          setCopyProgress(null)
+          refresh()
+          return
+        case 'copy-progress':
+          setCopyError(null)
+          setCopyProgress({ bytesDone: event.bytesDone, bytesTotal: event.bytesTotal })
+          return
+        case 'copy-failed':
+          setCopyProgress(null)
+          setCopyError(event.why)
           refresh()
           return
         default:
@@ -320,9 +337,26 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
           progress={scan.progress}
           rootErrors={rootErrors}
           rescanning={rescanning}
+          storedCopyBytesBySource={view?.storedCopyBytesBySource ?? {}}
           now={now}
         />
       </div>
+
+      <StoragePanel
+        // No write before the saved policy arrives: a write now would send the empty fallback list.
+        client={view === null ? null : client}
+        keepCopy={view?.storagePolicy.keepCopy ?? false}
+        excludePatterns={view?.storagePolicy.excludePatterns ?? []}
+        estimatedCopyBytes={view?.storagePolicy.estimatedCopyBytes ?? 0}
+        storedCopyBytes={view?.storagePolicy.storedCopyBytes ?? 0}
+        copyProgress={copyProgress}
+        copyError={copyError}
+        revision={refreshKey}
+        onSaved={() => {
+          setCopyError(null)
+          refresh()
+        }}
+      />
 
       <footer className="mt-auto flex flex-wrap items-center gap-x-3 px-1 pt-10 font-sans text-body text-rx-dim">
         <span data-testid="sources-footer">{SOURCES_FOOTER}</span>
