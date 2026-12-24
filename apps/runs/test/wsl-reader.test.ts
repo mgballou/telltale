@@ -14,7 +14,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { absPath, SCAN_INDEX_FORMAT, scanIndexSnapshotOf } from 'agent-logs'
+import { absPath, PRICES_VERSION, SCAN_INDEX_FORMAT, scanIndexSnapshotOf } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, ScanHost } from 'agent-logs'
 import { nodeFileAccess } from 'agent-logs/node'
 import { build } from 'esbuild'
@@ -22,7 +22,7 @@ import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 
 import type { ReaderClient, ReaderEvent, SourcesView } from '../src/reader/api'
 import type { Port, ReaderHostServices, SourceFolder } from '../src/reader/bridge'
-import { serveBridge } from '../src/reader/bridge'
+import { serveBridge, workerBridge } from '../src/reader/bridge'
 import { readerClient } from '../src/reader/client'
 import type { ReaderNote, ReaderService, WslReaderPort } from '../src/reader/service'
 import type { DefaultRoot } from '../src/reader/sources'
@@ -31,7 +31,7 @@ import { runReaderWorker } from '../src/reader/worker-main'
 import { workerTransport } from '../src/reader/worker-transport'
 import type { WslJob, WslLine } from '../src/reader/wsl-job'
 import { EXIT, lineOf } from '../src/reader/wsl-job'
-import { appFormAccess, linuxPathOf, runJob } from '../wsl-reader/reader'
+import { appFormAccess, linuxPathOf, runJob, wslHost } from '../wsl-reader/reader'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const FIXTURES = resolve(HERE, '..', '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs')
@@ -129,6 +129,37 @@ describe('linuxPathOf', () => {
     expect(linuxPathOf('/home/ada/x')).toBe('/home/ada/x')
     expect(linuxPathOf('C:\\Users\\ada')).toBeNull()
     expect(linuxPathOf('\\\\server\\share\\x')).toBeNull()
+  })
+})
+
+describe('wslHost', () => {
+  it('has no Antigravity rows where there is no database, and rejects one it cannot read', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runs-wsl-agy-'))
+    cleanups.push(() => {
+      rmSync(dir, { recursive: true, force: true })
+    })
+    expect(await wslHost().agySummaries(absPath(unc(dir)))).toEqual([])
+    writeFileSync(join(dir, 'conversation_summaries.db'), 'not a database at all, just text')
+    await expect(wslHost().agySummaries(absPath(unc(dir)))).rejects.toThrow('cannot read')
+  })
+})
+
+describe('workerBridge', () => {
+  it('passes on that the Antigravity rows could not be read, not an empty list', async () => {
+    const { port1, port2 } = new MessageChannel()
+    cleanups.push(() => {
+      port1.close()
+      port2.close()
+    })
+    let answer = (): Promise<readonly AgySummaryRow[]> => Promise.reject(new Error('locked'))
+    const services: Pick<ReaderHostServices, 'agySummaries' | 'onSources'> = { agySummaries: () => answer(), onSources: () => () => undefined }
+    serveBridge(port2, services as ReaderHostServices)
+    const { host } = workerBridge(port1)
+    port1.start()
+    port2.start()
+    await expect(host.agySummaries(absPath('/home/dev/.gemini/antigravity-cli'))).rejects.toThrow('locked')
+    answer = () => Promise.resolve(AGY_ROWS)
+    expect(await host.agySummaries(absPath('/home/dev/.gemini/antigravity-cli'))).toEqual(AGY_ROWS)
   })
 })
 
@@ -551,6 +582,69 @@ describe('the app with the WSL reader', () => {
 
     expect(h.notes.find((n) => n.kind === 'wsl-scanned')).toMatchObject({ outcome: 'unreachable' })
     expect(h.service.runCount).toBe(4)
+  })
+
+  it.each([
+    ['busy', 'a fresh profile'],
+    ['busy', 'an entry already pending'],
+    ['cannot start', 'a fresh profile'],
+  ] as const)('an older Codex index (reader %s, over %s) stays pending until a scan rereads it', async (state, over) => {
+    const { root, roots } = home()
+    const index = join(root, 'wsl-index.json')
+    const rollout = [...filesUnder(join(root, '.codex'))].find((p) => p.endsWith('0000000000d1.jsonl'))
+    if (rollout === undefined) throw new Error('no Codex root rollout')
+    writeFileSync(rollout, readFileSync(rollout, 'utf8')
+      .replace('"model":"gpt-6.2-sol"', '"model":"gpt-5.6-sol"')
+      .split('\n')
+      .map((line) => (line.includes('"response_id":"resp-d1-2"') ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56') : line))
+      .join('\n'))
+    const working = inProcessWsl(index)
+    await launch(services(() => Promise.resolve(defaultsOf(root, roots)), { config: new Uint8Array(0), snapshot: new Uint8Array(0) }, working)).service.idle()
+    // As an older reader saved it: cache writes counted as input, and the run priced under its table.
+    const current = scanIndexSnapshotOf(JSON.parse(readFileSync(index, 'utf8')))
+    if (current === null) throw new Error('no reader index')
+    const older = new TextEncoder().encode(JSON.stringify({
+      ...current,
+      pricesVersion: '2026-01-01',
+      entries: current.entries.map((e) => ({
+        ...e,
+        costEstimate: { kind: 'priced', dollars: 0.01, priceTableVersion: '2026-01-01' },
+        tokensBySession: e.tokensBySession.map((models) => models.map((m) => {
+          const { cacheWriteUnknownTokens = 0, ...tokens } = m.tokens
+          return { ...m, tokens: { ...tokens, inputTokens: tokens.inputTokens + cacheWriteUnknownTokens } }
+        })),
+      })),
+    }))
+    writeFileSync(index, older)
+
+    const disk: Disk = { config: new Uint8Array(0), snapshot: over === 'a fresh profile' ? new Uint8Array(0) : older.slice() }
+    const port: WslReaderPort = {
+      scan: () => Promise.resolve(state === 'busy'
+        ? { code: EXIT.busy, last: JSON.stringify({ type: 'busy', pid: 4242 }), stderr: '', elapsedMs: 1 }
+        : { code: -1, last: null, stderr: '', elapsedMs: 1 }),
+      stop: () => Promise.resolve(),
+      readIndex: () => Promise.resolve(older.slice()),
+    }
+    const savedCodex = (): { kind: string | undefined; why: string | null; waiting: number } => {
+      const saved = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+      const entry = saved?.entries.find((e) => e.runner === 'codex')
+      expect(saved?.pricesVersion).toBe(PRICES_VERSION)
+      const cost = entry?.costEstimate
+      return {
+        kind: cost?.kind,
+        why: cost === undefined || cost.kind === 'priced' ? null : cost.why,
+        waiting: saved?.waiting.filter((w) => w.runId === entry?.runId).length ?? 0,
+      }
+    }
+    const h = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, port))
+    await h.service.idle()
+    expect(h.notes.find((n) => n.kind === 'wsl-scanned')).toMatchObject({ outcome: state === 'busy' ? 'busy' : 'unreachable' })
+    expect(savedCodex()).toEqual({ kind: 'unmeasured', why: 'Codex usage rescan pending after pricing migration', waiting: 3 })
+
+    // The reader answers at the next launch, and rereads the rollout.
+    await launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, working)).service.idle()
+    expect(savedCodex()).toMatchObject({ kind: 'unpriced', waiting: 0 })
+    expect(savedCodex().why).toContain('cache-write retention window not recorded for gpt-5.6-sol')
   })
 
   it('a fresh profile whose probe finds nothing saves no source list, so the next launch probes again', async () => {

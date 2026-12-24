@@ -7,6 +7,7 @@ export interface Options {
   readonly build: boolean
   readonly release: boolean
   readonly exe: string | null
+  readonly profile: string | null
   readonly out: string | null
   readonly recordSeconds: number | null
   readonly timeoutSeconds: number
@@ -31,6 +32,7 @@ Options:
   --build              Build the app first (apps/runs/scripts/win.py build)
   --release            Use the release build
   --exe <path>         Use another runs.exe (Windows or WSL path)
+  --profile <path>     Scratch profile directory (Windows or WSL path; default: Windows temp)
   --timeout <seconds>  Longest any one wait may take (default 30)
   --keep-profile       Leave the scratch profile folder in place
   --lock-timeout <s>   Longest to wait for the shared browser lock (default 120)
@@ -62,6 +64,7 @@ export function parseArgs(argv: readonly string[]): Options {
   let build = false
   let release = false
   let exe: string | null = null
+  let profile: string | null = null
   let out: string | null = null
   let recordSeconds: number | null = null
   let timeoutSeconds = 30
@@ -105,6 +108,9 @@ export function parseArgs(argv: readonly string[]): Options {
       case '--exe':
         exe = text(flag, next())
         break
+      case '--profile':
+        profile = text(flag, next())
+        break
       case '--out':
         out = text(flag, next())
         break
@@ -124,5 +130,5 @@ export function parseArgs(argv: readonly string[]): Options {
         check = arg
     }
   }
-  return { check, list, help, build, release, exe, out, recordSeconds, timeoutSeconds, keepProfile, lock, lockSeconds, checkArgs }
+  return { check, list, help, build, release, exe, profile, out, recordSeconds, timeoutSeconds, keepProfile, lock, lockSeconds, checkArgs }
 }
