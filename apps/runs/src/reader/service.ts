@@ -552,7 +552,7 @@ export class ReaderService {
     const ids: SourceId[] = []
     for (const f of folders) {
       const id = sourceIdOf(f.path)
-      if (this.#opening.has(normalizedRoot(f.path)) || config.removedWslSources?.includes(id) === true) continue
+      if (this.#opening.has(normalizedRoot(f.path)) || config.removedSources?.includes(id) === true) continue
       if (config.pendingSourceDeletions?.includes(id) === true || conflictOf(config, f.path) !== null) continue
       const next = withSource(
         config,
@@ -1084,8 +1084,8 @@ export class ReaderService {
       )
       if (!next.ok) return next
       const previous = this.#config
-      const removedWslSources = previous.removedWslSources?.filter((removed) => removed !== id)
-      this.#setConfig(removedWslSources === undefined ? next.value.config : { ...next.value.config, removedWslSources })
+      const removedSources = previous.removedSources?.filter((removed) => removed !== id)
+      this.#setConfig(removedSources === undefined ? next.value.config : { ...next.value.config, removedSources })
       try {
         await this.#writeConfig()
       } catch (thrown) {
@@ -1152,10 +1152,10 @@ export class ReaderService {
     this.#queued.delete(id)
     this.#added.delete(id)
     this.#openedWslSources.delete(id)
-    let config = withoutSource(this.#config, id)
-    // A native notification can still be waiting on the defaults probe after its open finishes.
-    if (normalizedRoot(entry.rootPath).startsWith('\\\\wsl.localhost\\')) {
-      config = { ...config, removedWslSources: [...(config.removedWslSources ?? []), id] }
+    let config = {
+      ...withoutSource(this.#config, id),
+      // A native notification can still be waiting on the defaults probe after its open finishes.
+      removedSources: [...(this.#config.removedSources ?? []), id],
     }
     if (deleteStoredCopy && config.pendingSourceDeletions?.includes(id) !== true) {
       config = { ...config, pendingSourceDeletions: [...(config.pendingSourceDeletions ?? []), id] }

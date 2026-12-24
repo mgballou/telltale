@@ -34,8 +34,8 @@ export interface SourcesConfig {
   readonly sources: readonly SourceEntry[]
   /** Removed sources whose stored copies still need deletion. */
   readonly pendingSourceDeletions?: readonly SourceId[]
-  /** Ignore native registrations of removed WSL sources until they are explicitly added again. */
-  readonly removedWslSources?: readonly SourceId[]
+  /** Ignore native registrations of removed sources until they are explicitly added again. */
+  readonly removedSources?: readonly SourceId[]
   /** Persisted choices only; estimates and byte totals are recomputed from the index and store. */
   readonly storagePolicy?: { readonly keepCopy: boolean; readonly excludePatterns: readonly string[]; readonly purgeStoredCopy?: boolean }
 }
@@ -115,13 +115,17 @@ export function readSourcesConfig(bytes: Uint8Array): ConfigRead {
       ? { keepCopy: savedPolicy['keepCopy'], excludePatterns: savedPolicy['excludePatterns'], ...(savedPolicy['purgeStoredCopy'] === true ? { purgeStoredCopy: true } : {}) }
       : DEFAULT_STORAGE_POLICY
   const pendingSourceDeletions = savedSourceIds(parsed['pendingSourceDeletions'])
-  const removedWslSources = savedSourceIds(parsed['removedWslSources'])
+  // Earlier builds only recorded removals of WSL sources.
+  const removedSources = [...new Set([
+    ...savedSourceIds(parsed['removedSources']),
+    ...savedSourceIds(parsed['removedWslSources']),
+  ])]
   const config: SourcesConfig = {
     format: SOURCES_CONFIG_FORMAT,
     sources,
     storagePolicy,
     ...(pendingSourceDeletions.length > 0 ? { pendingSourceDeletions } : {}),
-    ...(removedWslSources.length > 0 ? { removedWslSources } : {}),
+    ...(removedSources.length > 0 ? { removedSources } : {}),
   }
   return { state: 'loaded', config, dropped: raw.length - sources.length }
 }

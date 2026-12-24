@@ -101,6 +101,16 @@ describe('the sources config', () => {
     expect(conflictOf(config, '/home/dev/.codex/sessions-old')).toBeNull()
   })
 
+  it('carries older WSL removals into the current format', () => {
+    const wslId = sourceIdOf('//wsl.localhost/Example/logs')
+    const localId = sourceIdOf('C:/Example/logs')
+    const old = { ...EMPTY_CONFIG, removedWslSources: [wslId, localId], removedSources: [localId] }
+    const read = readSourcesConfig(encodeSourcesConfig(old))
+    expect(read).toMatchObject({ state: 'loaded', config: { removedSources: [localId, wslId] } })
+    if (read.state !== 'loaded') throw new Error('fixture config missing')
+    expect(readSourcesConfig(encodeSourcesConfig(read.config))).toEqual(read)
+  })
+
   it('survives its own bytes, works ids out again, and drops entries that fail their check', () => {
     const config = add(add(EMPTY_CONFIG, '/home/dev/.claude/projects'), '/srv/team-export', 'team')
     const back = readSourcesConfig(encodeSourcesConfig(config))
@@ -270,7 +280,7 @@ function services(defaults: readonly DefaultRoot[], disk: Disk, denied: Readonly
     isDirectory: s.isDirectory(),
   })
   const actualPath = (path: string): string => mapped !== undefined && path.startsWith(mapped.virtual)
-    ? join(mapped.actual, path.slice(mapped.virtual.length).replace(/^[\\/]+/u, ''))
+    ? join(mapped.actual, path.slice(mapped.virtual.length).replace(/^[\\/]+/u, '').replaceAll('\\', '/'))
     : path
   const scoped = (path: string): boolean => mapped === undefined || !path.startsWith(mapped.virtual) || mapped.opened
   return {
@@ -509,7 +519,7 @@ describe('the source calls', () => {
       await h.service.idle()
       expect((await view(h)).sources.map((source) => source.id)).toEqual([virtualId])
       const readded = readSourcesConfig(disk.config)
-      expect(readded.state === 'loaded' && readded.config.removedWslSources).toBeUndefined()
+      expect(readded.state === 'loaded' && readded.config.removedSources).toBeUndefined()
       return
     }
     if (action === 'record') {
@@ -553,6 +563,77 @@ describe('the source calls', () => {
     expect(mapped.opened).toBe(true)
     if (opened === undefined) throw new Error('copy store was not opened')
     expect(opened.storedCopyBytes).toBeGreaterThan(0)
+  })
+
+  it.each([false, true])('keeps a removed local source out of native adoption (deleteStoredCopy=%s)', async (deleteStoredCopy) => {
+    const { defaults, root } = home()
+    const fixture = defaults[1]
+    if (fixture === undefined) throw new Error('fixture root missing')
+    const path = absPath('C:\\Example\\.codex\\sessions')
+    const id = sourceIdOf(path)
+    const seed = withSource(EMPTY_CONFIG, { rootPath: path, runner: fixture.runner, label: 'Example', host: { kind: 'windows' } }, 1)
+    if (!seed.ok) throw new Error('fixture source missing')
+    const disk: Disk = {
+      config: encodeSourcesConfig({ ...seed.value.config, storagePolicy: { keepCopy: true, excludePatterns: [] } }),
+      snapshot: new Uint8Array(0),
+    }
+    const storageRoot = absPath(join(root, 'storage'))
+    const mapped = { virtual: path, actual: fixture.path, opened: false }
+    const host = {
+      ...services([], disk, new Set(), undefined, mapped),
+      storageRoot: () => Promise.resolve(storageRoot),
+      storageDisk: nodeStorageDisk(),
+    }
+    let releaseDefaults: (() => void) | undefined
+    let notify: (() => void) | undefined
+    const defaultsGate = new Promise<void>((resolve) => { releaseDefaults = resolve })
+    const notificationSeen = new Promise<void>((resolve) => { notify = resolve })
+    const h = launch({
+      ...host,
+      onSources: (handler) => host.onSources((folders) => {
+        if (folders.some((folder) => sourceIdOf(folder.path) === id)) notify?.()
+        handler(folders)
+      }),
+      sourceDefaults: async () => {
+        await defaultsGate
+        return host.sourceDefaults()
+      },
+    })
+    await notificationSeen
+    await h.service.idle()
+    const rows = async () => (await CopyStore.open(host.storageDisk, storageRoot)).copies()
+    const saved = await rows()
+    expect(saved).toHaveLength(3)
+    expect(saved.every((row) => row.complete && row.sourceId === id)).toBe(true)
+
+    const absent = async (reader: Harness): Promise<void> => {
+      expect.soft((await view(reader)).sources).toEqual([])
+      expect.soft(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { sources: [] } })
+      expect.soft(await rows()).toEqual(deleteStoredCopy ? [] : saved)
+      expect.soft(saved.every((row) => existsSync(join(storageRoot, row.stored)) === !deleteStoredCopy)).toBe(true)
+    }
+    expect(await h.client.removeSource({ sourceId: id, deleteStoredCopy })).toMatchObject({ ok: true })
+    await h.service.idle()
+    await absent(h)
+
+    releaseDefaults?.()
+    // A refused add waits behind adoption on the same defaults probe.
+    expect(await h.client.addSource({ rootPath: absPath(join(root, 'missing')), label: null })).toMatchObject({ ok: false })
+    await h.service.idle()
+    await absent(h)
+    if ((await view(h)).sources.length > 0) return
+
+    // A native registration can also outlive the worker.
+    const restartedHost = { ...host, ...services([], disk, new Set(), undefined, mapped) }
+    await restartedHost.openFolder(path, fixture.runner)
+    const restarted = launch(restartedHost)
+    await restarted.service.idle()
+    await absent(restarted)
+
+    expect(await restarted.client.addSource({ rootPath: path, label: null })).toMatchObject({ ok: true })
+    await restarted.service.idle()
+    expect((await view(restarted)).sources.map((source) => source.id)).toEqual([id])
+    expect((await rows()).filter((row) => row.complete)).toHaveLength(saved.length)
   })
 
   it('retries an acknowledged purge after the storage disk recovers and the profile reopens', async () => {
