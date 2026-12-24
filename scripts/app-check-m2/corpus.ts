@@ -155,7 +155,7 @@ const TEAM_MODELS: Readonly<Record<Runner, readonly string[]>> = {
 }
 
 /** A team over a year: `runs` runs in 40 projects of falling size, from four machines. */
-export function teamPlan(runs: number, seed = 10_000): RunPlan[] {
+export function teamPlan(runs: number, seed = 10_000, asOf = Date.now()): RunPlan[] {
   const next = random(seed)
   const projects = Array.from({ length: 40 }, (_, i) => `proj-${String(i + 1).padStart(2, '0')}`)
   const weights = projects.map((_, i) => 1 / (i + 1))
@@ -169,22 +169,32 @@ export function teamPlan(runs: number, seed = 10_000): RunPlan[] {
     return projects.at(-1) ?? 'proj-01'
   }
   const sources = ['host-a', 'host-b', 'ci-runner', 'export']
-  const from = Date.UTC(2025, 11, 1)
-  return Array.from({ length: runs }, () => {
+  const day = 86_400_000
+  const today = Math.floor(asOf / day) * day
+  const anchor = Math.floor(asOf / 3_600_000) * 3_600_000
+  const from = today - 364 * day
+  const plan: RunPlan[] = Array.from({ length: runs }, (_, i) => {
     const roll = next()
     // One real profile's split: Claude Code 50%, Codex 41%, Antigravity 9%.
     const runner: Runner = roll < 0.5 ? 'claude_code' : roll < 0.91 ? 'codex' : 'agy'
     const models = TEAM_MODELS[runner]
+    const startedAt = Math.min(startIn(from, 365, next), asOf)
     return {
       runner,
       source: sources[Math.floor(next() * sources.length)] ?? 'host-a',
       project: pick(),
       model: models[Math.floor(next() * models.length)] ?? 'claude-opus-5',
-      startedAt: startIn(from, 365, next),
+      // Keep deterministic recent anchors in each range, even for a one-run check.
+      startedAt: i === 0 ? anchor - 60_000 : i === 1 ? anchor - 2 * day : i === 2 ? anchor - 14 * day : startedAt,
       tokenScale: (MEDIAN_TOKENS * logNormal(next, TOKEN_SIGMA)) / TEMPLATE_TOKENS[runner],
       subAgents: runner === 'claude_code' && next() < 0.2,
     }
   })
+  // One generated run has a stable searchable title and file fixture for the search workload.
+  const searchable = plan.findIndex((run) => run.runner === 'claude_code')
+  const fixture = plan[searchable]
+  if (fixture !== undefined) plan[searchable] = { ...fixture, shape: 'river-short' }
+  return plan
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -494,6 +494,7 @@ export function parseCodexLine(
   line: string,
   lineNumber: number,
   tally?: EventTally,
+  onRecord?: (record: JsonRecord) => void,
 ): LineOutcome<CodexLogEvent> {
   const env = parseJsonLineEnvelope(line, lineNumber)
   if (env.kind === 'blank') {
@@ -504,6 +505,7 @@ export function parseCodexLine(
     tally?.recordMalformed()
     return env
   }
+  onRecord?.(env.record)
   const outcome = parseCodexRecord(env.type, env.record, lineNumber, tally)
   if (outcome.kind !== 'record') return outcome
   const raw = env.record['ordinal']

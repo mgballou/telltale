@@ -3,20 +3,23 @@
  * Index, Project and Compare screens never open every log.
  *
  * `update` walks each source through `FileAccess`, stats every log file, and
- * reads only what moved:
+ * reuses entries for current files:
  *
- * - A file whose `mtimeMs` and `sizeBytes` match its fingerprint is current,
- *   and nothing of it is read ("One reader for current").
+ * - A copy scan verifies the contents of files whose metadata matches. A metadata-only
+ *   refresh can reuse their entries without reading the file bodies.
  * - A new file's head is read to place it in a run (`Lineage`): a root's id is
  *   its `RunId`, and a sub-agent joins `lineage.root`. A sub-agent whose root
  *   is not indexed waits until the root appears; while it waits it is a
  *   `FileProblem` of kind `no-root`, not a run.
- * - A file that grew is read from its `byteOffset`. When this index still
- *   holds the run's assembler from an earlier `update` (a "warm" run), only
- *   the new lines are fed to it. Otherwise the run is assembled again from
- *   every one of its files, since the summary of a run is not a sum of its
- *   files' summaries: turns, waits, idle gaps and sub-agent joins cross files.
- * - A file that shrank is read again from `0`, and its run assembled again.
+ * - On a copy scan a changed file is read from `0` and its run assembled again, because an
+ *   earlier record can have changed. A metadata-only refresh resumes a warm run's grown file
+ *   from its offset; the file's digest covers the lines read before it, so if they have
+ *   changed since, `CopyStore` refuses the copy. A file that did not grow is read from `0`.
+ * - An `agy` session's folders and parent are in the summaries and `history.jsonl`, not in its
+ *   transcript, so every update compares them.
+ * - A log or folder that cannot be read may name a folder, so never-copy holds back the run it
+ *   belongs to (`#holdBack`). A new Codex log says which run that is only in its text, so one
+ *   that cannot be read holds nothing back; it is reported as a problem.
  * - A deleted root takes its run out of the index; a deleted sub-agent file
  *   has its run assembled again without it.
  *
@@ -37,7 +40,9 @@
  * the rule. A snapshot without a `layout` (an older one) has its projects placed on load.
  *
  * **Repricing.** A snapshot written under another `PRICES_VERSION` is
- * repriced on load from each entry's `tokensBySession`, without a file read.
+ * repriced on load or adoption from each entry's `tokensBySession`. Codex entries are
+ * marked for a rescan because older token summaries do not record the cache
+ * write bucket; other runners can be repriced without rereading their files.
  * Each model's tokens are priced at the run's `startedAt`, so a run that
  * spans a dated rate change (`pricing.ts`, `changes`) is priced at the rate
  * in force when it started.
@@ -52,22 +57,29 @@
  * Written new. No code was copied.
  */
 
+import { sha256 } from '@noble/hashes/sha2.js'
+import { bytesToHex } from '@noble/hashes/utils.js'
+
 import type { GalaxySlot } from './galaxy-layout.js'
 import { galaxyRadius, placeGalaxies } from './galaxy-layout.js'
-import type { AgySummaryRow } from './agy-head.js'
-import { agyHistoryCwds, agyLogPathOf, agySummariesById } from './agy-head.js'
+import type { AgyHistory, AgySummaryRow } from './agy-head.js'
+import { agyFoldersOf, agyHistoryFolders, agyLogPathOf, agySummariesById, readAgyHead } from './agy-head.js'
 import { agyRunOf, agySessionFile } from './assemble/agy.js'
 import { claudeSessionFile } from './assemble/claude.js'
 import { codexRunOf, codexSessionFile } from './assemble/codex.js'
+import { claudeMetaPathOf } from './claude-head.js'
 import type { RunRecord, SessionFile, StepSource } from './assemble/run-assembler.js'
-import { RunAssembler } from './assemble/run-assembler.js'
+import { RunAssembler, UNREAD_MTIME } from './assemble/run-assembler.js'
 import { claudeLogPathOf } from './claude-head.js'
 import { codexLogPathOf } from './codex-head.js'
 import type { FileAccessReason } from './errors.js'
+import type { JsonRecord } from './head.js'
 import { FileAccessError } from './errors.js'
 import { parseAgyLine } from './events/agy.js'
 import { parseClaudeLine } from './events/claude.js'
 import { parseCodexLine } from './events/codex.js'
+import type { NamedFolders } from './events/folders.js'
+import { FolderTally } from './events/folders.js'
 import type { DirEntry, FileAccess, FileStat } from './file-access.js'
 import { readLines } from './file-access.js'
 import { readLineRanges } from './line-ranges.js'
@@ -88,8 +100,15 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 2: entries gain `tokensBySession`, and a run's `costEstimate` sums its sessions, so
  *   an unmeasured session counts as unpriced. A format-1 entry holds the old cost, which a
  *   reprice cannot mend without the sessions, so the run is read again.
+ * - 3: files gain `cwds` and `metaBytes`, which never-copy and the copy estimate read.
+ * - 4: files gain `metaMtimeMs`, so copies can verify Claude sidecars against the scan.
+ * - 5: files gain content digests for incremental verification and copy validation.
+ * - 6: files gain `hasUnreadCwd`, and `cwds` holds every folder an `agy` session names and
+ *   those on lines the parser refuses. A format-5 `cwds` can lack one.
+ * - 7: `cwds` holds the folders at any depth of an accepted record, and `hasUnreadCwd` is set
+ *   for a log or meta file that could not be read. A format-6 file can lack either.
  */
-export const SCAN_INDEX_FORMAT = 2
+export const SCAN_INDEX_FORMAT = 7
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500
@@ -171,7 +190,9 @@ const arrays = (v: Loose, ...keys: readonly string[]): boolean => keys.every((k)
 
 /* Each guard checks the fields the index keys on; the rest of a row is trusted, since only this module writes it. */
 const isLogFile = (v: unknown): v is LogFile =>
-  isObject(v) && strings(v, 'path', 'sourceId', 'runner') && numbers(v, 'sizeBytes', 'mtimeMs', 'byteOffset')
+  isObject(v) && strings(v, 'path', 'sourceId', 'runner') && numbers(v, 'sizeBytes', 'mtimeMs', 'byteOffset') &&
+  arrays(v, 'cwds') && typeof v['hasUnreadCwd'] === 'boolean' &&
+  ['copyDigest', 'scanDigest', 'metaDigest'].every((key) => v[key] === null || typeof v[key] === 'string')
 const isProject = (v: unknown): v is Project => isObject(v) && strings(v, 'id', 'name') && arrays(v, 'worktreePaths')
 const isEntry = (v: unknown): v is ScanIndexEntry =>
   isObject(v) &&
@@ -242,7 +263,7 @@ export interface ScanUpdate {
 export interface ScanHost {
   /** `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; `null` when it fails. */
   gitCommonDir(cwd: AbsPath): Promise<AbsPath | null>
-  /** `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when it cannot be read. */
+  /** `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when there is none. Rejects when it cannot be read, so its sessions are held back. */
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
 }
 
@@ -274,8 +295,14 @@ export interface SourceRelabel {
 
 export interface ScanOptions {
   readonly now: Instant
-  /** `incremental` reads only what moved since the last update; `full` forgets everything first. */
+  /** `incremental` may reuse classifications; `full` forgets everything first. */
   readonly mode: 'incremental' | 'full'
+  /**
+   * Set false for a metadata-only refresh: it trusts size and mtime, and resumes a grown file.
+   * A plan made from it is safe, since the store checks each digest, but it can miss a rewrite
+   * that a copy scan would find. Defaults to true.
+   */
+  readonly verifyCopyContents?: boolean
   /** Aborting stops within one file. The index keeps every run it finished, then the update rejects. */
   readonly signal?: AbortSignal
   readonly onProgress?: (progress: ScanProgress) => void
@@ -302,7 +329,11 @@ interface FileState {
 interface WarmSession {
   readonly session: SessionId
   lines: number
+  /** Over the complete lines read so far, for a resumed read to go on from. */
+  hash: Hash
 }
+
+type Hash = ReturnType<typeof sha256.create>
 
 interface WarmRun {
   readonly assembler: RunAssembler
@@ -337,7 +368,8 @@ interface Plan {
 const UNASSIGNED = projectId('unassigned')
 const RESUMABLE: ReadonlySet<RunnerKind> = new Set<RunnerKind>(['claude_code', 'codex'])
 const READ_CHUNK_BYTES = 1024 * 1024
-const OPEN_RUN_IO_CONCURRENCY = 16
+const OPEN_RUN_IO_CONCURRENCY = 64
+const OPEN_RUN_TRANSCRIPT_BATCH = 16
 const PROGRESS_EVERY_MS = 100
 
 const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runner}:${session}`)
@@ -373,6 +405,8 @@ class Discovery {
   readonly source: Source
   readonly problems: FileProblemReport[]
   readonly signal: AbortSignal | undefined
+  /** Folders that are there but could not be listed. */
+  readonly unlisted: AbsPath[] = []
 
   /* Plain fields, not parameter properties: Node's type stripping, which app-check uses, refuses those. */
   constructor(files: FileAccess, source: Source, problems: FileProblemReport[], signal: AbortSignal | undefined) {
@@ -391,6 +425,7 @@ class Discovery {
       if (!(thrown instanceof FileAccessError)) throw thrown
       const quiet = !isRoot && (thrown.reason === 'not-found' || thrown.reason === 'not-a-directory')
       if (!quiet) {
+        this.unlisted.push(dir)
         this.problems.push({
           sourceId: this.source.id,
           path: dir,
@@ -459,29 +494,69 @@ class Discovery {
   }
 }
 
-/** An Antigravity root's `history.jsonl`, by session: where a session's folder comes from when no summary row names it. */
-async function agyHistoryOf(files: FileAccess, root: AbsPath): Promise<ReadonlyMap<SessionId, AbsPath>> {
+/** What an Antigravity root says of its sessions' folders and parents. */
+interface AgyIndex {
+  readonly rows: ReadonlyMap<string, AgySummaryRow>
+  readonly history: AgyHistory
+  /** One of the two is there and could not be read, so no session's folders are all known. */
+  readonly unread: boolean
+}
+
+async function agyIndexOf(files: FileAccess, host: ScanHost, root: AbsPath): Promise<AgyIndex> {
+  let unread = false
+  const rows = await host.agySummaries(root).catch(() => {
+    unread = true
+    return []
+  })
+  const path = joinPath(root, 'history.jsonl')
   const lines: string[] = []
   try {
-    for await (const chunk of readLines(files, joinPath(root, 'history.jsonl'), 0)) lines.push(...chunk.lines)
+    // Each port reports a missing file its own way, so a stat says whether there is one.
+    const info = await files.stat(path)
+    if (info !== null) {
+      let end = 0
+      for await (const chunk of readLines(files, path, 0)) {
+        for (const line of chunk.lines) lines.push(line)
+        end = chunk.endOffset
+      }
+      // The last line counts before its newline is written: it may already name a folder.
+      if (info.sizeBytes > end) {
+        const rest = await files.readRange(path, end, info.sizeBytes - end)
+        lines.push(...new TextDecoder('utf-8').decode(rest).split('\n'))
+      }
+    }
   } catch {
-    return new Map<SessionId, AbsPath>()
+    unread = true
   }
-  return agyHistoryCwds(lines)
+  return { rows: agySummariesById(rows), history: agyHistoryFolders(lines), unread }
+}
+
+/** `agySessionFile` over an `AgyIndex`. */
+async function agyHeadOf(files: FileAccess, path: AbsPath, agy: AgyIndex, id: SourceId, now: Instant): Promise<SessionFile | null> {
+  const head = await agySessionFile(files, path, agy.rows, agy.history, id, now)
+  return head === null || !agy.unread ? head : { ...head, file: { ...head.file, hasUnreadCwd: true } }
 }
 
 /* --------------------------------------------------------------- feeding -- */
 
 interface FedFile {
+  readonly copyDigest: string | null
+  readonly scanDigest: string | null
   readonly offset: number
   readonly lines: number
   readonly malformed: number
   readonly unknown: number
+  /** The folders the lines read here name. */
+  readonly folders: NamedFolders
+  readonly hash: Hash
 }
 
-/** Streams the lines of `path` from `from` into `assembler` as events of `session`. */
+/**
+ * Streams the lines of `path` from `from` into `assembler` as events of `session`. `before` is
+ * the hash of the lines up to `from`, so the digests always cover the file from its start.
+ */
 async function feedFile(
-  files: FileAccess,
+  files: Pick<FileAccess, 'readRange'>,
   assembler: RunAssembler,
   runner: RunnerKind,
   session: SessionId,
@@ -490,15 +565,30 @@ async function feedFile(
   linesBefore: number,
   signal: AbortSignal | undefined,
   onBytes: (bytes: number) => void,
+  before: Hash = sha256.create(),
 ): Promise<FedFile> {
   let offset = from
   let lines = linesBefore
   let malformed = 0
   let unknown = 0
+  const folders = new FolderTally()
+  const onRecord = (record: JsonRecord): void => {
+    folders.record(record)
+  }
   const options = signal === undefined ? { chunkBytes: READ_CHUNK_BYTES } : { chunkBytes: READ_CHUNK_BYTES, signal }
   // A full read keeps each step's line ranges, so its detail can be read again.
   const full = assembler.keep === 'full'
-  for await (const chunk of readLineRanges(files, path, from, options, full)) {
+  const hash = before.clone()
+  let complete = hash.clone()
+  const hashBytes = (bytes: Uint8Array, lastNewline: number): void => {
+    const boundary = lastNewline + 1
+    if (boundary > 0) {
+      hash.update(bytes.subarray(0, boundary))
+      complete = hash.clone()
+    }
+    hash.update(bytes.subarray(boundary))
+  }
+  for await (const chunk of readLineRanges(files, path, from, options, full, hashBytes)) {
     const starts = chunk.lineStarts
     for (const [i, line] of chunk.lines.entries()) {
       lines += 1
@@ -509,13 +599,13 @@ async function feedFile(
       let kind: 'record' | 'unknown' | 'malformed' | 'blank'
       switch (runner) {
         case 'claude_code': {
-          const outcome = parseClaudeLine(line, lines)
+          const outcome = parseClaudeLine(line, lines, undefined, onRecord)
           if (outcome.kind === 'record') assembler.addEvent(session, outcome.event)
           kind = outcome.kind
           break
         }
         case 'codex': {
-          const outcome = parseCodexLine(line, lines)
+          const outcome = parseCodexLine(line, lines, undefined, onRecord)
           if (outcome.kind === 'record') assembler.addCodexEvent(session, outcome.event)
           kind = outcome.kind
           break
@@ -527,6 +617,8 @@ async function feedFile(
           break
         }
       }
+      // An agy transcript names no folder of its own: `agyFoldersOf` has them.
+      if (runner !== 'agy' && (kind === 'malformed' || kind === 'unknown')) folders.refused(line)
       if (kind === 'malformed') malformed += 1
       else if (kind === 'unknown') unknown += 1
     }
@@ -535,8 +627,19 @@ async function feedFile(
   }
   assembler.at(null)
   assembler.endFile(session)
-  return { offset, lines, malformed, unknown }
+  return {
+    offset, lines, malformed, unknown, folders: folders.folders(),
+    hash: complete,
+    copyDigest: bytesToHex(complete.clone().digest()),
+    scanDigest: bytesToHex(hash.digest()),
+  }
 }
+
+/** A file's folders once `fed` has been read onto what `base` held. */
+const foldersAfter = (base: LogFile, fed: FedFile): Pick<LogFile, 'cwds' | 'hasUnreadCwd'> => ({
+  cwds: [...new Set([...base.cwds, ...fed.folders.cwds])],
+  hasUnreadCwd: base.hasUnreadCwd || fed.folders.unread,
+})
 
 /* ------------------------------------------------------------- the index -- */
 
@@ -640,19 +743,15 @@ export class ScanIndex {
     const total = [...sizes.values()].reduce((a, b) => a + b, 0)
     const root = source.rootPath
     const relativeOf = (path: AbsPath): string => path.slice(root.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
-    interface AgyOpenData { rows: ReadonlyMap<string, AgySummaryRow>; history: ReadonlyMap<SessionId, AbsPath> }
-    let agy: AgyOpenData | null = null
-    let agyOpening: Promise<AgyOpenData> | null = null
+    let agy: Promise<AgyIndex> | null = null
     const headOf = async (path: AbsPath): Promise<SessionFile | null> => {
       switch (entry.runner) {
         case 'claude_code':
           return claudeSessionFile(files, root, relativeOf(path), source.id, options.now)
         case 'codex':
           return codexSessionFile(files, path, source.id, options.now)
-        case 'agy': {
-          agy ??= await (agyOpening ??= (async () => ({ rows: agySummariesById(await host.agySummaries(root).catch(() => [])), history: await agyHistoryOf(files, root) }))())
-          return agySessionFile(files, path, agy.rows, agy.history, source.id, options.now)
-        }
+        case 'agy':
+          return agyHeadOf(files, path, await (agy ??= agyIndexOf(files, host, root)), source.id, options.now)
       }
     }
     const rootHead = await headOf(entry.rootFilePath)
@@ -665,21 +764,34 @@ export class ScanIndex {
       for (const [path, head] of got) if (head !== null) heads.set(path, head)
     }
     const assembler = new RunAssembler(rootHead, { sourceId: source.id, sourceLabel: source.label, project, keep: 'full' })
+    const transcripts = paths.flatMap((path) => {
+      const head = heads.get(path)
+      if (!sizes.has(path) || head === undefined) return []
+      if (path !== entry.rootFilePath && head.head.lineage.kind !== 'sub-agent') return []
+      return [{ path, head }]
+    })
     const read: LogFile[] = []
     let done = 0
-    for (const path of paths) {
-      if (!sizes.has(path)) continue
-      const head = heads.get(path)
-      if (head === undefined) continue
-      if (path !== entry.rootFilePath) {
-        if (head.head.lineage.kind !== 'sub-agent') continue
-        assembler.addSession(head)
-      }
-      const fed = await feedFile(files, assembler, entry.runner, head.head.sessionId, path, 0, 0, options.signal, (bytes) => {
-        done += bytes
-        options.onBytes?.(done, total)
+    // Keep one chunk per transcript ahead. Feed the shared assembler in path order,
+    // with the rest of any large transcript streamed as before.
+    for (let i = 0; i < transcripts.length; i += OPEN_RUN_TRANSCRIPT_BATCH) {
+      options.signal?.throwIfAborted()
+      const batch = transcripts.slice(i, i + OPEN_RUN_TRANSCRIPT_BATCH).map(({ path, head }) => {
+        const first = files.readRange(path, 0, READ_CHUNK_BYTES)
+        // Surface read errors when their transcript is fed, even if a later read fails first.
+        void first.catch(() => undefined)
+        return { path, head, first }
       })
-      read.push({ ...head.file, byteOffset: fed.offset, malformedLineCount: fed.malformed, unknownEventCount: fed.unknown })
+      for (const { path, head, first } of batch) {
+        if (path !== entry.rootFilePath) assembler.addSession(head)
+        const fed = await feedFile({
+          readRange: (file, offset, length) => offset === 0 ? first : files.readRange(file, offset, length),
+        }, assembler, entry.runner, head.head.sessionId, path, 0, 0, options.signal, (bytes) => {
+          done += bytes
+          options.onBytes?.(done, total)
+        })
+        read.push({ ...head.file, ...foldersAfter(head.file, fed), byteOffset: fed.offset, copyDigest: fed.copyDigest, scanDigest: fed.scanDigest, malformedLineCount: fed.malformed, unknownEventCount: fed.unknown })
+      }
     }
     return { kind: 'open', record: assembler.finish(), files: read, bytes: total, sources: assembler.stepSources() }
   }
@@ -729,23 +841,52 @@ export class ScanIndex {
     for (const [id, slot] of placeGalaxies(placed, fresh)) this.#layout.set(id, slot)
   }
 
-  #load(snapshot: ScanIndexSnapshot): void {
+  /**
+   * Takes the entries, files and waiting files of sources `wanted` (every source when
+   * null) from `snapshot`, and returns the entries as taken. Load and adoption both come
+   * through here, so a snapshot of older prices migrates the same way in each: a Codex
+   * entry turns unmeasured with its files waiting for a reread, every other entry is
+   * repriced, and a file that was waiting still waits.
+   */
+  #takeRows(snapshot: ScanIndexSnapshot, wanted: ReadonlySet<SourceId> | null): readonly ScanIndexEntry[] {
     const logs = new Map(snapshot.files.map((f) => [f.path, f]))
     const reprice = snapshot.pricesVersion !== PRICES_VERSION
+    const taken: ScanIndexEntry[] = []
     for (const stored of snapshot.entries) {
-      const entry = reprice ? repriced(stored) : stored
-      if (reprice) this.#repriced += 1
+      if (wanted?.has(stored.sourceId) === false) continue
+      const requiresUsageRescan = reprice && stored.runner === 'codex'
+      const entry = requiresUsageRescan ? rescanPending(stored) : reprice ? repriced(stored) : stored
+      taken.push(entry)
       this.#entries.set(entry.runId, entry)
       for (const fp of entry.fileFingerprints) {
         const log = logs.get(fp.path) ?? logOfFingerprint(fp, entry)
-        this.#files.set(fp.path, { log, run: entry.runId, isRoot: fp.path === entry.rootFilePath, indexed: true })
+        this.#files.set(fp.path, {
+          log,
+          run: entry.runId,
+          isRoot: fp.path === entry.rootFilePath,
+          indexed: !requiresUsageRescan,
+        })
       }
     }
     for (const wait of snapshot.waiting) {
       const log = logs.get(wait.path)
-      if (log === undefined || this.#files.has(wait.path)) continue
-      this.#files.set(wait.path, { log, run: wait.runId, isRoot: false, indexed: false })
+      if (log === undefined || wanted?.has(log.sourceId) === false) continue
+      const existing = this.#files.get(wait.path)
+      // A file another source of this index holds stays that source's.
+      if (existing !== undefined && wanted?.has(existing.log.sourceId) === false) continue
+      this.#files.set(wait.path, {
+        log,
+        run: wait.runId ?? existing?.run ?? null,
+        isRoot: existing?.isRoot ?? false,
+        indexed: false,
+      })
     }
+    return taken
+  }
+
+  #load(snapshot: ScanIndexSnapshot): void {
+    const taken = this.#takeRows(snapshot, null)
+    if (snapshot.pricesVersion !== PRICES_VERSION) this.#repriced = taken.length
     for (const p of snapshot.projects) {
       this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
       for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
@@ -754,8 +895,8 @@ export class ScanIndex {
   }
 
   /**
-   * Brings the index up to date with `sources`. Reads only new, grown and
-   * shrunk files, and the other files of a run that must be assembled again.
+   * Brings the index up to date with `sources`. Reads changed files and, when
+   * needed, the other files of a run that must be assembled again.
    */
   async update(
     files: FileAccess,
@@ -887,15 +1028,22 @@ export class ScanIndex {
    * index holds for them; every other source stays as it is. Another reader scanned
    * those sources (the app's WSL reader writes such a snapshot), so this reads no file.
    * Rows of other sources in `snapshot` are ignored. A snapshot of another `format`
-   * holds nothing usable and changes nothing. Projects merge: a cwd takes the
+   * holds nothing usable and changes nothing. One of older prices migrates as on load:
+   * its Codex runs are unmeasured until a scan rereads them. Projects merge: a cwd takes the
    * snapshot's answer, and a project keeps the cwds it already knew.
+   *
+   * A run the snapshot lacks stays when `retain` answers true for its root file: the app
+   * holds a copy of it, which the other reader, reading only the originals, cannot see.
    */
-  adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[]): ScanUpdate {
+  adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[], retain?: (rootFilePath: AbsPath) => boolean): ScanUpdate {
     const empty: ScanUpdate = { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems: [] }
     if (snapshot.format !== SCAN_INDEX_FORMAT) return empty
     const wanted = new Set(ids)
     const before = new Map<RunId, ScanIndexEntry>()
     for (const [id, entry] of this.#entries) if (wanted.has(entry.sourceId)) before.set(id, entry)
+    const theirs = new Set(snapshot.entries.map((e) => e.runId))
+    const kept = [...before.values()].filter((e) => !theirs.has(e.runId) && retain?.(e.rootFilePath) === true)
+    const keptFiles = kept.flatMap((e) => e.fileFingerprints).flatMap((f) => this.#files.get(f.path) ?? [])
 
     for (const [path, state] of [...this.#files]) if (wanted.has(state.log.sourceId)) this.#files.delete(path)
     for (const id of before.keys()) {
@@ -903,24 +1051,7 @@ export class ScanIndex {
       this.#warm.delete(id)
     }
 
-    const reprice = snapshot.pricesVersion !== PRICES_VERSION
-    const logs = new Map(snapshot.files.map((f) => [f.path, f]))
-    const after = new Map<RunId, ScanIndexEntry>()
-    for (const stored of snapshot.entries) {
-      if (!wanted.has(stored.sourceId)) continue
-      const entry = reprice ? repriced(stored) : stored
-      after.set(entry.runId, entry)
-      this.#entries.set(entry.runId, entry)
-      for (const fp of entry.fileFingerprints) {
-        const log = logs.get(fp.path) ?? logOfFingerprint(fp, entry)
-        this.#files.set(fp.path, { log, run: entry.runId, isRoot: fp.path === entry.rootFilePath, indexed: true })
-      }
-    }
-    for (const wait of snapshot.waiting) {
-      const log = logs.get(wait.path)
-      if (log === undefined || !wanted.has(log.sourceId) || this.#files.has(wait.path)) continue
-      this.#files.set(wait.path, { log, run: wait.runId, isRoot: false, indexed: false })
-    }
+    const after = new Map(this.#takeRows(snapshot, wanted).map((entry) => [entry.runId, entry]))
     for (const p of snapshot.projects) {
       const known = this.#projects.get(p.id)
       if (known === undefined) {
@@ -930,6 +1061,12 @@ export class ScanIndex {
       }
       for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
     }
+
+    for (const entry of kept) {
+      after.set(entry.runId, entry)
+      this.#entries.set(entry.runId, entry)
+    }
+    for (const state of keptFiles) this.#files.set(state.log.path, state)
 
     // The snapshot's own layout is another index's: centers here are this index's to give.
     this.#place()
@@ -1067,6 +1204,16 @@ function repriced(entry: ScanIndexEntry): ScanIndexEntry {
   return { ...entry, costEstimate: sumCostEstimates(sessions) }
 }
 
+/** A Codex entry of older prices: its token summary may lack the cache-write bucket, so it has no cost until its files are reread. */
+const rescanPending = (entry: ScanIndexEntry): ScanIndexEntry => ({
+  ...entry,
+  costEstimate: {
+    kind: 'unmeasured',
+    priceTableVersion: PRICES_VERSION,
+    why: 'Codex usage rescan pending after pricing migration',
+  },
+})
+
 /** A `LogFile` rebuilt from an entry's fingerprint when the snapshot's `files` lacks it. */
 const logOfFingerprint = (fp: FileFingerprint, entry: ScanIndexEntry): LogFile => ({
   path: fp.path,
@@ -1076,6 +1223,13 @@ const logOfFingerprint = (fp: FileFingerprint, entry: ScanIndexEntry): LogFile =
   mtimeMs: fp.mtimeMs,
   byteOffset: fp.byteOffset,
   isSubAgentFile: fp.path !== entry.rootFilePath,
+  cwds: [],
+  hasUnreadCwd: false,
+  metaBytes: 0,
+  metaMtimeMs: null,
+  metaDigest: null,
+  copyDigest: null,
+  scanDigest: null,
   malformedLineCount: 0,
   unknownEventCount: 0,
   cachedAt: entry.endedAt,
@@ -1093,9 +1247,10 @@ interface Tallies {
 class SourceScan {
   readonly #stats = new Map<AbsPath, FileStat>()
   readonly #heads = new Map<AbsPath, SessionFile>()
+  /** Logs that could not be read in this update, and folders that could not be listed. */
+  readonly #unreadable = new Set<AbsPath>()
   #found: ReadonlyMap<AbsPath, Found> = new Map()
-  #agyRows: Promise<ReadonlyMap<string, AgySummaryRow>> | null = null
-  #agyHistory: Promise<ReadonlyMap<SessionId, AbsPath>> | null = null
+  #agyRead: Promise<AgyIndex> | null = null
   #filesDone = 0
   #filesTotal: number | null = null
   #bytesDone = 0
@@ -1135,10 +1290,11 @@ class SourceScan {
 
   async run(): Promise<void> {
     this.#emit(true)
-    this.#found = await new Discovery(this.files, this.source, this.problems, this.#signal).run()
+    const discovery = new Discovery(this.files, this.source, this.problems, this.#signal)
+    this.#found = await discovery.run()
+    for (const dir of discovery.unlisted) this.#unreadable.add(dir)
     this.#filesTotal = this.#found.size
 
-    const unreadable = new Set<AbsPath>()
     for (const found of this.#found.values()) {
       this.#signal?.throwIfAborted()
       try {
@@ -1146,8 +1302,7 @@ class SourceScan {
         if (info !== null && !info.isDirectory) this.#stats.set(found.path, info)
       } catch (thrown) {
         if (!(thrown instanceof FileAccessError)) throw thrown
-        unreadable.add(found.path)
-        this.#problem(found.path, { kind: 'unreadable', reason: thrown.reason })
+        this.#cannotRead(found.path, thrown.reason)
       }
     }
     this.#filesTotal = this.#stats.size
@@ -1158,10 +1313,36 @@ class SourceScan {
     const files = this.index._files
     const entries = this.index._entries
 
-    /* what moved, by stat alone */
+    const verify = this.options.verifyCopyContents !== false
+    /** Takes a file out of the index; its run goes with its root, or is assembled again without it. */
+    const drop = (path: AbsPath, state: FileState): void => {
+      files.delete(path)
+      if (state.run === null || !entries.has(state.run)) return
+      // A root still waiting to be read again takes its run with it too.
+      if (state.isRoot) this.#removeRun(state.run)
+      else if (state.indexed) {
+        dirty.add(state.run)
+        cold.add(state.run)
+      }
+    }
+
+    /* What changed since the last scan. Copy scans also verify matching metadata. */
     for (const [path, info] of this.#stats) {
       const state = files.get(path)
-      const same = state?.log.mtimeMs === info.mtimeMs && state.log.sizeBytes === info.sizeBytes
+      if (state?.log.runner === 'agy') {
+        const moved = await this.#agyMoved(path, state)
+        if (moved === 'run') {
+          drop(path, state)
+          fresh.push(path)
+          continue
+        }
+        if (moved === 'folders' && state.run !== null) {
+          dirty.add(state.run)
+          cold.add(state.run)
+        }
+      }
+      const sameMetadata = state?.log.mtimeMs === info.mtimeMs && state.log.sizeBytes === info.sizeBytes
+      const same = sameMetadata && (!verify || await this.#matchesDigest(path, info.sizeBytes, state.log.scanDigest))
       const run = state?.run ?? null
       const inRun = run !== null && entries.has(run)
       /* new; placed in a run but never read into it; or waiting and changed */
@@ -1170,26 +1351,26 @@ class SourceScan {
         continue
       }
       if (same || state.run === null) {
-        /* current, or waiting and unchanged: nothing to read */
+        if (same && state.run !== null && await this.#metaChanged(path, state.log, verify)) {
+          dirty.add(state.run)
+          cold.add(state.run)
+        }
+        /* Current, or waiting and unchanged: no assembly required. */
         this.#filesDone += 1
         this.#emit(false)
         continue
       }
       dirty.add(state.run)
-      if (info.sizeBytes < state.log.byteOffset) cold.add(state.run)
+      // Any change can hide a rewrite before the saved complete-line offset. A metadata-only
+      // refresh leaves that for the store's digest check, unless the file did not even grow.
+      if (verify || info.sizeBytes <= state.log.sizeBytes || state.log.mtimeMs === UNREAD_MTIME || await this.#metaChanged(path, state.log, verify)) cold.add(state.run)
     }
 
     /* what is gone */
     for (const [path, state] of [...files]) {
       if (state.log.sourceId !== this.source.id) continue
-      if (this.#stats.has(path) || unreadable.has(path)) continue
-      files.delete(path)
-      if (!state.indexed || state.run === null || !entries.has(state.run)) continue
-      if (state.isRoot) this.#removeRun(state.run)
-      else {
-        dirty.add(state.run)
-        cold.add(state.run)
-      }
+      if (this.#stats.has(path) || this.#unreadable.has(path)) continue
+      drop(path, state)
     }
 
     /* new files, and files still waiting for a root: read their heads */
@@ -1246,15 +1427,146 @@ class SourceScan {
       } catch (thrown) {
         this.index._warm.delete(plan.run)
         if (this.#signal?.aborted === true) throw thrown
-        if (thrown instanceof FileAccessError) {
-          this.#problem(thrown.path, { kind: 'unreadable', reason: thrown.reason })
-        } else {
-          const [rootPath] = plan.paths
-          if (rootPath !== undefined) this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
-        }
+        const [rootPath] = plan.paths
+        if (thrown instanceof FileAccessError) this.#cannotRead(thrown.path, thrown.reason)
+        else if (rootPath !== undefined) this.#problem(rootPath, { kind: 'assembly-failed', why: reasonOf(thrown) })
+        // The run keeps its last entry, which knows nothing of what its files name now.
+        if (rootPath !== undefined && entries.has(plan.run)) await this.#holdBack(rootPath)
       }
     }
+    for (const path of this.#unreadable) await this.#holdBack(path)
     this.#emit(true)
+  }
+
+  #cannotRead(path: AbsPath, reason: FileAccessReason): void {
+    this.#unreadable.add(path)
+    this.#problem(path, { kind: 'unreadable', reason })
+  }
+
+  /**
+   * Marks the run that the log or folder at `path` belongs to, so never-copy holds it back until
+   * a scan has read `path`: it may name a folder no one has checked. One the index does not hold
+   * yet gets a file record with no bytes, which joins no run's entry.
+   */
+  async #holdBack(path: AbsPath): Promise<void> {
+    const files = this.index._files
+    const state = files.get(path)
+    if (state !== undefined) {
+      state.log = { ...state.log, mtimeMs: UNREAD_MTIME, hasUnreadCwd: true }
+      return
+    }
+    const run = await this.#runOfPath(path)
+    const entry = run === null ? undefined : this.index._entries.get(run)
+    if (run === null || entry === undefined) return
+    const log = logOfFingerprint({ path, sizeBytes: 0, mtimeMs: UNREAD_MTIME, byteOffset: 0 }, entry)
+    files.set(path, { log: { ...log, hasUnreadCwd: true, cachedAt: this.options.now }, run, isRoot: false, indexed: false })
+  }
+
+  /** The run of a log, or of a folder of sub-agent logs, by its path alone; `null` when the path does not say. */
+  async #runOfPath(path: AbsPath): Promise<RunId | null> {
+    const relative = path.slice(this.source.rootPath.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
+    const conversation = /^brain\/([^/]+)/.exec(relative)?.[1]
+    const agy = conversation === undefined ? undefined : agyLogPathOf(`brain/${conversation}/.system_generated/logs/transcript_full.jsonl`)?.session
+    if (agy !== undefined && (this.source.runner === 'agy' || this.source.runner === 'mixed')) {
+      const { rows } = await this.#agy()
+      const session = agyRunOf({ head: readAgyHead(rows.get(agy) ?? null, [], agy, null, rows) })
+      return session === null ? null : runIdOf('agy', session)
+    }
+    for (const log of [relative, `${relative}/agent-x.jsonl`, `${relative}/subagents/agent-x.jsonl`]) {
+      if (runnerAt(log, this.source.runner) !== 'claude_code') continue
+      const at = claudeLogPathOf(log)
+      if (at?.kind === 'sub-agent') return runIdOf('claude_code', at.session)
+    }
+    return null
+  }
+
+  /**
+   * Whether the meta file beside a Claude Code sub-agent's log is not the one the index read. One
+   * it could not read is asked for again each time, and counts as changed once it can be read.
+   */
+  async #metaChanged(path: AbsPath, log: LogFile, verify: boolean): Promise<boolean> {
+    if (log.runner !== 'claude_code' || !log.isSubAgentFile) return false
+    const meta = await this.files.stat(claudeMetaPathOf(path)).catch((thrown: unknown) => {
+      if (thrown instanceof FileAccessError) return undefined
+      throw thrown
+    })
+    // Reading the run again marks it held back; once it is, there is nothing new to say.
+    if (meta === undefined) return log.metaMtimeMs !== UNREAD_MTIME
+    const metaBytes = meta !== null && !meta.isDirectory ? meta.sizeBytes : 0
+    const metaMtimeMs = metaBytes > 0 ? meta?.mtimeMs ?? null : null
+    if (metaBytes !== log.metaBytes || metaMtimeMs !== log.metaMtimeMs) return true
+    if (metaBytes === 0) return false
+    if (log.metaDigest === null) return this.#canRead(claudeMetaPathOf(path), metaBytes)
+    return verify && !await this.#matchesDigest(claudeMetaPathOf(path), metaBytes, log.metaDigest)
+  }
+
+  /**
+   * What the summaries and `history.jsonl` now say of an indexed `agy` file: it belongs to
+   * another run, its folders changed, or neither. New folders are written to the file's
+   * record at once, so never-copy sees them even if the run cannot be assembled again.
+   *
+   * A host rejects for a database it cannot read, but one that is gone or half made gives `[]`. So when the summaries come back
+   * empty, a session they used to place keeps its run, its project and the folders it had,
+   * and never-copy holds it back until they are read again.
+   */
+  async #agyMoved(path: AbsPath, state: FileState): Promise<'run' | 'folders' | null> {
+    const id = agyLogPathOf(path)?.session
+    if (id === undefined) return null
+    const agy = await this.#agy()
+    const row = agy.rows.get(id) ?? null
+    const now = agyFoldersOf(row, agy.history.get(id))
+    const { log } = state
+    const head = readAgyHead(row, [], id, null, agy.rows)
+    const session = agyRunOf({ head })
+    const isRoot = head.lineage.kind !== 'sub-agent'
+    const samePlace = isRoot === state.isRoot && (session === null ? null : runIdOf('agy', session)) === state.run
+    const lost = agy.rows.size === 0 && (!samePlace || log.cwds.some((cwd) => !now.cwds.includes(cwd)))
+    if (!samePlace && !lost) return 'run'
+
+    const cwds = lost ? [...new Set([...log.cwds, ...now.cwds])] : now.cwds
+    const hasUnreadCwd = lost || now.unread || agy.unread || (agy.rows.size === 0 && log.hasUnreadCwd)
+    const sameFolders = log.cwds.length === cwds.length && log.cwds.every((cwd, i) => cwd === cwds[i])
+    if (sameFolders && log.hasUnreadCwd === hasUnreadCwd) return null
+    const reassemble = !sameFolders && !lost && state.indexed
+    // Until the run is assembled again, the next scan reads it.
+    state.log = { ...log, cwds, hasUnreadCwd, ...(reassemble ? { mtimeMs: UNREAD_MTIME } : {}) }
+    return reassemble ? 'folders' : null
+  }
+
+  /** With no summaries to read, a log that is read again keeps the folders `#agyMoved` kept for it. */
+  async #withHeldFolders(path: AbsPath, head: SessionFile): Promise<SessionFile> {
+    const held = this.index._files.get(path)?.log
+    if (held === undefined || (await this.#agy()).rows.size > 0) return head
+    const cwds = [...new Set([...head.file.cwds, ...held.cwds])]
+    return { ...head, file: { ...head.file, cwds, hasUnreadCwd: head.file.hasUnreadCwd || held.hasUnreadCwd } }
+  }
+
+  async #canRead(path: AbsPath, size: number): Promise<boolean> {
+    try {
+      await this.files.readRange(path, 0, size)
+      return true
+    } catch (thrown) {
+      if (thrown instanceof FileAccessError) return false
+      throw thrown
+    }
+  }
+
+  async #matchesDigest(path: AbsPath, size: number, digest: string | null): Promise<boolean> {
+    if (digest === null) return false
+    const hash = sha256.create()
+    try {
+      for (let offset = 0; offset < size;) {
+        this.#signal?.throwIfAborted()
+        const bytes = await this.files.readRange(path, offset, Math.min(size - offset, READ_CHUNK_BYTES))
+        if (bytes.length === 0) return false
+        hash.update(bytes)
+        offset += bytes.length
+      }
+    } catch (thrown) {
+      if (thrown instanceof FileAccessError) return false
+      throw thrown
+    }
+    return bytesToHex(hash.digest()) === digest
   }
 
   /* ---------------------------------------------------------- planning -- */
@@ -1264,7 +1576,7 @@ class SourceScan {
     let root: AbsPath | null = null
     const subs: AbsPath[] = []
     for (const [path, state] of files) {
-      if (state.run !== run) continue
+      if (state.run !== run || (!state.isRoot && !state.indexed && this.#unreadable.has(path))) continue
       if (state.isRoot && root === null) root = path
       else subs.push(path)
     }
@@ -1316,27 +1628,37 @@ class SourceScan {
     const cached = this.#heads.get(path)
     if (cached !== undefined) return cached
     const found = this.#found.get(path)
-    if (found === undefined) return null
-    const now = this.options.now
-    const id = this.source.id
+    if (found === undefined || this.#unreadable.has(path)) return null
     let head: SessionFile | null
-    switch (found.runner) {
-      case 'claude_code':
-        head = await claudeSessionFile(this.files, this.source.rootPath, found.relative, id, now)
-        break
-      case 'codex':
-        head = await codexSessionFile(this.files, path, id, now)
-        break
-      case 'agy':
-        head = await agySessionFile(this.files, path, await this.#rows(), await this.#history(), id, now)
-        break
+    try {
+      head = await this.#readHead(found)
+    } catch (thrown) {
+      if (!(thrown instanceof FileAccessError)) throw thrown
+      this.#cannotRead(path, thrown.reason)
+      return null
     }
     if (head === null) {
-      this.#problem(path, { kind: 'unreadable', reason: 'io' })
+      this.#cannotRead(path, 'io')
       return null
     }
     this.#heads.set(path, head)
     return head
+  }
+
+  async #readHead(found: Found): Promise<SessionFile | null> {
+    const { path } = found
+    const now = this.options.now
+    const id = this.source.id
+    switch (found.runner) {
+      case 'claude_code':
+        return claudeSessionFile(this.files, this.source.rootPath, found.relative, id, now)
+      case 'codex':
+        return codexSessionFile(this.files, path, id, now)
+      case 'agy': {
+        const head = await agyHeadOf(this.files, path, await this.#agy(), id, now)
+        return head === null ? null : this.#withHeldFolders(path, head)
+      }
+    }
   }
 
   #runOf(path: AbsPath, head: SessionFile): RunId | null {
@@ -1357,18 +1679,10 @@ class SourceScan {
     }
   }
 
-  /** Read once per update, and only when an `agy` head is needed. */
-  #rows(): Promise<ReadonlyMap<string, AgySummaryRow>> {
-    this.#agyRows ??= this.host
-      .agySummaries(this.source.rootPath)
-      .catch(() => [])
-      .then((rows) => agySummariesById(rows))
-    return this.#agyRows
-  }
-
-  #history(): Promise<ReadonlyMap<SessionId, AbsPath>> {
-    this.#agyHistory ??= agyHistoryOf(this.files, this.source.rootPath)
-    return this.#agyHistory
+  /** Read once per update, and only when the source holds an `agy` file. */
+  #agy(): Promise<AgyIndex> {
+    this.#agyRead ??= agyIndexOf(this.files, this.host, this.source.rootPath)
+    return this.#agyRead
   }
 
   /* -------------------------------------------------------- assembling -- */
@@ -1395,7 +1709,7 @@ class SourceScan {
         assembler.addSession(head)
       }
       const fed = await this.#feed(assembler, plan.runner, head.head.sessionId, path, 0, 0)
-      sessions.set(path, { session: head.head.sessionId, lines: fed.lines })
+      sessions.set(path, { session: head.head.sessionId, lines: fed.lines, hash: fed.hash })
       logs.set(path, this.#logAfter(head.file, path, fed, null))
     }
     this.#commit(plan, assembler, project, sessions, logs)
@@ -1413,8 +1727,9 @@ class SourceScan {
       const known = warm.sessions.get(path)
       if (known !== undefined) {
         if (state.log.mtimeMs === info.mtimeMs && state.log.sizeBytes === info.sizeBytes) continue
-        const fed = await this.#feed(warm.assembler, plan.runner, known.session, path, state.log.byteOffset, known.lines)
+        const fed = await this.#feed(warm.assembler, plan.runner, known.session, path, state.log.byteOffset, known.lines, known.hash)
         known.lines = fed.lines
+        known.hash = fed.hash
         logs.set(path, this.#logAfter(state.log, path, fed, state.log))
         continue
       }
@@ -1422,7 +1737,7 @@ class SourceScan {
       if (head?.head.lineage.kind !== 'sub-agent') continue
       warm.assembler.addSession(head)
       const fed = await this.#feed(warm.assembler, plan.runner, head.head.sessionId, path, 0, 0)
-      warm.sessions.set(path, { session: head.head.sessionId, lines: fed.lines })
+      warm.sessions.set(path, { session: head.head.sessionId, lines: fed.lines, hash: fed.hash })
       logs.set(path, this.#logAfter(head.file, path, fed, null))
     }
     this.#commit(plan, warm.assembler, warm.project, warm.sessions, logs)
@@ -1435,11 +1750,12 @@ class SourceScan {
     path: AbsPath,
     from: number,
     lines: number,
+    before?: Hash,
   ): Promise<FedFile> {
     return feedFile(this.files, assembler, runner, session, path, from, lines, this.#signal, (bytes) => {
       this.#bytesDone += bytes
       this.#emit(false)
-    })
+    }, before)
   }
 
   #logAfter(base: LogFile, path: AbsPath, fed: FedFile, previous: LogFile | null): LogFile {
@@ -1453,6 +1769,9 @@ class SourceScan {
       sizeBytes: info?.sizeBytes ?? base.sizeBytes,
       mtimeMs: info?.mtimeMs ?? base.mtimeMs,
       byteOffset: fed.offset,
+      copyDigest: fed.copyDigest,
+      scanDigest: fed.scanDigest,
+      ...foldersAfter(base, fed),
       malformedLineCount: malformed,
       unknownEventCount: unknown,
       cachedAt: this.options.now,
@@ -1471,6 +1790,11 @@ class SourceScan {
     const [rootPath] = plan.paths
     for (const [path, log] of logs) {
       files.set(path, { log, run: plan.run, isRoot: path === rootPath, indexed: sessions.has(path) })
+    }
+    // A file whose head did not fit the run was left out of it: the next scan reads its head again.
+    for (const path of plan.paths) {
+      const state = files.get(path)
+      if (state !== undefined && !sessions.has(path)) state.indexed = false
     }
     const fingerprints: FileFingerprint[] = []
     for (const path of plan.paths) {

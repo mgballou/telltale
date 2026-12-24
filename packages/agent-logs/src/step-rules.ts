@@ -226,6 +226,7 @@ export function shareCallTokens(usage: TokenSums, toolCalls: number): readonly T
   checkWholeCount(usage.cacheReadTokens, 'Cache read token count')
   checkWholeCount(usage.cacheWrite5mTokens, 'Cache write 5m token count')
   checkWholeCount(usage.cacheWrite1hTokens, 'Cache write 1h token count')
+  checkWholeCount(usage.cacheWriteUnknownTokens ?? 0, 'Unknown-retention cache write token count')
 
   if (toolCalls === 0) return []
 
@@ -237,6 +238,9 @@ export function shareCallTokens(usage: TokenSums, toolCalls: number): readonly T
       cacheReadTokens: shareColumn(usage.cacheReadTokens, toolCalls, i),
       cacheWrite5mTokens: shareColumn(usage.cacheWrite5mTokens, toolCalls, i),
       cacheWrite1hTokens: shareColumn(usage.cacheWrite1hTokens, toolCalls, i),
+      ...((usage.cacheWriteUnknownTokens ?? 0) > 0
+        ? { cacheWriteUnknownTokens: shareColumn(usage.cacheWriteUnknownTokens ?? 0, toolCalls, i) }
+        : {}),
     })
   }
   return shares
