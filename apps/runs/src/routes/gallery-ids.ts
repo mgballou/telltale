@@ -103,6 +103,7 @@ export function expectedTabOrder(): string[] {
   order.push('modal-open-add', 'modal-open-remove')
   order.push(...tableTabStops())
   order.push(...railTabStops())
+  order.push('date-range', 'compare-picker', 'compare-picker')
   return order
 }
 
@@ -116,6 +117,7 @@ export const GALLERY_SECTIONS = [
   'gallery-table',
   'gallery-checkbox',
   'gallery-rail',
+  'gallery-picker',
 ] as const
 
 // ---- Table -------------------------------------------------------------------------------
