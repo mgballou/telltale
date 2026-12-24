@@ -7,14 +7,15 @@
 // every such run in scope; `runs` lists the best `limit`, ranked by where the match fell
 // (title, project, model, then file or tool) and then newest first. Scope is the range, the
 // unhidden labels and every active filter, as on the Index; the brush does not
-// narrow a search.
+// narrow a search. A reply names no log path: a file hit is a file the run touched, so its
+// `file` filter always finds the runs it counts.
 
 import { instant, modelFamilyOf, toolCategoryOf } from 'agent-logs'
 import type { AbsPath, RunnerKind, ScanIndexEntry } from 'agent-logs'
 
-import type { IndexRow, SearchFileHit, SearchFilterSuggestion, SearchRequest, SearchResult, SearchToolHit } from './api'
+import type { SearchFileHit, SearchFilterSuggestion, SearchRequest, SearchResult, SearchRow, SearchToolHit } from './api'
 import type { IndexInputs } from './index-view'
-import { checkIndexViewRequest, dayIndex, indexRowOf, localDays, passes, spanOf, windowOf } from './index-view'
+import { checkIndexViewRequest, dayIndex, localDays, passes, searchRowOf, spanOf, windowOf } from './index-view'
 import type { Checked } from './wire'
 import { invalid, isObject } from './wire'
 
@@ -68,7 +69,7 @@ export class SearchIndex {
     const files = new Map<AbsPath, number[]>()
     const tools = new Map<string, { runner: RunnerKind; runs: number[] }>()
     this.entries.forEach((e, i) => {
-      for (const path of new Set([...e.filesTouched, e.rootFilePath])) {
+      for (const path of new Set(e.filesTouched)) {
         const runs = files.get(path)
         if (runs === undefined) files.set(path, [i])
         else runs.push(i)
@@ -126,10 +127,10 @@ export class SearchIndex {
       const eb = this.entries[b]
       return (rank[a] ?? 255) - (rank[b] ?? 255) || Number(eb?.startedAt ?? 0) - Number(ea?.startedAt ?? 0) || a - b
     })
-    const runs: IndexRow[] = []
+    const runs: SearchRow[] = []
     for (const i of byRank.slice(0, request.limit)) {
       const e = this.entries[i]
-      if (e !== undefined) runs.push(indexRowOf(e))
+      if (e !== undefined) runs.push(searchRowOf(e))
     }
 
     const days = localDays(request.timeZone, window.start, window.end)

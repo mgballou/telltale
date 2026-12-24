@@ -24,7 +24,7 @@ import { Modal } from '@/components/primitives/modal'
 import { dayText, wallText } from '@/components/primitives/tooltip'
 import { cn } from '@/lib/utils'
 
-import type { IndexRow, SearchFileHit, SearchFilterSuggestion, SearchResult, SearchToolHit } from '../reader/api'
+import type { SearchFileHit, SearchFilterSuggestion, SearchResult, SearchRow, SearchToolHit } from '../reader/api'
 import { SWATCH_TOKEN, modelSwatchOf } from '../tokens/model-swatch'
 import { shortPath } from './filter-chips'
 import { itemsOf, sectionsOf } from './palette-items'
@@ -42,12 +42,12 @@ export interface SearchPaletteProps {
   /** The reply for the query, or null with no query (or none back yet). */
   readonly results: SearchResult | null
   /** The newest runs, listed while the query is empty. */
-  readonly recent: readonly IndexRow[]
+  readonly recent: readonly SearchRow[]
   readonly loading?: boolean
   readonly error?: string | null
   readonly onOpenChange: (open: boolean) => void
   readonly onQueryChange: (query: string) => void
-  readonly onSelectRun: (row: IndexRow) => void
+  readonly onSelectRun: (row: SearchRow) => void
   readonly onSelectFile: (hit: SearchFileHit) => void
   readonly onSelectTool: (hit: SearchToolHit) => void
   readonly onApplyFilter: (suggestion: SearchFilterSuggestion) => void

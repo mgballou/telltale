@@ -68,7 +68,7 @@ interface Content {
 
 const CONTENT: Readonly<Record<RiverShape, Content>> = {
   'river-short': {
-    files: ['src/invoices/pdf-render.ts', 'src/invoices/pdf-render.test.ts', 'src/invoices/line-tax.ts', 'fixtures/invoice-eu.json', 'docs/invoices.md'],
+    files: ['src/invoices/pdf-render.ts', 'src/invoices/pdf-render.test.ts', 'src/invoices/line-tax.ts', 'fixtures/invoice-eu.jsonl', 'docs/invoices.md'],
     commands: ['pnpm test invoices', 'pnpm build', 'git diff --stat', 'pnpm lint src/invoices'],
     searches: ['pdfkit table row height', 'VAT per line invoice rounding rule'],
   },
