@@ -215,6 +215,47 @@ describe('delivery marks', () => {
     expect(marks([[`echo $(cat <<< y\n) && gh pr merge ${PR}`, '']])).toEqual([{ kind: 'merged', pullRequest: PR, confirmed: true }])
   })
 
+  it.each([
+    'echo $((1<<2))',
+    'echo "$((1<<2))"',
+    'echo $(( (1<<2) + 1 ))',
+    'echo $((1<<$((1<<1))))',
+    'echo $(echo $((1<<2))\necho done)',
+    'n=$((1<<bits))',
+    'n=$((1 <<\nbits))',
+    '((n=1<<2))',
+    '((n<<=2))',
+    'for ((i=1;i<1<<4;i<<=1)); do echo $i; done',
+    'echo $[1<<2]',
+    'echo ${name:1<<2}',
+    'echo ${name:$((1<<2))}',
+    'echo $(echo ${name:1<<2})',
+  ])('keeps the lines after a shift, which opens no heredoc: %s', (command) => {
+    expect(marks([[`${command}\ngh pr merge ${PR}`, '']])).toEqual([{ kind: 'merged', pullRequest: PR, confirmed: true }])
+  })
+
+  it.each([
+    `echo $((cat <<EOF\ngh pr merge ${PR}\nEOF\n) )`,
+    `((cat <<EOF\ngh pr merge ${PR}\nEOF\n) )`,
+    `echo $((1<<2)) <<EOF\ngh pr merge ${PR}\nEOF`,
+    `echo $((1<<2)); cat <<EOF\n$((1<<2))\ngh pr merge ${PR}\nEOF`,
+    `echo $((1 + ")); gh pr merge ${PR}"))`,
+  ])('still keeps a heredoc body and quoted text beside a shift out of the commands: %s', (command) => {
+    expect(marks([[command, '']])).toEqual([])
+  })
+
+  it('reads two groups that open together as commands, and an arithmetic command as one', () => {
+    const merged = (confirmed: boolean): object[] => [{ kind: 'merged', pullRequest: PR, confirmed }]
+    expect(marks([[`((cd app; ls); gh pr merge ${PR})`, '']])).toEqual(merged(true))
+    expect(marks([[`((1<<2)) && gh pr merge ${PR}`, '']])).toEqual(merged(true))
+    // Here a zero exit does not show that the merge ran.
+    expect(marks([[`((1<<2)) || gh pr merge ${PR}`, '']])).toEqual(merged(false))
+  })
+
+  it('reads many unclosed openers in good time', () => {
+    for (const opener of ['$((', '((', '${', '$[', '$((${']) expect(marks([[`git status\n${opener.repeat(2000)}`, '']])).toEqual([])
+  }, 5000)
+
   it('reads -m as the merge method of a merge, and as a milestone elsewhere', () => {
     expect(marks([OPEN, ['gh pr merge -m 8', '']])).toHaveLength(1)
     expect(marks([[`gh pr merge -m ${PR}`, '']])).toEqual([{ kind: 'merged', pullRequest: PR, confirmed: true }])

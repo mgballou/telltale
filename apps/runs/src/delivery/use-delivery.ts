@@ -68,30 +68,92 @@ async function goalOf(ask: Ask, runId: RunId, saved: Saved, seed: readonly GoalL
   }
 }
 
-const isSameReview = (a: DeliveryReview, b: DeliveryReview): boolean =>
-  a.runId === b.runId && a.at === b.at && a.answer === b.answer && a.confirmed === b.confirmed && a.source === b.source
-
 const isSameResult = (a: DeliveryAttempt, b: DeliveryAttempt): boolean =>
   a.commit !== null && b.commit !== null ? sameCommit(a.commit, b.commit) : a.runIds.some((id) => b.runIds.includes(id))
 
+const countsAsApproval = (review: DeliveryReview): boolean => review.answer === 'approved' && review.separate && review.confirmed
+
+const answerThatStands = (attempt: DeliveryAttempt | undefined): DeliveryReview | undefined =>
+  attempt?.reviews.findLast((review) => review.answer === 'changes-requested' || countsAsApproval(review))
+
+/** The view of one linked pull request or commit, asked for by itself. */
+interface Alone {
+  readonly link: GoalLink
+  readonly view: DeliveryView
+}
+
+// The reader makes an attempt from a lone review too, so look for the run that did the work.
+const hasWork = ({ view }: Alone): boolean => view.attempts.some((attempt) => attempt.runIds.length > 0)
+const hasResult = ({ view }: Alone, attempt: DeliveryAttempt): boolean => view.attempts.some((own) => isSameResult(own, attempt))
+
+/** Whether the logs tie the attempt to one of the pull requests. */
+const isTied = (asked: readonly Alone[], attempt: DeliveryAttempt): boolean =>
+  asked.some((alone) => alone.link.kind === 'pull-request' && hasResult(alone, attempt))
+
+const aloneFor = (asked: readonly Alone[], pullRequest: string): Alone | undefined =>
+  asked.find(({ link }) => link.kind === 'pull-request' && link.address === pullRequest)
+
 /**
- * The view without the approvals among `answers` that stand on an attempt they are not `for`. The
- * reader places a review by time alone, so one of another pull request can stand there.
+ * Whether the logs give the attempt's commit to this pull request and to no other. A push can join
+ * two pull requests, and then no log says which of them a commit belongs to: neither owns it.
  */
-function withoutApprovals(view: DeliveryView, answers: readonly DeliveryReview[], isFor: (attempt: DeliveryAttempt) => boolean): DeliveryView {
-  // One command can approve two pull requests, so each answer takes out one review at most.
-  const approvals = answers.filter(({ answer }) => answer === 'approved')
-  const left = [...approvals]
-  const attempts = view.attempts.map((attempt) => isFor(attempt) ? attempt : {
-    ...attempt,
-    reviews: attempt.reviews.filter((review) => {
-      const i = left.findIndex((answer) => isSameReview(review, answer))
-      if (i === -1) return true
-      left.splice(i, 1)
-      return false
-    }),
+const owns = ({ view }: Alone, { commit }: DeliveryAttempt): boolean =>
+  commit !== null && view.pullRequests.length === 1 && view.attempts.some((own) => own.commit !== null && sameCommit(own.commit, commit))
+
+/** Whether the approval also counts among its own pull request's attempts, and not only where it landed here. */
+const countsAlone = ({ view }: Alone, approval: DeliveryReview): boolean =>
+  view.attempts.some((own) => own.reviews.some((review) => review.runId === approval.runId && review.at === approval.at && countsAsApproval(review)))
+
+/**
+ * The view without the approvals that stand on an attempt they do not show to be approved. The
+ * reader places a review by time alone, so one of another pull request can stand there.
+ *
+ * **One rule for refusals.** A pull request's logged approval lifts only a refusal sent to that same
+ * pull request, or one recorded by hand on a commit that this pull request alone owns.
+ *
+ * An approval that leaves any refusal standing is left out, so a refusal that stands is always the
+ * last answer. All are judged in one pass, in time order, so the order of `asked` changes nothing.
+ */
+function withoutStrayApprovals(view: DeliveryView, asked: readonly Alone[]): DeliveryView {
+  const attempts = view.attempts.map((attempt) => {
+    const tied = isTied(asked, attempt)
+    let refusals: readonly DeliveryReview[] = []          // those that nothing has lifted yet
+    const reviews = attempt.reviews.filter((review) => {
+      if (review.answer === 'changes-requested') refusals = [...refusals, review]
+      if (review.answer !== 'approved') return true
+      const { pullRequest } = review
+      if (pullRequest === null) {
+        // The person named the commit, so this one answers every review of it.
+        if (countsAsApproval(review)) refusals = []
+        return true
+      }
+      const alone = aloneFor(asked, pullRequest)
+      if (attempt.runIds.length > 0 && (alone === undefined || !hasWork(alone))) return false
+      if (tied && (alone === undefined || !hasResult(alone, attempt))) return false
+      if (!countsAsApproval(review)) return true
+      if (alone !== undefined && countsAlone(alone, review)) {
+        const isOwner = owns(alone, attempt)
+        refusals = refusals.filter((refusal) => (refusal.pullRequest === null ? !isOwner : refusal.pullRequest !== pullRequest))
+      }
+      return refusals.length === 0
+    })
+    return { ...attempt, reviews }
   })
-  return left.length < approvals.length ? { ...view, attempts } : view
+  return { ...view, attempts }
+}
+
+/** Why the approval that the reader let stand does not lift `refusal`, which still does. */
+function whyNotLifted(asked: readonly Alone[], attempt: DeliveryAttempt, approval: DeliveryReview, refusal: DeliveryReview): string {
+  const name = `The approval of ${String(approval.pullRequest)}`
+  const alone = approval.pullRequest === null ? undefined : aloneFor(asked, approval.pullRequest)
+  const why = alone !== undefined && owns(alone, attempt)
+    ? `${name} does not answer every review of this result`
+    : isTied(asked, attempt) && (alone === undefined || !hasResult(alone, attempt))
+      ? `${name} was given for another result`
+      : `The logs do not show that ${name.replace('The', 'the')} was given for this result`
+  return refusal.confirmed
+    ? `${why}, and a review asked for changes to this one`
+    : `${why}, and the log does not show whether a review that asks for changes to this one was sent`
 }
 
 async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: AbortSignal): Promise<DeliveryState> {
@@ -126,47 +188,57 @@ async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: 
   }
 
   // What is left out can still turn the answer: say so in place of the answer.
-  const last = view.attempts.at(-1)?.commit ?? null
-  if (last !== null && [...uncounted].some(({ commit }) => sameCommit(commit, last))) {
-    view = unsureOf(view, 'use', `An answer recorded for ${last.slice(0, 7)} could not be placed in time, and it could change this`, 'Remove the entry that is not counted, or record it again.')
+  const lastCommit = view.attempts.at(-1)?.commit ?? null
+  if (lastCommit !== null && [...uncounted].some(({ commit }) => sameCommit(commit, lastCommit))) {
+    view = unsureOf(view, 'use', `An answer recorded for ${lastCommit.slice(0, 7)} could not be placed in time, and it could change this`, 'Remove the entry that is not counted, or record it again.')
   }
   // The run a page is opened from can bring a pull request of its own, so check those too.
   const manual = new Set([...goal.active].map(({ link }) => linkText(link)))
   const others = keysAsLinks({ pullRequests: view.pullRequests, commits: [] }).filter((link) => !manual.has(linkText(link)))
-  const asked: { readonly link: GoalLink; readonly alone: DeliveryView }[] = []
-  for (const link of [...[...goal.active].map((saved) => saved.link), ...others]) {
+  // Two runs can hold the same link, and neither that nor the order the links were made in may
+  // change what the page says: ask once for each, those the person can remove first.
+  const byName = new Map([...[...goal.active].map((saved) => saved.link), ...others].map((link) => [linkText(link), link]))
+  const names = [...byName.keys()].sort((a, b) => Number(manual.has(b)) - Number(manual.has(a)) || (a < b ? -1 : 1))
+  const asked: Alone[] = []
+  for (const link of names.flatMap((name) => byName.get(name) ?? [])) {
     const reply = await ask([link])
     if (!reply.ok) return failed(reply.error)
-    asked.push({ link, alone: reply.value })
+    asked.push({ link, view: reply.value })
   }
-  let unplaced: GoalLink | null = null
-  for (const { link, alone } of asked) {
-    const answers = alone.attempts.flatMap((attempt) => attempt.reviews).filter((review) => review.answer !== 'commented')
-    // The reader makes an attempt from a lone review too, so look for the run that did the work.
-    if (alone.attempts.some((attempt) => attempt.runIds.length > 0)) {
-      if (link.kind !== 'pull-request') continue
-      // An attempt that the logs tie to no pull request can still be this one's, by a manual link.
-      const kept = withoutApprovals(view, answers, (attempt) => alone.attempts.some((own) => isSameResult(own, attempt))
-        || !asked.some((other) => other.link.kind === 'pull-request' && other.alone.attempts.some((own) => isSameResult(own, attempt))))
-      const standing = kept.attempts.at(-1)?.reviews.findLast((r) => r.answer === 'changes-requested' || (r.answer === 'approved' && r.separate && r.confirmed))
-      view = kept !== view && view.status !== 'not-shipped' && standing?.answer === 'changes-requested'
-        ? unsureOf(kept, 'review', `The approval of ${link.address} was given for another result, and a review asked for changes to this one`, 'Correct the last attempt, or have a separate run review it again.')
-        : kept
-      continue
-    }
-    const answersLast = answers.some((answer) => view.attempts.at(-1)?.reviews.some((review) => isSameReview(review, answer)))
-    const kept = withoutApprovals(view, answers, (attempt) => attempt.runIds.length === 0)
-    const approved = kept !== view
-    view = kept
+
+  const placed = view
+  view = withoutStrayApprovals(placed, asked)
+  const last = view.attempts.at(-1)
+  // Only a review that asked for changes can turn the answer: with approvals alone left, it stays.
+  const [before, stands] = [answerThatStands(placed.attempts.at(-1)), answerThatStands(last)]
+  if (last !== undefined && before?.answer === 'approved' && stands?.answer === 'changes-requested' && view.status !== 'not-shipped') {
+    view = unsureOf(view, 'review', whyNotLifted(asked, last, before, stands), 'Correct the last attempt, or have a separate run review it again and record its answer.')
+  }
+
+  let unplaced: Alone | null = null
+  for (const alone of asked.filter((alone) => !hasWork(alone))) {
+    const { link } = alone
+    const isOwn = (review: DeliveryReview): boolean => link.kind === 'pull-request' && review.pullRequest === link.address
+    const answersLast = placed.attempts.at(-1)?.reviews.some((review) => isOwn(review) && review.answer !== 'commented') === true
+    const approved = placed.attempts.some((attempt) => attempt.runIds.length > 0 && attempt.reviews.some((review) => isOwn(review) && review.answer === 'approved'))
     // Refused, the linked result did not ship either, whichever attempt it is. Refused before the
-    // last attempt, it is the result which that attempt corrects.
-    if (alone.status === 'not-shipped' && (view.status === 'not-shipped' || !answersLast)) continue
-    if (approved || (manual.has(linkText(link)) && view.status !== 'unknown')) unplaced ??= link
+    // last attempt, it is the result which that attempt corrects. But a merge since then may have
+    // taken in a later result, and like an approval it does not say which.
+    const merged = alone.view.status === 'not-shipped' && last !== undefined && alone.view.merges.some((merge) => merge.at >= last.at)
+    if (alone.view.status === 'not-shipped' && (view.status === 'not-shipped' || (!answersLast && !merged))) continue
+    if (approved || ((merged || manual.has(linkText(link))) && view.status !== 'unknown')) unplaced ??= alone
   }
   if (unplaced !== null) {
-    const name = linkText(unplaced)
+    const name = linkText(unplaced.link)
     const [what, joins] = manual.has(name) ? [`the linked ${name}`, `link to ${name}`] : [name, `link that joins ${name} to this result`]
-    view = unsureOf(view, 'attempt', `No log shows any work for ${what}, so it could be a later result that nobody has tried`, `Remove the ${joins}, or look again once a run's log shows it.`)
+    // Where only the makers of an attempt brought the pull request, the link holds their own work:
+    // without it the page would lose the attempt and keep the pull request.
+    const origins = new Set<string>([runId, ...[...goal.active].map(({ openedFrom }) => openedFrom)])
+    const makers = new Set(view.attempts.flatMap((attempt) => attempt.runIds))
+    const brought = unplaced.view.runs.filter((run) => origins.has(run.runId))
+    const keepsLink = !manual.has(name) && brought.length > 0 && brought.every((run) => makers.has(run.runId))
+    view = unsureOf(view, 'attempt', `No log shows any work for ${what}, so it could be a later result that nobody has tried`,
+      keepsLink ? `Look again once a run's log shows work for ${name}.` : `Remove the ${joins}, or look again once a run's log shows it.`)
   }
   return { kind: 'view', view, links: [...goal.active], records, uncounted }
 }

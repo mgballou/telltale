@@ -4,8 +4,9 @@
  *
  * It keeps text apart from commands. A quoted argument, a `$(...)`, a heredoc body and a
  * comment never become a command, so a pull request body that quotes `gh pr merge` merges
- * nothing. What it does not follow (`if`, loops, variables) it leaves as words nobody
- * recognizes: a link is lost, never made up.
+ * nothing. Arithmetic and `${...}` are stepped past whole, since a `<<` in them is a shift or
+ * plain text and opens no heredoc. What it does not follow (`if`, loops, variables) it leaves
+ * as words nobody recognizes: a link is lost, never made up.
  *
  * Pure: no Node built-ins, no clock reads.
  */
@@ -31,9 +32,14 @@ interface Heredoc {
 
 const HEREDOC = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/
 
+/** What `Scanner.enclosed` can step past. */
+const OPENER = /^(?:\(\(|\$[[{])/
+
 class Scanner {
   i = 0
   readonly #heredocs: Heredoc[] = []
+  /** Where an opener was found not to close as `enclosed` needs, so nested ones are not read over and over. */
+  readonly #notEnclosed = new Set<number>()
   readonly text: string
 
   constructor(text: string) {
@@ -112,6 +118,46 @@ class Scanner {
     return out
   }
 
+  /**
+   * At `((`, `$[` or `${`: steps past it, up to its own close. False, and no step, where it does
+   * not close that way: `((a); b)` is two groups of commands.
+   */
+  enclosed(): boolean {
+    const start = this.i
+    if (this.#notEnclosed.has(start)) return false
+    const held = [...this.#heredocs]
+    const arithmetic = this.text.startsWith('((', start)
+    const [open, close] = arithmetic ? ['(', ')'] : this.text.charAt(start + 1) === '[' ? ['[', ']'] : [null, '}']
+    let depth = arithmetic ? 2 : 1
+    this.i += 2
+    while (this.i < this.text.length) {
+      const c = this.text.charAt(this.i)
+      if (this.text.startsWith("$'", this.i)) this.ansi()
+      else if (c === "'") this.single()
+      else if (c === '"') this.double()
+      else if (c === '\\') this.i += 2
+      else if (c === '`' || this.text.startsWith('$(', this.i)) this.substitution()
+      else if (c === '$' && OPENER.test(this.text.slice(this.i, this.i + 2)) && this.enclosed()) continue
+      else {
+        this.i += 1
+        if (c === open) depth += 1
+        if (c !== close) continue
+        depth -= 1
+        if (depth === 0) return true
+        // The two that opened it close it together.
+        if (arithmetic && depth === 1) {
+          if (this.text.charAt(this.i) !== ')') break
+          this.i += 1
+          return true
+        }
+      }
+    }
+    this.i = start
+    this.#heredocs.splice(0, this.#heredocs.length, ...held)
+    this.#notEnclosed.add(start)
+    return false
+  }
+
   /** At a backtick or `$(`: steps past the whole substitution. Its text is not known, so it reads as `$`. */
   substitution(): string {
     if (this.text.charAt(this.i) === '`') {
@@ -120,7 +166,9 @@ class Scanner {
       this.i += 1
       return '$'
     }
-    this.i += 2
+    this.i += 1
+    if (this.text.startsWith('((', this.i) && this.enclosed()) return '$'
+    this.i += 1
     let depth = 1
     while (this.i < this.text.length && depth > 0) {
       const c = this.text.charAt(this.i)
@@ -130,6 +178,7 @@ class Scanner {
       else if (c === '\\') this.i += 2
       else if (c === '\n') this.newline()
       else if (c === '<' && this.heredoc()) continue
+      else if (OPENER.test(this.text.slice(this.i, this.i + 2)) && this.enclosed()) continue
       else {
         if (c === '(') depth += 1
         if (c === ')') depth -= 1
@@ -160,7 +209,8 @@ function piecesOf(text: string): readonly Piece[] {
     words = []
   }
   while (s.i < text.length) {
-    const c = text.charAt(s.i)
+    const at = s.i
+    const c = text.charAt(at)
     if (text.startsWith("$'", s.i)) word = (word ?? '') + s.ansi()
     else if (c === "'") word = (word ?? '') + s.single()
     else if (c === '"') word = (word ?? '') + s.double()
@@ -178,6 +228,8 @@ function piecesOf(text: string): readonly Piece[] {
       while (s.i < text.length && text.charAt(s.i) !== '\n') s.i += 1
     } else if (c === '<' && s.heredoc()) {
       endWord()
+    } else if (OPENER.test(text.slice(s.i, s.i + 2)) && (c === '$' || word === null) && s.enclosed()) {
+      word = (word ?? '') + text.slice(at, s.i)
     } else if (text.startsWith('&&', s.i) || text.startsWith('||', s.i)) {
       endPiece(c === '&' ? '&&' : '||')
       s.i += 2

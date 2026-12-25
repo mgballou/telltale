@@ -263,7 +263,7 @@ function eventsOf(goal: DeliveryViewRequest['goal'], entries: ReadonlyMap<RunId,
       if (seen.has(key)) continue
       seen.add(key)
       if (mark.kind === 'reviewed') {
-        events.push({ kind: 'review', at: mark.at, runId: entry.runId, answer: mark.answer, confirmed: mark.confirmed, source: 'log' })
+        events.push({ kind: 'review', at: mark.at, runId: entry.runId, answer: mark.answer, confirmed: mark.confirmed, source: 'log', pullRequest: mark.pullRequest })
       } else if (mark.kind === 'merged') {
         merges.push({ pullRequest: mark.pullRequest, runId: entry.runId, at: mark.at, confirmed: mark.confirmed })
       } else {
@@ -287,7 +287,7 @@ function eventsOf(goal: DeliveryViewRequest['goal'], entries: ReadonlyMap<RunId,
       const same = (e: GoalEvent): boolean => e.kind === 'review' && e.runId === record.runId && e.answer === record.answer && e.at === at
       if (events.some((e) => same(e) && e.kind === 'review' && e.confirmed)) continue
       events = events.filter((e) => !same(e))
-      events.push({ kind: 'review', at, runId: record.runId, answer: record.answer, confirmed: true, source: 'recorded' })
+      events.push({ kind: 'review', at, runId: record.runId, answer: record.answer, confirmed: true, source: 'recorded', pullRequest: null })
     }
   }
   const work = events.filter((event) => event.kind === 'work')
@@ -345,8 +345,8 @@ function attemptsOf(events: readonly GoalEvent[]): readonly Draft[] {
     }
     const draft = last ?? next(event.at)
     if (event.kind === 'review') {
-      const { runId: by, at, answer, confirmed, source } = event
-      draft.reviews.push({ runId: by, at, answer, confirmed, source, separate: !draft.runIds.includes(by) })
+      const { runId: by, at, answer, confirmed, source, pullRequest } = event
+      draft.reviews.push({ runId: by, at, answer, confirmed, source, pullRequest, separate: !draft.runIds.includes(by) })
       continue
     }
     const { runId: by, at, result, commit, maker } = event
