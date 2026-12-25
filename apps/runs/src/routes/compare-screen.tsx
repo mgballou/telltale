@@ -1,5 +1,8 @@
 import { instant, projectId } from 'agent-logs'
 import { useEffect, useMemo, useState } from 'react'
+import type { ReactNode } from 'react'
+
+import type { Narrowing } from '@/components/filter-bar'
 
 import { ComparePicker } from '../compare/compare-picker'
 import { CompareTable } from '../compare/compare-table'
@@ -13,6 +16,10 @@ import type { Navigate, Route } from './index'
 interface CompareProps {
   readonly client: ReaderClient | null
   readonly route: Extract<Route, { screen: 'compare' }>
+  /** The Index's hidden sources and search filters. */
+  readonly narrowing: Narrowing
+  /** The line that says so; it stays in sight while the figures scroll. */
+  readonly filterBar: ReactNode
   readonly navigate: Navigate
   readonly onProject: (project: CompareView['scopeProject']) => void
 }
@@ -26,12 +33,14 @@ function bounds(sources: SourcesView['sources']) {
   }
 }
 
-export function CompareScreen({ client, route, navigate, onProject }: CompareProps) {
+export function CompareScreen({ client, route, narrowing, filterBar, navigate, onProject }: CompareProps) {
   const [defaults] = useState(() => paired(trailing(7)))
   const periods = route.periods ?? defaults
   const scope = route.projectId ? projectId(route.projectId) : 'all'
   const [dates, setDates] = useState<ReturnType<typeof bounds>>({})
-  const [view, setView] = useState<CompareView | null>(null)
+  const [shown, setShown] = useState<{ readonly view: CompareView; readonly narrowing: Narrowing } | null>(null)
+  // A reply shows only under the filters that asked for it, so the line never disagrees with a figure.
+  const view = shown?.narrowing === narrowing ? shown.view : null
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -45,16 +54,16 @@ export function CompareScreen({ client, route, navigate, onProject }: ComparePro
         if (!signal.aborted && reply.ok) setDates(bounds(reply.value.sources))
       })
       void client.getCompareView({
-        scope, ...periods, filters: [], hiddenSourceLabels: [],
+        scope, ...periods, ...narrowing,
         asOf: instant(Date.now()), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       }, { signal }).then(reply => {
         if (signal.aborted) return
-        setView(reply.ok ? reply.value : null)
+        setShown(reply.ok ? { view: reply.value, narrowing } : null)
         onProject(reply.ok ? reply.value.scopeProject : null)
         setError(reply.ok ? null : reply.error.kind === 'invalid-request' ? reply.error.why : 'Comparison unavailable (' + reply.error.kind + ').')
       })
     }
-    setView(null)
+    setShown(null)
     setError(null)
     refresh()
     const stop = client.subscribe(event => {
@@ -64,7 +73,7 @@ export function CompareScreen({ client, route, navigate, onProject }: ComparePro
       pending?.abort()
       stop()
     }
-  }, [client, scope, periods, onProject])
+  }, [client, scope, periods, narrowing, onProject])
 
   const modelColors = useMemo(() => compareModelColors(view), [view])
   const name = view?.scopeProject?.name ?? (scope === 'all' ? 'All projects' : 'Project')
@@ -73,21 +82,26 @@ export function CompareScreen({ client, route, navigate, onProject }: ComparePro
   const b = dateLabel(periods.periodB, showYear)
   const problem = client ? error : 'Open the desktop app to read runs.'
   return (
-    <section className="min-h-full space-y-5 bg-rx-field p-5" data-testid="screen-compare">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h1 className="text-h1 break-words">{name} · {a} vs {b}</h1>
-        <ComparePicker {...periods} {...dates} loading={!view && !problem}
-          emptyA={view?.summaryA.runCount === 0} emptyB={view?.summaryB.runCount === 0}
-          onPeriodsChange={(next) => { navigate({ ...route, periods: next }) }} />
-      </div>
-      {problem === null && <PeriodGalaxiesRow labels={[a, b]} focused={scope !== 'all'} view={view} modelColors={modelColors} />}
-      <CompareTable labels={[a, b]} view={view} error={problem} />
-      {problem === null && (
-        <>
-          <MixPanel kind="model" labels={[a, b]} view={view} modelColors={modelColors} />
-          <MixPanel kind="tool" labels={[a, b]} view={view} />
-        </>
-      )}
-    </section>
+    <div className="min-h-full bg-rx-field" data-testid="screen-compare">
+      <div className="sticky top-0 z-10">{filterBar}</div>
+      <section className="space-y-5 p-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-h1 break-words">{name} · {a} vs {b}</h1>
+          <div className="flex flex-wrap items-center gap-2">
+            <ComparePicker {...periods} {...dates} loading={!view && !problem}
+              emptyA={view?.summaryA.runCount === 0} emptyB={view?.summaryB.runCount === 0}
+              onPeriodsChange={(next) => { navigate({ ...route, periods: next }) }} />
+          </div>
+        </div>
+        {problem === null && <PeriodGalaxiesRow labels={[a, b]} focused={scope !== 'all'} view={view} modelColors={modelColors} />}
+        <CompareTable labels={[a, b]} view={view} error={problem} />
+        {problem === null && (
+          <>
+            <MixPanel kind="model" labels={[a, b]} view={view} modelColors={modelColors} />
+            <MixPanel kind="tool" labels={[a, b]} view={view} />
+          </>
+        )}
+      </section>
+    </div>
   )
 }

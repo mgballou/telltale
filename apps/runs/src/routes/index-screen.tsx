@@ -24,7 +24,7 @@ import type { ReactNode } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { KeyHint } from '@/components/primitives/key-hint'
-import { FilterBar } from '@/components/filter-bar'
+import { FilterBar, NO_RUNS_TEXT } from '@/components/filter-bar'
 import type { FilterBarChip } from '@/components/filter-bar'
 import { LegendRail, railItemsOf, rangeLabelOf } from '@/components/legend-rail'
 
@@ -40,7 +40,7 @@ import { TimeStrip } from '../strip/time-strip'
 export const INDEX_HINT = 'scroll to zoom · F snap · ⌘K search'
 export const SCANNING_TEXT = 'Scanning logs…'
 export const NO_SOURCES_TEXT = 'No sources configured — open Sources to add log folders'
-export const NO_RUNS_TEXT = 'No runs match active filters'
+export { NO_RUNS_TEXT }
 /** The rail's cost before the first reply; it shows the Loading `—`, never this. */
 const NO_COST: CostEstimate = { kind: 'unmeasured', priceTableVersion: '', why: 'loading' }
 
@@ -227,6 +227,9 @@ export interface IndexScreenProps {
   readonly chips?: readonly FilterBarChip[]
   readonly onRemoveChip?: (id: string) => void
   readonly onResetFilters?: () => void
+  /** The unchecked source labels. The App owns them, since Project and Compare read them; left out, the screen keeps its own. */
+  readonly hiddenSources?: readonly string[]
+  readonly onHiddenSources?: (labels: readonly string[]) => void
   readonly search?: IndexSearch | null
   /** Each reply the screen shows, so the palette can list the newest runs without asking. */
   readonly onOpenProject?: (id: string) => void
@@ -244,6 +247,8 @@ export function IndexScreen({
   chips = NO_CHIPS,
   onRemoveChip = NOTHING,
   onResetFilters = NOTHING,
+  hiddenSources,
+  onHiddenSources,
   search = null,
   onOpenProject,
   onView,
@@ -254,8 +259,10 @@ export function IndexScreen({
   const dropPick = useCallback(() => {
     setPicked(null)
   }, [])
-  const [unchecked, setUnchecked] = useState<ReadonlySet<string>>(() => new Set())
-  const hidden = useMemo(() => [...unchecked], [unchecked])
+  const [ownHidden, setOwnHidden] = useState(NO_HIDDEN)
+  const hidden = hiddenSources ?? ownHidden
+  const setHidden = onHiddenSources ?? setOwnHidden
+  const unchecked = useMemo(() => new Set(hidden), [hidden])
   const state = useIndexView(client, range, pick, dropPick, filters, hidden)
   const onPick = useCallback(
     (next: DayPick | null) => {
@@ -311,12 +318,8 @@ export function IndexScreen({
           sourceGroups={rail?.sources ?? []}
           loading={view === null || prompt === 'scanning'}
           onToggleSource={(label, enabled) => {
-            setUnchecked((was) => {
-              const next = new Set(was)
-              if (enabled) next.delete(label)
-              else next.add(label)
-              return next
-            })
+            const others = hidden.filter((l) => l !== label)
+            setHidden(enabled ? others : [...others, label])
           }}
         />
       </aside>
@@ -363,7 +366,7 @@ export function IndexScreen({
           {prompt === 'all-hidden' ? (
             <Prompt>
               <span className="bg-rx-field px-2">showing 0 of {view?.sourceGroups.length} sources · all hidden</span>
-              <Button onClick={() => { setUnchecked(new Set()) }}>Reset</Button>
+              <Button onClick={() => { setHidden(NO_HIDDEN) }}>Reset</Button>
             </Prompt>
           ) : null}
           {prompt === 'no-runs' ? (

@@ -2,7 +2,7 @@
 // `sources-changed` and around each scan, and whether a scan is running, from the scan events
 // and, for a shell mounted mid-scan, `getScanStatus`.
 
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import type { ReaderClient, SourcesView } from '../reader/api'
 import { sourceDot } from './source-status'
@@ -11,6 +11,8 @@ import type { SourceDot } from './source-status'
 export interface SourcesSummary {
   /** `SourcesView.sourceLabelCount`; 0 until the first reply. */
   readonly labelCount: number
+  /** Each source label once, in the reader's order. */
+  readonly labels: readonly string[]
   readonly dot: SourceDot
 }
 
@@ -62,7 +64,9 @@ export function useSourcesSummary(client: ReaderClient | null): SourcesSummary {
     }
   }, [client])
 
+  const labels = useMemo(() => [...new Set(view?.sources.map((s) => s.label))], [view])
   return {
+    labels,
     labelCount: view?.sourceLabelCount ?? 0,
     dot: sourceDot(view?.sources ?? [], scanning),
   }
