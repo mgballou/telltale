@@ -1,13 +1,16 @@
 import { instant, projectId } from 'agent-logs'
 import type { Project } from 'agent-logs'
 import { useEffect, useMemo, useState } from 'react'
-import type { RefObject } from 'react'
+import type { ReactNode, RefObject } from 'react'
+
+import type { Narrowing } from '@/components/filter-bar'
 
 import { GalaxyField } from '../galaxy/galaxy-field'
 import type { ViewMeta } from '../galaxy/galaxy-scene'
 import { useRunTooltip } from '../galaxy/run-tooltip'
 import { Drawer } from '../project/drawer'
 import type { RunsTablePlace } from '../project/runs-table'
+import { emptyRunsText } from '../project/totals-tab'
 import type { ProjectView, ProjectViewRequest, ReaderClient, TimeRangeKey } from '../reader/api'
 import type { Navigate } from './index'
 
@@ -15,6 +18,10 @@ interface ProjectProps {
   readonly client: ReaderClient | null
   readonly id: string
   readonly range: TimeRangeKey
+  /** The Index's hidden sources and search filters. */
+  readonly narrowing: Narrowing
+  /** The line that says so, over the whole screen. */
+  readonly filterBar: ReactNode
   readonly navigate: Navigate
   readonly onProject: (project: Project | null) => void
   /** The runs table's sort and scroll, which outlive this screen while a run is open. */
@@ -24,11 +31,12 @@ interface ProjectProps {
 interface Shown {
   readonly client: ReaderClient
   readonly request: ProjectViewRequest
+  readonly narrowing: Narrowing
   readonly view: ProjectView
   readonly meta: ViewMeta
 }
 
-export function ProjectScreen({ client, id, range, navigate, onProject, runsPlace }: ProjectProps) {
+export function ProjectScreen({ client, id, range, narrowing, filterBar, navigate, onProject, runsPlace }: ProjectProps) {
   const [shown, setShown] = useState<Shown | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [bucketRuns, setBucketRuns] = useState<ReadonlySet<string> | null>(null)
@@ -50,7 +58,7 @@ export function ProjectScreen({ client, id, range, navigate, onProject, runsPlac
       setError('Project not found.')
       return
     }
-    const scope = { projectId: project, range, filters: [], hiddenSourceLabels: [], timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
+    const scope = { projectId: project, range, ...narrowing, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
     let pending: AbortController | undefined
     function refresh(reader: ReaderClient): void {
       pending?.abort()
@@ -65,7 +73,7 @@ export function ProjectScreen({ client, id, range, navigate, onProject, runsPlac
           return
         }
         setError(null)
-        setShown({ client: reader, request, view: reply.value, meta: { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning } })
+        setShown({ client: reader, request, narrowing, view: reply.value, meta: { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning } })
         onProject(reply.value.project)
       })
     }
@@ -77,9 +85,9 @@ export function ProjectScreen({ client, id, range, navigate, onProject, runsPlac
       pending?.abort()
       stop()
     }
-  }, [client, id, range, onProject])
+  }, [client, id, range, narrowing, onProject])
 
-  const current = shown?.client === client && shown.request.range === range ? shown : null
+  const current = shown?.client === client && shown.request.range === range && shown.narrowing === narrowing ? shown : null
   const view = current?.view ?? null
   useEffect(() => {
     if (view === null) return
@@ -92,43 +100,49 @@ export function ProjectScreen({ client, id, range, navigate, onProject, runsPlac
   }, [view])
 
   return (
-    <div data-testid="screen-project" className="flex h-full bg-rx-field">
-      {error !== null ? (
-        <div className="p-5 text-body">
-          <p role="alert" className="text-bad">{error}</p>
-          <a className="underline" href="#/">Back to all projects</a>
-        </div>
-      ) : (
-        <>
-          <div className="min-w-0 flex-1">
-            <GalaxyField
-              mode="project"
-              view={galaxy}
-              meta={shown?.meta ?? { range, indexVersion: 0, scanning: false }}
-              fitKey={range}
-              ariaLabel={`${view?.project.name ?? 'Project'} · ${String(view?.totals.runCount ?? 0)} runs · Ctrl+K to search`}
-              matched={bucketRuns}
-              hoveredRunId={hoveredRunId}
-              onHoverRun={onHoverRun}
-              onClickRun={(row) => {
-                openRun(row.runId)
-              }}
-            >
-              {view === null || view.totals.runCount === 0 ? (
-                <p className="pointer-events-none absolute inset-0 grid place-items-center font-mono text-data text-rx-dim">
-                  {view === null ? 'Loading…' : 'No runs in range'}
-                </p>
-              ) : null}
-            </GalaxyField>
+    <div data-testid="screen-project" className="flex h-full flex-col bg-rx-field">
+      {filterBar}
+      <div className="flex min-h-0 flex-1">
+        {error !== null ? (
+          <div className="p-5 text-body">
+            <p role="alert" className="text-bad">{error}</p>
+            <a className="underline" href="#/">Back to all projects</a>
           </div>
-          <Drawer
-            view={view}
-            runs={{ place: runsPlace, onHoverRun: setHoveredRunId, onOpenRun: openRun }}
-            trends={{ client, scope: current?.request ?? null, onBucketRuns: setBucketRuns }}
-          />
-          {tooltip}
-        </>
-      )}
+        ) : (
+          <>
+            <div className="min-w-0 flex-1">
+              <GalaxyField
+                mode="project"
+                view={galaxy}
+                meta={shown?.meta ?? { range, indexVersion: 0, scanning: false }}
+                fitKey={range}
+                ariaLabel={`${view?.project.name ?? 'Project'} · ${String(view?.totals.runCount ?? 0)} runs · Ctrl+K to search`}
+                matched={bucketRuns}
+                hoveredRunId={hoveredRunId}
+                onHoverRun={onHoverRun}
+                onClickRun={(row) => {
+                  openRun(row.runId)
+                }}
+              >
+                {view === null || view.totals.runCount === 0 ? (
+                  <p className="pointer-events-none absolute inset-0 grid place-items-center font-mono text-data text-rx-dim">
+                    <span className="bg-rx-field px-2">{view === null ? 'Loading…' : emptyRunsText(view)}</span>
+                  </p>
+                ) : null}
+              </GalaxyField>
+            </div>
+            <Drawer
+              view={view}
+              onCompare={() => {
+                navigate({ screen: 'compare', projectId: id })
+              }}
+              runs={{ place: runsPlace, narrowing, onHoverRun: setHoveredRunId, onOpenRun: openRun }}
+              trends={{ client, scope: current?.request ?? null, onBucketRuns: setBucketRuns }}
+            />
+            {tooltip}
+          </>
+        )}
+      </div>
     </div>
   )
 }

@@ -145,8 +145,19 @@ const flagValue = (words: readonly string[], ...names: readonly string[]): strin
   return null
 }
 
-const positionals = (words: readonly string[]): readonly string[] =>
-  words.filter((word, i) => !word.startsWith('-') && !GH_VALUES.has(words[i - 1] ?? ''))
+/** A redirection such as `2>&1` or `>file`. One that ends at its operator has its file in the next word. */
+const REDIRECTION = /^(?:\d+|&)?[<>]/
+const OPEN_REDIRECTION = /^(?:\d+|&)?[<>]+&?$/
+
+function positionals(words: readonly string[]): readonly string[] {
+  const found: string[] = []
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i] ?? ''
+    if (GH_VALUES.has(word) || OPEN_REDIRECTION.test(word)) i += 1
+    else if (!word.startsWith('-') && !REDIRECTION.test(word)) found.push(word)
+  }
+  return found
+}
 
 /** The pull request a `gh pr` command names. A bare number needs `--repo`, or the branch checked out here. */
 function namedPullRequest(words: readonly string[], on: string | null): string | null {

@@ -80,7 +80,7 @@ it('loads the project hash, keeps the galaxy across tabs and refreshes totals on
   expect(screen.getByTestId('topbar-breadcrumb').textContent).toContain('web-app')
   expect(screen.getAllByTestId('stat-cell').map((cell) => cell.dataset['label'])).toEqual(['EST.', 'RUNS', 'WALL', 'ACTIVE', 'TOKENS'])
   expect(screen.getByLabelText('Project details').textContent).not.toMatch(/plan/i)
-  expect(screen.getByText('Compare periods').closest('button')?.disabled).toBe(true)
+  expect(screen.getByText('Compare periods').closest('button')?.disabled).toBe(false)
   screen.getByText('claude-opus-5 1')
   screen.getByText('Read 75%')
   screen.getByText('Web 25%')
