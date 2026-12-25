@@ -45,7 +45,8 @@ export const WSL_IDLE_SECS = 60
  * git for each `cwd`, run where that path makes sense: a POSIX `cwd` came from a WSL
  * source's logs and runs inside that distro; any other runs on Windows. When a source has
  * no host, the first WSL source folder names the distro. With no WSL source folder there is
- * nowhere to ask about a POSIX `cwd`, which is an answer; a distro that is not running is a failure.
+ * nowhere to ask about a POSIX `cwd`, and a distro that is not running cannot be asked: both
+ * answer `false`, never `null`.
  */
 export class RoutedScanHost {
   #wsl: Promise<readonly WslSource[]> | null = null
@@ -66,11 +67,11 @@ export class RoutedScanHost {
     return found
   }
 
-  /** The host to ask about POSIX folders; null when no source is in WSL, false when its distro gave no answer. */
-  async #wslHost(): Promise<SourceHost | null | false> {
+  /** The host to ask about POSIX folders; false when no source is in WSL or its distro gave no answer. */
+  async #wslHost(): Promise<SourceHost | false> {
     // With no distros given, only a Windows root still has a host.
     const roots = this.roots().map((root) => absPath(root)).filter((root) => hostOfRoot(root, [])?.kind !== 'windows')
-    if (roots.length === 0) return null
+    if (roots.length === 0) return false
     this.#wsl ??= wslSources(this.invoke)
     const distros = await this.#wsl.catch((): readonly WslSource[] => [])
     for (const root of roots) {
@@ -83,12 +84,12 @@ export class RoutedScanHost {
   }
 
   async gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly GitAnswer[]> {
-    const wsl = cwds.some(isPosix) ? await this.#wslHost() : null
+    const wsl = cwds.some(isPosix) ? await this.#wslHost() : false
     const ask = (host: SourceHost, cwd: AbsPath): Promise<GitAnswer> => this.#hostFor(host).gitCommonDir(cwd).catch(() => false as const)
     return Promise.all(
       cwds.map((cwd) => {
         if (!isPosix(cwd)) return ask({ kind: 'windows' }, cwd)
-        return wsl === null || wsl === false ? Promise.resolve(wsl) : ask(wsl, cwd)
+        return wsl === false ? Promise.resolve(wsl) : ask(wsl, cwd)
       }),
     )
   }

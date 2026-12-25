@@ -1334,6 +1334,20 @@ describe('the source calls', () => {
     },
   )
 
+  it('gives no answer for a Linux folder until a WSL source gives somewhere to ask', async () => {
+    const roots = ['C:\\Users\\ada\\logs']
+    const host = new RoutedScanHost(() => roots, (command, args) => {
+      if (command === 'wsl_sources') return Promise.resolve([{ kind: 'wsl', distro: 'Test', home: '/home/ada', isDefault: true, running: true, roots: [] }])
+      const cwds = args?.['cwds']
+      if (command !== 'git_common_dirs' || !Array.isArray(cwds)) return Promise.reject(new Error('unexpected command'))
+      return Promise.resolve({ dirs: cwds.map((cwd: unknown) => `${String(cwd)}/.git`), elapsedMs: 1 })
+    })
+    const cwd = absPath('/home/ada/alpha')
+    expect(await host.gitCommonDirs([cwd])).toEqual([false])
+    roots.push('\\\\wsl.localhost\\Test\\home\\ada\\.claude\\projects')
+    expect(await host.gitCommonDirs([cwd])).toEqual(['/home/ada/alpha/.git'])
+  })
+
   it.each(['machine_name', 'wsl_sources'])('propagates a rejected %s request through the Tauri adapter', async (failed) => {
     const host = tauriServices((command) => command === failed
       ? Promise.reject(new Error('discovery unavailable'))
