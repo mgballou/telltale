@@ -457,6 +457,24 @@ describe('the Sources screen', () => {
     expect(within(rowOf(DANA_CLAUDE)).getByTestId('source-label').textContent).toBe('dana-mbp✎')
   })
 
+  it('presses the focused control on Enter while a row is selected', async () => {
+    const s = await mount([DANA_CLAUDE, DANA_CODEX])
+    const user = userEvent.setup()
+    screen.getByRole('grid').focus()
+    await user.keyboard('{ArrowDown}')
+    expect(rowOf(DANA_CLAUDE).getAttribute('aria-selected')).toBe('true')
+    within(rowOf(DANA_CODEX)).getByRole('button', { name: `Rescan ${DANA_CODEX.rootPath}` }).focus()
+    await user.keyboard('{Enter}')
+    await flush()
+    expect(s.calls).toEqual([{ name: 'rescanSources', params: { sourceIds: [DANA_CODEX.id], mode: 'incremental' } }])
+    within(rowOf(DANA_CODEX)).getByRole('button', { name: `Remove ${DANA_CODEX.rootPath}` }).focus()
+    await user.keyboard('{Enter}')
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }))
+    within(rowOf(DANA_CODEX)).getByRole('button', { name: `Edit label for ${DANA_CODEX.rootPath}` }).focus()
+    await user.keyboard('{Enter}')
+    expect(within(rowOf(DANA_CODEX)).getByRole('textbox', { name: 'Label' })).toBe(document.activeElement)
+  })
+
   it('rescans one row, and removes one only through the confirm dialog', async () => {
     const s = await mount([DANA_CLAUDE, DANA_CODEX])
     await userEvent.click(within(rowOf(DANA_CODEX)).getByRole('button', { name: `Rescan ${DANA_CODEX.rootPath}` }))
