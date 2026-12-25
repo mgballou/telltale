@@ -35,6 +35,8 @@ export interface FieldGalaxy extends Omit<ProjectGalaxy, 'runs'> {
 
 /** The galaxies a field shows, such as an `IndexView`. */
 export interface FieldView {
+  /** Concrete canvas colors for families that share a swatch in Compare. */
+  readonly modelColors?: ReadonlyMap<string, string>
   readonly projectGalaxies: readonly FieldGalaxy[]
 }
 

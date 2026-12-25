@@ -1,10 +1,11 @@
 import { instant, projectId } from 'agent-logs'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { ComparePicker } from '../compare/compare-picker'
 import { CompareTable } from '../compare/compare-table'
 import { dateLabel, paired, trailing } from '../compare/dates'
 import { MixPanel } from '../compare/mix-panel'
+import { compareModelColors } from '../compare/model-colors'
 import { PeriodGalaxiesRow } from '../compare/period-galaxies'
 import type { CompareView, ReaderClient, SourcesView } from '../reader/api'
 import type { Navigate, Route } from './index'
@@ -65,6 +66,7 @@ export function CompareScreen({ client, route, navigate, onProject }: ComparePro
     }
   }, [client, scope, periods, onProject])
 
+  const modelColors = useMemo(() => compareModelColors(view), [view])
   const name = view?.scopeProject?.name ?? (scope === 'all' ? 'All projects' : 'Project')
   const showYear = new Date(periods.periodA.start).getFullYear() !== new Date(periods.periodB.start).getFullYear()
   const a = dateLabel(periods.periodA, showYear)
@@ -78,11 +80,11 @@ export function CompareScreen({ client, route, navigate, onProject }: ComparePro
           emptyA={view?.summaryA.runCount === 0} emptyB={view?.summaryB.runCount === 0}
           onPeriodsChange={(next) => { navigate({ ...route, periods: next }) }} />
       </div>
-      {problem === null && <PeriodGalaxiesRow labels={[a, b]} focused={scope !== 'all'} view={view} />}
+      {problem === null && <PeriodGalaxiesRow labels={[a, b]} focused={scope !== 'all'} view={view} modelColors={modelColors} />}
       <CompareTable labels={[a, b]} view={view} error={problem} />
       {problem === null && (
         <>
-          <MixPanel kind="model" labels={[a, b]} view={view} />
+          <MixPanel kind="model" labels={[a, b]} view={view} modelColors={modelColors} />
           <MixPanel kind="tool" labels={[a, b]} view={view} />
         </>
       )}

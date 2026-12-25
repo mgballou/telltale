@@ -4,23 +4,16 @@
 import { TOOL_CATEGORIES } from 'agent-logs'
 import { useId } from 'react'
 
-import { swatchColorOf } from '@/components/legend-rail'
 import { StackedBar } from '@/components/stacked-bar'
 import type { StackedBarSegment } from '@/components/stacked-bar'
 
 import type { CompareView, ModelShare, ToolShare } from '../reader/api'
-
-/** Every model family of the two periods, most runs across both first. */
-export function familiesOf({ modelMixA, modelMixB }: Pick<CompareView, 'modelMixA' | 'modelMixB'>): string[] {
-  const runs = new Map<string, number>()
-  for (const { family, runCount } of [...modelMixA, ...modelMixB]) runs.set(family, (runs.get(family) ?? 0) + runCount)
-  return [...runs].sort(([a, m], [b, n]) => n - m || (a < b ? -1 : 1)).map(([family]) => family)
-}
+import { compareColorOf, familiesOf } from './model-colors'
 
 // The share alone: the key names the colors, and a long model name would cut the figure short.
-const modelSegments = (mix: readonly ModelShare[], families: readonly string[]): StackedBarSegment[] =>
+const modelSegments = (mix: readonly ModelShare[], families: readonly string[], modelColors: ReadonlyMap<string, string>): StackedBarSegment[] =>
   families.flatMap((family) => mix.filter((m) => m.family === family)).map(({ family, runCount, sharePercent }) => ({
-    id: family, value: runCount, sharePercent, label: `${String(sharePercent)}%`, color: swatchColorOf(family),
+    id: family, value: runCount, sharePercent, label: `${String(sharePercent)}%`, color: compareColorOf(family, modelColors),
   }))
 
 const toolSegments = (mix: readonly ToolShare[]): StackedBarSegment[] =>
@@ -29,17 +22,22 @@ const toolSegments = (mix: readonly ToolShare[]): StackedBarSegment[] =>
   }))
 
 export interface MixPanelProps {
-  readonly kind: 'model' | 'tool'
   readonly labels: readonly [string, string]
   /** Null while the comparison loads. */
   readonly view: CompareView | null
 }
 
-export function MixPanel({ kind, labels, view }: MixPanelProps) {
+type PanelProps = MixPanelProps & (
+  | { readonly kind: 'model'; readonly modelColors: ReadonlyMap<string, string> }
+  | { readonly kind: 'tool' }
+)
+
+export function MixPanel(props: PanelProps) {
+  const { kind, labels, view } = props
   const titleId = useId()
   const families = view === null ? [] : familiesOf(view)
   const [a, b] = view === null ? [[], []]
-    : kind === 'model' ? [modelSegments(view.modelMixA, families), modelSegments(view.modelMixB, families)]
+    : kind === 'model' ? [modelSegments(view.modelMixA, families, props.modelColors), modelSegments(view.modelMixB, families, props.modelColors)]
       : [toolSegments(view.toolMixA), toolSegments(view.toolMixB)]
   const bar = { loading: view === null, emptyMessage: kind === 'model' ? 'No runs in this period' : 'No steps recorded' }
   return (

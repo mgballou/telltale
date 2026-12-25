@@ -8,14 +8,13 @@
 import { galaxyRadius } from 'agent-logs'
 import { useMemo } from 'react'
 
-import { swatchColorOf } from '@/components/legend-rail'
 import { ColorLegend } from '@/components/primitives/color-legend'
 
 import { GalaxyField } from '../galaxy/galaxy-field'
 import type { FieldView, GalaxyRow } from '../galaxy/layout'
 import { useRunTooltip } from '../galaxy/run-tooltip'
 import type { CompareRow, CompareView } from '../reader/api'
-import { familiesOf } from './mix-panel'
+import { compareColorOf, familiesOf } from './model-colors'
 
 /** A period's row has no tokens-missing flag; without usage, its cost carries the reason. */
 function rowOf(run: CompareRow): GalaxyRow {
@@ -24,9 +23,10 @@ function rowOf(run: CompareRow): GalaxyRow {
     ? { ...run, unmeasuredTokens: { kind: 'unmeasured', why: costEstimate.why } } : run
 }
 
-function fieldOf(view: CompareView, runs: readonly CompareRow[]): FieldView {
+function fieldOf(view: CompareView, runs: readonly CompareRow[], modelColors: ReadonlyMap<string, string>): FieldView {
   const busier = Math.max(1, view.summaryA.runCount, view.summaryB.runCount)
   return {
+    modelColors,
     projectGalaxies: view.projects.map((project) => {
       const own = runs.filter((run) => run.projectId === project.id).map((run) => ({ row: rowOf(run), visible: true }))
       return {
@@ -69,11 +69,12 @@ export interface PeriodGalaxiesRowProps {
   /** One project, not all of them. */
   readonly focused: boolean
   readonly view: CompareView | null
+  readonly modelColors: ReadonlyMap<string, string>
 }
 
-export function PeriodGalaxiesRow({ labels: [a, b], focused, view }: PeriodGalaxiesRowProps) {
-  const [fieldA, fieldB] = useMemo(() => view === null ? [null, null] : [fieldOf(view, view.periodARuns), fieldOf(view, view.periodBRuns)], [view])
-  const legend = view === null ? [] : familiesOf(view).map((family) => ({ id: family, label: family, color: swatchColorOf(family) }))
+export function PeriodGalaxiesRow({ labels: [a, b], focused, view, modelColors }: PeriodGalaxiesRowProps) {
+  const [fieldA, fieldB] = useMemo(() => view === null ? [null, null] : [fieldOf(view, view.periodARuns, modelColors), fieldOf(view, view.periodBRuns, modelColors)], [view, modelColors])
+  const legend = view === null ? [] : familiesOf(view).map((family) => ({ id: family, label: family, color: compareColorOf(family, modelColors) }))
   return (
     <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-3">
       <PeriodCard label={a} focused={focused} field={fieldA} runCount={view?.summaryA.runCount ?? null} />

@@ -214,6 +214,7 @@ export class GalaxyScene {
   private readonly surface: CanvasSurface
   private readonly buckets = new ArcBuckets()
   private readonly grid = new HitGrid<GalaxyDot>()
+  private modelColors: FieldView['modelColors']
   private readonly colorOfFamily = new Map<string, string>()
   private readonly labelWidths = new Map<string, number>()
   private layout: GalaxyLayout = { hulls: [], dots: [], bounds: null }
@@ -310,6 +311,7 @@ export class GalaxyScene {
    */
   setView(view: FieldView | null, meta: ViewMeta | null, refit: boolean): void {
     const nowMs = performance.now()
+    this.modelColors = view?.modelColors
     this.galaxies = view?.projectGalaxies ?? []
     this.layout = layoutGalaxies(this.galaxies)
     const fades = new Map<string, FadeState>()
@@ -645,7 +647,7 @@ export class GalaxyScene {
       if (x < -r || y < -r || x > width + r || y > height + r) continue
       const alpha = this.fadeOf(dot)
       const bright = brightnessOf(dot.ageNorm)
-      this.buckets.add(this.colorOf(dot.family), bright * alpha * keep, x, y, r)
+      this.buckets.add(this.modelColors?.get(dot.family) ?? this.colorOf(dot.family), bright * alpha * keep, x, y, r)
       const ghost = alphaStepIndex(bright * 0.35 * (1 - alpha) * keep)
       if (ghost > 0) this.buckets.add(palette.dimDot, Math.max(ghost / 6, 0.5), x, y, r)
       if (t > 0) this.buckets.add(matched ? palette.focus : palette.dimDot, t, x, y, r)

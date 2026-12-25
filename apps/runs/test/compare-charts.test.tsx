@@ -22,13 +22,25 @@ const W = 300
 const H = 260
 const day = (d: number, h = 0): number => new Date(2026, 10, d, h).getTime()
 
+const fills = new WeakMap<HTMLCanvasElement, Set<string>>()
+const AMBER = '#e5a13c'
+
 beforeEach(() => {
+  document.documentElement.style.setProperty('--rx-model-luna', AMBER)
   vi.useFakeTimers({ toFake: ['Date'], now: day(21, 12) })
   const noDraw = (): undefined => undefined
-  const context = new Proxy<Record<string, unknown>>({ measureText: (text: string) => ({ width: text.length * 7 }) }, {
-    get: (target, name) => target[String(name)] ?? noDraw,
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (this: HTMLCanvasElement) {
+    const colors = new Set<string>()
+    fills.set(this, colors)
+    const drawing = {
+      fillStyle: '',
+      fill() { colors.add(drawing.fillStyle) },
+      measureText: (text: string) => ({ width: text.length * 7 }),
+    }
+    return new Proxy<Record<string, unknown>>(drawing, {
+      get: (target, name) => target[String(name)] ?? noDraw,
+    }) as unknown as CanvasRenderingContext2D
   })
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D)
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(W)
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(H)
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, W, H))
@@ -41,6 +53,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  document.documentElement.style.removeProperty('--rx-model-luna')
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -229,6 +242,30 @@ describe('the period galaxies', () => {
     })
     return event.defaultPrevented
   }
+
+  it.each([SCOPED, '#/compare'])('shows a complete switch between models sharing amber on %s', async (hash) => {
+    const models = ['gpt-5.1', 'gpt-5.2']
+    mount(models.map((primaryModel, i) => entry(day(9 + 7 * i), { primaryModel })), hash)
+    const cards = await Promise.all([card('Nov 8 – 14 · 1 run'), card('Nov 15 – 21 · 1 run')])
+    await Promise.all(cards.map((el) => drawnDots(el, 1)))
+    const key = within(screen.getByRole('list', { name: 'Models' }))
+    const mix = within(screen.getByRole('region', { name: 'MODEL MIX' }))
+    const keyColors = models.map((model) => key.getByText(model).closest('li')
+      ?.querySelector<HTMLElement>('span')?.style.backgroundColor)
+    const barColors = models.map((model) => mix.getByRole('listitem', { name: `${model}: 100%` }).style.backgroundColor)
+    const canvasColors = cards.map((el) => {
+      const canvas = canvasOf(el) as HTMLCanvasElement
+      const colors = [...(fills.get(canvas) ?? [])]
+      return colors.map((color) => {
+        const sample = document.createElement('span')
+        sample.style.backgroundColor = color === AMBER ? 'var(--rx-model-luna)' : color
+        return sample.style.backgroundColor
+      })
+    })
+    expect(new Set(barColors).size, 'the two 100% bars need different colors').toBe(2)
+    expect(keyColors).toEqual(barColors)
+    for (const [i, colors] of canvasColors.entries()) expect(colors).toContain(barColors[i])
+  })
 
   it('draws each period on one scale, with one key for the models of both', async () => {
     mount([...moved(), entry(day(12, 9), LUNA), entry(day(12, 10), LUNA)])
