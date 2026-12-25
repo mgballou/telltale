@@ -780,3 +780,8 @@ describe('the storage panel when a preview goes stale', () => {
     expect(screen.queryByTestId('storage-preview')).toBeNull()
   })
 })
+
+it('calls the app by its name under the heading', async () => {
+  await mount([])
+  expect(screen.getByText(/reads session logs where they live/).textContent).toContain(`${APP_NAME} reads session logs`)
+})

@@ -18,6 +18,8 @@ export interface Job {
   readonly playwrightDir: string
   /** The check's own options, from after its name on the command line. */
   readonly checkArgs?: readonly string[]
+  /** The Windows session the app starts in, for failure messages. */
+  readonly session?: number
 }
 
 export type DriverEvent =
