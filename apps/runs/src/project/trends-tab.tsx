@@ -5,7 +5,8 @@
 // The line above the charts reads the crosshair's bucket, and its runs go to the galaxy to be
 // ringed. The pointer previews a bucket. A click or an arrow key picks one, and it stays picked
 // while a chart has the focus, whatever the pointer crosses, so the person can go and look at the
-// ringed dots. Another click or arrow key moves it; leaving the charts lets it go.
+// ringed dots. Another click or arrow key moves it. Leaving the charts, or losing them to a
+// failed request, lets it go.
 
 import type { Instant } from 'agent-logs'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -96,6 +97,9 @@ export function TrendsTab({ client, scope, onBucketRuns }: TrendsTabProps) {
       if (signal.aborted) return
       setFailed(reply.ok ? null : { asked, why: reply.error.kind })
       if (reply.ok) setShown({ asked, trends: reply.value })
+      // The error takes the charts away, and the focus and the pointer with them. React reports no
+      // blur or pointer leave for that, so the bucket has to go here or it returns with the charts.
+      else setPicked(null)
     })
     return () => {
       pending.abort()
@@ -152,7 +156,7 @@ export function TrendsTab({ client, scope, onBucketRuns }: TrendsTabProps) {
       </div>
       <p role="status" aria-live="polite" data-testid="trend-readout" className="m-0 min-h-[31px] rounded-sm border border-rx-border bg-rx-panel px-2 py-1.5 font-mono text-data text-rx-fg">
         {bucket === undefined || trends === null ? (
-          <span className="text-rx-dim">Hover a {granularity} or use ←/→</span>
+          <span className="text-rx-dim">Hover a {granularity}, click to keep it, or use ←/→</span>
         ) : (
           readoutOf(bucket, granularity, timeZone, spansYears(trends.buckets, timeZone))
         )}
