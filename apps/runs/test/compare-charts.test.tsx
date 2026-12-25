@@ -94,9 +94,11 @@ describe('the mix bars', () => {
     mount(moved())
     await screen.findByRole('region', { name: 'MODEL MIX' })
     expect(bars('MODEL MIX')).toEqual([
-      ['claude-opus-5 75%', 'gpt-6-luna 25%'],
-      ['claude-opus-5 25%', 'gpt-6-luna 75%'],
+      ['75%', '25%'],
+      ['25%', '75%'],
     ])
+    const names = screen.getAllByRole('listitem', { name: /^(claude|gpt)-/ }).map((segment) => segment.getAttribute('aria-label'))
+    expect(names).toEqual(['claude-opus-5: 75%', 'gpt-6-luna: 25%', 'claude-opus-5: 25%', 'gpt-6-luna: 75%'])
     const panel = within(screen.getByRole('region', { name: 'MODEL MIX' }))
     expect(panel.getByRole('region', { name: 'Nov 8 – 14' })).toBeTruthy()
     expect(panel.getByRole('region', { name: 'Nov 15 – 21' })).toBeTruthy()

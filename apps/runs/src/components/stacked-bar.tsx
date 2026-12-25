@@ -41,7 +41,7 @@ export function StackedBar({ title, rowLabel, segments, heightPx = 24, loading =
     <section aria-label={title ?? rowLabel} className="font-mono text-data text-rx-dim">
       {title && <h2 className="mb-2 text-micro">{title}</h2>}
       <div className="flex items-center" style={{ height: heightPx }}>
-        {rowLabel && <span className="w-[92px] shrink-0 pr-1 text-micro leading-tight">{rowLabel}</span>}
+        {rowLabel && <span className="w-[92px] shrink-0 pr-1 text-micro leading-tight text-balance">{rowLabel}</span>}
         {loading ? (
           <div aria-busy="true" className="h-full flex-1 rounded-[4px] bg-[#1F2530]" />
         ) : segments.length === 0 ? (

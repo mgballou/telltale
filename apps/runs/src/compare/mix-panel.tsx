@@ -17,9 +17,10 @@ export function familiesOf({ modelMixA, modelMixB }: Pick<CompareView, 'modelMix
   return [...runs].sort(([a, m], [b, n]) => n - m || (a < b ? -1 : 1)).map(([family]) => family)
 }
 
+// The share alone: the key names the colors, and a long model name would cut the figure short.
 const modelSegments = (mix: readonly ModelShare[], families: readonly string[]): StackedBarSegment[] =>
   families.flatMap((family) => mix.filter((m) => m.family === family)).map(({ family, runCount, sharePercent }) => ({
-    id: family, value: runCount, sharePercent, label: `${family} ${String(sharePercent)}%`, color: swatchColorOf(family),
+    id: family, value: runCount, sharePercent, label: `${String(sharePercent)}%`, color: swatchColorOf(family),
   }))
 
 const toolSegments = (mix: readonly ToolShare[]): StackedBarSegment[] =>
@@ -43,7 +44,7 @@ export function MixPanel({ kind, labels, view }: MixPanelProps) {
   const bar = { loading: view === null, emptyMessage: kind === 'model' ? 'No runs in this period' : 'No steps recorded' }
   return (
     <section aria-labelledby={titleId} className="space-y-2 rounded-md border border-rx-border bg-rx-panel p-3">
-      <h2 id={titleId} className="m-0 font-mono text-micro text-rx-dim">{kind === 'model' ? 'MODEL MIX' : 'TOOL MIX'}</h2>
+      <h2 id={titleId} className="mb-2 font-mono text-micro text-rx-dim">{kind === 'model' ? 'MODEL MIX' : 'TOOL MIX'}</h2>
       <StackedBar rowLabel={labels[0]} segments={a} {...bar} />
       <StackedBar rowLabel={labels[1]} segments={b} {...bar} />
     </section>
