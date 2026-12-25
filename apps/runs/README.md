@@ -50,7 +50,8 @@ The `Installer` workflow (`.github/workflows/installer.yml`) builds the same fil
 and keeps it as a build result. Someone starts it by hand; it publishes no release.
 
 The app's webview starts with background networking off and no proxy
-(`additionalBrowserArgs` in `tauri.conf.json`), so it asks the network for nothing. A later
+(`additionalBrowserArgs` in `tauri.conf.json`): in the `installed` check's 90 s watch the app
+asked the network for nothing. A later
 feature that calls a server from the webview would skip the PC's proxy until that changes.
 
 ## Look at the delivery screen

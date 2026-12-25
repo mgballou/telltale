@@ -290,7 +290,8 @@ def cmd_installer(_args: argparse.Namespace) -> int:
         hook = json.dumps({"build": {"beforeBuildCommand": ""}})
         started = time.time()
         bundle_t0 = time.monotonic()
-        run_step([win_node_exe(), cli, "build", "--config", hook], cwd=APP_ROOT, env=env)
+        # @tauri-apps/api is a minor version ahead of the tauri crate, which the CLI refuses.
+        run_step([win_node_exe(), cli, "build", "--ignore-version-mismatches", "--config", hook], cwd=APP_ROOT, env=env)
         bundle_s = time.monotonic() - bundle_t0
     out = to_wsl_path(rf"{target_dir}\release\bundle\nsis")
     built = [f for f in out.glob("*-setup.exe") if f.stat().st_mtime >= started - 2]
