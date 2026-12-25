@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import type { Narrowing } from '@/components/filter-bar'
+import { Button } from '@/components/primitives/button'
 
 import { ComparePicker } from '../compare/compare-picker'
 import { CompareTable } from '../compare/compare-table'
@@ -75,6 +76,16 @@ export function CompareScreen({ client, route, narrowing, filterBar, navigate, o
     }
   }, [client, scope, periods, narrowing, onProject])
 
+  useEffect(() => {
+    if (view === null) return
+    performance.clearMarks('runs:compare-page')
+    // Figures only: no run id, project, source label or filter value.
+    performance.mark('runs:compare-page', { detail: {
+      runsA: view.summaryA.runCount, runsB: view.summaryB.runCount, projects: view.projects.length,
+      hiddenSources: narrowing.hiddenSourceLabels.length, filters: narrowing.filters.length,
+    } })
+  }, [view, narrowing])
+
   const modelColors = useMemo(() => compareModelColors(view), [view])
   const name = view?.scopeProject?.name ?? (scope === 'all' ? 'All projects' : 'Project')
   const showYear = new Date(periods.periodA.start).getFullYear() !== new Date(periods.periodB.start).getFullYear()
@@ -88,6 +99,9 @@ export function CompareScreen({ client, route, narrowing, filterBar, navigate, o
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-h1 break-words">{name} · {a} vs {b}</h1>
           <div className="flex flex-wrap items-center gap-2">
+            {scope !== 'all' && (
+              <Button onClick={() => { navigate({ screen: 'compare', ...(route.periods && { periods: route.periods }) }) }}>Compare all projects</Button>
+            )}
             <ComparePicker {...periods} {...dates} loading={!view && !problem}
               emptyA={view?.summaryA.runCount === 0} emptyB={view?.summaryB.runCount === 0}
               onPeriodsChange={(next) => { navigate({ ...route, periods: next }) }} />

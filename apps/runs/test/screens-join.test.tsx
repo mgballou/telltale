@@ -154,10 +154,20 @@ it('leaves a source hidden on the Index out of Project, its trends and Compare, 
   })
   expect(last('getProjectTrends')?.hiddenSourceLabels).toEqual(['codex'])
 
-  go(`#/compare/${encodeURIComponent(projectId)}${WEEKS}`)
+  await user.click(screen.getByRole('button', { name: 'Compare periods' }))
+  expect(window.location.hash).toBe(`#/compare/${encodeURIComponent(projectId)}`)
+  go(`${window.location.hash}${WEEKS}`)
   await waitFor(() => { expect(compareRuns()).toEqual(['0', String(runs.claude)]) })
   expect(last('getCompareView')).toMatchObject({ scope: projectId, hiddenSourceLabels: ['codex'], filters: [] })
   expect(line()?.textContent).toContain('1 of 2 sources · claude')
+
+  await user.click(screen.getByRole('button', { name: 'Compare all projects' }))
+  await screen.findByRole('heading', { name: /^All projects · / })
+  expect(window.location.hash).toBe(`#/compare${WEEKS}`)
+  await waitFor(() => { expect(compareRuns()).toEqual(['0', String(runs.claude)]) })
+  expect(last('getCompareView')).toMatchObject({ scope: 'all', hiddenSourceLabels: ['codex'] })
+  expect(line()?.textContent).toContain('1 of 2 sources · claude')
+  expect(screen.queryByRole('button', { name: 'Compare all projects' })).toBeNull()
 
   await user.click(screen.getByRole('button', { name: 'Reset' }))
   await waitFor(() => { expect(compareRuns()).toEqual(['0', String(runs.all)]) })
@@ -223,4 +233,17 @@ it('shows each screen at zero, with no error, while every source is hidden', asy
   }
   await user.click(screen.getByRole('button', { name: 'Reset' }))
   await waitFor(() => { expect(compareRuns()).toEqual(['0', String(runs.all)]) })
+})
+
+it('never marks an old reply as one for the filters now in force', async () => {
+  const { user, projectId, runs } = await launch()
+  await toggle(user, 'claude')
+  await toggle(user, 'codex')
+  go(`#/compare/${encodeURIComponent(projectId)}${WEEKS}`)
+  await waitFor(() => { expect(compareRuns()).toEqual(['0', '0']) })
+  const marked = vi.spyOn(performance, 'mark')
+  await user.click(screen.getByRole('button', { name: 'Reset' }))
+  await waitFor(() => { expect(compareRuns()).toEqual(['0', String(runs.all)]) })
+  const replies = marked.mock.calls.filter(([name]) => name === 'runs:compare-page').map(([, options]) => options?.detail as { runsB: number })
+  expect(replies.map((r) => r.runsB)).toEqual([runs.all])
 })

@@ -133,6 +133,9 @@ export function ProjectScreen({ client, id, range, narrowing, filterBar, navigat
             </div>
             <Drawer
               view={view}
+              onCompare={() => {
+                navigate({ screen: 'compare', projectId: id })
+              }}
               runs={{ place: runsPlace, narrowing, onHoverRun: setHoveredRunId, onOpenRun: openRun }}
               trends={{ client, scope: current?.request ?? null, onBucketRuns: setBucketRuns }}
             />
