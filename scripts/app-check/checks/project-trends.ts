@@ -3,6 +3,7 @@
 // logs, or with `--corpus` for generated runs that end today; either needs runs in the last 30 days.
 import { strict as assert } from 'node:assert'
 import { pickRange, prepare } from '../../app-check-m2/index.ts'
+import { assertNoPlanText } from '../../app-check-m2/plan-text.ts'
 import { defineCheck } from '../check-api.ts'
 import type { CheckContext } from '../check-api.ts'
 import { openProject } from './project-shell.ts'
@@ -123,7 +124,7 @@ export default defineCheck({
       await page.keyboard.press('ArrowLeft')
       const before = await text(ctx)
       assert.ok(newest.startsWith('Week of ') && before.startsWith('Week of ') && newest !== before, 'The arrow keys did not step a week')
-      assert.doesNotMatch(await page.getByLabel('Project details').innerText(), /window %|plan/i)
+      await assertNoPlanText(page.getByLabel('Project details'))
       await ctx.screenshot('project-trends-week-source')
     })
   },
