@@ -25,7 +25,8 @@ const FOLDERS = [
 ] as const
 /** The webview's own updater first runs a minute after it starts. */
 const WATCH_SECONDS = 90
-const netLog = (profile: string): string => join(profile, 'netlog.json')
+/** The space in the folder's name makes every run prove that the path reaches the webview whole. */
+const netLog = (profile: string): string => join(profile, 'net log', 'netlog.json')
 
 /** TCP connections leaving the PC, held by the app or a process it started, sampled over the watch. */
 function outsideConnections(pid: number): string[] {
@@ -64,6 +65,7 @@ export default defineCheck({
       cpSync(join(FIXTURES, folder.fixture), rootPath, { recursive: true })
       return { id: `src-installed-${folder.fixture}`, rootPath, runner: folder.runner, label: 'made-up', host: { kind: 'windows' }, addedAt: now, lastScannedAt: null }
     })
+    mkdirSync(dirname(netLog(profile)), { recursive: true })
     mkdirSync(join(profile, 'config'), { recursive: true })
     writeFileSync(join(profile, 'config', SOURCES_CONFIG), `${JSON.stringify({ format: 1, sources }, null, 2)}\n`)
   },

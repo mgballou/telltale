@@ -72,6 +72,11 @@ describe('an installed app', () => {
     expect(env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']).toBe('--remote-debugging-port=9 --x=1')
   })
 
+  it('quotes a switch value with a space in it, which would otherwise end at the space', () => {
+    const env = launchEnv(base, { profile: 'C:\\a b', port: 9, barePath: false, browserArgs: ['--log-net-log=C:\\a b\\netlog.json', '--x=1'] })
+    expect(env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']).toBe('--remote-debugging-port=9 --log-net-log="C:\\a b\\netlog.json" --x=1')
+  })
+
   it('names every address in a net log that is not the app itself, even in a log cut short', () => {
     const log = [
       '{"constants":{},"events": [',

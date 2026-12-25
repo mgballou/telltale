@@ -34,7 +34,7 @@ developer installed. The `installed` check needs both. It copies the fixture log
 scratch profile, and fails if the app lists any other folder, if one of its processes holds a
 TCP connection off the PC during a 90 s watch, or if the page or the webview's net log names an
 outside address or name lookup. The watch starts after the window is up; the net log runs from
-the start of the webview. The check does not see a lookup or UDP packet from `runs.exe` itself.
+the start of the webview, into a folder with a space in its name. The check does not see a lookup or UDP packet from `runs.exe` itself.
 
 The app must exist. Use `--build` (runs `apps/runs/scripts/win.py build`), or `pnpm --filter runs build:win`. The default is the debug build.
 

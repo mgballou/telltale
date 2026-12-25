@@ -10,6 +10,11 @@ export interface LaunchOptions {
   readonly browserArgs: readonly string[]
 }
 
+/** The webview reads the joined switches as one command line, where an unquoted value ends at its first space. */
+function quoted(arg: string): string {
+  return arg.replace(/^(--[^=]+=)(.*\s.*)$/, '$1"$2"')
+}
+
 export function launchEnv(base: Readonly<Record<string, string | undefined>>, options: LaunchOptions): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(base)) {
@@ -21,6 +26,6 @@ export function launchEnv(base: Readonly<Record<string, string | undefined>>, op
     env['PATH'] = [`${root}\\System32`, root, `${root}\\System32\\Wbem`].join(';')
   }
   env['RUNS_PROFILE'] = options.profile
-  env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = [`--remote-debugging-port=${String(options.port)}`, ...options.browserArgs].join(' ')
+  env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = [`--remote-debugging-port=${String(options.port)}`, ...options.browserArgs.map(quoted)].join(' ')
   return env
 }
