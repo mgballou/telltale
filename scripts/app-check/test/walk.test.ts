@@ -63,7 +63,7 @@ function fakePage(delivery: Delivery) {
     locator: (selector) => found(counts[selector] ?? 1),
     getByTestId: (id) => {
       if (id === 'delivery-why') return found(delivery === 'error' ? 0 : 1)
-      if (id === 'delivery-answer') return found(delivery === 'error' ? 0 : 1, delivery)
+      if (id === 'delivery-answer') return found(delivery === 'error' ? 0 : 1, `?\n${delivery}`)
       return found(id === 'sparkline' ? 5 : 1)
     },
     getByRole: (role) => role === 'alert' ? found(delivery === 'error' ? 1 : 0, REFUSED) : found(1),
@@ -156,6 +156,6 @@ describe.each(['mouse: a row opens its run', 'keys: F opens a project'])('"Did i
     const { ctx, ran, info } = fakeContext('Unknown', step)
     await walk.run(ctx)
     expect(ran).toHaveLength(1)
-    expect(info).toHaveBeenCalledWith('Did it ship?', 'Unknown')
+    expect(info).toHaveBeenCalledWith('Did it ship?', '? Unknown')
   })
 })

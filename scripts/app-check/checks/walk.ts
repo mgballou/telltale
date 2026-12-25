@@ -55,7 +55,8 @@ async function delivered(ctx: CheckContext): Promise<void> {
   const alert = screen.getByRole('alert')
   await why.or(alert).first().waitFor()
   if (await why.count() === 0) assert.fail(`"Did it ship?" did not answer: ${await alert.first().innerText()}`)
-  ctx.info('Did it ship?', (await screen.getByTestId('delivery-answer').innerText()).trim())
+  // The answer's sign and word can come back on two lines.
+  ctx.info('Did it ship?', (await screen.getByTestId('delivery-answer').innerText()).trim().replace(/\s+/g, ' '))
 }
 
 /** Frames a second with the pointer still: what this screen can show at all. */
