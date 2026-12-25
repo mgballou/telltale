@@ -15,6 +15,7 @@ import type { Browser, CDPSession, Page } from 'playwright-core'
 import { isCheck } from './check-api.ts'
 import type { CheckContext } from './check-api.ts'
 import type { DriverEvent, FrameEntry, FrameManifest, Job } from './events.ts'
+import { launchEnv } from './launch-env.ts'
 import { prepareProfile } from './profile.ts'
 
 function emit(event: DriverEvent): void {
@@ -216,11 +217,13 @@ async function main(): Promise<number> {
 
   try {
     await step('launch runs.exe', async () => {
-      const env = {
-        ...process.env,
-        RUNS_PROFILE: job.profile,
-        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${String(port)}`,
-      }
+      const env = launchEnv(process.env, {
+        profile: job.profile,
+        port,
+        barePath: job.barePath === true,
+        browserArgs: check.browserArgs?.(job.profile) ?? [],
+      })
+      if (job.barePath === true) emit({ kind: 'info', name: 'PATH given to the app', value: env['PATH'] ?? '' })
       launchedAt = Date.now()
       const child = spawn(job.exe, [], { env, stdio: 'ignore', windowsHide: false })
       app = child

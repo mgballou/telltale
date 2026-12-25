@@ -252,6 +252,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   const job: Job = {
     check,
     exe,
+    barePath: options.barePath,
     profile,
     outDir: outWin,
     recordSeconds: options.recordSeconds,

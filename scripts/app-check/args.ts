@@ -7,6 +7,8 @@ export interface Options {
   readonly build: boolean
   readonly release: boolean
   readonly exe: string | null
+  /** Launch with Windows system folders as the whole PATH. */
+  readonly barePath: boolean
   readonly profile: string | null
   readonly out: string | null
   readonly recordSeconds: number | null
@@ -31,7 +33,8 @@ Options:
   --out <dir>          Folder for screenshots and recordings (default: ~/.cache/run-explorer-lab/app-check)
   --build              Build the app first (apps/runs/scripts/win.py build)
   --release            Use the release build
-  --exe <path>         Use another runs.exe (Windows or WSL path)
+  --exe <path>         Use another runs.exe (Windows or WSL path), such as an installed one
+  --bare-path          Give the app Windows system folders as its whole PATH
   --profile <path>     Scratch profile directory (Windows or WSL path; default: Windows temp)
   --timeout <seconds>  Longest any one wait may take (default 30)
   --keep-profile       Leave the scratch profile folder in place
@@ -64,6 +67,7 @@ export function parseArgs(argv: readonly string[]): Options {
   let build = false
   let release = false
   let exe: string | null = null
+  let barePath = false
   let profile: string | null = null
   let out: string | null = null
   let recordSeconds: number | null = null
@@ -95,6 +99,9 @@ export function parseArgs(argv: readonly string[]): Options {
         break
       case '--release':
         release = true
+        break
+      case '--bare-path':
+        barePath = true
         break
       case '--keep-profile':
         keepProfile = true
@@ -130,5 +137,5 @@ export function parseArgs(argv: readonly string[]): Options {
         check = arg
     }
   }
-  return { check, list, help, build, release, exe, profile, out, recordSeconds, timeoutSeconds, keepProfile, lock, lockSeconds, checkArgs }
+  return { check, list, help, build, release, exe, barePath, profile, out, recordSeconds, timeoutSeconds, keepProfile, lock, lockSeconds, checkArgs }
 }

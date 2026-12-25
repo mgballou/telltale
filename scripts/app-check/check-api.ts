@@ -36,6 +36,8 @@ export interface Check {
   readonly flags?: readonly string[]
   /** Fills the scratch profile before the app starts, as a profile from an earlier launch would be. */
   prepare?(profile: string, args: readonly string[]): void
+  /** Extra switches for the webview, read before the app starts. */
+  browserArgs?(profile: string): readonly string[]
   run(ctx: CheckContext): Promise<void>
 }
 
