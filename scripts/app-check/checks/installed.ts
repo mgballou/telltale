@@ -17,6 +17,7 @@ import { SOURCES_CONFIG } from '../../app-check-m1/scan.ts'
 import { pickRange, settled, until } from '../../app-check-m2/index.ts'
 import { defineCheck } from '../check-api.ts'
 import { isOutside, outsideRequests } from '../netlog.ts'
+import { outsideConnections } from '../tcp-watch.ts'
 
 const FIXTURES = join(import.meta.dirname, '..', '..', '..', 'packages', 'agent-logs', 'fixtures', 'runs')
 const FOLDERS = [
@@ -27,28 +28,6 @@ const FOLDERS = [
 const WATCH_SECONDS = 90
 /** The space in the folder's name makes every run prove that the path reaches the webview whole. */
 const netLog = (profile: string): string => join(profile, 'net log', 'netlog.json')
-
-/** TCP connections leaving the PC, held by the app or a process it started, sampled over the watch. */
-function outsideConnections(pid: number): string[] {
-  const script = `
-$seen = @{}
-$end = (Get-Date).AddSeconds(${String(WATCH_SECONDS)})
-while ((Get-Date) -lt $end) {
-  $all = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId
-  $ids = @(${String(pid)})
-  do { $more = @($all | Where-Object { $ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId } | ForEach-Object { $_.ProcessId }); $ids += $more } while ($more.Count -gt 0)
-  Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object { $ids -contains $_.OwningProcess -and $_.RemoteAddress -notin '127.0.0.1','::1','0.0.0.0','::' } | ForEach-Object { $seen["$($_.RemoteAddress):$($_.RemotePort)"] = 1 }
-  Start-Sleep -Milliseconds 250
-}
-"watched $($ids.Count)"
-$seen.Keys`
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' })
-  const lines = result.stdout.split('\n').map((line) => line.trim()).filter(Boolean)
-  const watched = Number(/^watched (\d+)$/.exec(lines[0] ?? '')?.[1])
-  // The webview runs in processes of its own, so a watch of one process saw only half the app.
-  if (result.status !== 0 || !(watched > 1)) throw new Error(`Could not watch the app's processes: ${result.stderr.trim() || lines.join(' ')}`)
-  return lines.slice(1)
-}
 
 /** The program file of a running process. */
 function programPath(pid: number): string {
@@ -109,7 +88,7 @@ export default defineCheck({
       await ctx.screenshot('installed-sources')
     })
     await ctx.step('no connection leaves the PC', () => {
-      const seen = outsideConnections(ctx.pid)
+      const seen = outsideConnections(ctx.pid, WATCH_SECONDS)
       if (seen.length > 0) throw new Error(`The app's processes connected to ${seen.join(', ')}`)
       return Promise.resolve()
     })

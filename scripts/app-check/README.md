@@ -32,7 +32,7 @@ Windows Node needs `playwright-core`. The first run installs the version pinned 
 Windows system folders as its whole `PATH`, so it cannot lean on Node, Rust or anything else a
 developer installed. The `installed` check needs both. It copies the fixture logs into the
 scratch profile, and fails if the app lists any other folder, if one of its processes holds a
-TCP connection off the PC during a 90 s watch, or if the page or the webview's net log names an
+TCP connection off the PC during a 90 s watch, if a query of that watch fails, or if the page or the webview's net log names an
 outside address or name lookup. The watch starts after the window is up; the net log runs from
 the start of the webview, into a folder with a space in its name. The check does not see a lookup or UDP packet from `runs.exe` itself.
 
