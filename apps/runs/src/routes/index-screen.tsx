@@ -32,6 +32,7 @@ import { GalaxyField } from '../galaxy/galaxy-field'
 import type { SearchMatches, ViewMeta } from '../galaxy/galaxy-scene'
 import { useRunTooltip } from '../galaxy/run-tooltip'
 import type { ApiError, IndexFilter, IndexView, ReaderClient, SearchResult, TimeRangeKey } from '../reader/api'
+import type { SearchScope } from '../search/use-search'
 import { brushForRequest } from '../strip/strip-layout'
 import type { DayPick } from '../strip/strip-layout'
 import type { StripMeta, StripSearch } from '../strip/strip-scene'
@@ -49,6 +50,8 @@ interface Shown {
   readonly meta: ViewMeta
   /** The request's `asOf`: the strip's check asks `getIndexView` again with it. */
   readonly asOf?: number
+  /** The range, filters and hidden sources it was asked with. */
+  readonly scope?: SearchScope
 }
 
 export interface IndexState {
@@ -163,7 +166,7 @@ export function useIndexView(
         const scanning = scanningFromEvent ?? reply.meta.scanning
         const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning }
         setState((s) => ({
-          shown: { view: reply.value, meta, asOf },
+          shown: { view: reply.value, meta, asOf, scope: { range, filters: request.filters, hiddenSourceLabels } },
           error: keepError ? s.error : null,
           scanning,
           refreshingAfterScan: false,
@@ -231,9 +234,9 @@ export interface IndexScreenProps {
   readonly hiddenSources?: readonly string[]
   readonly onHiddenSources?: (labels: readonly string[]) => void
   readonly search?: IndexSearch | null
-  /** Each reply the screen shows, so the palette can list the newest runs without asking. */
   readonly onOpenProject?: (id: string) => void
-  readonly onView?: (view: IndexView) => void
+  /** Each reply the screen shows and what it was asked with, so the palette can list the newest runs without asking. */
+  readonly onView?: (view: IndexView, scope: SearchScope) => void
 }
 
 const NO_CHIPS: readonly FilterBarChip[] = []
@@ -282,9 +285,10 @@ export function IndexScreen({
   useEffect(() => {
     onViewRef.current = onView
   }, [onView])
+  const shown = state.shown
   useEffect(() => {
-    if (view !== null) onViewRef.current?.(view)
-  }, [view])
+    if (shown?.scope !== undefined) onViewRef.current?.(shown.view, shown.scope)
+  }, [shown])
   const fieldSearch = useMemo<SearchMatches | null>(() => (search === null ? null : { seq: search.seq, runIds: new Set(search.result.matchedRunIds) }), [search])
   const stripSearch = useMemo<StripSearch | null>(
     () => (search === null ? null : { seq: search.seq, byDay: new Map(search.result.matchedByDay.map((d) => [Number(d.date), d.count])) }),

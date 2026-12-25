@@ -29,9 +29,11 @@ import { SearchReadout } from './search-readout'
 import { SourcesReadout } from './sources-readout'
 import { chipOfFile, chipOfSuggestion, chipOfTool, filtersOf, withChip, withoutChip } from './search/filter-chips'
 import type { FilterChip } from './search/filter-chips'
-import { recentRuns } from './search/palette-items'
 import { SearchPalette } from './search/search-palette'
+import { useRecentRuns } from './search/use-recent-runs'
+import type { ScopedView } from './search/use-recent-runs'
 import { useSearch } from './search/use-search'
+import type { SearchScope } from './search/use-search'
 import { AppShell } from './shell/app-shell'
 import type { TimeRangeKey } from './shell/top-bar'
 import { useSourcesSummary } from './shell/use-sources-summary'
@@ -122,7 +124,7 @@ interface ScreenProps {
   readonly onHiddenSources: (labels: readonly string[]) => void
   readonly sourceLabels: readonly string[]
   readonly search: IndexSearch | null
-  readonly onView: (view: IndexView) => void
+  readonly onView: (view: IndexView, scope: SearchScope) => void
 }
 
 const NO_CHIPS: readonly FilterChip[] = []
@@ -223,14 +225,22 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const [chips, setChips] = useState<readonly FilterChip[]>(NO_CHIPS)
   // The source labels unchecked on the Index. With the chips, they narrow Project and Compare too.
   const [hiddenSources, setHiddenSources] = useState(NO_HIDDEN)
-  // The Index's newest reply: the empty palette lists its newest runs without asking the reader.
-  const [heldView, setHeldView] = useState<IndexView | null>(null)
+  // The Index's newest reply while it is on screen: the empty palette lists its newest runs without
+  // asking the reader. Off the Index nothing refreshes it, so it is dropped.
+  const [heldView, setHeldView] = useState<ScopedView | null>(null)
+  useEffect(() => {
+    if (route.screen !== 'index') setHeldView(null)
+  }, [route.screen])
+  const onView = useCallback((view: IndexView, scope: SearchScope) => {
+    setHeldView({ view, scope })
+  }, [])
   const zone = useMemo(timeZone, [])
   const filters = useMemo(() => filtersOf(chips), [chips])
   const searchScope = useMemo(() => ({ range, filters, hiddenSourceLabels: hiddenSources }), [range, filters, hiddenSources])
   const searched = useSearch(client, paletteOpen, query, searchScope, zone)
-  const recent = useMemo(() => recentRuns(heldView), [heldView])
+  const recent = useRecentRuns(client, paletteOpen, searchScope, zone, heldView)
   const hasQuery = query.trim() !== ''
+  const recentError = recent.error === null ? null : `Could not read the recent runs (${recent.error.kind}).`
   const { result, seq } = searched
   const indexSearch = useMemo<IndexSearch | null>(() => (paletteOpen && hasQuery && result !== null ? { seq, result } : null), [paletteOpen, hasQuery, result, seq])
 
@@ -296,15 +306,15 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         onHiddenSources={setHiddenSources}
         sourceLabels={sources.labels}
         search={indexSearch}
-        onView={setHeldView}
+        onView={onView}
       />
       <SearchPalette
         open={paletteOpen}
         query={query}
         results={result}
-        recent={recent}
-        loading={searched.loading}
-        error={searched.error === null ? null : `Search failed (${searched.error.kind}).`}
+        recent={recent.rows}
+        loading={hasQuery ? searched.loading : recent.loading}
+        error={!hasQuery ? recentError : searched.error === null ? null : `Search failed (${searched.error.kind}).`}
         onOpenChange={setPaletteOpen}
         onQueryChange={setQuery}
         onSelectRun={(row) => {

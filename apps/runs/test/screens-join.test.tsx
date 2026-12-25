@@ -65,6 +65,8 @@ async function launch() {
   let receive: (message: EventMessage | ReplyMessage) => void = () => undefined
   const asked: Asked[] = []
   let index: IndexView | undefined
+  // A test sets one of these to hold back, or refuse, each `getIndexView` reply that follows.
+  const reads = { held: false, refused: false }
   const service = new ReaderService({
     files: () => nodeFileAccess(),
     host: { gitCommonDir: () => Promise.resolve(null), agySummaries: () => Promise.resolve([]) },
@@ -94,6 +96,11 @@ async function launch() {
     send(message) {
       if (!('call' in message)) return
       asked.push({ ...(message.params as object), call: message.call })
+      if (message.call === 'getIndexView' && reads.held) return
+      if (message.call === 'getIndexView' && reads.refused) {
+        receive({ id: message.id, ok: false, error: { kind: 'internal', why: 'refused by the test' } })
+        return
+      }
       void service.handle(message.id, message.call, message.params).then((reply) => {
         if (message.call === 'getIndexView' && 'ok' in reply && reply.ok) index = reply.result as IndexView
         receive(reply)
@@ -113,6 +120,10 @@ async function launch() {
     user,
     projectId: galaxy.project.id,
     runs: { claude: bySource('claude'), codex: bySource('codex'), all: galaxy.runs.length },
+    reads,
+    /** What the reader sends when its index changed. */
+    changeIndex: () => { act(() => { receive({ event: { kind: 'index-changed', indexVersion: 99, projectIds: [], runIds: [] } }) }) },
+    count: (call: string): number => asked.filter((a) => a.call === call).length,
     last: (call: string): Asked | undefined => asked.findLast((a) => a.call === call),
   }
 }
@@ -194,9 +205,10 @@ it('carries a search filter to both screens, where it can be removed or reset', 
   await waitFor(() => { expect(last('getIndexView')?.filters).toEqual(filters) })
   go(`#/project/${encodeURIComponent(projectId)}`)
   await waitFor(() => { expect(last('getProjectView')?.filters).toEqual(filters) })
-  await waitFor(() => { expect(field().visibleExpected).toBeLessThan(runs.all) })
+  // An empty field also shows fewer runs, so wait for the galaxy itself.
+  await waitFor(() => { expect(field().expected).toBe(runs.all) })
   const visible = field().visibleExpected
-  expect(field().expected).toBe(runs.all)
+  expect(visible).toBeLessThan(runs.all)
   await statRuns(visible)
   expect(line()?.textContent).toContain('2 of 2 sources')
   within(bar()).getByText('tool: Bash')
@@ -218,7 +230,7 @@ it('shows each screen at zero, with no error, while every source is hidden', asy
   expect(line()?.textContent).toContain('0 of 2 sources · all hidden')
   // The galaxy, the model bar and the table.
   expect(screen.getAllByText('No runs match active filters')).toHaveLength(3)
-  expect(field().expected).toBe(runs.all)
+  await waitFor(() => { expect(field().expected).toBe(runs.all) })
   await user.click(screen.getByRole('tab', { name: 'Trends' }))
   expect(await screen.findAllByText('No runs in period')).toHaveLength(3)
   expect(screen.queryByRole('alert')).toBeNull()
@@ -246,4 +258,103 @@ it('never marks an old reply as one for the filters now in force', async () => {
   await waitFor(() => { expect(compareRuns()).toEqual(['0', String(runs.all)]) })
   const replies = marked.mock.calls.filter(([name]) => name === 'runs:compare-page').map(([, options]) => options?.detail as { runsB: number })
   expect(replies.map((r) => r.runsB)).toEqual([runs.all])
+})
+
+/* ------------------------------------------- the empty palette's recent runs -- */
+
+/** The runs the empty palette lists. */
+const recentIds = (): (string | undefined)[] => screen.queryAllByTestId('search-palette-item').map((o) => o.dataset['runId'])
+const openPalette = async (user: UserEvent): Promise<void> => {
+  await user.keyboard('{Control>}k{/Control}')
+  await screen.findByTestId('search-palette')
+}
+const recentCount = async (user: UserEvent, n: number): Promise<void> => {
+  await openPalette(user)
+  await waitFor(() => { expect(recentIds()).toHaveLength(n) })
+  await user.click(screen.getByRole('button', { name: 'Close search' }))
+}
+const SCREENS = [
+  ['Project', (id: string) => `#/project/${encodeURIComponent(id)}`],
+  ['Compare', (id: string) => `#/compare/${encodeURIComponent(id)}${WEEKS}`],
+] as const
+
+it.each(SCREENS)('lists every recent run again after a Reset on %s', async (name, hashOf) => {
+  const { user, projectId, runs } = await launch()
+  await recentCount(user, runs.all)
+  await toggle(user, 'claude')
+  await toggle(user, 'codex')
+  await screen.findByText(/all hidden/)
+  go(hashOf(projectId))
+  await screen.findByTestId(`screen-${name.toLowerCase()}`)
+  await screen.findByTestId('filter-bar')
+  await recentCount(user, 0)
+  await user.click(within(bar()).getByRole('button', { name: 'Reset' }))
+  await recentCount(user, runs.all)
+})
+
+it.each(SCREENS)('lists every recent run again after a chip is removed on %s', async (name, hashOf) => {
+  const { user, projectId, runs } = await launch()
+  await pickTool(user, 'Bash')
+  await waitFor(() => { expect(screen.queryByTestId('search-palette')).toBeNull() })
+  go(hashOf(projectId))
+  await screen.findByTestId(`screen-${name.toLowerCase()}`)
+  const chip = await screen.findByRole('button', { name: 'Remove tool: Bash' })
+  await openPalette(user)
+  await waitFor(() => { expect(recentIds().length).toBeGreaterThan(0) })
+  expect(recentIds().length).toBeLessThan(runs.all)
+  await user.click(screen.getByRole('button', { name: 'Close search' }))
+  await user.click(chip)
+  await recentCount(user, runs.all)
+})
+
+it('leaves a source out of the recent runs even when the Index never got its reply', async () => {
+  const { user, projectId, runs, reads } = await launch()
+  reads.held = true
+  await toggle(user, 'codex')
+  // On the Index itself, the list waits for a reply to the filters in force.
+  await openPalette(user)
+  expect(recentIds()).toEqual([])
+  await user.click(screen.getByRole('button', { name: 'Close search' }))
+  go(`#/project/${encodeURIComponent(projectId)}`)
+  await statRuns(runs.claude)
+  reads.held = false
+  await recentCount(user, runs.claude)
+})
+
+it('follows a range picked on Project', async () => {
+  const { user, projectId, runs, last } = await launch()
+  go(`#/project/${encodeURIComponent(projectId)}`)
+  await statRuns(runs.all)
+  await user.click(screen.getByRole('tab', { name: '24h' }))
+  await waitFor(() => { expect(last('getProjectView')).toMatchObject({ range: '24h' }) })
+  await openPalette(user)
+  await waitFor(() => { expect(last('getIndexView')).toMatchObject({ range: '24h', brush: null }) })
+  await waitFor(() => { expect(screen.getByTestId('search-palette').dataset['loading']).toBe('false') })
+  expect(recentIds().length).toBeLessThan(runs.all)
+})
+
+it('asks the reader for the recent runs only off the Index', async () => {
+  const { user, projectId, runs, count } = await launch()
+  const before = count('getIndexView')
+  await recentCount(user, runs.all)
+  expect(count('getIndexView')).toBe(before)
+  go(`#/project/${encodeURIComponent(projectId)}`)
+  await statRuns(runs.all)
+  await openPalette(user)
+  await waitFor(() => { expect(recentIds()).toHaveLength(runs.all) })
+  expect(count('getIndexView')).toBe(before + 1)
+})
+
+it('says so when the recent runs cannot be read, and tries again when the index changes', async () => {
+  const { user, projectId, runs, reads, changeIndex } = await launch()
+  go(`#/project/${encodeURIComponent(projectId)}`)
+  await statRuns(runs.all)
+  reads.refused = true
+  await openPalette(user)
+  expect((await screen.findByTestId('search-palette-error')).textContent).toBe('Could not read the recent runs (internal).')
+  expect(recentIds()).toEqual([])
+  reads.refused = false
+  changeIndex()
+  await waitFor(() => { expect(recentIds()).toHaveLength(runs.all) })
+  expect(screen.queryByTestId('search-palette-error')).toBeNull()
 })
