@@ -102,13 +102,14 @@ export interface RecordFormProps {
   readonly runId: string
   readonly links: readonly SavedLink[]
   readonly records: readonly SavedRecord[]
+  readonly uncounted: ReadonlySet<SavedRecord>
   readonly onLink: (link: GoalLink) => void
   readonly onRecord: (record: GoalRecord) => void
   readonly onRemoveLink: (link: SavedLink) => void
   readonly onRemoveRecord: (record: SavedRecord) => void
 }
 
-export function RecordForm({ view, runId, links, records, onLink, onRecord, onRemoveLink, onRemoveRecord }: RecordFormProps) {
+export function RecordForm({ view, runId, links, records, uncounted, onLink, onRecord, onRemoveLink, onRemoveRecord }: RecordFormProps) {
   const [text, setText] = useState('')
   const [invalid, setInvalid] = useState(false)
 
@@ -145,7 +146,7 @@ export function RecordForm({ view, runId, links, records, onLink, onRecord, onRe
         <ul aria-label="What you recorded" className="space-y-1">
           {records.map((r) => (
             <li key={JSON.stringify(r)} className="flex flex-wrap items-center gap-3 text-data text-rx-dim">
-              {savedText(r)}
+              {savedText(r)}{uncounted.has(r) ? '. Not counted: it answers another attempt than the one it would now go to.' : ''}
               <Button size="sm" ariaLabel={`Remove: ${savedText(r)}`} onClick={() => { onRemoveRecord(r) }}>Remove</Button>
             </li>
           ))}

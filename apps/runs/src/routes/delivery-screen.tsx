@@ -10,7 +10,7 @@ import { SIGN } from '../delivery/chain'
 import type { Tone } from '../delivery/chain'
 import { ChainList, TONE_CLASS } from '../delivery/chain-list'
 import { totalsText } from '../delivery/figures'
-import { isKeyed, isLocalRecord, loadSaved, recordsFor, storeSaved } from '../delivery/goal-store'
+import { answersRecorded, isKeyed, isLocalRecord, loadSaved, refOf, storeSaved } from '../delivery/goal-store'
 import type { Saved } from '../delivery/goal-store'
 import { RecordForm } from '../delivery/record-form'
 import { useDelivery } from '../delivery/use-delivery'
@@ -106,18 +106,20 @@ export function DeliveryScreen({ client, runId, onOpenRun }: DeliveryScreenProps
                 view={view}
                 runId={runId}
                 links={state.kind === 'view' ? state.links : []}
-                records={recordsFor(saved, runId, view)}
+                records={state.kind === 'view' ? state.records : []}
+                uncounted={state.kind === 'view' ? state.uncounted : new Set()}
                 onLink={(link) => { save({ ...saved, links: [...saved.links, { openedFrom: runId, link }] }) }}
                 onRecord={(record) => {
                   const records = record.kind === 'attempt' && !isKeyed(view)
                     ? saved.records.filter((r) => !isLocalRecord(r, runId))
                     : saved.records
-                  save({ ...saved, records: [...records, { openedFrom: runId, record, pullRequests: view.pullRequests, commits: view.commits }] })
+                  const last = view.attempts.at(-1)
+                  const answers = record.kind === 'attempt' || last === undefined ? null : refOf(last)
+                  save({ ...saved, records: [...records, { openedFrom: runId, record, answers, pullRequests: view.pullRequests, commits: view.commits }] })
                 }}
                 onRemoveLink={(link) => { save({ ...saved, links: saved.links.filter((l) => l !== link) }) }}
                 onRemoveRecord={(record) => {
-                  const removesLocalAttempt = record.record.kind === 'attempt' && isLocalRecord(record, runId)
-                  save({ ...saved, records: saved.records.filter((r) => r !== record && !(removesLocalAttempt && isLocalRecord(r, runId))) })
+                  save({ ...saved, records: saved.records.filter((r) => r !== record && !answersRecorded(r, record)) })
                 }}
               />
               {unsaved ? <p role="alert" className="px-4 pb-4 text-data text-bad">This window could not store that. It is lost when you leave this page.</p> : null}

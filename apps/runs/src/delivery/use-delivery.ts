@@ -7,12 +7,12 @@ import { useEffect, useState } from 'react'
 
 import type { ApiError, ReaderClient } from '../reader/api'
 import type { DeliveryView, GoalLink, GoalRecord } from '../reader/delivery-types'
-import { hasLink, isKeyed, keysAsLinks, linksNaming, recordsFor } from './goal-store'
-import type { Saved, SavedLink } from './goal-store'
+import { hasLink, isKeyed, keysAsLinks, linksNaming, misplacedIn, openersNaming, recordsFor } from './goal-store'
+import type { Saved, SavedLink, SavedRecord } from './goal-store'
 
 export type DeliveryState =
   | { readonly kind: 'loading' }
-  | { readonly kind: 'view'; readonly view: DeliveryView; readonly links: readonly SavedLink[] }
+  | { readonly kind: 'view'; readonly view: DeliveryView; readonly links: readonly SavedLink[]; readonly records: readonly SavedRecord[]; readonly uncounted: ReadonlySet<SavedRecord> }
   | { readonly kind: 'error'; readonly text: string }
 
 const LOADING: DeliveryState = { kind: 'loading' }
@@ -32,7 +32,18 @@ async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: 
   let reply = await ask(links, [])
   if (!reply.ok) return { kind: 'error', text: errorText(reply.error) }
   if (!isKeyed(reply.value) && reply.value.gaps.length === 0) {
-    const named = linksNaming(saved, runId)
+    let named = linksNaming(saved, runId)
+    const openers = named.length > 0 ? openersNaming(saved, runId) : []
+    if (openers.length > 0) {
+      // Keep only what the goal still has where the record was made: a link can be gone since.
+      const live: DeliveryView[] = []
+      for (const opener of openers) {
+        const source = await ask([{ kind: 'run', runId: runIdOf(opener) }, ...saved.links.filter((l) => l.openedFrom === opener).map((l) => l.link)], [])
+        if (source.ok) live.push(source.value)
+        else if (source.error.kind !== 'not-found') return { kind: 'error', text: errorText(source.error) }
+      }
+      named = named.filter((link) => live.some((view) => hasLink(view, link)))
+    }
     if (named.length > 0) {
       links.push(...named)
       reply = await ask(links, [])
@@ -71,8 +82,16 @@ async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: 
   }
 
   const records = recordsFor(saved, runId, reply.value)
-  if (records.length > 0) reply = await ask(links, records.map((r) => r.record))
-  return reply.ok ? { kind: 'view', view: reply.value, links: [...active] } : { kind: 'error', text: errorText(reply.error) }
+  const uncounted = new Set<SavedRecord>()
+  while (records.length > 0) {
+    const counted = records.filter((r) => !uncounted.has(r))
+    reply = await ask(links, counted.map((r) => r.record))
+    if (!reply.ok) return { kind: 'error', text: errorText(reply.error) }
+    const misplaced = misplacedIn(reply.value, counted)
+    if (misplaced === null) break
+    uncounted.add(misplaced)
+  }
+  return { kind: 'view', view: reply.value, links: [...active], records, uncounted }
 }
 
 export function useDelivery(client: ReaderClient | null, runId: string, saved: Saved): DeliveryState {
