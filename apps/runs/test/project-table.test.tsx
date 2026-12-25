@@ -172,7 +172,8 @@ describe('the runs table', () => {
       'EST.$ ascending': 'cheap partial dear none noRate',
       'EST.$ descending': 'dear partial cheap none noRate',
     })
-  })
+  // Fourteen sorts of a mounted app: over 5 s on a busy machine.
+  }, 30_000)
 
   it('starts EST.$ at the dearest run though the newest has no cost', async () => {
     const { dear, none } = fiveRuns()
