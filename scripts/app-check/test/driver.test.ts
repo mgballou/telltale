@@ -85,6 +85,48 @@ describe('a stand-in app that exits at once', () => {
     expect(run.status).toBe(1)
     expect(run.events.at(-1)).toEqual({ kind: 'done', ok: false })
   }, 60_000)
+
+  it('gives the exit code when a step fails on the closed window first', () => {
+    // The page rejects as the window closes, and the app exits 0.3 s later.
+    const closed = "() => new Promise((_, reject) => { setTimeout(() => reject(new Error('Target page, context or browser has been closed')), 300) })"
+    const page = `const page = { setDefaultTimeout() {}, getByTestId: () => ({ textContent: ${closed} }), screenshot: async () => { throw new Error('closed') } }`
+    const app = fakeApp(`while [ ! -e "${join(root, 'attached')}" ]; do sleep 0.05; done\nsleep 0.6\nexit 7`)
+    const run = drive(app, `${page}; require('node:fs').writeFileSync('${join(root, 'attached')}', ''); return { contexts: () => [{ pages: () => [page] }], close: async () => {} }`)
+    expect(failure(run.events).error).toBe('Target page, context or browser has been closed')
+    expect(run.events).toContainEqual({ kind: 'info', name: 'app', value: 'runs.exe exited with code 7 before the check finished' })
+    expect(run.events.at(-1)).toEqual({ kind: 'done', ok: false })
+  }, 60_000)
+
+  it('ends without waiting for a timer the check still holds', () => {
+    const run = drive(fakeApp('exit 7'), "setTimeout(() => {}, 20_000); throw new Error('connect ECONNREFUSED')")
+    expect(run.status).toBe(1)
+    expect(run.events.at(-1)).toEqual({ kind: 'done', ok: false })
+    expect(run.ms).toBeLessThan(10_000)
+  }, 60_000)
+})
+
+describe('stopping the app on Windows', () => {
+  const platform = process.platform
+  const path = process.env['PATH']
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', { value: platform })
+    process.env['PATH'] = path
+  })
+
+  it('kills a running app by pid, and never the pid of one that has exited', async () => {
+    const killed = join(root, 'killed')
+    const taskkill = join(root, 'taskkill.exe')
+    writeFileSync(taskkill, `#!/bin/sh\necho "$2" >> "${killed}"\nkill -9 "$2"\n`)
+    chmodSync(taskkill, 0o755)
+    process.env['PATH'] = `${root}:${path ?? ''}`
+    const app = startApp(fakeApp('exec sleep 30'), process.env, join(root, 'stderr.log'))
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    app.kill()
+    expect(readFileSync(killed, 'utf8')).toBe(`${String(app.pid)}\n`)
+    await expect(app.exited).rejects.toThrow('signal SIGKILL')
+    app.kill()
+    expect(readFileSync(killed, 'utf8')).toBe(`${String(app.pid)}\n`)
+  })
 })
 
 describe('an app that goes while it is being recorded', () => {

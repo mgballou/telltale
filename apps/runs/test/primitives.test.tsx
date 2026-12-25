@@ -5,7 +5,7 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -18,6 +18,7 @@ import { Modal } from '../src/components/primitives/modal'
 import { Tabs, type TabItem } from '../src/components/primitives/tabs'
 import { Gallery } from '../src/routes/gallery'
 import { expectedTabOrder } from '../src/routes/gallery-ids'
+import { TypeSheet } from '../src/routes/type-sheet'
 
 const APP = resolve(import.meta.dirname, '..')
 const PRIMITIVES = resolve(APP, 'src/components/primitives')
@@ -370,5 +371,23 @@ describe('gallery', () => {
     }
     expect(seen).toEqual(expected)
     // It tabs through the whole gallery, about 1.9 s alone and over 5 s when the machine is busy.
+  }, 20_000)
+})
+
+describe('sample text', () => {
+  it('calls the app Telltale in both gallery dialogs and on the type sheet', async () => {
+    const user = userEvent.setup()
+    const gallery = render(<Gallery />)
+    const cell = (id: string) => within(gallery.container.querySelector<HTMLElement>(`[data-gallery-id="${id}"]`) ?? document.body)
+    await user.click(cell('modal-open-add').getByRole('button'))
+    expect(screen.getByRole('dialog').textContent).toContain('Telltale reads session logs where they live.')
+    await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }))
+    await user.click(cell('modal-open-remove').getByRole('button'))
+    expect(screen.getByRole('dialog').textContent).toContain('Telltale stops reading ')
+    gallery.unmount()
+
+    render(<TypeSheet />)
+    expect(screen.getByTestId('ts-sample-text-brand-sans').textContent).toBe('Telltale')
+    expect(screen.getByTestId('ts-sample-text-body-sans').textContent).toBe('Telltale reads session logs where they live.')
   }, 20_000)
 })

@@ -17,6 +17,7 @@ import { Button } from '@/components/primitives/button'
 import { Input } from '@/components/primitives/input'
 import { Modal } from '@/components/primitives/modal'
 import { Table, type TableColumn } from '@/components/table/table'
+import { APP_NAME } from '../app-name'
 
 export interface SourcesTableProps {
   readonly sources: readonly Source[];
@@ -396,7 +397,7 @@ export function SourcesTable({
             </p>
             <p className="break-all">{removing.rootPath}</p>
             <p>
-              Runs forgets the {plural(removing.fileCount, 'file', 'files')} it read here. The folder and its logs stay as they are.
+              {APP_NAME} forgets the {plural(removing.fileCount, 'file', 'files')} it read here. The folder and its logs stay as they are.
             </p>
           </div>
         )}
