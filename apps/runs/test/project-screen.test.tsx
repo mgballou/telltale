@@ -80,7 +80,6 @@ it('loads the project hash, keeps the galaxy across tabs and refreshes totals on
   expect(screen.getByTestId('topbar-breadcrumb').textContent).toContain('web-app')
   expect(screen.getAllByTestId('stat-cell').map((cell) => cell.dataset['label'])).toEqual(['EST.', 'RUNS', 'WALL', 'ACTIVE', 'TOKENS'])
   expect(screen.getByLabelText('Project details').textContent).not.toMatch(/plan/i)
-  expect(screen.getByText('Compare periods').closest('button')?.disabled).toBe(true)
   screen.getByText('claude-opus-5 1')
   screen.getByText('Read 75%')
   screen.getByText('Web 25%')
@@ -100,6 +99,14 @@ it('loads the project hash, keeps the galaxy across tabs and refreshes totals on
   expect(screen.getByTestId('stat-strip').textContent).toContain('Est. —')
   screen.getByLabelText('EST.: Est. — (unmeasured)')
   screen.getByLabelText('TOKENS: — (unmeasured)')
+})
+
+it('opens this project\u2019s period comparison from the drawer', async () => {
+  const user = userEvent.setup()
+  openProject([entry(Date.now())])
+  await screen.findByText('$1.00')
+  await user.click(screen.getByRole('button', { name: 'Compare periods' }))
+  expect(window.location.hash).toBe(`#/compare/${encodeURIComponent(WEB)}`)
 })
 
 it('shows the priced part and how many runs are unpriced', async () => {

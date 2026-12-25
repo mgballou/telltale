@@ -125,6 +125,9 @@ export function ProjectScreen({ client, id, range, navigate, onProject, runsPlac
             view={view}
             runs={{ place: runsPlace, onHoverRun: setHoveredRunId, onOpenRun: openRun }}
             trends={{ client, scope: current?.request ?? null, onBucketRuns: setBucketRuns }}
+            onCompare={() => {
+              navigate({ screen: 'compare', projectId: id })
+            }}
           />
           {tooltip}
         </>

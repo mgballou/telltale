@@ -60,7 +60,7 @@ export default defineCheck({
     })
     await ctx.step('F opens Project and Escape returns', async () => {
       await openProject(ctx, 'F')
-      assert.ok(await page.getByText('Compare periods', { exact: true }).isDisabled())
+      assert.ok(await page.getByRole('button', { name: 'Compare periods' }).isEnabled())
       const initial = await camera()
       const canvas = await canvasBox(ctx)
       await page.mouse.move(canvas.left + canvas.width / 2, canvas.top + canvas.height / 2)
