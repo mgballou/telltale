@@ -15,7 +15,8 @@ function start(name: string, script: string) {
   return result
 }
 
-const shell = SHELLS.find((name) => start(name, 'exit 0').status === 0)
+// Skip only where there is no PowerShell at all. One that is there and fails to start fails the test.
+const shell = SHELLS.find((name) => start(name, 'exit 0').error === undefined)
 
 const PROCESSES = 'function Get-CimInstance { [pscustomobject]@{ ProcessId = 101; ParentProcessId = 100 } }'
 const connections = (body: string): string => `function Get-NetTCPConnection { [CmdletBinding()] param() ${body} }`
