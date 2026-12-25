@@ -68,7 +68,7 @@ interface Content {
 
 const CONTENT: Readonly<Record<RiverShape, Content>> = {
   'river-short': {
-    files: ['src/invoices/pdf-render.ts', 'src/invoices/pdf-render.test.ts', 'src/invoices/line-tax.ts', 'fixtures/invoice-eu.json', 'docs/invoices.md'],
+    files: ['src/invoices/pdf-render.ts', 'src/invoices/pdf-render.test.ts', 'src/invoices/line-tax.ts', 'fixtures/invoice-eu.jsonl', 'docs/invoices.md'],
     commands: ['pnpm test invoices', 'pnpm build', 'git diff --stat', 'pnpm lint src/invoices'],
     searches: ['pdfkit table row height', 'VAT per line invoice rounding rule'],
   },
@@ -180,7 +180,7 @@ class Builder {
 
 function shortRun(b: Builder, t0: number): string {
   const at = (h: number, m: number, s = 0): number => t0 + ((h - 21) * 60 + (m - 39)) * MIN + s * SEC
-  const title = 'Make invoice PDFs list the tax on every line, not only in the total.'
+  const title = 'Plan invoice PDFs to list the tax on every line, not only in the total.'
   b.mark(at(21, 39), 'prompt', title)
   b.stream(at(21, 39, 5), at(21, 51, 50), 16)
   b.sub(at(21, 52), at(22, 4), 61, true, 'find where tax is summed', 'Find every place the invoice PDF adds up tax, and list them.')

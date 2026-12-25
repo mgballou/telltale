@@ -32,7 +32,34 @@ export interface LogFile {
   readonly sizeBytes: number
   readonly mtimeMs: Instant
   readonly byteOffset: number
+  /** SHA-256 of the complete lines through byteOffset, and of the entire stream read. */
+  readonly copyDigest: string | null
+  readonly scanDigest: string | null
   readonly isSubAgentFile: boolean
+  /**
+   * Every distinct folder the session's records name, the first first; `[]` when none does.
+   * For Antigravity they come from the summary row and `history.jsonl`, not the transcript.
+   * A never-copy pattern is checked against each (`storage/plan.ts`).
+   */
+  readonly cwds: readonly AbsPath[]
+  /** The session names a folder `cwds` lacks, because it could not be read: never-copy holds the run back. */
+  readonly hasUnreadCwd: boolean
+  /** An unreadable Antigravity path that could belong to any run in its source. */
+  readonly hasUnresolvedAgyLineage?: boolean
+  /** Copy exclusions from Claude sub-agent metadata left behind after its transcript vanished. */
+  readonly orphanMeta?: readonly {
+    readonly path: AbsPath
+    readonly cwds: readonly AbsPath[]
+    readonly unread: boolean
+    readonly sizeBytes?: number
+    readonly mtimeMs?: Instant
+    readonly copyDigest?: string
+  }[]
+  /** Bytes of the `agent-<id>.meta.json` beside a Claude Code sub-agent file; 0 where there is none. */
+  readonly metaBytes: number
+  /** Scan-time mtime of that sidecar; null where there is none. */
+  readonly metaMtimeMs: Instant | null
+  readonly metaDigest: string | null
   readonly malformedLineCount: number
   readonly unknownEventCount: number
   readonly cachedAt: Instant

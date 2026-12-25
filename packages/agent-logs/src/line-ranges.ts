@@ -39,11 +39,12 @@ function checkedChunkBytes(value: number): number {
  * so multi-byte characters split across chunk boundaries never break.
  */
 export async function* readLineRanges(
-  files: FileAccess,
+  files: Pick<FileAccess, 'readRange'>,
   path: AbsPath,
   from: number,
   options: ReadLinesOptions | undefined,
   wantStarts: boolean,
+  onRawBytes?: (bytes: Uint8Array, lastNewline: number) => void,
 ): AsyncIterable<LineRanges> {
   let offset = checkedByteOffset(from, 'A byte offset')
   const chunkBytes = checkedChunkBytes(options?.chunkBytes ?? DEFAULT_CHUNK_BYTES)
@@ -63,6 +64,7 @@ export async function* readLineRanges(
     offset += bytes.length
 
     const lastNewline = bytes.lastIndexOf(0x0a)
+    onRawBytes?.(bytes, lastNewline)
     if (lastNewline < 0) {
       pending += decoder.decode(bytes, { stream: true })
       if (bytes.length < chunkBytes) break

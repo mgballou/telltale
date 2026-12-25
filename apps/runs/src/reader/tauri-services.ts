@@ -4,12 +4,12 @@
 
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { absPath, instant } from 'agent-logs'
-import type { AbsPath, AgySummaryRow, FileStat } from 'agent-logs'
+import { absPath, instant, joinPath } from 'agent-logs'
+import type { AbsPath, AgySummaryRow, FileStat, StorageDisk } from 'agent-logs'
 
 import type { ListedEntry, ReadRequest, ReaderHostServices, SourceFolder } from './bridge'
 import { asFolders, asListing } from './bridge'
-import type { Invoke, SourceHost, WslSource } from './host'
+import type { GitAnswer, Invoke, SourceHost, WslSource } from './host'
 import type { DefaultRoot, SourceDefaults } from './sources/config'
 import { AppScanHost, hostOfRoot, wslSources } from './host'
 import { isObject } from './wire'
@@ -44,7 +44,8 @@ export const WSL_IDLE_SECS = 60
 /**
  * git for each `cwd`, run where that path makes sense: a POSIX `cwd` came from a WSL
  * source's logs and runs inside that distro; any other runs on Windows. When a source has
- * no host, the first WSL source folder names the distro.
+ * no host, the first WSL source folder names the distro. With no WSL source folder there is
+ * nowhere to ask about a POSIX `cwd`, which is an answer; a distro that is not running is a failure.
  */
 export class RoutedScanHost {
   #wsl: Promise<readonly WslSource[]> | null = null
@@ -65,28 +66,41 @@ export class RoutedScanHost {
     return found
   }
 
-  async #wslHost(): Promise<SourceHost | null> {
-    this.#wsl ??= wslSources(this.invoke).catch(() => [])
-    const distros = await this.#wsl
-    for (const root of this.roots()) {
-      const host = hostOfRoot(absPath(root), distros)
+  /** The host to ask about POSIX folders; null when no source is in WSL, false when its distro gave no answer. */
+  async #wslHost(): Promise<SourceHost | null | false> {
+    // With no distros given, only a Windows root still has a host.
+    const roots = this.roots().map((root) => absPath(root)).filter((root) => hostOfRoot(root, [])?.kind !== 'windows')
+    if (roots.length === 0) return null
+    this.#wsl ??= wslSources(this.invoke)
+    const distros = await this.#wsl.catch((): readonly WslSource[] => [])
+    for (const root of roots) {
+      const host = hostOfRoot(root, distros)
       if (host?.kind === 'wsl') return host
     }
-    return null
+    // Not kept: the distro may be running by the next scan.
+    this.#wsl = null
+    return false
   }
 
-  async gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly (AbsPath | null)[]> {
+  async gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly GitAnswer[]> {
     const wsl = cwds.some(isPosix) ? await this.#wslHost() : null
+    const ask = (host: SourceHost, cwd: AbsPath): Promise<GitAnswer> => this.#hostFor(host).gitCommonDir(cwd).catch(() => false as const)
     return Promise.all(
       cwds.map((cwd) => {
-        if (!isPosix(cwd)) return this.#hostFor({ kind: 'windows' }).gitCommonDir(cwd)
-        return wsl === null ? Promise.resolve(null) : this.#hostFor(wsl).gitCommonDir(cwd)
+        if (!isPosix(cwd)) return ask({ kind: 'windows' }, cwd)
+        return wsl === null || wsl === false ? Promise.resolve(wsl) : ask(wsl, cwd)
       }),
     )
   }
 
-  agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
-    return this.#hostFor({ kind: 'windows' }).agySummaries(root)
+  async agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
+    const host = this.#hostFor({ kind: 'windows' })
+    const rows = await host.agySummaries(root)
+    // Rust calls the file missing whenever it cannot see it, so ask again in a way that tells the two apart.
+    if (host.lastAgyRead?.database === 'missing' && statOf(await this.invoke('reader_stat', { path: joinPath(root, 'conversation_summaries.db') })) !== null) {
+      throw new Error('the database is there but could not be read')
+    }
+    return rows
   }
 }
 
@@ -106,6 +120,27 @@ export function defaultRootsOf(distros: readonly WslSource[]): readonly DefaultR
 export function tauriServices(invoke: RawInvoke = tauriInvoke): ReaderHostServices {
   let folders: readonly SourceFolder[] = []
   const host = new RoutedScanHost(() => folders.map((f) => f.path), invoke)
+  const storageDisk: StorageDisk = {
+    entry: async (path) => {
+      const value = await invoke('storage_entry', { path })
+      if (!isObject(value) || typeof value['sizeBytes'] !== 'number') return null
+      const kind = value['kind']
+      if (kind !== 'file' && kind !== 'directory' && kind !== 'link' && kind !== 'other') return null
+      return { kind, sizeBytes: value['sizeBytes'] }
+    },
+    names: async (dir) => {
+      const value = await invoke('storage_names', { dir })
+      return Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string') : []
+    },
+    makeRoot: async () => { await invoke('storage_make_root') },
+    makeDir: async (dir) => { await invoke('storage_make_dir', { dir }) },
+    create: async (path, bytes) => { await invoke('storage_create', { path, bytes }) },
+    append: async (path, bytes) => { await invoke('storage_append', { path, bytes }) },
+    readRange: async (path, offset, length) => bytesOf(await invoke('storage_read_range', { path, offset, length })),
+    rename: async (from, to) => { await invoke('storage_rename', { from, to }) },
+    removeFile: async (path) => { await invoke('storage_remove_file', { path }) },
+    removeEmptyDir: async (dir) => { await invoke('storage_remove_empty_dir', { dir }) },
+  }
   return {
     stat: async (path) => statOf(await invoke('reader_stat', { path })),
     list: async (path): Promise<readonly ListedEntry[]> => {
@@ -174,10 +209,20 @@ export function tauriServices(invoke: RawInvoke = tauriInvoke): ReaderHostServic
     },
     sourceDefaults: async (): Promise<SourceDefaults> => {
       const [name, distros] = await Promise.all([
-        invoke('machine_name').catch(() => null),
-        wslSources(invoke).catch((): readonly WslSource[] => []),
+        invoke('machine_name'),
+        wslSources(invoke),
       ])
-      return { machineName: typeof name === 'string' ? name : null, roots: defaultRootsOf(distros) }
+      if (name !== null && typeof name !== 'string') throw new Error('Invalid machine name reply')
+      if (distros.some((distro) => distro.running && distro.home === null)) {
+        throw new Error('Discovery could not read the home directory of a running WSL distro')
+      }
+      return { machineName: name, roots: defaultRootsOf(distros) }
     },
+    storageRoot: async () => {
+      const root = await invoke('storage_root')
+      if (typeof root !== 'string') throw new Error('App storage path was not returned')
+      return absPath(root)
+    },
+    storageDisk,
   }
 }

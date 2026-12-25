@@ -54,11 +54,11 @@ const SAME_PX = 0.5
 const EXTRA_RUNS = { noTools: 0x3ffc, unmeasured: 0x3ffb } as const
 const EXTRA_SOURCE = 'river-check'
 const hex4 = (n: number): string => n.toString(16).padStart(4, '0')
-const sessionOf = (n: number): string => `00000000-0000-${hex4(n)}-8000-000000000101`
+export const sessionOf = (n: number): string => `00000000-0000-${hex4(n)}-8000-000000000101`
 const extraRunId = (n: number): string => `claude_code:${sessionOf(n)}`
 
 /** One Claude Code session file: a prompt, the given tool calls, and a closing reply. */
-function sessionText(n: number, start: number, calls: readonly { readonly at: number; readonly tool: string; readonly input: Record<string, unknown>; readonly usage: boolean }[]): string {
+export function sessionText(n: number, start: number, calls: readonly { readonly at: number; readonly tool: string; readonly input: Record<string, unknown>; readonly usage: boolean }[]): string {
   const sessionId = sessionOf(n)
   const cwd = '/home/dev/projects/docs-site'
   let k = 0

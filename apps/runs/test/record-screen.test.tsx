@@ -272,6 +272,7 @@ function scripted(answer: () => Reply<RecordView>) {
     search: unbuilt,
     getProjectView: unbuilt,
     getProjectTrends: unbuilt,
+    getDeliveryView: unbuilt,
     getRecordSteps: unbuilt,
     getStepDetail: unbuilt,
     getCompareView: unbuilt,

@@ -14,7 +14,8 @@ const BUTTON = 'rounded-[var(--rx-radius-md)] border border-[var(--rx-border)] p
 const FIELD = 'rounded-[var(--rx-radius-md)] border border-[var(--rx-border)] bg-transparent px-1 text-[var(--rx-fg)]'
 const RANGES: readonly TimeRangeKey[] = ['24h', '7d', '30d', 'all']
 
-function lengthsOf(r: SearchResult) {
+function lengthsOf(r: SearchResult, query: string) {
+  const folded = query.trim().toLowerCase()
   return {
     runs: r.runs.length,
     matched: r.matchedRunIds.length,
@@ -23,6 +24,8 @@ function lengthsOf(r: SearchResult) {
     files: r.files.length,
     tools: r.tools.length,
     suggestions: r.filterSuggestions.length,
+    titleHit: r.runs.some((run) => run.title.toLowerCase().includes(folded)),
+    fileHit: r.files.some((file) => file.path.toLowerCase().includes(folded)),
   }
 }
 
@@ -54,7 +57,7 @@ export function SearchReadout({ reader }: { readonly reader: StartedReader | nul
 
   const mark = (i: number, wallMs: number, reply: Reply<SearchResult>, kind: string): void => {
     const detail = reply.ok
-      ? { kind, i, ok: true, elapsed: reply.meta.elapsed, wallMs, bytes: JSON.stringify(reply.value).length, limit: Number(limit), ...lengthsOf(reply.value) }
+      ? { kind, i, ok: true, elapsed: reply.meta.elapsed, wallMs, bytes: JSON.stringify(reply.value).length, limit: Number(limit), ...lengthsOf(reply.value, query) }
       : { kind, i, ok: false, error: reply.error, wallMs }
     performance.mark('runs:search-reply', { detail })
     setSaid(reply.ok ? `search: ${String(reply.value.matchedRunIds.length)} matches` : `search: ${reply.error.kind}`)

@@ -182,6 +182,7 @@ describe('the field prompt (Loading, Empty)', () => {
     shown: view === null ? null : { view, meta: { range: '30d', indexVersion: 1, scanning } },
     error: null,
     scanning,
+    refreshingAfterScan: false,
   })
   const p = project('/p/a', 'a', 0, 0, 3)
 

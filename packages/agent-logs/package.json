@@ -5,6 +5,7 @@
   "type": "module",
   "sideEffects": false,
   "exports": {
+    "./package.json": "./package.json",
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
@@ -35,6 +36,7 @@
     "vitest": "^5.0.0"
   },
   "dependencies": {
+    "@noble/hashes": "2.2.0",
     "zod": "4.6.5"
   }
 }

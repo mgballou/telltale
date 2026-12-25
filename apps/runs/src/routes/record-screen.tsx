@@ -283,11 +283,13 @@ export interface RecordScreenProps {
   readonly runId: string
   /** The breadcrumb's project and title, once the call names them; null while it has not. */
   readonly onCrumbs: (crumbs: RecordNames | null) => void
+  /** Opens whether the work this run belongs to shipped. */
+  readonly onDelivery?: () => void
 }
 
 const PANEL = 'min-h-0 min-w-0 rounded-md border border-rx-border'
 
-export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
+export function RecordScreen({ client, runId, onCrumbs, onDelivery }: RecordScreenProps) {
   const state = useRecordView(client, runId)
   // The one selection, playhead and view that the river and its controls share.
   const [controller] = useState(() => new RecordController())
@@ -322,7 +324,7 @@ export function RecordScreen({ client, runId, onCrumbs }: RecordScreenProps) {
           </div>
         </header>
       ) : (
-        <RecordHeader {...(figures?.header ?? LOADING_HEADER)} loading={loading} />
+        <RecordHeader {...(figures?.header ?? LOADING_HEADER)} loading={loading} {...(onDelivery === undefined ? {} : { onDelivery })} />
       )}
 
       {/* The river band: the river and its playback controls. */}

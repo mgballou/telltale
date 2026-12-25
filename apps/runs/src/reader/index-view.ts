@@ -29,6 +29,7 @@ import type {
   IndexViewRequest,
   ModelShare,
   ProjectGalaxy,
+  SearchRow,
   SourceGroup,
   TimeRangeKey,
 } from './api'
@@ -100,7 +101,14 @@ export interface IndexInputs {
 }
 
 /** A `ScanIndexEntry` without the lists that would make a 10,000-run reply tens of MB. */
-export function indexRowOf(e: ScanIndexEntry): IndexRow {
+export const indexRowOf = (e: ScanIndexEntry): IndexRow => ({
+  ...searchRowOf(e),
+  rootFilePath: e.rootFilePath,
+  ...(e.tokens.kind === 'unmeasured' ? { unmeasuredTokens: e.tokens } : {}),
+})
+
+/** The same row without the log path: the palette opens a run by its id. */
+export function searchRowOf(e: ScanIndexEntry): SearchRow {
   return {
     runId: e.runId,
     sourceId: e.sourceId,
@@ -108,7 +116,6 @@ export function indexRowOf(e: ScanIndexEntry): IndexRow {
     projectId: e.projectId,
     projectName: e.projectName,
     runner: e.runner,
-    rootFilePath: e.rootFilePath,
     title: e.title,
     primaryModel: e.primaryModel,
     startedAt: e.startedAt,

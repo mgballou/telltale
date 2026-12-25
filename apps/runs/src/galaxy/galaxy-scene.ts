@@ -148,6 +148,8 @@ export interface GalaxyFieldState {
   readonly searchMatched: number
   /** White match rings drawn on screen. */
   readonly searchRings: number
+  /** White rings drawn on screen for `setMatched`'s runs. */
+  readonly matchedRings: number
   readonly frames: number
 }
 
@@ -187,6 +189,7 @@ interface CameraMove {
 }
 
 export interface GalaxySceneOptions {
+  readonly projectMode?: boolean
   readonly palette: GalaxyPalette
   /** The hovered run changed; `anchor` is in window coordinates. */
   readonly onHoverRun?: (run: IndexRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
@@ -246,12 +249,14 @@ export class GalaxyScene {
     hoverRings: 0,
     searchMatched: 0,
     searchRings: 0,
+    matchedRings: 0,
   }
   /** The matches on show, and how far the field has faded to them (0 colors, 1 gray with rings). */
   private search: SearchMatches | null = null
   private readonly searchFade: FadeState = restingFade(0)
   /** New matches: the next frame sets a `runs:search-frame` mark. */
   private searchMarkPending = false
+  private matched: ReadonlySet<string> | null = null
   private frames = 0
   private readonly cleanups: (() => void)[] = []
 
@@ -301,7 +306,7 @@ export class GalaxyScene {
    * stays where the person left it, and follows the full view only if they have not moved it.
    * A run whose `visible` flips fades over 180 ms from wherever its alpha is.
    */
-  setView(view: IndexView | null, meta: ViewMeta, refit: boolean): void {
+  setView(view: Pick<IndexView, 'projectGalaxies'> | null, meta: ViewMeta, refit: boolean): void {
     const nowMs = performance.now()
     this.galaxies = view?.projectGalaxies ?? []
     this.layout = layoutGalaxies(this.galaxies)
@@ -332,6 +337,13 @@ export class GalaxyScene {
     this.search = search
     retarget(this.searchFade, search === null ? 0 : 1, performance.now())
     this.searchMarkPending = true
+    this.surface.wake()
+  }
+
+  /** Rings these runs' dots in white and leaves every dot its color. Null takes the rings off. */
+  setMatched(runIds: ReadonlySet<string> | null): void {
+    if (runIds === this.matched) return
+    this.matched = runIds
     this.surface.wake()
   }
 
@@ -370,9 +382,13 @@ export class GalaxyScene {
     // Where the camera is heading, not where it is: a repeated F during the ease lets it run on.
     const heading = this.animation?.to ?? this.camera
     if (!isAt(heading, target)) this.fly(target, via, hull.id)
-    const project = this.galaxies[i]?.project
-    if (project !== undefined) this.options.onSnapProject?.(project)
+    if (this.animation === null) this.openProject(hull.id)
     return true
+  }
+
+  private openProject(id: string): void {
+    const galaxy = this.galaxies.find((g) => g.project.id === id)
+    if (galaxy !== undefined) this.options.onSnapProject?.(galaxy.project)
   }
 
   /** Starts a 300 ms ease to `target`, as a new camera move. */
@@ -452,7 +468,10 @@ export class GalaxyScene {
 
   /** Follows the full view while the person has not moved the camera; keeps the zoom figure current either way. */
   private refit(): void {
-    const full = fitAllCamera(this.layout.bounds, this.viewport.width, this.viewport.height)
+    const hull = this.options.projectMode ? this.layout.hulls[0] : undefined
+    const full = hull === undefined
+      ? fitAllCamera(this.layout.bounds, this.viewport.width, this.viewport.height)
+      : snapCamera(hull, this.viewport, 0)
     if (full === null) return
     this.fitScale = full.s
     this.maxScale = maxScaleFor(this.layout.hulls, this.viewport, full.s)
@@ -506,9 +525,11 @@ export class GalaxyScene {
       move.drawMs.push(performance.now() - drawStart)
       if (landed && EASED.has(move.via)) this.endMove(false)
     }
+    // A wheel, drag or Escape that interrupted the snap leaves the Index in place.
+    if (landed && move !== null && move.projectId !== null) this.openProject(move.projectId)
     if (this.markPending && this.meta !== null) {
       this.markPending = false
-      performance.mark('runs:index-frame', {
+      performance.mark(this.options.projectMode ? 'runs:project-frame' : 'runs:index-frame', {
         detail: {
           ...this.meta,
           dots: this.counts.dots,
@@ -612,6 +633,7 @@ export class GalaxyScene {
     let subAgentRunsOnScreen = 0
     let searchMatched = 0
     const matchedOnScreen: { x: number; y: number; r: number }[] = []
+    const ringed: { x: number; y: number; r: number }[] = []
     for (const dot of this.layout.dots) {
       const matched = search?.runIds.has(dot.row.runId) === true
       if (matched) searchMatched += 1
@@ -628,6 +650,7 @@ export class GalaxyScene {
       if (alphaStepIndex(bright * alpha * keep) > 0 || ghost > 0 || alphaStepIndex(t) > 0) dots += 1
       if (alpha >= 0.5 && dot.row.subAgentCount > 0) subAgentRunsOnScreen += 1
       if (matched) matchedOnScreen.push({ x, y, r })
+      if (this.matched?.has(dot.row.runId) === true) ringed.push({ x, y, r })
     }
     this.buckets.fill(ctx)
 
@@ -677,7 +700,7 @@ export class GalaxyScene {
       const top = oy + (hull.cy - hull.r) * s
       texts.push(text)
       stems.push({ x, top })
-      const labelled = onScreen[i] === true && hull.r * s >= LABEL_MIN_HULL_PX
+      const labelled = !this.options.projectMode && onScreen[i] === true && hull.r * s >= LABEL_MIN_HULL_PX
       boxes.push(labelled ? { x: x - w / 2, y: top - TAB_STEM_PX - TAB_HEIGHT_PX, w, h: TAB_HEIGHT_PX } : { x: -1e9, y: -1e9, w: 0, h: 0 })
     }
     const shown = placeLabels(boxes, width, height)
@@ -721,6 +744,18 @@ export class GalaxyScene {
       searchRings = matchedOnScreen.length
     }
 
+    // Runs matched from outside the field, such as a trend chart's day: the same ring, colors kept.
+    if (ringed.length > 0) {
+      ctx.strokeStyle = palette.focus
+      ctx.lineWidth = 1.5
+      ctx.beginPath()
+      for (const m of ringed) {
+        ctx.moveTo(m.x + m.r + 3, m.y)
+        ctx.arc(m.x, m.y, m.r + 3, 0, FULL_TURN)
+      }
+      ctx.stroke()
+    }
+
     // The hovered run: one white ring, dotR + 3, 1.5 px.
     let hoverRings = 0
     if (this.hover !== null) {
@@ -732,9 +767,9 @@ export class GalaxyScene {
       hoverRings = 1
     }
 
-    this.drawSnapHud(ctx, s, ox, oy)
+    if (!this.options.projectMode) this.drawSnapHud(ctx, s, ox, oy)
 
-    this.counts = { projects: onScreen.filter(Boolean).length, labels, dots, rings, ringRuns, subAgentRunsOnScreen, hoverRings, searchMatched, searchRings }
+    this.counts = { projects: onScreen.filter(Boolean).length, labels, dots, rings, ringRuns, subAgentRunsOnScreen, hoverRings, searchMatched, searchRings, matchedRings: ringed.length }
   }
 
   /**
@@ -893,6 +928,8 @@ export class GalaxyScene {
       this.pointer = null
       this.setHover(null)
     })
+    // In Project the shell owns Escape, even after a zoom or pan.
+    if (this.options.projectMode) return
     // Double-click snaps to the project under the pointer, even when another is nearer the center.
     on('dblclick', (event) => {
       if (this.pressMoved || this.fitScale <= 0) return

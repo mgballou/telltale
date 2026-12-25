@@ -30,11 +30,14 @@ import type {
   Wait,
 } from 'agent-logs'
 
+import type { DeliveryView, DeliveryViewRequest } from './delivery-types.js'
+
 export interface ReaderCalls {
   getIndexView:     { params: IndexViewRequest;     result: IndexView }
   search:           { params: SearchRequest;        result: SearchResult }
   getProjectView:   { params: ProjectViewRequest;   result: ProjectView }
   getProjectTrends: { params: ProjectTrendsRequest; result: ProjectTrends }
+  getDeliveryView:  { params: DeliveryViewRequest;  result: DeliveryView }
   getRecordView:    { params: RecordViewRequest;    result: RecordView }
   getRecordSteps:   { params: RecordStepsRequest;   result: StepPage }
   getStepDetail:    { params: StepDetailRequest;    result: Step }
@@ -46,6 +49,7 @@ export interface ReaderCalls {
   rescanSources:    { params: RescanRequest;        result: ScanTicket }
   cancelScan:       { params: CancelScanRequest;    result: { readonly cancelled: boolean } }
   getScanStatus:    { params: NoParams;             result: ScanStatus | null }
+  previewStoragePolicy: { params: StoragePolicyPreviewRequest; result: StoragePolicyPreview }
   setStoragePolicy: { params: StoragePolicyRequest; result: StoragePolicy }
 }
 export type CallName = keyof ReaderCalls
@@ -107,8 +111,14 @@ export interface IndexFilter {
 
 /** One run as the index screens need it: a ScanIndexEntry without the per-file
  *  and per-tool lists, which would make a 10,000-run reply tens of megabytes, and
- *  without the per-session tokens only a reprice reads. */
-export type IndexRow = Omit<ScanIndexEntry, 'fileFingerprints' | 'filesTouched' | 'toolsUsed' | 'tokens' | 'models' | 'tokensBySession'>
+ *  without the per-session tokens only a reprice reads. Carry the unmeasured reason
+ *  so the galaxy can distinguish missing tokens from a measured zero. */
+export type IndexRow = Omit<ScanIndexEntry, 'fileFingerprints' | 'filesTouched' | 'toolsUsed' | 'tokens' | 'models' | 'tokensBySession'> & {
+  readonly unmeasuredTokens?: Extract<ScanIndexEntry['tokens'], { kind: 'unmeasured' }>
+}
+
+/** A run `search` lists, without the log path or the galaxy tooltip's usage reason. */
+export type SearchRow = Omit<IndexRow, 'rootFilePath' | 'unmeasuredTokens'>
 
 /** A run on a galaxy, shown or faded. Hidden runs ship too, so a filter fades them in place. */
 export interface GalaxyRun { readonly row: IndexRow; readonly visible: boolean }
@@ -172,7 +182,7 @@ export interface SearchRequest extends QueryScope {
 
 export interface SearchResult {
   readonly query: string
-  readonly runs: readonly IndexRow[]             // best `limit` matches: title, project name, model
+  readonly runs: readonly SearchRow[]            // best `limit` matches: title, project name, model
   readonly matchedRunIds: readonly RunId[]       // every match, for galaxy rings
   readonly matchedByDay: readonly { readonly date: Instant; readonly count: number }[]  // for TimeStrip rings
   readonly files: readonly SearchFileHit[]       // against ScanIndexEntry.filesTouched
@@ -348,6 +358,8 @@ export interface CompareMetric {
 export interface SourcesView {
   readonly sourceLabelCount: number               // distinct Source.label values
   readonly sources: readonly Source[]
+  /** Bytes in complete stored copies, grouped by source id. */
+  readonly storedCopyBytesBySource: Readonly<Record<string, number>>
   readonly storagePolicy: StoragePolicy
 }
 export interface AddSourceRequest {
@@ -381,7 +393,12 @@ export interface StoragePolicyRequest {
   readonly excludePatterns: readonly string[]
   /** Required when keepCopy goes from true to false: delete what is stored, or keep it and stop adding. */
   readonly purgeStoredCopy: boolean
+  /** The preview the person saw for `excludePatterns`. The save is refused if it no longer holds; left out, nothing is checked. */
+  readonly previewed?: StoragePolicyPreview
 }
+/** A non-destructive count of the stored copies a proposed never-copy list will remove. */
+export interface StoragePolicyPreviewRequest { readonly excludePatterns: readonly string[] }
+export interface StoragePolicyPreview { readonly matchCount: number; readonly matchBytes: number }
 // result: StoragePolicy, with estimatedCopyBytes worked out again from the index
 export type ReaderEvent =
   | { readonly kind: 'scan-started'; readonly scanId: ScanId; readonly sourceIds: readonly SourceId[]; readonly mode: 'incremental' | 'full' }
@@ -404,6 +421,8 @@ export type ReaderEvent =
   | { readonly kind: 'sources-changed' }          // the UI calls getSourcesView again
   | { readonly kind: 'record-progress'; readonly runId: RunId; readonly bytesDone: number; readonly bytesTotal: number }
   | { readonly kind: 'copy-progress'; readonly bytesDone: number; readonly bytesTotal: number }
+  // A queued copy or delete failed in the background: the UI ends its copy progress and shows `why`.
+  | { readonly kind: 'copy-failed'; readonly why: string }
 export type ApiError =
   | { readonly kind: 'invalid-request'; readonly field: string; readonly why: string }
   | { readonly kind: 'not-found'; readonly what: 'run' | 'project' | 'source' | 'step' | 'scan'; readonly id: string }
@@ -414,5 +433,7 @@ export type ApiError =
   | { readonly kind: 'scan-running'; readonly scanId: ScanId }
   | { readonly kind: 'stale-cursor'; readonly runId: RunId }
   | { readonly kind: 'storage-failed'; readonly why: string }
+  | { readonly kind: 'preview-stale'; readonly current: StoragePolicyPreview }  // `previewed` no longer matches; nothing was saved
+  | { readonly kind: 'copy-running' }              // `previewed` cannot be checked while copies change; nothing was saved
   | { readonly kind: 'cancelled' }
   | { readonly kind: 'internal'; readonly why: string }
