@@ -22,7 +22,8 @@ import {
 } from '../src/components/SourcesTable'
 import type { ReaderClient, ReaderEvent, Reply, ReplyMeta, RescanRequest, ScanId, ScanStatus, SourcesView } from '../src/reader/api'
 import { sourceOfFolder } from '../src/reader/sources'
-import { SOURCES_FOOTER, SourcesScreen } from '../src/routes/sources'
+import { APP_NAME } from '../src/app-name'
+import { errorText, SOURCES_FOOTER, SourcesScreen } from '../src/routes/sources'
 
 const APP = resolve(import.meta.dirname, '..')
 
@@ -767,5 +768,13 @@ describe('the storage panel when a preview goes stale', () => {
     await act(async () => { for (const answer of late) answer(); await Promise.resolve() })
     await flush()
     expect(screen.queryByTestId('storage-preview')).toBeNull()
+  })
+})
+
+describe('the app\u2019s name on Sources', () => {
+  it('is the current one in the intro and in the unreadable-folder message', async () => {
+    await mount([])
+    expect(screen.getByRole('heading', { level: 1 }).parentElement?.textContent).toContain(`${APP_NAME} reads session logs`)
+    expect(errorText({ kind: 'source-unreadable', path: 'D:\\logs', reason: 'denied' } as never, [])).toBe(`${APP_NAME} cannot read D:\\logs (denied).`)
   })
 })

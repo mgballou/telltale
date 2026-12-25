@@ -17,10 +17,11 @@ import { Button } from '@/components/primitives/button'
 import { SourcesTable } from '@/components/SourcesTable'
 import { StoragePanel } from '@/components/storage/StoragePanel'
 
+import { APP_NAME } from '../app-name'
 import type { ApiError, ReaderClient, ReaderEvent, SourcesView } from '../reader/api'
 import { normalizedRoot } from '../reader/sources/id'
 
-export const SOURCES_SUBTITLE = 'Runs reads session logs where they live. Add any folder: this machine, a synced drive, a VM mount, a teammate’s export.'
+export const SOURCES_SUBTITLE = `${APP_NAME} reads session logs where they live. Add any folder: this machine, a synced drive, a VM mount, a teammate’s export.`
 /** No plan-window clause. */
 export const SOURCES_FOOTER = 'Estimated dollars use list prices.'
 /** How often "last scan" times move on while the screen is open. */
@@ -41,7 +42,7 @@ export function errorText(error: ApiError, sources: readonly Source[]): string {
     case 'source-overlaps':
       return `That folder overlaps ${error.path}, which is already a source (${labelOf(error.sourceId)}).`
     case 'source-unreadable':
-      return error.reason === 'not-found' ? `${error.path} was not found.` : `Runs cannot read ${error.path} (${error.reason}).`
+      return error.reason === 'not-found' ? `${error.path} was not found.` : `${APP_NAME} cannot read ${error.path} (${error.reason}).`
     case 'copy-running':
       return 'App storage is being updated. Save again when it finishes.'
     case 'preview-stale':
