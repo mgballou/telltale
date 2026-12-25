@@ -124,6 +124,16 @@ function tree(): MemoryFileAccess {
   return files
 }
 
+/** `count` more one-file Claude Code runs, each a copy of the fixture run under a session of its own. */
+function addClaudeRuns(files: MemoryFileAccess, count: number): void {
+  const template = readFileSync(join(FIXTURES, 'claude', SLUG, '00000000-0000-4000-8000-000000000101.jsonl'), 'utf8')
+  for (let i = 0; i < count; i += 1) {
+    const tail = String(1000 + i).padStart(12, '0')
+    const session = `00000000-0000-4000-8000-${tail}`
+    files.put(absPath(`${CLAUDE_ROOT}/${SLUG}/${session}.jsonl`), template.replaceAll('000000000101', tail))
+  }
+}
+
 interface CountingHost extends ScanHost {
   readonly gitCalls: string[]
   readonly agyCalls: string[]
@@ -202,14 +212,17 @@ async function freshEntry(files: MemoryFileAccess, id: RunId): Promise<unknown> 
 /* ------------------------------------------------------------------ tests -- */
 
 describe('ScanIndex: the first scan', () => {
-  it('stats independent files with bounded concurrency and keeps the same entries', async () => {
+  it('stats the first pass over the files more than one and at most 16 at a time', async () => {
     const base = tree()
+    addClaudeRuns(base, 24)
+    const statted = new Set<AbsPath>()
     let inFlight = 0
     let peak = 0
-    let readsInFlight = 0
-    let readPeak = 0
     const files: FileAccess = {
       async stat(path) {
+        // Reading heads stats a log again, several at once, so only each log's first stat counts.
+        if (!path.endsWith('.jsonl') || statted.has(path)) return base.stat(path)
+        statted.add(path)
         inFlight += 1
         peak = Math.max(peak, inFlight)
         try {
@@ -219,6 +232,22 @@ describe('ScanIndex: the first scan', () => {
           inFlight -= 1
         }
       },
+      list: (path) => base.list(path),
+      readRange: (path, offset, length) => base.readRange(path, offset, length),
+    }
+    await update(ScanIndex.fromSnapshot(null), files, host())
+
+    expect(statted.size).toBeGreaterThan(16)
+    expect(peak).toBeGreaterThan(1)
+    expect(peak).toBeLessThanOrEqual(16)
+  })
+
+  it('reads independent heads concurrently and keeps the same entries', async () => {
+    const base = tree()
+    let readsInFlight = 0
+    let readPeak = 0
+    const files: FileAccess = {
+      stat: (path) => base.stat(path),
       list: (path) => base.list(path),
       async readRange(path, offset, length) {
         readsInFlight += 1
@@ -234,7 +263,6 @@ describe('ScanIndex: the first scan', () => {
     const index = ScanIndex.fromSnapshot(null)
     const result = await update(index, files, host())
 
-    expect(peak).toBeGreaterThan(1)
     expect(readPeak).toBeGreaterThan(1)
     expect(base.reads.filter((read) => read.path === claudeRootFile)).toHaveLength(1)
     expect(index.entries().map((entry) => entry.runId).sort()).toEqual([AGY_RUN, CLAUDE_MAIN, CLAUDE_WT, CODEX_RUN].sort())
@@ -266,19 +294,24 @@ describe('ScanIndex: the first scan', () => {
 
   it('bounds warm assemblers while a first scan commits many runs', async () => {
     const files = tree()
-    const templatePath = join(FIXTURES, 'claude', SLUG, '00000000-0000-4000-8000-000000000101.jsonl')
-    const template = readFileSync(templatePath, 'utf8')
-    for (let i = 0; i < WARM_RUNS + 8; i += 1) {
-      const tail = String(1000 + i).padStart(12, '0')
-      const session = `00000000-0000-4000-8000-${tail}`
-      files.put(absPath(`${CLAUDE_ROOT}/${SLUG}/${session}.jsonl`), template.replaceAll('000000000101', tail))
-    }
+    addClaudeRuns(files, WARM_RUNS + 8)
 
     const index = ScanIndex.fromSnapshot(null)
+    // The end of an update trims the warm runs too, so the final size says nothing about the scan itself.
+    // The size just before each insertion is what the commit before it left behind.
+    const warm = index._warm
+    const sizes: number[] = []
+    const set = warm.set.bind(warm)
+    vi.spyOn(warm, 'set').mockImplementation((run, value) => {
+      sizes.push(warm.size)
+      return set(run, value)
+    })
     await update(index, files, host())
+    sizes.push(warm.size)
 
     expect(index.entries().filter((entry) => entry.runner === 'claude_code')).toHaveLength(WARM_RUNS + 10)
-    expect(index._warm.size).toBeLessThanOrEqual(WARM_RUNS)
+    expect(sizes.length).toBeGreaterThan(WARM_RUNS + 10)
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(WARM_RUNS)
   })
 
   it('folds a worktree into its repository and asks git once per distinct cwd', async () => {
