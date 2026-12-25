@@ -12,7 +12,8 @@ const GRAYS = ['#D4D8E0', '#9AA1AD', '#6B7280', '#4B5260']
 const DRAW_BUDGET_MS = 0.5
 
 /** What the check reads of `DotChartState` (`dot-chart.tsx`, which this package cannot load). */
-interface ChartState {
+export interface ChartState {
+  per: number
   columns: { start: number; x: number; value: number; dots: number }[]
   colors: string[]
   highest: number
@@ -21,7 +22,7 @@ interface ChartState {
   crosshairMs: number
 }
 
-interface TrendsPage {
+export interface TrendsPage {
   granularity: string
   splitBy: string
   range: string
@@ -33,6 +34,14 @@ const text = (ctx: CheckContext) => ctx.page.getByTestId('trend-readout').innerT
 const chart = (ctx: CheckContext, metric: string) => ctx.page.getByTestId(`trend-${metric}`).getByTestId('dot-chart')
 const states = (ctx: CheckContext) =>
   Promise.all(METRICS.map(async (m) => JSON.parse(await chart(ctx, m).getAttribute('data-state') ?? '{}') as ChartState))
+
+/** Every column stands for its own chart's figure in the reply. Two charts may still draw the same shape. */
+export function assertOwnFigures(page: Pick<TrendsPage, 'buckets'>, charts: readonly Pick<ChartState, 'per' | 'columns'>[]): void {
+  assert.deepEqual(charts.map((c) => c.columns.map((x) => x.value)), [page.buckets.map((b) => b.runs), page.buckets.map((b) => b.tokens), page.buckets.map((b) => b.active)])
+  for (const [i, c] of charts.entries()) {
+    assert.deepEqual(c.columns.map((x) => x.dots), c.columns.map((x) => Math.ceil(x.value / c.per)), `The ${METRICS[i] ?? ''} dots do not stand for its figures`)
+  }
+}
 
 /** The reply on show, once all three charts have drawn it. */
 async function drawn(ctx: CheckContext, granularity: string, splitBy: string): Promise<{ page: TrendsPage; charts: ChartState[] }> {
@@ -49,7 +58,7 @@ async function drawn(ctx: CheckContext, granularity: string, splitBy: string): P
   await ctx.page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))))
   const page = await ctx.page.evaluate(() => (performance.getEntriesByName('runs:trends-page').at(-1) as PerformanceMark).detail as TrendsPage)
   const charts = await states(ctx)
-  assert.deepEqual(charts.map((c) => c.columns.map((x) => x.value)), [page.buckets.map((b) => b.runs), page.buckets.map((b) => b.tokens), page.buckets.map((b) => b.active)])
+  assertOwnFigures(page, charts)
   for (const c of charts) assert.ok(c.highest >= c.plotTop, 'A column runs off its chart')
   return { page, charts }
 }
@@ -72,7 +81,6 @@ export default defineCheck({
       assert.equal(await asks(ctx), 1)
       assert.equal(reply.buckets.length, 30)
       assert.ok(reply.buckets.some((b) => b.runs > 0), 'The project has no runs in the last 30 days')
-      assert.equal(new Set(charts.map((c) => c.columns.map((x) => x.dots).join())).size, 3, 'Two charts have the same shape')
       ctx.info('dots', charts.map((c) => String(c.columns.reduce((n, x) => n + x.dots, 0))).join(' / '))
     })
     await ctx.step('one crosshair, the day’s figures and its rings', async () => {
