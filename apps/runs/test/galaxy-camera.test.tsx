@@ -110,6 +110,9 @@ beforeEach(() => {
       observe(): void {
         // Sizes are fixed in these tests; nothing resizes.
       }
+      unobserve(): void {
+        // Nothing to let go of.
+      }
       disconnect(): void {
         // Nothing to let go of.
       }
@@ -616,7 +619,7 @@ it.each(['F', 'double-click', 'history', 'Record Esc', 'Compare breadcrumb'] as 
 
   await screen.findByLabelText('RUNS: 1')
   expect(screen.queryByText('No runs in range')).toBeNull()
-  screen.getByText('$1.00')
+  screen.getByLabelText('EST.: $1.00')
   screen.getByLabelText('TOKENS: 1.0K')
   await user.keyboard('{Escape}')
   await screen.findByRole('button', { name: 'Remove tool: Bash' })

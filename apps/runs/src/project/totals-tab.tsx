@@ -6,6 +6,7 @@ import { countText, durationText } from '@/lib/time-format'
 import { costText, tokensExact, tokensShort } from '@/lib/usage-format'
 import type { ProjectView } from '../reader/api'
 import { RunsTable } from './runs-table'
+import type { RunsTableProps } from './runs-table'
 
 function caption({ window, range }: ProjectView): string {
   const first = new Date(window.start)
@@ -36,7 +37,7 @@ function cells(view: ProjectView | null): StatCellProps[] {
   ]
 }
 
-export function TotalsTab({ view }: { readonly view: ProjectView | null }) {
+export function TotalsTab({ view, runs }: { readonly view: ProjectView | null; readonly runs: Omit<RunsTableProps, 'view'> }) {
   const models = view?.byModel.map(({ family, runCount, sharePercent }) => ({
     id: family, value: runCount, sharePercent, label: `${family} ${String(runCount)}`, color: swatchColorOf(family),
   })) ?? []
@@ -44,14 +45,14 @@ export function TotalsTab({ view }: { readonly view: ProjectView | null }) {
     id: category, value: count, sharePercent, label: `${category} ${String(sharePercent)}%`, color: `var(--rx-tool-${category.toLowerCase()}, var(--rx-tool-other))`,
   })) ?? []
   return (
-    <div className="space-y-5 py-4">
+    <div className="flex flex-1 flex-col space-y-5 pt-4 [&>*]:shrink-0">
       <p data-testid="project-range" className="mb-3 font-mono text-data text-rx-dim">{view === null ? 'Loading…' : caption(view)}</p>
       <div className="[&_[data-testid=stat-cell]]:min-w-0 [&_[data-testid=stat-cell]]:bg-rx-panel [&_[data-testid=stat-cell]]:px-2">
         <StatStrip layout="joined" loading={view === null} items={cells(view)} />
       </div>
       <StackedBar title="BY MODEL" segments={models} loading={view === null} emptyMessage="No runs in range" />
       <StackedBar title="BY TOOL" segments={tools} loading={view === null} emptyMessage="No steps recorded" />
-      <RunsTable />
+      <RunsTable view={view} {...runs} />
     </div>
   )
 }

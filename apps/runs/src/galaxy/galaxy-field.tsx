@@ -39,6 +39,8 @@ export interface GalaxyFieldProps {
   readonly search?: SearchMatches | null
   /** Runs to ring in white, such as a trend chart's hovered day; every dot keeps its color. */
   readonly matched?: ReadonlySet<string> | null
+  /** One run hovered outside the field, such as a table row: its dot alone gets the white ring. */
+  readonly hoveredRunId?: string | null
   readonly onHoverRun?: (run: GalaxyRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
   /** Project mode opens Record. The Index passes none: a click on the full index opens nothing. */
   readonly onClickRun?: (run: GalaxyRow) => void
@@ -63,7 +65,7 @@ function placeBadge(badge: HTMLElement | null, box: HTMLElement | null, at: { re
   badge.style.transform = `translate(${String(Math.round(x))}px, ${String(Math.round(y))}px)`
 }
 
-export function GalaxyField({ mode, focused = mode === 'project', view, meta, fitKey, ariaLabel, search = null, matched = null, onHoverRun, onClickRun, onSnapProject, children }: GalaxyFieldProps) {
+export function GalaxyField({ mode, focused = mode === 'project', view, meta, fitKey, ariaLabel, search = null, matched = null, hoveredRunId = null, onHoverRun, onClickRun, onSnapProject, children }: GalaxyFieldProps) {
   const still = mode === 'compareSnapshot'
   const boxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
@@ -128,8 +130,8 @@ export function GalaxyField({ mode, focused = mode === 'project', view, meta, fi
   }, [search, still, focused])
 
   useEffect(() => {
-    sceneRef.current?.setMatched(matched)
-  }, [matched, still, focused])
+    sceneRef.current?.setMatched(hoveredRunId === null ? matched : new Set([hoveredRunId]))
+  }, [matched, hoveredRunId, still, focused])
 
   // A badge that has just appeared, or whose name changed width, goes where the last frame asked.
   useLayoutEffect(() => {
