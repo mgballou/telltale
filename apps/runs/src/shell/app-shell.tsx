@@ -10,6 +10,7 @@ import type { ReaderClient } from '../reader/api'
 import { TopBar } from './top-bar'
 import type { TimeRangeKey } from './top-bar'
 import { useSourcesSummary } from './use-sources-summary'
+import type { SourcesSummary } from './use-sources-summary'
 
 /** macOS draws its traffic lights over a framed window's top-left corner; Windows draws its own title bar. */
 const MAC_WINDOW_INSET = 72
@@ -23,6 +24,8 @@ export interface AppShellProps {
   readonly route: Route
   readonly navigate: Navigate
   readonly client: ReaderClient | null
+  /** What the reader says of the sources. The App owns it, since Project and Compare count them; left out, the shell asks. */
+  readonly sources?: SourcesSummary
   /** The range in force. The App owns it, since the Index reads it; left out, the shell keeps its own. */
   readonly range?: TimeRangeKey
   readonly onRangeChange?: (range: TimeRangeKey) => void
@@ -39,12 +42,13 @@ export interface AppShellProps {
 
 const NOTHING = (): void => undefined
 
-export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, recordProjectId = null, projectName, compareProject, recordNames = null, onOpenSearch = NOTHING, children }: AppShellProps) {
+export function AppShell({ appName, route, navigate, client, sources: sourcesProp, range: rangeProp, onRangeChange, recordProjectId = null, projectName, compareProject, recordNames = null, onOpenSearch = NOTHING, children }: AppShellProps) {
   // ui.range feeds getIndexView and getProjectView.
   const [ownRange, setOwnRange] = useState<TimeRangeKey>('30d')
   const range = rangeProp ?? ownRange
   const setRange = onRangeChange ?? setOwnRange
-  const sources = useSourcesSummary(client)
+  const ownSources = useSourcesSummary(sourcesProp === undefined ? client : null)
+  const sources = sourcesProp ?? ownSources
   const onProject = route.screen === 'project'
 
   const backProject = route.screen === 'record' ? recordProjectId : null

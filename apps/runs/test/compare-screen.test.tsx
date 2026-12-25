@@ -183,9 +183,9 @@ it('drops both unconfirmed dates on Escape', async () => {
 })
 
 it.each([
-  ['#/compare', 'All projects', '2'],
-  ['#/compare/' + encodeURIComponent(BILLING), 'billing-api', '1'],
-])('ignores Index chips on %s', async (hash, title, count) => {
+  ['#/compare', 'All projects', '1', '0%'],
+  ['#/compare/' + encodeURIComponent(BILLING), 'billing-api', '0', '—'],
+])('keeps Index chips on %s', async (hash, title, count, change) => {
   mount([entry(day(8)), billing(day(8)), entry(day(15)), billing(day(15))], '#/')
   Element.prototype.scrollIntoView = () => undefined
   fireEvent.keyDown(window, { key: 'k', ctrlKey: true })
@@ -195,7 +195,8 @@ it.each([
 
   location.hash = hash
   await screen.findByRole('heading', { name: new RegExp('^' + title) })
-  await waitFor(() => { expect(rows()[0]).toEqual(['runs', count, count, '0%']) })
+  await waitFor(() => { expect(rows()[0]).toEqual(['runs', count, count, change]) })
+  screen.getByText('project: web-app')
 })
 
 it('suppresses the change from a priced positive baseline to a priced zero', async () => {

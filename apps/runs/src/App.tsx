@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 
 import { APP_NAME } from './app-name'
+import { FilterBar } from './components/filter-bar'
 import type { CompareView, IndexView } from './reader/api'
 import type { StartedReader } from './reader/start-reader'
 import type { RunsTablePlace } from './project/runs-table'
@@ -28,11 +29,14 @@ import { SearchReadout } from './search-readout'
 import { SourcesReadout } from './sources-readout'
 import { chipOfFile, chipOfSuggestion, chipOfTool, filtersOf, withChip, withoutChip } from './search/filter-chips'
 import type { FilterChip } from './search/filter-chips'
-import { recentRuns } from './search/palette-items'
 import { SearchPalette } from './search/search-palette'
+import { useRecentRuns } from './search/use-recent-runs'
+import type { ScopedView } from './search/use-recent-runs'
 import { useSearch } from './search/use-search'
+import type { SearchScope } from './search/use-search'
 import { AppShell } from './shell/app-shell'
 import type { TimeRangeKey } from './shell/top-bar'
+import { useSourcesSummary } from './shell/use-sources-summary'
 
 interface ProfileInfo {
   readonly appName: string
@@ -116,16 +120,36 @@ interface ScreenProps {
   readonly onRecordNames: (names: RecordNames | null) => void
   readonly chips: readonly FilterChip[]
   readonly onChips: (update: (chips: readonly FilterChip[]) => readonly FilterChip[]) => void
+  readonly hiddenSources: readonly string[]
+  readonly onHiddenSources: (labels: readonly string[]) => void
+  readonly sourceLabels: readonly string[]
   readonly search: IndexSearch | null
-  readonly onView: (view: IndexView) => void
+  readonly onView: (view: IndexView, scope: SearchScope) => void
 }
 
 const NO_CHIPS: readonly FilterChip[] = []
+const NO_HIDDEN: readonly string[] = []
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
-function Screen({ route, navigate, range, profile, reader, onProject, runsPlace, onCompareProject, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
+function Screen({ route, navigate, range, profile, reader, onProject, runsPlace, onCompareProject, onRecordNames, chips, onChips, hiddenSources, onHiddenSources, sourceLabels, search, onView }: ScreenProps) {
   const filters = useMemo(() => filtersOf(chips), [chips])
   const barChips = useMemo(() => chips.map((c) => ({ id: c.id, label: c.label, title: c.filter.value })), [chips])
+  const narrowing = useMemo(() => ({ filters, hiddenSourceLabels: hiddenSources }), [filters, hiddenSources])
+  const removeChip = (id: string): void => {
+    onChips((c) => withoutChip(c, id))
+  }
+  // Project and Compare share this one line; a cleared filter is cleared on the Index too.
+  const filterBar = (
+    <FilterBar
+      sources={{ labels: sourceLabels, hidden: hiddenSources }}
+      chips={barChips}
+      onRemoveChip={removeChip}
+      onResetAll={() => {
+        onChips(() => NO_CHIPS)
+        onHiddenSources(NO_HIDDEN)
+      }}
+    />
+  )
   switch (route.screen) {
     case 'gallery':
       return <Gallery />
@@ -147,12 +171,12 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
           }}
           filters={filters}
           chips={barChips}
-          onRemoveChip={(id) => {
-            onChips((c) => withoutChip(c, id))
-          }}
+          onRemoveChip={removeChip}
           onResetFilters={() => {
             onChips(() => NO_CHIPS)
           }}
+          hiddenSources={hiddenSources}
+          onHiddenSources={onHiddenSources}
           search={search}
           onOpenProject={(projectId) => {
             navigate({ screen: 'project', projectId })
@@ -165,9 +189,9 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
     case 'delivery':
       return <DeliveryScreen key={route.runId} client={reader?.client ?? null} runId={route.runId} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId }) }} />
     case 'project':
-      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} navigate={navigate} onProject={onProject} runsPlace={runsPlace} />
+      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onProject} runsPlace={runsPlace} />
     case 'compare':
-      return <CompareScreen client={reader?.client ?? null} route={route} navigate={navigate} onProject={onCompareProject} />
+      return <CompareScreen client={reader?.client ?? null} route={route} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onCompareProject} />
   }
 }
 
@@ -193,21 +217,30 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const [scopeProject, setScopeProject] = useState<CompareView['scopeProject']>(null)
   const compareProject = route.screen === 'compare' && scopeProject?.id === route.projectId ? scopeProject?.name : undefined
   const client = reader?.client ?? null
+  const sources = useSourcesSummary(client)
 
   // The search palette and the filter chips its picks add.
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [chips, setChips] = useState<readonly FilterChip[]>(NO_CHIPS)
-  // The Index's newest reply: the empty palette lists its newest runs without asking the reader.
-  const [heldView, setHeldView] = useState<IndexView | null>(null)
+  // The source labels unchecked on the Index. With the chips, they narrow Project and Compare too.
+  const [hiddenSources, setHiddenSources] = useState(NO_HIDDEN)
+  // The Index's newest reply while it is on screen: the empty palette lists its newest runs without
+  // asking the reader. Off the Index nothing refreshes it, so it is dropped.
+  const [heldView, setHeldView] = useState<ScopedView | null>(null)
+  useEffect(() => {
+    if (route.screen !== 'index') setHeldView(null)
+  }, [route.screen])
+  const onView = useCallback((view: IndexView, scope: SearchScope) => {
+    setHeldView({ view, scope })
+  }, [])
   const zone = useMemo(timeZone, [])
   const filters = useMemo(() => filtersOf(chips), [chips])
-  const searchScope = useMemo(() => ({
-    range, filters, hiddenSourceLabels: heldView?.sourceGroups.filter((group) => !group.enabled).map((group) => group.label) ?? [],
-  }), [range, filters, heldView])
+  const searchScope = useMemo(() => ({ range, filters, hiddenSourceLabels: hiddenSources }), [range, filters, hiddenSources])
   const searched = useSearch(client, paletteOpen, query, searchScope, zone)
-  const recent = useMemo(() => recentRuns(heldView), [heldView])
+  const recent = useRecentRuns(client, paletteOpen, searchScope, zone, heldView)
   const hasQuery = query.trim() !== ''
+  const recentError = recent.error === null ? null : `Could not read the recent runs (${recent.error.kind}).`
   const { result, seq } = searched
   const indexSearch = useMemo<IndexSearch | null>(() => (paletteOpen && hasQuery && result !== null ? { seq, result } : null), [paletteOpen, hasQuery, result, seq])
 
@@ -248,6 +281,7 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
       route={route}
       navigate={navigate}
       client={client}
+      sources={sources}
       range={range}
       onRangeChange={setRange}
       projectName={route.screen === 'project' && project?.id === route.projectId ? project.name : undefined}
@@ -268,16 +302,19 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         onRecordNames={onRecordNames}
         chips={chips}
         onChips={setChips}
+        hiddenSources={hiddenSources}
+        onHiddenSources={setHiddenSources}
+        sourceLabels={sources.labels}
         search={indexSearch}
-        onView={setHeldView}
+        onView={onView}
       />
       <SearchPalette
         open={paletteOpen}
         query={query}
         results={result}
-        recent={recent}
-        loading={searched.loading}
-        error={searched.error === null ? null : `Search failed (${searched.error.kind}).`}
+        recent={recent.rows}
+        loading={hasQuery ? searched.loading : recent.loading}
+        error={!hasQuery ? recentError : searched.error === null ? null : `Search failed (${searched.error.kind}).`}
         onOpenChange={setPaletteOpen}
         onQueryChange={setQuery}
         onSelectRun={(row) => {
