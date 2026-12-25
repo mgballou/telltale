@@ -125,8 +125,9 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 8: entries gain `delivery`, which only the logs hold, so every run is read again.
  * - 9: delivery marks are rebuilt with stricter shell and push evidence.
  * - 10: delivery marks are rebuilt to discard push ranges from shared shell output.
+ * - 11: delivery marks are rebuilt to keep merges that redirect input or name their method with `-m`.
  */
-export const SCAN_INDEX_FORMAT = 10
+export const SCAN_INDEX_FORMAT = 11
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500

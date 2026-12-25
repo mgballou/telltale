@@ -6,7 +6,7 @@ import type { RunId } from 'agent-logs'
 import { useEffect, useState } from 'react'
 
 import type { ApiError, ReaderClient } from '../reader/api'
-import type { DeliveryView, GoalLink } from '../reader/delivery-types'
+import type { DeliveryAttempt, DeliveryReview, DeliveryView, GoalLink } from '../reader/delivery-types'
 import { answersFor, commitsNaming, hasLink, isKeyed, keysAsLinks, linkText, misplacedIn, unsureOf } from './goal-store'
 import type { Saved, SavedAnswer, SavedLink } from './goal-store'
 
@@ -68,6 +68,32 @@ async function goalOf(ask: Ask, runId: RunId, saved: Saved, seed: readonly GoalL
   }
 }
 
+const isSameReview = (a: DeliveryReview, b: DeliveryReview): boolean =>
+  a.runId === b.runId && a.at === b.at && a.answer === b.answer && a.confirmed === b.confirmed && a.source === b.source
+
+const isSameResult = (a: DeliveryAttempt, b: DeliveryAttempt): boolean =>
+  a.commit !== null && b.commit !== null ? sameCommit(a.commit, b.commit) : a.runIds.some((id) => b.runIds.includes(id))
+
+/**
+ * The view without the approvals among `answers` that stand on an attempt they are not `for`. The
+ * reader places a review by time alone, so one of another pull request can stand there.
+ */
+function withoutApprovals(view: DeliveryView, answers: readonly DeliveryReview[], isFor: (attempt: DeliveryAttempt) => boolean): DeliveryView {
+  // One command can approve two pull requests, so each answer takes out one review at most.
+  const approvals = answers.filter(({ answer }) => answer === 'approved')
+  const left = [...approvals]
+  const attempts = view.attempts.map((attempt) => isFor(attempt) ? attempt : {
+    ...attempt,
+    reviews: attempt.reviews.filter((review) => {
+      const i = left.findIndex((answer) => isSameReview(review, answer))
+      if (i === -1) return true
+      left.splice(i, 1)
+      return false
+    }),
+  })
+  return left.length < approvals.length ? { ...view, attempts } : view
+}
+
 async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: AbortSignal): Promise<DeliveryState> {
   const ask: Ask = (links, answers = []) =>
     client.getDeliveryView({ goal: { asked: null, links, records: answers.map((a) => a.record) }, asOf: instant(Date.now()) }, { signal })
@@ -104,16 +130,43 @@ async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: 
   if (last !== null && [...uncounted].some(({ commit }) => sameCommit(commit, last))) {
     view = unsureOf(view, 'use', `An answer recorded for ${last.slice(0, 7)} could not be placed in time, and it could change this`, 'Remove the entry that is not counted, or record it again.')
   }
-  for (const { link } of view.status === 'unknown' ? [] : goal.active) {
+  // The run a page is opened from can bring a pull request of its own, so check those too.
+  const manual = new Set([...goal.active].map(({ link }) => linkText(link)))
+  const others = keysAsLinks({ pullRequests: view.pullRequests, commits: [] }).filter((link) => !manual.has(linkText(link)))
+  const asked: { readonly link: GoalLink; readonly alone: DeliveryView }[] = []
+  for (const link of [...[...goal.active].map((saved) => saved.link), ...others]) {
     const reply = await ask([link])
     if (!reply.ok) return failed(reply.error)
+    asked.push({ link, alone: reply.value })
+  }
+  let unplaced: GoalLink | null = null
+  for (const { link, alone } of asked) {
+    const answers = alone.attempts.flatMap((attempt) => attempt.reviews).filter((review) => review.answer !== 'commented')
     // The reader makes an attempt from a lone review too, so look for the run that did the work.
-    if (reply.value.attempts.some((attempt) => attempt.runIds.length > 0)) continue
-    // Refused, the linked result did not ship either, whichever attempt it is.
-    if (view.status === 'not-shipped' && reply.value.status === 'not-shipped') continue
-    const name = linkText(link)
-    view = unsureOf(view, 'attempt', `No log shows any work for the linked ${name}, so it could be a later result that nobody has tried`, `Remove the link to ${name}, or look again once a run's log shows it.`)
-    break
+    if (alone.attempts.some((attempt) => attempt.runIds.length > 0)) {
+      if (link.kind !== 'pull-request') continue
+      // An attempt that the logs tie to no pull request can still be this one's, by a manual link.
+      const kept = withoutApprovals(view, answers, (attempt) => alone.attempts.some((own) => isSameResult(own, attempt))
+        || !asked.some((other) => other.link.kind === 'pull-request' && other.alone.attempts.some((own) => isSameResult(own, attempt))))
+      const standing = kept.attempts.at(-1)?.reviews.findLast((r) => r.answer === 'changes-requested' || (r.answer === 'approved' && r.separate && r.confirmed))
+      view = kept !== view && view.status !== 'not-shipped' && standing?.answer === 'changes-requested'
+        ? unsureOf(kept, 'review', `The approval of ${link.address} was given for another result, and a review asked for changes to this one`, 'Correct the last attempt, or have a separate run review it again.')
+        : kept
+      continue
+    }
+    const answersLast = answers.some((answer) => view.attempts.at(-1)?.reviews.some((review) => isSameReview(review, answer)))
+    const kept = withoutApprovals(view, answers, (attempt) => attempt.runIds.length === 0)
+    const approved = kept !== view
+    view = kept
+    // Refused, the linked result did not ship either, whichever attempt it is. Refused before the
+    // last attempt, it is the result which that attempt corrects.
+    if (alone.status === 'not-shipped' && (view.status === 'not-shipped' || !answersLast)) continue
+    if (approved || (manual.has(linkText(link)) && view.status !== 'unknown')) unplaced ??= link
+  }
+  if (unplaced !== null) {
+    const name = linkText(unplaced)
+    const [what, joins] = manual.has(name) ? [`the linked ${name}`, `link to ${name}`] : [name, `link that joins ${name} to this result`]
+    view = unsureOf(view, 'attempt', `No log shows any work for ${what}, so it could be a later result that nobody has tried`, `Remove the ${joins}, or look again once a run's log shows it.`)
   }
   return { kind: 'view', view, links: [...goal.active], records, uncounted }
 }

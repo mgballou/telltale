@@ -182,18 +182,124 @@ describe('the three made-up goals on the page', () => {
     await answer('Shipped')
   })
 
-  it('is not sure while the logs show only an approval of the linked pull request', async () => {
-    const other = 'https://github.com/example-org/example-app/pull/61'
-    const approval = edited(edited(refuserLog, RETRY_PR, other), '--request-changes', '--approve')
-    const { user } = await open([writerLog, approval], REFUSED.writer)
+  const OTHER_PR = 'https://github.com/example-org/example-app/pull/61'
+  const stepTexts = (): string => steps().map((step) => step.textContent).join('\n')
+
+  it.each([
+    ['an approval', (log: MadeLog) => edited(log, '--request-changes', '--approve')],
+    ['a refusal and a later approval', (log: MadeLog) => edited(log, `gh pr review ${OTHER_PR} --request-changes`, `gh pr review ${OTHER_PR} -r; gh pr review ${OTHER_PR} --approve`)],
+  ])('neither ships nor approves an attempt while the logs show only %s of the linked pull request', async (_name, reviewed) => {
+    const { user } = await open([writerLog, reviewed(edited(refuserLog, RETRY_PR, OTHER_PR))], REFUSED.writer)
     await answer('Unknown')
+    // Before anyone used it, the approval already counts for nothing here.
+    await link(user, OTHER_PR)
+    await waitFor(() => { expect(screen.getByTestId('delivery-why').textContent).toContain(`No log shows any work for the linked ${OTHER_PR}`) })
+    expect(stepTexts()).not.toContain('Approved')
+    await user.click(screen.getByRole('button', { name: `Remove the link to ${OTHER_PR}` }))
+    await waitFor(() => { expect(screen.getByTestId('delivery-why').textContent).toContain('No answer from a review') })
     await user.click(screen.getByRole('button', { name: 'Record it' }))
     await answer('Shipped')
-    await link(user, other)
+    await link(user, OTHER_PR)
     await answer('Unknown')
-    expect(screen.getByTestId('delivery-why').textContent).toContain(`No log shows any work for the linked ${other}`)
-    await user.click(screen.getByRole('button', { name: `Remove the link to ${other}` }))
+    expect(screen.getByTestId('delivery-why').textContent).toContain(`No log shows any work for the linked ${OTHER_PR}`)
+    expect(stepTexts()).toContain('It worked')
+    expect(stepTexts()).not.toContain('Approved')
+    await user.click(screen.getByRole('button', { name: `Remove the link to ${OTHER_PR}` }))
     await answer('Shipped')
+  })
+
+  it('reads the same when the commit is linked from the run that approved another pull request', async () => {
+    const approval = edited(edited(refuserLog, RETRY_PR, OTHER_PR), '--request-changes', '--approve')
+    const { show, user } = await open([writerLog, approval], REFUSED.refuser)
+    await answer('Unknown')
+    await link(user, '1a2b3c4')
+    await user.click(await screen.findByRole('button', { name: 'Record it' }))
+    await waitFor(() => { expect(stepTexts()).toContain('It worked') })
+    for (const runId of [REFUSED.refuser, REFUSED.writer]) {
+      visit(show, runId)
+      await answer('Unknown')
+      expect(screen.getByTestId('delivery-why').textContent).toContain(`No log shows any work for ${OTHER_PR}`)
+      expect(stepTexts()).not.toContain('Approved')
+    }
+  })
+
+  it('keeps the approval of one pull request when the same command also approved an unrelated one', async () => {
+    const both = edited(refuserLog, `gh pr review ${RETRY_PR} --request-changes`, `gh pr review ${OTHER_PR} --approve && gh pr review ${RETRY_PR} --approve`)
+    const { user } = await open([writerLog, both], REFUSED.writer)
+    await answer('Unknown')
+    expect(stepTexts().match(/Approved/g)).toHaveLength(1)
+    await link(user, OTHER_PR)
+    await waitFor(() => { expect(screen.getByTestId('delivery-why').textContent).toContain('No log shows any work') })
+    expect(stepTexts().match(/Approved/g)).toHaveLength(1)
+  })
+
+  it('does not let the approval of one worked pull request count for the attempt of another', async () => {
+    const renumbered = (log: MadeLog, from: string, to: string, hour: string): MadeLog =>
+      ({ ...edited(edited(edited(log, from, to), RETRY_PR, OTHER_PR), /2026-11-10T\d\d/.exec(log.text)?.[0] ?? '', `2026-11-10T${hour}`), path: log.path.replace(from, to) })
+    const otherWork = edited(renumbered(writerLog, '701', '706', '08'), '1a2b3c4', 'aaa1111')
+    const otherApproval = renumbered(approvalLog, '702', '707', '11')
+    const { page, user } = await open([writerLog, refuserLog, otherWork, otherApproval], REFUSED.writer)
+    await answer('Not shipped')
+    await user.click(screen.getByText('Record what the logs do not show'))
+    await user.click(screen.getByRole('button', { name: 'Record it' }))
+    await waitFor(() => { expect(stepTexts()).toContain('It worked') })
+    await link(user, OTHER_PR)
+    await answer('Unknown')
+    expect(screen.getByTestId('delivery-why').textContent).toContain(`The approval of ${OTHER_PR} was given for another result`)
+    expect(stepTexts()).toContain('Asked for changes')
+    expect(stepTexts()).not.toContain('Approved')
+    page.unmount()
+    closeApps()
+
+    // With no refusal to lift, the use still ships, and the approval still does not move.
+    store.clear()
+    const again = await open([writerLog, otherWork, otherApproval], REFUSED.writer)
+    await answer('Unknown')
+    await again.user.click(screen.getByRole('button', { name: 'Record it' }))
+    await answer('Shipped')
+    await link(again.user, OTHER_PR)
+    await waitFor(() => { expect(stepTexts()).toContain('aaa1111') })
+    await answer('Shipped')
+    expect(stepTexts()).not.toContain('Approved')
+  })
+
+  it('keeps an approval on a linked correction that the logs tie to no other pull request', async () => {
+    const { user } = await open([writerLog, refuserLog, looseFix, laterApproval], REFUSED.writer)
+    await answer('Unknown')
+    await link(user, '5d6e7f8')
+    await waitFor(() => { expect(steps()).toHaveLength(4) })
+    expect(steps()[3]?.textContent).toContain('Approved')
+  })
+
+  it('ships a correction when the linked pull request was refused before it, and only then', async () => {
+    const { show, user } = await open([refuserLog, looseFix, checkerLog], CORRECTED.fixer)
+    await answer('Unknown')
+    await record(user, 'worked', CORRECTED.checker)
+    await answer('Shipped')
+    await link(user, RETRY_PR)
+    await waitFor(() => { expect(steps().map((step) => step.textContent)).toEqual([
+      expect.stringContaining('commit not shown'),
+      expect.stringContaining('Asked for changes'),
+      expect.stringContaining('Attempt 2: Handed over 5d6e7f8'),
+      expect.stringContaining('It worked'),
+    ]) })
+    await answer('Shipped')
+    visit(show, REFUSED.refuser)
+    await answer('Shipped')
+  })
+
+  it.each([
+    ['refused after the correction', 'Not shipped', (log: MadeLog) => edited(log, '2026-11-10T10', '2026-11-11T10')],
+    ['refused, and approved after the correction', 'Unknown', (log: MadeLog) => [log, laterApproval]],
+    ['only approved', 'Unknown', () => approvalLog],
+    ['refused by a review that the log does not show as sent', 'Unknown', (log: MadeLog) => edited(log, 'It retries forever.\\"', 'It retries forever.\\"; true')],
+  ])('does not ship a correction when the linked pull request was %s', async (_name, status, reviewed) => {
+    const { user } = await open([reviewed(refuserLog), looseFix, checkerLog].flat(), CORRECTED.fixer)
+    await answer('Unknown')
+    await record(user, 'worked', CORRECTED.checker)
+    await answer('Shipped')
+    await link(user, RETRY_PR)
+    await answer(status)
   })
 
   it('still says a change did not ship when its linked pull request was opened outside the logs and refused', async () => {
@@ -286,6 +392,9 @@ describe('the three made-up goals on the page', () => {
   const edited = (log: MadeLog, from: string, to: string): MadeLog => ({ ...log, text: log.text.replaceAll(from, to) })
   const [writerLog, refuserLog] = REFUSED.logs
   const [fixerLog, checkerLog] = CORRECTED.logs
+  const approvalLog = edited(refuserLog, '--request-changes', '--approve')
+  /** Another run's approval, sent after the correction. */
+  const laterApproval = ((log: MadeLog): MadeLog => ({ ...log, path: log.path.replace('702', '705') }))(edited(edited(approvalLog, '2026-11-10T10', '2026-11-11T10'), '702', '705'))
   /** The fix, with nothing in its log that ties it to the refused change. */
   const looseFix = edited(fixerLog, '1a2b3c4..5d6e7f8', 'ad12345..5d6e7f8')
 
