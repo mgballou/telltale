@@ -90,12 +90,29 @@ const hasResult = ({ view }: Alone, attempt: DeliveryAttempt): boolean => view.a
 const isTied = (asked: readonly Alone[], attempt: DeliveryAttempt): boolean =>
   asked.some((alone) => alone.link.kind === 'pull-request' && hasResult(alone, attempt))
 
+const aloneFor = (asked: readonly Alone[], pullRequest: string): Alone | undefined =>
+  asked.find(({ link }) => link.kind === 'pull-request' && link.address === pullRequest)
+
+/**
+ * Whether the logs give the attempt's commit to this pull request and to no other. A push can join
+ * two pull requests, and then no log says which of them a commit belongs to: neither owns it.
+ */
+const owns = ({ view }: Alone, { commit }: DeliveryAttempt): boolean =>
+  commit !== null && view.pullRequests.length === 1 && view.attempts.some((own) => own.commit !== null && sameCommit(own.commit, commit))
+
+/** Whether the approval also counts among its own pull request's attempts, and not only where it landed here. */
+const countsAlone = ({ view }: Alone, approval: DeliveryReview): boolean =>
+  view.attempts.some((own) => own.reviews.some((review) => review.runId === approval.runId && review.at === approval.at && countsAsApproval(review)))
+
 /**
  * The view without the approvals that stand on an attempt they do not show to be approved. The
  * reader places a review by time alone, so one of another pull request can stand there.
  *
- * Every approval is judged in one pass over the attempt's reviews, in time order, and one that is
- * left out lifts nothing for those after it. So the order of `asked` changes nothing.
+ * **One rule for refusals.** A pull request's logged approval lifts only a refusal sent to that same
+ * pull request, or one recorded by hand on a commit that this pull request alone owns.
+ *
+ * An approval that leaves any refusal standing is left out, so a refusal that stands is always the
+ * last answer. All are judged in one pass, in time order, so the order of `asked` changes nothing.
  */
 function withoutStrayApprovals(view: DeliveryView, asked: readonly Alone[]): DeliveryView {
   const attempts = view.attempts.map((attempt) => {
@@ -105,24 +122,38 @@ function withoutStrayApprovals(view: DeliveryView, asked: readonly Alone[]): Del
       if (review.answer === 'changes-requested') refusals = [...refusals, review]
       if (review.answer !== 'approved') return true
       const { pullRequest } = review
-      if (pullRequest !== null) {
-        const alone = asked.find(({ link }) => link.kind === 'pull-request' && link.address === pullRequest)
-        if (alone === undefined || !hasWork(alone)) return attempt.runIds.length === 0
-        if (!hasResult(alone, attempt)) {
-          if (tied) return false
-          // An attempt that the logs tie to no pull request can still be this one's, by a manual
-          // link. That is too little to lift a refusal which is not this pull request's own.
-          if (!countsAsApproval(review)) return true
-          refusals = refusals.filter((refusal) => refusal.pullRequest === null || !alone.view.pullRequests.includes(refusal.pullRequest))
-          return refusals.length === 0
-        }
+      if (pullRequest === null) {
+        // The person named the commit, so this one answers every review of it.
+        if (countsAsApproval(review)) refusals = []
+        return true
       }
-      if (countsAsApproval(review)) refusals = []
-      return true
+      const alone = aloneFor(asked, pullRequest)
+      if (attempt.runIds.length > 0 && (alone === undefined || !hasWork(alone))) return false
+      if (tied && (alone === undefined || !hasResult(alone, attempt))) return false
+      if (!countsAsApproval(review)) return true
+      if (alone !== undefined && countsAlone(alone, review)) {
+        const isOwner = owns(alone, attempt)
+        refusals = refusals.filter((refusal) => (refusal.pullRequest === null ? !isOwner : refusal.pullRequest !== pullRequest))
+      }
+      return refusals.length === 0
     })
     return { ...attempt, reviews }
   })
   return { ...view, attempts }
+}
+
+/** Why the approval that the reader let stand does not lift `refusal`, which still does. */
+function whyNotLifted(asked: readonly Alone[], attempt: DeliveryAttempt, approval: DeliveryReview, refusal: DeliveryReview): string {
+  const name = `The approval of ${String(approval.pullRequest)}`
+  const alone = approval.pullRequest === null ? undefined : aloneFor(asked, approval.pullRequest)
+  const why = alone !== undefined && owns(alone, attempt)
+    ? `${name} does not answer every review of this result`
+    : isTied(asked, attempt) && (alone === undefined || !hasResult(alone, attempt))
+      ? `${name} was given for another result`
+      : `The logs do not show that ${name.replace('The', 'the')} was given for this result`
+  return refusal.confirmed
+    ? `${why}, and a review asked for changes to this one`
+    : `${why}, and the log does not show whether a review that asks for changes to this one was sent`
 }
 
 async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: AbortSignal): Promise<DeliveryState> {
@@ -178,12 +209,10 @@ async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: 
   const placed = view
   view = withoutStrayApprovals(placed, asked)
   const last = view.attempts.at(-1)
-  const lifted = answerThatStands(placed.attempts.at(-1))
-  if (last !== undefined && lifted?.answer === 'approved' && !last.reviews.includes(lifted) && view.status !== 'not-shipped' && answerThatStands(last) !== undefined) {
-    const why = isTied(asked, last)
-      ? `The approval of ${String(lifted.pullRequest)} was given for another result`
-      : `The logs do not show that the approval of ${String(lifted.pullRequest)} was given for this result`
-    view = unsureOf(view, 'review', `${why}, and a review asked for changes to this one`, 'Correct the last attempt, or have a separate run review it again.')
+  // Only a review that asked for changes can turn the answer: with approvals alone left, it stays.
+  const [before, stands] = [answerThatStands(placed.attempts.at(-1)), answerThatStands(last)]
+  if (last !== undefined && before?.answer === 'approved' && stands?.answer === 'changes-requested' && view.status !== 'not-shipped') {
+    view = unsureOf(view, 'review', whyNotLifted(asked, last, before, stands), 'Correct the last attempt, or have a separate run review it again and record its answer.')
   }
 
   let unplaced: Alone | null = null
