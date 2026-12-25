@@ -25,6 +25,7 @@ import { defineCheck } from '../app-check/check-api.ts'
 import type { CheckContext } from '../app-check/check-api.ts'
 import { MANIFEST } from '../app-check-m2/corpus.ts'
 import { prepareCorpusProfile } from '../app-check-m2/corpus-check.ts'
+import { judgeFirstScan, keepWarmSeed, wslIndexesIn } from './first-scan.ts'
 
 export type Runner = 'claude_code' | 'codex' | 'agy'
 export const RUNNERS: readonly Runner[] = ['claude_code', 'codex', 'agy']
@@ -102,10 +103,6 @@ export function savedSnapshot(): string {
   if (local === undefined || local === '') throw new Error('LOCALAPPDATA is not set')
   return join(local, 'run-explorer-build', 'scan-check', SNAPSHOT)
 }
-
-/** The WSL reader's index files in a data folder (`wsl-index-<distro>.json`). */
-export const wslIndexesIn = (dir: string): readonly string[] =>
-  existsSync(dir) ? readdirSync(dir).filter((n) => /^wsl-index-.+\.json$/.test(n)) : []
 
 /** Calls a Tauri command in the page; its error text, or null. The page code is a string: no DOM types here. */
 export async function invokeError(ctx: CheckContext, command: string, args: Record<string, unknown>): Promise<string | null> {
@@ -403,23 +400,6 @@ async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>> |
   reportScan(ctx, stream, startIndex, 'cold scan')
   ctx.info('peak memory', `${mb(peak.sampledPeak)} largest sampled working set over ${String(peak.processes)} processes; ${mb(peak.processPeaks)} if every process peaked at once`)
 
-  if (corpus) {
-    await ctx.step('the 10,000-run first scan meets both targets', () => {
-      const failures: string[] = []
-      if (wallMs >= 30_000) failures.push(`time ${secs(wallMs)} is not under 30 s`)
-      else ctx.info('first scan: under 30 s', `yes (${secs(wallMs)})`)
-      if (peak.processes === 0 || peak.sampledPeak === 0) {
-        failures.push('Windows did not report the scan process working sets')
-      } else if (peak.sampledPeak >= 1_000_000_000) {
-        failures.push(`peak ${mb(peak.sampledPeak)} is not under 1 GB`)
-      } else {
-        ctx.info('peak memory: under 1 GB', `yes (${mb(peak.sampledPeak)} simultaneous sample across ${String(peak.processes)} processes)`)
-      }
-      if (failures.length > 0) throw new Error(failures.join('; '))
-      return Promise.resolve()
-    })
-  }
-
   await ctx.step('progress kept to ten a second', () => {
     const most = mostInASecond(stream.of('scan-progress', startIndex))
     if (most > 10) throw new Error(`${String(most)} scan-progress events fell in one second`)
@@ -431,32 +411,30 @@ async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>> |
     const failed = stream.note('snapshot-failed')
     if (failed !== undefined) throw new Error(`The snapshot was not saved: ${str(failed.detail['why'])}`)
     const saved = stream.note('snapshot-saved')
-    if (corpus) {
-      const manifest: unknown = JSON.parse(readFileSync(join(ctx.profile, 'corpus', MANIFEST), 'utf8'))
-      const wanted = isRecord(manifest) ? num(manifest['runs']) : 0
-      const indexed = num(saved?.detail['runs'])
-      if (wanted !== 10_000 || indexed !== wanted) {
-        throw new Error(`The 10,000-run corpus wrote ${String(wanted)} runs; the snapshot saved ${String(indexed)}`)
-      }
-      ctx.info('fictional corpus indexed', `${String(indexed)} of ${String(wanted)} runs`)
-    }
     ctx.info('snapshot saved', `${mb(num(saved?.detail['bytes']))}, ${String(num(saved?.detail['runs']))} runs`)
     ctx.timing('snapshot write (worker to disk)', num(saved?.detail['ms']))
     const file = join(ctx.profile, 'data', SNAPSHOT)
     if (!existsSync(file)) throw new Error(`No ${SNAPSHOT} in the profile's data folder`)
-    const keep = savedSnapshot()
-    mkdirSync(join(keep, '..'), { recursive: true })
-    copyFileSync(file, keep)
-    ctx.info('snapshot file', `${mb(statSync(file).size)} in the profile's data folder; copied for scan --warm`)
-    // A warm launch is a relaunch: it needs the saved source list too.
-    const config = join(ctx.profile, 'config', SOURCES_CONFIG)
-    if (existsSync(config)) copyFileSync(config, join(keep, '..', SOURCES_CONFIG))
-    // The WSL reader keeps its own index beside it; a warm launch needs both.
-    for (const name of wslIndexesIn(join(ctx.profile, 'data'))) {
-      copyFileSync(join(ctx.profile, 'data', name), join(keep, '..', name))
-      ctx.info('WSL index file', `${name}: ${mb(statSync(join(ctx.profile, 'data', name)).size)}; copied for scan --warm`)
-    }
+    const indexes = keepWarmSeed(ctx.profile, savedSnapshot(), corpus)
+    ctx.info('snapshot file', `${mb(statSync(file).size)} in the profile's data folder; ${corpus ? 'not kept for scan --warm' : 'copied for scan --warm'}`)
+    for (const name of indexes) ctx.info('WSL index file', `${name}: ${mb(statSync(join(ctx.profile, 'data', name)).size)}; copied for scan --warm`)
   })
+
+  if (corpus) {
+    await ctx.step('the 10,000-run first scan saved every run and meets both targets', () => {
+      const manifest: unknown = JSON.parse(readFileSync(join(ctx.profile, 'corpus', MANIFEST), 'utf8'))
+      const scan = {
+        manifestRuns: isRecord(manifest) ? num(manifest['runs']) : 0,
+        savedRuns: num(stream.note('snapshot-saved')?.detail['runs']),
+        wallMs,
+        peakBytes: peak.sampledPeak,
+        processes: peak.processes,
+      }
+      ctx.info('fictional corpus indexed', `${String(scan.savedRuns)} of ${String(scan.manifestRuns)} runs`)
+      judgeFirstScan(scan)
+      return Promise.resolve()
+    })
+  }
 
   await ctx.step('screenshot', async () => {
     await ctx.screenshot('scan-cold')
