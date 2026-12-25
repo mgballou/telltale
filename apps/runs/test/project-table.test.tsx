@@ -21,6 +21,11 @@ import { checkProjectViewRequest, projectViewOf } from '../src/reader/project-vi
 import { ReaderService } from '../src/reader/service'
 import { DAY, entry, NO_RATE, priced, PROJECTS, unmeasured, WEB } from './project-fixtures'
 
+// The table builds its date formats when it loads, so the zone is set before the imports run.
+vi.hoisted(() => {
+  process.env['TZ'] = 'UTC'
+})
+
 const VIEW = 480
 const ROW = 45
 const homeZone = process.env['TZ']
