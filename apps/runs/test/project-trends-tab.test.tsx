@@ -10,6 +10,7 @@ import { duration, modelFamilyOf } from 'agent-logs'
 import type { ScanIndexEntry } from 'agent-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { assertNoPlanText } from '../../../scripts/app-check-m2/plan-text.ts'
 import { App } from '../src/App'
 import type { GalaxyFieldState } from '../src/galaxy/galaxy-scene'
 import { DOTS_MAX, dotColors, unitsPerDot } from '../src/project/dot-chart'
@@ -508,6 +509,44 @@ it('takes the rings off when the tab closes', async () => {
   await opened.user.click(screen.getByRole('tab', { name: 'Totals & runs' }))
   await waitFor(() => {
     expect(field().matchedRings).toBe(0)
+  })
+})
+
+describe('the app check for plan text', () => {
+  const drawer = (): HTMLElement => screen.getByLabelText('Project details')
+  /** The check on this drawer: Playwright's `evaluate` hands the function the element. */
+  const check = () => assertNoPlanText({ evaluate: (read) => Promise.resolve(read(drawer())) })
+  const planned = () => open([entry(at(1), { title: 'Plan the cutover', sourceLabel: 'plan-box', primaryModel: 'made-up-plan-model' })])
+
+  it('allows the word in a source, a model or a run title', async () => {
+    const opened = planned()
+    const segment = await screen.findByText('made-up-plan-model 1')
+    // jsdom has no layout, so the virtual table draws no row of its own.
+    const row = drawer().querySelector('tbody')?.insertRow()
+    if (row !== undefined) row.insertCell().textContent = 'Plan the cutover'
+    expect(drawer().contains(segment)).toBe(true)
+    expect(drawer().textContent).toContain('Plan the cutover')
+    await check()
+    await openTrends(opened)
+    await screen.findByText('made-up-plan-model')
+    await check()
+    screen.getByRole('combobox', { name: 'Split by' }).focus()
+    await opened.user.keyboard('{Enter}{ArrowDown}{Enter}')
+    await screen.findByText('plan-box')
+    await check()
+    // It reads a copy, so the drawer on show keeps its labels.
+    screen.getByText('plan-box')
+  })
+
+  it.each(['plan 40%', 'Window %'])('still rejects %s in the app’s own text', async (text) => {
+    await openTrends(planned())
+    for (const place of [screen.getByTestId('trend-readout'), within(screen.getByTestId('trend-runs')).getByRole('heading'), drawer()]) {
+      const extra = place.appendChild(document.createElement('span'))
+      extra.textContent = text
+      await expect(check()).rejects.toThrow('plan')
+      extra.remove()
+    }
+    await check()
   })
 })
 

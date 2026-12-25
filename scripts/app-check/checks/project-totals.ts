@@ -4,6 +4,7 @@ import { countText, durationText } from '../../../apps/runs/src/lib/time-format.
 import { costText, tokensShort } from '../../../apps/runs/src/lib/usage-format.ts'
 import type { ProjectView } from '../../../apps/runs/src/reader/api.ts'
 import { prepare } from '../../app-check-m2/index.ts'
+import { assertNoPlanText } from '../../app-check-m2/plan-text.ts'
 import { defineCheck } from '../check-api.ts'
 import { openProject } from './project-shell.ts'
 
@@ -16,7 +17,7 @@ export default defineCheck({
     await ctx.step('compare totals and shares with the reader', async () => {
       const { page } = ctx
       const drawer = page.getByLabel('Project details')
-      assert.doesNotMatch(await drawer.textContent() ?? '', /plan/i)
+      await assertNoPlanText(drawer)
       const view = await page.evaluate(() => (performance.getEntriesByName('runs:project-page').at(-1) as PerformanceMark).detail as Pick<ProjectView, 'totals' | 'range' | 'window' | 'byModel' | 'byTool'>)
       const caption = await page.getByTestId('project-range').innerText()
       const start = new Date(view.window.start)
