@@ -4,10 +4,11 @@
 //
 // Usage: node driver.ts <job.json>
 
-import { spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
+import { freemem } from 'node:os'
 import { join } from 'node:path'
 
 import type { Browser, CDPSession, Page } from 'playwright-core'
@@ -16,7 +17,12 @@ import { isCheck } from './check-api.ts'
 import type { CheckContext } from './check-api.ts'
 import type { DriverEvent, FrameEntry, FrameManifest, Job } from './events.ts'
 import { launchEnv } from './launch-env.ts'
+import { connectUnlessExited, lastLines, startApp } from './launch.ts'
+import type { App } from './launch.ts'
 import { prepareProfile } from './profile.ts'
+
+/** Longest to wait for a webview, whatever `--timeout` says. A good start takes about 2 s. */
+const CONNECT_LIMIT_MS = 30_000
 
 function emit(event: DriverEvent): void {
   process.stdout.write(`${JSON.stringify(event)}\n`)
@@ -92,10 +98,6 @@ function windowTitleOf(pid: number): string {
   return result.stdout.trim()
 }
 
-function killTree(pid: number): void {
-  spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore' })
-}
-
 class Recorder {
   private readonly frames: FrameEntry[] = []
   private startedAt = Date.now()
@@ -127,6 +129,8 @@ class Recorder {
         this.save(Buffer.from(frame.data, 'base64'))
         await cdp.send('Page.screencastFrameAck', { sessionId: frame.sessionId })
       })
+      // The ack fails when the window has gone. `finish` still sees that; do not crash first.
+      this.pending.catch(() => undefined)
     })
     // The screencast sends frames only when the window changes, so seed one.
     const seed = await this.page.screenshot({ type: 'jpeg', quality: 90 })
@@ -187,7 +191,9 @@ async function main(): Promise<number> {
 
   const port = await freePort()
   let failedStep: string | null = null
-  let app: ReturnType<typeof spawn> | null = null
+  const stderrPath = join(job.outDir, 'app-stderr.log')
+  let app: App | null = null
+  let currentStep: string | null = null
   let browser: Browser | null = null
   let recorder: Recorder | null = null
   let page: Page | null = null
@@ -195,8 +201,10 @@ async function main(): Promise<number> {
 
   async function step<T>(name: string, fn: () => Promise<T>): Promise<T> {
     const t0 = Date.now()
+    currentStep = name
     try {
       const value = await fn()
+      currentStep = null
       emit({ kind: 'step', name, ok: true, ms: Date.now() - t0 })
       return value
     } catch (err) {
@@ -216,7 +224,7 @@ async function main(): Promise<number> {
   }
 
   try {
-    await step('launch runs.exe', async () => {
+    const started = await step('launch runs.exe', async () => {
       const env = launchEnv(process.env, {
         profile: job.profile,
         port,
@@ -225,93 +233,92 @@ async function main(): Promise<number> {
       })
       if (job.barePath === true) emit({ kind: 'info', name: 'PATH given to the app', value: env['PATH'] ?? '' })
       launchedAt = Date.now()
-      const child = spawn(job.exe, [], { env, stdio: 'ignore', windowsHide: false })
-      app = child
-      const exited = new Promise<never>((_, reject) => {
-        child.once('error', reject)
-        child.once('exit', (code) => {
-          reject(new Error(`runs.exe exited with code ${String(code)} before the check finished`))
-        })
-      })
-      exited.catch(() => undefined)
-      if (child.pid === undefined) await sleep(200)
-      if (child.pid === undefined) throw new Error(`Could not start ${job.exe}`)
-      emit({ kind: 'launch', pid: child.pid, port })
+      const launched = startApp(job.exe, env, stderrPath)
+      app = launched
+      // A program that cannot start has no pid; `exited` then says why.
+      if (launched.pid === undefined) await launched.exited
+      emit({ kind: 'launch', pid: launched.pid ?? 0, port })
+      return launched
     })
-    const pid = (app as ReturnType<typeof spawn> | null)?.pid ?? 0
+    const pid = started.pid ?? 0
 
     await step('connect over DevTools', async () => {
-      const deadline = Date.now() + timeoutMs
-      let lastError = 'no attempt made'
-      while (Date.now() < deadline) {
-        try {
-          browser = await chromium.connectOverCDP(`http://127.0.0.1:${String(port)}`, { timeout: 2000 })
-          const found = browser.contexts().flatMap((c) => c.pages())[0]
-          if (found !== undefined) {
-            page = found
-            return
-          }
-          await browser.close().catch(() => undefined)
-          browser = null
-          lastError = 'connected, but the webview has no page yet'
-        } catch (err) {
-          lastError = message(err)
+      const attempt = async (): Promise<Page | null> => {
+        const opened = await chromium.connectOverCDP(`http://127.0.0.1:${String(port)}`, { timeout: 2000 })
+        const found = opened.contexts().flatMap((c) => c.pages())[0]
+        if (found === undefined) {
+          await opened.close().catch(() => undefined)
+          return null
         }
-        await sleep(150)
+        browser = opened
+        return found
       }
-      throw new Error(`No webview on port ${String(port)} after ${String(job.timeoutSeconds)}s (${lastError})`)
+      try {
+        page = await connectUnlessExited(started, attempt, CONNECT_LIMIT_MS)
+      } catch (err) {
+        const free = (freemem() / 1024 ** 3).toFixed(1)
+        throw new Error(`${message(err)}; port ${String(port)}; Windows session ${String(job.session ?? 'unknown')}; Windows free memory ${free} GB`, { cause: err })
+      }
     })
     if (page === null) throw new Error('unreachable: no page')
     const livePage: Page = page
     livePage.setDefaultTimeout(timeoutMs)
 
-    if (job.recordSeconds !== null) {
-      const started = new Recorder(livePage, join(job.outDir, 'frames'))
-      await step('start recording', () => started.start())
-      recorder = started
-    }
+    const play = async (): Promise<void> => {
+      if (job.recordSeconds !== null) {
+        const next = new Recorder(livePage, join(job.outDir, 'frames'))
+        await step('start recording', () => next.start())
+        recorder = next
+      }
 
-    const context: CheckContext = {
-      page: livePage,
-      profile: job.profile,
-      outDir: job.outDir,
-      barePath: job.barePath === true,
-      pid,
-      timeoutSeconds: job.timeoutSeconds,
-      args,
-      step,
-      screenshot: shoot,
-      timing: (name, ms) => {
-        emit({ kind: 'timing', name, ms })
-      },
-      info: (name, value) => {
-        emit({ kind: 'info', name, value })
-      },
-      msFromLaunchToMark: async (markName) => {
-        const origin = await livePage.evaluate(() => performance.timeOrigin)
-        const start = await livePage.evaluate(
-          (name) => performance.getEntriesByName(name)[0]?.startTime ?? null,
-          markName,
-        )
-        return start === null ? null : Math.round(origin + start - launchedAt)
-      },
-      windowTitle: () => windowTitleOf(pid),
-    }
+      const context: CheckContext = {
+        page: livePage,
+        profile: job.profile,
+        outDir: job.outDir,
+        barePath: job.barePath === true,
+        pid,
+        timeoutSeconds: job.timeoutSeconds,
+        args,
+        step,
+        screenshot: shoot,
+        timing: (name, ms) => {
+          emit({ kind: 'timing', name, ms })
+        },
+        info: (name, value) => {
+          emit({ kind: 'info', name, value })
+        },
+        msFromLaunchToMark: async (markName) => {
+          const origin = await livePage.evaluate(() => performance.timeOrigin)
+          const start = await livePage.evaluate(
+            (name) => performance.getEntriesByName(name)[0]?.startTime ?? null,
+            markName,
+          )
+          return start === null ? null : Math.round(origin + start - launchedAt)
+        },
+        windowTitle: () => windowTitleOf(pid),
+      }
 
-    await check.run(context)
+      await check.run(context)
 
-    if (recorder !== null && job.recordSeconds !== null) {
-      const active = recorder
-      const manifest = await step('finish recording', () => active.finish(job.recordSeconds ?? 0))
-      emit({ kind: 'frames', manifest: 'frames/manifest.json', count: manifest.frames.length })
+      if (recorder !== null && job.recordSeconds !== null) {
+        const active = recorder
+        const manifest = await step('finish recording', () => active.finish(job.recordSeconds ?? 0))
+        emit({ kind: 'frames', manifest: 'frames/manifest.json', count: manifest.frames.length })
+      }
     }
+    // Every wait from here on ends when the app does.
+    await Promise.race([play(), started.exited])
     emit({ kind: 'done', ok: true })
     return 0
   } catch (err) {
     if (failedStep === null) {
-      emit({ kind: 'step', name: 'driver', ok: false, ms: 0, error: message(err) })
+      emit({ kind: 'step', name: currentStep ?? 'driver', ok: false, ms: 0, error: message(err) })
     }
-    if (page !== null) {
+    // A step can fail on the closed window before the exit is heard of, so say it here too.
+    const gone = app as App | null
+    if (gone !== null && !gone.running()) emit({ kind: 'info', name: 'app', value: 'runs.exe is no longer running' })
+    for (const line of lastLines(stderrPath, 20)) emit({ kind: 'info', name: 'app stderr', value: line })
+    if (page !== null && (app as App | null)?.running() === true) {
       await (page as Page).screenshot({ type: 'png' }).then(
         (data) => {
           writeFileSync(join(job.outDir, 'failure.png'), data)
@@ -324,14 +331,15 @@ async function main(): Promise<number> {
     return 1
   } finally {
     await (browser as Browser | null)?.close().catch(() => undefined)
-    const child = app as ReturnType<typeof spawn> | null
-    if (child?.pid !== undefined) killTree(child.pid)
+    ;(app as App | null)?.kill()
     if (!job.keepProfile) rmSync(job.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 })
   }
 }
 
-process.exitCode = await main().catch((err: unknown) => {
+const code = await main().catch((err: unknown) => {
   emit({ kind: 'step', name: 'driver', ok: false, ms: 0, error: message(err) })
   emit({ kind: 'done', ok: false })
   return 1
 })
+// A check cut off by the app's exit may still hold timers; do not wait for them.
+process.stdout.write('', () => process.exit(code))

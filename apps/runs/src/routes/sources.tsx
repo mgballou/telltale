@@ -17,10 +17,11 @@ import { Button } from '@/components/primitives/button'
 import { SourcesTable } from '@/components/SourcesTable'
 import { StoragePanel } from '@/components/storage/StoragePanel'
 
+import { APP_NAME } from '../app-name'
 import type { ApiError, ReaderClient, ReaderEvent, SourcesView } from '../reader/api'
 import { normalizedRoot } from '../reader/sources/id'
 
-export const SOURCES_SUBTITLE = 'Runs reads session logs where they live. Add any folder: this machine, a synced drive, a VM mount, a teammate’s export.'
+export const SOURCES_SUBTITLE = `${APP_NAME} reads session logs where they live. Add any folder: this machine, a synced drive, a VM mount, a teammate’s export.`
 /** No plan-window clause. */
 export const SOURCES_FOOTER = 'Estimated dollars use list prices.'
 /** How often "last scan" times move on while the screen is open. */
