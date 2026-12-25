@@ -233,6 +233,44 @@ describe('the three made-up goals on the page', () => {
     expect(stepTexts().match(/Approved/g)).toHaveLength(1)
   })
 
+  it('does not let the approval of one worked pull request count for the attempt of another', async () => {
+    const renumbered = (log: MadeLog, from: string, to: string, hour: string): MadeLog =>
+      ({ ...edited(edited(edited(log, from, to), RETRY_PR, OTHER_PR), /2026-11-10T\d\d/.exec(log.text)?.[0] ?? '', `2026-11-10T${hour}`), path: log.path.replace(from, to) })
+    const otherWork = edited(renumbered(writerLog, '701', '706', '08'), '1a2b3c4', 'aaa1111')
+    const otherApproval = renumbered(approvalLog, '702', '707', '11')
+    const { page, user } = await open([writerLog, refuserLog, otherWork, otherApproval], REFUSED.writer)
+    await answer('Not shipped')
+    await user.click(screen.getByText('Record what the logs do not show'))
+    await user.click(screen.getByRole('button', { name: 'Record it' }))
+    await waitFor(() => { expect(stepTexts()).toContain('It worked') })
+    await link(user, OTHER_PR)
+    await answer('Unknown')
+    expect(screen.getByTestId('delivery-why').textContent).toContain(`The approval of ${OTHER_PR} was given for another result`)
+    expect(stepTexts()).toContain('Asked for changes')
+    expect(stepTexts()).not.toContain('Approved')
+    page.unmount()
+    closeApps()
+
+    // With no refusal to lift, the use still ships, and the approval still does not move.
+    store.clear()
+    const again = await open([writerLog, otherWork, otherApproval], REFUSED.writer)
+    await answer('Unknown')
+    await again.user.click(screen.getByRole('button', { name: 'Record it' }))
+    await answer('Shipped')
+    await link(again.user, OTHER_PR)
+    await waitFor(() => { expect(stepTexts()).toContain('aaa1111') })
+    await answer('Shipped')
+    expect(stepTexts()).not.toContain('Approved')
+  })
+
+  it('keeps an approval on a linked correction that the logs tie to no other pull request', async () => {
+    const { user } = await open([writerLog, refuserLog, looseFix, laterApproval], REFUSED.writer)
+    await answer('Unknown')
+    await link(user, '5d6e7f8')
+    await waitFor(() => { expect(steps()).toHaveLength(4) })
+    expect(steps()[3]?.textContent).toContain('Approved')
+  })
+
   it('ships a correction when the linked pull request was refused before it, and only then', async () => {
     const { show, user } = await open([refuserLog, looseFix, checkerLog], CORRECTED.fixer)
     await answer('Unknown')

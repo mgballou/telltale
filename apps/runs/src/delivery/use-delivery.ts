@@ -6,7 +6,7 @@ import type { RunId } from 'agent-logs'
 import { useEffect, useState } from 'react'
 
 import type { ApiError, ReaderClient } from '../reader/api'
-import type { DeliveryReview, DeliveryView, GoalLink } from '../reader/delivery-types'
+import type { DeliveryAttempt, DeliveryReview, DeliveryView, GoalLink } from '../reader/delivery-types'
 import { answersFor, commitsNaming, hasLink, isKeyed, keysAsLinks, linkText, misplacedIn, unsureOf } from './goal-store'
 import type { Saved, SavedAnswer, SavedLink } from './goal-store'
 
@@ -71,15 +71,18 @@ async function goalOf(ask: Ask, runId: RunId, saved: Saved, seed: readonly GoalL
 const isSameReview = (a: DeliveryReview, b: DeliveryReview): boolean =>
   a.runId === b.runId && a.at === b.at && a.answer === b.answer && a.confirmed === b.confirmed && a.source === b.source
 
+const isSameResult = (a: DeliveryAttempt, b: DeliveryAttempt): boolean =>
+  a.commit !== null && b.commit !== null ? sameCommit(a.commit, b.commit) : a.runIds.some((id) => b.runIds.includes(id))
+
 /**
- * The view without the approvals among `answers`, which the logs give to a pull request that no
- * run worked on. The reader places a review by time alone, so it can stand on another result.
+ * The view without the approvals among `answers` that stand on an attempt they are not `for`. The
+ * reader places a review by time alone, so one of another pull request can stand there.
  */
-function withoutApprovals(view: DeliveryView, answers: readonly DeliveryReview[]): DeliveryView {
+function withoutApprovals(view: DeliveryView, answers: readonly DeliveryReview[], isFor: (attempt: DeliveryAttempt) => boolean): DeliveryView {
   // One command can approve two pull requests, so each answer takes out one review at most.
   const approvals = answers.filter(({ answer }) => answer === 'approved')
   const left = [...approvals]
-  const attempts = view.attempts.map((attempt) => attempt.runIds.length === 0 ? attempt : {
+  const attempts = view.attempts.map((attempt) => isFor(attempt) ? attempt : {
     ...attempt,
     reviews: attempt.reviews.filter((review) => {
       const i = left.findIndex((answer) => isSameReview(review, answer))
@@ -130,16 +133,29 @@ async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: 
   // The run a page is opened from can bring a pull request of its own, so check those too.
   const manual = new Set([...goal.active].map(({ link }) => linkText(link)))
   const others = keysAsLinks({ pullRequests: view.pullRequests, commits: [] }).filter((link) => !manual.has(linkText(link)))
-  let unplaced: GoalLink | null = null
+  const asked: { readonly link: GoalLink; readonly alone: DeliveryView }[] = []
   for (const link of [...[...goal.active].map((saved) => saved.link), ...others]) {
     const reply = await ask([link])
     if (!reply.ok) return failed(reply.error)
-    const alone = reply.value
-    // The reader makes an attempt from a lone review too, so look for the run that did the work.
-    if (alone.attempts.some((attempt) => attempt.runIds.length > 0)) continue
+    asked.push({ link, alone: reply.value })
+  }
+  let unplaced: GoalLink | null = null
+  for (const { link, alone } of asked) {
     const answers = alone.attempts.flatMap((attempt) => attempt.reviews).filter((review) => review.answer !== 'commented')
+    // The reader makes an attempt from a lone review too, so look for the run that did the work.
+    if (alone.attempts.some((attempt) => attempt.runIds.length > 0)) {
+      if (link.kind !== 'pull-request') continue
+      // An attempt that the logs tie to no pull request can still be this one's, by a manual link.
+      const kept = withoutApprovals(view, answers, (attempt) => alone.attempts.some((own) => isSameResult(own, attempt))
+        || !asked.some((other) => other.link.kind === 'pull-request' && other.alone.attempts.some((own) => isSameResult(own, attempt))))
+      const standing = kept.attempts.at(-1)?.reviews.findLast((r) => r.answer === 'changes-requested' || (r.answer === 'approved' && r.separate && r.confirmed))
+      view = kept !== view && view.status !== 'not-shipped' && standing?.answer === 'changes-requested'
+        ? unsureOf(kept, 'review', `The approval of ${link.address} was given for another result, and a review asked for changes to this one`, 'Correct the last attempt, or have a separate run review it again.')
+        : kept
+      continue
+    }
     const answersLast = answers.some((answer) => view.attempts.at(-1)?.reviews.some((review) => isSameReview(review, answer)))
-    const kept = withoutApprovals(view, answers)
+    const kept = withoutApprovals(view, answers, (attempt) => attempt.runIds.length === 0)
     const approved = kept !== view
     view = kept
     // Refused, the linked result did not ship either, whichever attempt it is. Refused before the
