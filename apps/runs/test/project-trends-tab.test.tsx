@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // The Trends tab on the real Project route, over the real reader client and the reader's own
 // `projectViewOf` and `projectTrendsOf`, with fictional runs. The canvases have a size and a 2D
-// context that draws nothing; what each drew is read from its `data-state`.
+// context that keeps the lines and circles it was asked to stroke. What else each drew is read from
+// its `data-state`.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
@@ -27,14 +28,56 @@ const homeZone = process.env['TZ']
 const NOW = Date.parse('2026-11-21T18:00:00Z')
 const at = (daysAgo: number): number => NOW - daysAgo * DAY
 
+/** One `stroke()`: its pen, and the lines and circles of its path. */
+interface Stroke {
+  readonly color: string
+  readonly width: number
+  readonly lines: readonly (readonly [x0: number, y0: number, x1: number, y1: number])[]
+  readonly circles: readonly { readonly x: number; readonly y: number; readonly r: number }[]
+}
+/** What each canvas has stroked since it was last cleared. */
+const strokes = new Map<HTMLCanvasElement, Stroke[]>()
+
+function recordingContext(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
+  let lines: Stroke['lines'][number][] = []
+  let circles: Stroke['circles'][number][] = []
+  let pen: readonly [x: number, y: number] = [0, 0]
+  const known: Record<string, unknown> = {
+    measureText: (text: string) => ({ width: text.length * 7 }),
+    clearRect: () => strokes.set(canvas, []),
+    beginPath: () => {
+      lines = []
+      circles = []
+    },
+    moveTo: (x: number, y: number) => {
+      pen = [x, y]
+    },
+    lineTo: (x: number, y: number) => {
+      lines.push([...pen, x, y])
+      pen = [x, y]
+    },
+    arc: (x: number, y: number, r: number) => {
+      circles.push({ x, y, r })
+    },
+    stroke: () => {
+      strokes.get(canvas)?.push({ color: String(known['strokeStyle']), width: Number(known['lineWidth']), lines, circles })
+    },
+  }
+  return new Proxy(known, { get: (target, name) => target[String(name)] ?? (() => undefined) }) as unknown as CanvasRenderingContext2D
+}
+
 beforeEach(() => {
   process.env['TZ'] = 'UTC'
   vi.useFakeTimers({ toFake: ['Date'], now: NOW })
   const noDraw = (): undefined => undefined
-  const context = new Proxy<Record<string, unknown>>({ measureText: (text: string) => ({ width: text.length * 7 }) }, {
-    get: (target, name) => target[String(name)] ?? noDraw,
-  })
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(context as unknown as CanvasRenderingContext2D)
+  strokes.clear()
+  const contexts = new Map<HTMLCanvasElement, CanvasRenderingContext2D>()
+  const getContext = function (this: HTMLCanvasElement) {
+    const context = contexts.get(this) ?? recordingContext(this)
+    contexts.set(this, context)
+    return context
+  }
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(getContext)
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(W)
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(H)
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, W, H))
@@ -129,6 +172,21 @@ const hover = (metric: (typeof METRICS)[number], i: number): void => {
   fireEvent.pointerMove(box(metric), { clientX: drawn(metric).columns[i]?.x ?? 0, clientY: 60 })
 }
 
+/** A real click on column `i`: the pointer gets there, then the press takes the focus. */
+const clickDay = async (opened: Opened, metric: (typeof METRICS)[number], i: number): Promise<void> => {
+  hover(metric, i)
+  await opened.user.pointer({ keys: '[MouseLeft]', target: box(metric), coords: { clientX: drawn(metric).columns[i]?.x ?? 0, clientY: 60 } })
+}
+/** The lines on a chart's upper canvas. */
+const crosshairs = (metric: (typeof METRICS)[number]): Stroke[] => {
+  const upper = box(metric).querySelectorAll('canvas')[1]
+  return upper === undefined ? [] : (strokes.get(upper) ?? [])
+}
+/** The white circles stroked in the galaxy. */
+const whiteRings = (): Stroke['circles'] =>
+  [...strokes].filter(([canvas]) => screen.getByTestId('galaxy-field').contains(canvas))
+    .flatMap(([, drew]) => drew.filter((s) => s.color === '#FFFFFF' && s.width === 1.5).flatMap((s) => s.circles))
+
 it('asks for trends only when the tab opens, a control changes or the index does', async () => {
   const opened = open([entry(at(1))])
   await screen.findByLabelText('EST.: $1.00')
@@ -221,6 +279,22 @@ it('moves one crosshair over all three charts, reads the day and rings its runs 
     expect(Math.abs((lines[0] ?? 0) - (drawn('runs').columns[22]?.x ?? 0))).toBeLessThan(1)
     expect(field().matchedRings).toBe(2)
   })
+  // The strokes themselves: a line up the whole plot of each chart, and a white ring per run.
+  for (const metric of METRICS) {
+    const { columns, highest, plotTop, crosshairX } = drawn(metric)
+    const [line, ...others] = crosshairs(metric)
+    expect(others).toEqual([])
+    expect(line).toMatchObject({ color: '#FFFFFF', width: 1, circles: [] })
+    expect(line?.lines).toHaveLength(1)
+    const [x0 = 0, y0 = 0, x1 = 0, y1 = 0] = line?.lines[0] ?? []
+    expect([x0, x1]).toEqual([crosshairX, crosshairX])
+    const baseline = highest + Math.max(...columns.map((c) => c.dots)) * 7
+    expect(Math.min(y0, y1)).toBeLessThanOrEqual(plotTop)
+    expect(Math.max(y0, y1)).toBe(baseline)
+  }
+  expect(whiteRings()).toHaveLength(2)
+  expect(new Set(whiteRings().map(({ x, y }) => `${String(x)},${String(y)}`)).size).toBe(2)
+  for (const { r } of whiteRings()) expect(r).toBeGreaterThan(3)
   expect(field()).toMatchObject({ searchActive: false, dots: 3 })
   fireEvent.pointerLeave(box('tokens'))
   expect(readout()).toBe('Hover a day or use ←/→')
@@ -228,6 +302,8 @@ it('moves one crosshair over all three charts, reads the day and rings its runs 
     expect(METRICS.map((m) => drawn(m).crosshairX)).toEqual([null, null, null])
     expect(field().matchedRings).toBe(0)
   })
+  expect(METRICS.flatMap(crosshairs)).toEqual([])
+  expect(whiteRings()).toEqual([])
 })
 
 it('steps day by day with the arrow keys, says each day in a live region, and lets go on blur', async () => {
@@ -248,9 +324,9 @@ it('steps day by day with the arrow keys, says each day in a live region, and le
   expect(live.textContent).toBe('Oct 23 · 0 runs')
   await opened.user.keyboard('{ArrowLeft}')
   expect(live.textContent).toBe('Oct 23 · 0 runs')
-  // A focused chart keeps its day while the pointer goes to look at the galaxy.
-  hover('runs', 28)
-  fireEvent.pointerLeave(box('runs'))
+  await opened.user.keyboard('{End}')
+  expect(live.textContent).toMatch(/^Nov 21 · 1 run · /)
+  await opened.user.keyboard('{ArrowLeft}')
   expect(live.textContent).toMatch(/^Nov 20 · /)
   await opened.user.tab()
   expect(live.textContent).toMatch(/^Nov 20 · /)
@@ -258,6 +334,71 @@ it('steps day by day with the arrow keys, says each day in a live region, and le
     box('tokens').blur()
   })
   expect(live.textContent).toBe('Hover a day or use ←/→')
+})
+
+it('keeps a clicked day while the pointer crosses the charts to the galaxy, until another pick or blur', async () => {
+  const opened = open([entry(at(0)), entry(at(1)), entry(at(1)), entry(at(8))])
+  await openTrends(opened)
+  await clickDay(opened, 'runs', 28)
+  for (let i = 27; i >= 0; i -= 1) {
+    hover('runs', i)
+    expect(readout()).toMatch(/^Nov 20 · 2 runs · /)
+  }
+  // Out through another chart, and off the charts.
+  hover('tokens', 5)
+  fireEvent.pointerLeave(box('tokens'))
+  expect(readout()).toMatch(/^Nov 20 · 2 runs · /)
+  await waitFor(() => {
+    expect(field().matchedRings).toBe(2)
+  })
+  await clickDay(opened, 'activeHours', 21)
+  expect(readout()).toMatch(/^Nov 13 · 1 run · /)
+  // The arrow keys go on from the clicked day, and the day they reach is kept too.
+  await opened.user.keyboard('{ArrowRight}')
+  expect(readout()).toBe('Nov 14 · 0 runs')
+  hover('activeHours', 3)
+  fireEvent.pointerLeave(box('activeHours'))
+  expect(readout()).toBe('Nov 14 · 0 runs')
+  act(() => {
+    box('activeHours').blur()
+  })
+  expect(readout()).toBe('Hover a day or use ←/→')
+  hover('runs', 28)
+  expect(readout()).toMatch(/^Nov 20 · /)
+})
+
+it('follows the pointer over a focused chart until a day is picked', async () => {
+  const opened = open([entry(at(1))])
+  await openTrends(opened)
+  act(() => {
+    box('runs').focus()
+  })
+  hover('runs', 28)
+  expect(readout()).toMatch(/^Nov 20 · 1 run · /)
+  hover('runs', 27)
+  expect(readout()).toBe('Nov 19 · 0 runs')
+  fireEvent.pointerLeave(box('runs'))
+  expect(readout()).toBe('Hover a day or use ←/→')
+})
+
+it('keeps a clicked day over a refresh, and follows the pointer again once the day is off the charts', async () => {
+  const opened = open([entry(at(29)), entry(at(1))])
+  await openTrends(opened)
+  await clickDay(opened, 'runs', 0)
+  expect(readout()).toMatch(/^Oct 23 · 1 run · /)
+  act(opened.indexChanged)
+  await waitFor(() => {
+    expect(opened.asks).toHaveLength(2)
+    expect(readout()).toMatch(/^Oct 23 · 1 run · /)
+  })
+  vi.setSystemTime(NOW + DAY)
+  act(opened.indexChanged)
+  await waitFor(() => {
+    expect(drawn('runs').columns.at(-1)?.start).toBe(Date.parse('2026-11-22T00:00:00Z'))
+  })
+  expect(readout()).toBe('Hover a day or use ←/→')
+  hover('runs', 27)
+  expect(readout()).toMatch(/^Nov 20 · 1 run · /)
 })
 
 it('names weeks in the headings and the readout', async () => {
@@ -285,6 +426,8 @@ it('colors models by their swatches and sources by four grays only', async () =>
   trigger.focus()
   await opened.user.keyboard('{Enter}{ArrowDown}{Enter}')
   await screen.findByRole('list', { name: 'Sources' })
+  // Written out: a color here means a model, so no step may be anything but this gray.
+  expect(SOURCE_GRAYS).toEqual(['#D4D8E0', '#9AA1AD', '#6B7280', '#4B5260'])
   // Five sources: the two with the fewest runs share the last gray and one label.
   expect(legend('Sources')).toEqual(['laptop', 'build-box', 'ci', '2 more'])
   await waitFor(() => {

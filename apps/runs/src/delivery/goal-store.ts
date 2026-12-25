@@ -146,7 +146,7 @@ export function noAnswerWhy({ attempts }: DeliveryView): string | null {
 }
 
 /** The view when something recorded could turn its answer either way: no answer, and why. */
-export function unsureOf(view: DeliveryView, step: 'attempt' | 'use', why: string, next: string): DeliveryView {
+export function unsureOf(view: DeliveryView, step: 'attempt' | 'review' | 'use', why: string, next: string): DeliveryView {
   const last = view.attempts.at(-1)
   return {
     ...view,

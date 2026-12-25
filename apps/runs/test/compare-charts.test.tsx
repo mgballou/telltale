@@ -171,6 +171,48 @@ describe('the model colors', () => {
     // One amber holder, eight extra colors, and five small models left on amber.
     expect(new Set(colors.values()).size).toBe(1 + EXTRA_MODEL_COLORS.length)
   })
+
+  type Counts = Readonly<Record<string, number>>
+  const versions = (prefix: string, from: number, n: number, runs = 1): Counts =>
+    Object.fromEntries(Array.from({ length: n }, (_, i) => [`${prefix}${String(from + i)}`, runs]))
+  /** How far apart two periods are, 0 to 1, by the part of each that `keyOf` gives each key. */
+  const moveBetween = (a: Counts, b: Counts, keyOf: (family: string) => string): number => {
+    const parts = new Map<string, number>()
+    for (const [counts, sign] of [[a, -1], [b, 1]] as const) {
+      const total = Object.values(counts).reduce((sum, n) => sum + n, 0)
+      for (const [family, n] of Object.entries(counts)) parts.set(keyOf(family), (parts.get(keyOf(family)) ?? 0) + sign * n / total)
+    }
+    return [...parts.values()].reduce((sum, part) => sum + Math.abs(part), 0) / 2
+  }
+
+  it.each<[string, Counts, Counts]>([
+    ['one amber model to twenty others', { 'gpt-5.1': 20 }, versions('gpt-5.', 10, 20)],
+    ['twenty amber models to twenty others', versions('gpt-5.', 10, 20), versions('gpt-5.', 30, 20)],
+    ['one gray model to twenty others', { 'gemini-1': 20 }, versions('gemini-', 10, 20)],
+    ['a swatch model that kept its share, with the rest replaced', { 'gpt-5.0': 5, ...versions('gpt-5.', 10, 15) }, { 'gpt-5.0': 5, ...versions('gpt-5.', 30, 15) }],
+    ['amber that spread out while gray closed in', { 'gpt-5.1': 20, ...versions('gemini-', 10, 20) }, { ...versions('gpt-5.', 10, 20), 'gemini-1': 20 }],
+  ])('shows all of a switch from %s', (_name, a, b) => {
+    for (const [before, after] of [[a, b], [b, a]] as const) {
+      const colors = colorsOf(before, after)
+      expect(moveBetween(before, after, (family) => colors.get(family) ?? '')).toBeCloseTo(moveBetween(before, after, (family) => family), 9)
+    }
+    expect(colorsOf(b, a), 'swapping the periods keeps every color').toEqual(new Map([...colorsOf(a, b)]))
+  })
+
+  it('shows all of any switch, however many models share the colors', () => {
+    let seed = 64
+    const next = (n: number): number => {
+      seed = seed * 48271 % 2147483647
+      return seed % n
+    }
+    const names = Object.keys({ ...versions('gpt-5.', 10, 15), ...versions('gemini-', 10, 15), ...versions('claude-opus-', 10, 5), ...versions('gpt-7.', 10, 5) })
+    const pick = (): Counts => Object.fromEntries(names.filter(() => next(2) === 0).map((name) => [name, 1 + next(next(4) === 0 ? 200 : 5)]))
+    for (let i = 0; i < 300; i += 1) {
+      const [a, b] = [pick(), pick()]
+      const colors = colorsOf(a, b)
+      expect(moveBetween(a, b, (family) => colors.get(family) ?? ''), JSON.stringify([a, b])).toBeCloseTo(moveBetween(a, b, (family) => family), 9)
+    }
+  })
 })
 
 describe('the mix bars', () => {
@@ -365,6 +407,23 @@ describe('the period galaxies', () => {
       expect(gaps[i], `card ${String(i)} paints its own sol model`).toBeLessThan(0.5)
       expect(gaps[1 - i], `card ${String(i)} paints nothing like the other`).toBeGreaterThan(20)
     }
+  })
+
+  it.each([SCOPED, '#/compare'])('leaves none of the first color when one amber model gives way to twenty on %s', async (hash) => {
+    const others = Array.from({ length: 20 }, (_, i) => `gpt-5.${String(i + 10)}`)
+    mount([...others.map(() => 'gpt-5.1'), ...others].map((primaryModel, i) => entry(day(i < 20 ? 9 : 16, 1 + i % 20), { primaryModel })), hash)
+    const cards = await Promise.all([card('Nov 8 – 14 · 20 runs'), card('Nov 15 – 21 · 20 runs')])
+    await Promise.all(cards.map((el) => drawnDots(el, 20)))
+    const mix = within(screen.getByRole('region', { name: 'MODEL MIX' }))
+    const key = within(screen.getByRole('list', { name: 'Models' }))
+    const first = mix.getByRole('listitem', { name: 'gpt-5.1: 100%' }).style.backgroundColor
+    for (const model of others) {
+      const bar = mix.getByRole('listitem', { name: `${model}: 5%` }).style.backgroundColor
+      expect(bar, model).not.toBe(first)
+      expect(key.getByText(model).closest('li')?.querySelector<HTMLElement>('span')?.style.backgroundColor).toBe(bar)
+    }
+    const painted = cards.map((el) => fills.get(canvasOf(el) as HTMLCanvasElement) ?? new Set<string>())
+    expect(painted.map((colors) => colors.has(AMBER))).toEqual([true, false])
   })
 
   it('draws each period on one scale, with one key for the models of both', async () => {

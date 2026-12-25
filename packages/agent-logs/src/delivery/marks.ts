@@ -129,6 +129,9 @@ const GH_VALUES: ReadonlySet<string> = new Set([
   '-m', '--milestone', '-p', '--project', '-T', '--template', '--json', '-q', '--jq', '--subject', '--match-head-commit',
   '-A', '--author-email', '--reviewer', '--assignee', '--branch',
 ])
+/** Whether `flag` of `gh pr <verb>` takes a value. A merge's `-m` is its method, `--merge`, and takes none. */
+const takesValue = (verb: string, flag: string): boolean => GH_VALUES.has(flag) && !(verb === 'merge' && flag === '-m')
+
 /** Commands after which the folder's last commit is no longer the one its log last printed. */
 const MOVES_HEAD: ReadonlySet<string> = new Set(['checkout', 'switch', 'reset', 'rebase', 'merge', 'cherry-pick', 'pull', 'am', 'revert'])
 const TRUNK = /^(?:refs\/heads\/)?(?:main|master|trunk)$/
@@ -149,19 +152,19 @@ const flagValue = (words: readonly string[], ...names: readonly string[]): strin
 const REDIRECTION = /^(?:\d+|&)?[<>]/
 const OPEN_REDIRECTION = /^(?:\d+|&)?[<>]+&?$/
 
-function positionals(words: readonly string[]): readonly string[] {
+function positionals(verb: string, words: readonly string[]): readonly string[] {
   const found: string[] = []
   for (let i = 0; i < words.length; i += 1) {
     const word = words[i] ?? ''
-    if (GH_VALUES.has(word) || OPEN_REDIRECTION.test(word)) i += 1
+    if (takesValue(verb, word) || OPEN_REDIRECTION.test(word)) i += 1
     else if (!word.startsWith('-') && !REDIRECTION.test(word)) found.push(word)
   }
   return found
 }
 
 /** The pull request a `gh pr` command names. A bare number needs `--repo`, or the branch checked out here. */
-function namedPullRequest(words: readonly string[], on: string | null): string | null {
-  const name = positionals(words)[0]
+function namedPullRequest(verb: string, words: readonly string[], on: string | null): string | null {
+  const name = positionals(verb, words)[0]
   if (name === undefined) return on
   const address = pullRequestAddress(name)
   if (address !== null) return address
@@ -258,8 +261,9 @@ function marksOf(commands: readonly ShellCommand[], result: Result, at: Instant,
     }
     if (words[0] !== 'gh' || words[1] !== 'pr') continue
     const folder = folderAt(place)
+    const verb = words[2] ?? ''
     const args = words.slice(3)
-    switch (words[2]) {
+    switch (verb) {
       case 'create': {
         const printed = [...text.matchAll(ADDRESS_LINE)].at(-1)?.[0]
         const address = printed === undefined ? null : pullRequestAddress(printed)
@@ -272,22 +276,22 @@ function marksOf(commands: readonly ShellCommand[], result: Result, at: Instant,
         break
       }
       case 'review': {
-        const address = namedPullRequest(args, folder.on)
+        const address = namedPullRequest(verb, args, folder.on)
         const answer = answerOf(args)
         if (address !== null && answer !== null && !failed) marks.push({ kind: 'reviewed', at, pullRequest: address, answer, confirmed: confirmed(command) })
         break
       }
       case 'merge': {
-        const address = namedPullRequest(args, folder.on)
+        const address = namedPullRequest(verb, args, folder.on)
         // `--auto` merges later, if at all.
         if (address === null || failed || args.includes('--auto') || args.includes('--disable-auto')) break
         marks.push({ kind: 'merged', at, pullRequest: address, confirmed: confirmed(command) })
         break
       }
       default: {
-        const address = namedPullRequest(args, folder.on)
+        const address = namedPullRequest(verb, args, folder.on)
         if (failed) break
-        if (words[2] === 'checkout') {
+        if (verb === 'checkout') {
           folder.on = confirmed(command) ? address : null
           folder.commit = null
         }
