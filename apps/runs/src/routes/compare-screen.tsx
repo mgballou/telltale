@@ -78,7 +78,7 @@ export function CompareScreen({ client, route, navigate, onProject }: ComparePro
           emptyA={view?.summaryA.runCount === 0} emptyB={view?.summaryB.runCount === 0}
           onPeriodsChange={(next) => { navigate({ ...route, periods: next }) }} />
       </div>
-      <PeriodGalaxiesRow />
+      {problem === null && <PeriodGalaxiesRow labels={[a, b]} focused={scope !== 'all'} view={view} />}
       <CompareTable labels={[a, b]} view={view} error={problem} />
       {problem === null && (
         <>

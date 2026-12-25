@@ -3,7 +3,7 @@
 // the reader's own `compareViewOf`, with fictional runs. The canvases have a size and a 2D context
 // that draws nothing; what each drew is read from its `data-state`.
 
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { duration, instant } from 'agent-logs'
 import type { ScanIndexEntry } from 'agent-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -11,11 +11,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/App'
 import { sparkShape } from '../src/compare/sparkline'
 import type { SparklineState } from '../src/compare/sparkline'
+import type { GalaxyFieldState } from '../src/galaxy/galaxy-scene'
 import type { EventMessage, ReplyMessage } from '../src/reader/api'
 import { readerClient } from '../src/reader/client'
 import { checkCompareViewRequest, compareViewOf } from '../src/reader/compare-view'
 import { hashOf } from '../src/routes'
-import { entry, HOUR, PROJECTS, tools, unmeasured, WEB } from './project-fixtures'
+import { billing, entry, HOUR, PROJECTS, tools, unmeasured, WEB } from './project-fixtures'
 
 const W = 300
 const H = 260
@@ -205,5 +206,80 @@ describe('the daily charts', () => {
     expect(screen.getByTestId('tooltip').textContent).toBe('Nov 16: unmeasured')
     fireEvent.pointerLeave(cost)
     expect(screen.queryByTestId('tooltip')).toBeNull()
+  })
+})
+
+describe('the period galaxies', () => {
+  const card = (title: string): Promise<HTMLElement> => screen.findByRole('region', { name: title })
+  const stateOf = (el: HTMLElement): GalaxyFieldState => JSON.parse(within(el).getByTestId('galaxy-field').dataset['state'] ?? '{}') as GalaxyFieldState
+  const canvasOf = (el: HTMLElement): HTMLElement => within(el).getByTestId('galaxy-canvas')
+  const drawnDots = async (el: HTMLElement, dots: number): Promise<GalaxyFieldState> => {
+    await waitFor(() => { expect(stateOf(el)).toMatchObject({ dots, expected: dots }) })
+    return stateOf(el)
+  }
+  /** jsdom's events carry no offset, which the scene reads. */
+  const at = async (el: HTMLElement, type: string, more: Record<string, unknown> = {}): Promise<boolean> => {
+    const event = new MouseEvent(type, { bubbles: true, cancelable: true, clientX: W / 2, clientY: H / 2 })
+    for (const [k, v] of Object.entries({ offsetX: W / 2, offsetY: H / 2, ...more })) Object.defineProperty(event, k, { value: v })
+    await act(async () => {
+      el.dispatchEvent(event)
+      await Promise.resolve()
+    })
+    return event.defaultPrevented
+  }
+
+  it('draws each period on one scale, with one key for the models of both', async () => {
+    mount([...moved(), entry(day(12, 9), LUNA), entry(day(12, 10), LUNA)])
+    const a = await drawnDots(await card('Nov 8 – 14 · 6 runs'), 6)
+    const b = await drawnDots(await card('Nov 15 – 21 · 4 runs'), 4)
+    expect(a.camera).toEqual(b.camera)
+    expect(a.camera.s).toBeGreaterThan(0)
+    const keys = screen.getAllByRole('list', { name: 'Models' })
+    expect(keys.map((key) => within(key).getAllByRole('listitem').map((li) => li.textContent))).toEqual([['gpt-6-luna', 'claude-opus-5']])
+  })
+
+  it('places every project the same way in both cards, though each had runs in one period', async () => {
+    mount([entry(day(9)), billing(day(16)), billing(day(17))], '#/compare')
+    const a = await drawnDots(await card('Nov 8 – 14 · 1 run'), 1)
+    const b = await drawnDots(await card('Nov 15 – 21 · 2 runs'), 2)
+    expect([a.galaxies, b.galaxies]).toEqual([2, 2])
+    expect(a.camera).toEqual(b.camera)
+  })
+
+  it('stays put under the wheel, a drag and the camera keys, and lets the page scroll', async () => {
+    mount(moved())
+    const el = await card('Nov 8 – 14 · 4 runs')
+    const before = await drawnDots(el, 4)
+    expect(await at(canvasOf(el), 'wheel', { deltaY: -400 })).toBe(false)
+    await at(canvasOf(el), 'pointerdown', { pointerId: 1 })
+    await at(canvasOf(el), 'pointermove', { clientX: 20, clientY: 20 })
+    await at(canvasOf(el), 'pointerup', { pointerId: 1 })
+    await at(canvasOf(el), 'dblclick')
+    expect(fireEvent.keyDown(window, { key: 'f' })).toBe(true)
+    expect(stateOf(el)).toMatchObject({ camera: before.camera, zoom: 1, hud: null })
+    expect(location.hash).toBe(SCOPED)
+  })
+
+  it('names the run under the pointer, without a zero for tokens the log does not hold', async () => {
+    mount([unmeasured(day(9), { title: 'Sort the fixture list' })])
+    const el = await card('Nov 8 – 14 · 1 run')
+    await drawnDots(el, 1)
+    // The one run is at the core.
+    await at(canvasOf(el), 'pointermove')
+    const tip = await screen.findByTestId('tooltip')
+    expect(tip.textContent).toContain('Sort the fixture list')
+    expect(tip.textContent).toContain('Est. — (unmeasured) tokens unmeasured')
+    await at(canvasOf(el), 'pointerleave')
+    await waitFor(() => { expect(screen.queryByTestId('tooltip')).toBeNull() })
+  })
+
+  it('follows the picked periods, and says when one is empty', async () => {
+    mount(moved())
+    await card('Nov 8 – 14 · 4 runs')
+    location.hash = compareHash([1, 8], [8, 15])
+    const a = await card('Nov 1 – 7 · 0 runs')
+    await drawnDots(a, 0)
+    expect(within(a).getByText('No runs in this period')).toBeTruthy()
+    await drawnDots(await card('Nov 8 – 14 · 4 runs'), 4)
   })
 })

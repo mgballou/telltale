@@ -33,12 +33,12 @@ import {
   zoomAt,
 } from '../canvas'
 import type { Camera2D, CameraAnimation, FadeState, Viewport } from '../canvas'
-import type { IndexRow, IndexView, ProjectGalaxy } from '../reader/api'
+import type { ProjectGalaxy } from '../reader/api'
 import { ALL_TOKENS } from '../tokens/tokens'
 import { SWATCH_TOKEN, modelSwatchOf } from '../tokens/model-swatch'
 import type { ModelSwatch } from '../tokens/model-swatch'
 import { brightnessOf, dotRadiusPx, fitAllCamera, labelText, layoutGalaxies, placeLabels, satellitesOf } from './layout'
-import type { GalaxyDot, GalaxyLayout, LabelBox } from './layout'
+import type { FieldGalaxy, FieldView, GalaxyDot, GalaxyLayout, GalaxyRow, LabelBox } from './layout'
 import { BRACKET_PAD, fSnapTarget, galaxyRadiusOf, hudShows, hullUnder, isAt, maxScaleFor, snapCamera, zoomText } from './snap'
 
 /** Sub-agent rings draw past this zoom over the full view (`--rx-ring-zoom-min`). */
@@ -190,11 +190,13 @@ interface CameraMove {
 
 export interface GalaxySceneOptions {
   readonly projectMode?: boolean
+  /** A picture of the full view: no zoom, pan, snap, click or key. A dot under the pointer still says which run it is. */
+  readonly still?: boolean
   readonly palette: GalaxyPalette
   /** The hovered run changed; `anchor` is in window coordinates. */
-  readonly onHoverRun?: (run: IndexRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
+  readonly onHoverRun?: (run: GalaxyRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
   /** Project mode opens Record; the Index passes none, so a click opens nothing. */
-  readonly onClickRun?: (run: IndexRow) => void
+  readonly onClickRun?: (run: GalaxyRow) => void
   /** F or double-click picked a project. The camera snaps either way; the Project screen will open here. */
   readonly onSnapProject?: (project: ProjectGalaxy['project']) => void
   /** The snap HUD's project or zoom figure changed, or it hid (null). Called outside a frame. */
@@ -216,7 +218,7 @@ export class GalaxyScene {
   private readonly labelWidths = new Map<string, number>()
   private layout: GalaxyLayout = { hulls: [], dots: [], bounds: null }
   /** The reply's galaxies, in the order of `layout.hulls`, so a snap can hand on its `Project`. */
-  private galaxies: readonly ProjectGalaxy[] = []
+  private galaxies: readonly FieldGalaxy[] = []
   private fades = new Map<string, FadeState>()
   private meta: ViewMeta | null = null
   private markPending = false
@@ -306,7 +308,7 @@ export class GalaxyScene {
    * stays where the person left it, and follows the full view only if they have not moved it.
    * A run whose `visible` flips fades over 180 ms from wherever its alpha is.
    */
-  setView(view: Pick<IndexView, 'projectGalaxies'> | null, meta: ViewMeta, refit: boolean): void {
+  setView(view: FieldView | null, meta: ViewMeta | null, refit: boolean): void {
     const nowMs = performance.now()
     this.galaxies = view?.projectGalaxies ?? []
     this.layout = layoutGalaxies(this.galaxies)
@@ -865,6 +867,19 @@ export class GalaxyScene {
       })
     }
 
+    on('pointerleave', () => {
+      if (this.press !== null) return
+      this.pointer = null
+      this.setHover(null)
+    })
+    if (this.options.still) {
+      on('pointermove', (event) => {
+        this.pointer = { x: event.offsetX, y: event.offsetY }
+        this.findHoverAgain()
+      })
+      return
+    }
+
     on(
       'wheel',
       (event) => {
@@ -922,11 +937,6 @@ export class GalaxyScene {
       }
       this.pointer = { x: event.offsetX, y: event.offsetY }
       this.setHover(this.hitAt(event.offsetX, event.offsetY))
-    })
-    on('pointerleave', () => {
-      if (this.press !== null) return
-      this.pointer = null
-      this.setHover(null)
     })
     // In Project the shell owns Escape, even after a zoom or pan.
     if (this.options.projectMode) return

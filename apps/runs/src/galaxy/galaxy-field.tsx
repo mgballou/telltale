@@ -1,4 +1,4 @@
-// `GalaxyField` for Index and Project. It mounts a GalaxyScene from
+// `GalaxyField` for Index, Project and the still pictures on Compare. It mounts a GalaxyScene from
 // an effect and hands it each new view; the scene keeps the camera, fades and hover outside React.
 // What the field drew goes straight to `data-state` on its box, as JSON
 // counts, not through React state.
@@ -12,9 +12,12 @@ import type { ReactNode } from 'react'
 
 import { KeyHint } from '@/components/primitives/key-hint'
 
-import type { IndexRow, IndexView, ProjectGalaxy } from '../reader/api'
+import { cn } from '@/lib/utils'
+
+import type { ProjectGalaxy } from '../reader/api'
 import { GalaxyScene, readPalette } from './galaxy-scene'
 import type { GalaxyFieldState, SearchMatches, SnapHudView, ViewMeta } from './galaxy-scene'
+import type { FieldView, GalaxyRow } from './layout'
 import { snapBadgeText } from './snap'
 
 export const GALAXY_FIELD_TEST_ID = 'galaxy-field'
@@ -23,9 +26,13 @@ export const GALAXY_FIELD_TEST_ID = 'galaxy-field'
 const BADGE_MARGIN_PX = 8
 
 export interface GalaxyFieldProps {
-  readonly mode: 'index' | 'project'
-  readonly view: Pick<IndexView, 'projectGalaxies'> | null
-  readonly meta: ViewMeta
+  /** `compareSnapshot` holds still: only a dot's tooltip answers the pointer, and the wheel scrolls the page. */
+  readonly mode: 'index' | 'project' | 'compareSnapshot'
+  /** Fits the one galaxy in the view, without its tab, as Project does. */
+  readonly focused?: boolean
+  readonly view: FieldView | null
+  /** Goes into the `runs:index-frame` or `runs:project-frame` mark; null sets no mark. */
+  readonly meta: ViewMeta | null
   /** Changes when the camera should go back to the full view: a new range. */
   readonly fitKey: string
   readonly ariaLabel: string
@@ -33,9 +40,9 @@ export interface GalaxyFieldProps {
   readonly search?: SearchMatches | null
   /** Runs to ring in white, such as a trend chart's hovered day; every dot keeps its color. */
   readonly matched?: ReadonlySet<string> | null
-  readonly onHoverRun?: (run: IndexRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
+  readonly onHoverRun?: (run: GalaxyRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
   /** Project mode opens Record. The Index passes none: a click on the full index opens nothing. */
-  readonly onClickRun?: (run: IndexRow) => void
+  readonly onClickRun?: (run: GalaxyRow) => void
   /** F or double-click picked a project; the camera snaps to it either way. */
   readonly onSnapProject?: (project: ProjectGalaxy['project']) => void
   /** Overlays over the canvas: the loading and empty prompts, the error banner, the key hint. */
@@ -57,7 +64,8 @@ function placeBadge(badge: HTMLElement | null, box: HTMLElement | null, at: { re
   badge.style.transform = `translate(${String(Math.round(x))}px, ${String(Math.round(y))}px)`
 }
 
-export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, search = null, matched = null, onHoverRun, onClickRun, onSnapProject, children }: GalaxyFieldProps) {
+export function GalaxyField({ mode, focused = mode === 'project', view, meta, fitKey, ariaLabel, search = null, matched = null, onHoverRun, onClickRun, onSnapProject, children }: GalaxyFieldProps) {
+  const still = mode === 'compareSnapshot'
   const boxRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const badgeRef = useRef<HTMLDivElement>(null)
@@ -79,7 +87,8 @@ export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, search = null
     const canvas = canvasRef.current
     if (canvas === null) return
     const scene = new GalaxyScene(canvas, {
-      projectMode: mode === 'project',
+      projectMode: focused,
+      still,
       palette: readPalette(document.documentElement),
       onHoverRun: (run, anchor) => {
         hoverRef.current?.(run, anchor)
@@ -105,7 +114,7 @@ export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, search = null
       sceneRef.current = null
       scene.destroy()
     }
-  }, [mode])
+  }, [still, focused])
 
   useEffect(() => {
     const scene = sceneRef.current
@@ -113,15 +122,15 @@ export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, search = null
     const refit = fitKeyRef.current !== fitKey
     fitKeyRef.current = fitKey
     scene.setView(view, meta, refit)
-  }, [view, meta, fitKey, mode])
+  }, [view, meta, fitKey, still, focused])
 
   useEffect(() => {
     sceneRef.current?.setSearch(search)
-  }, [search, mode])
+  }, [search, still, focused])
 
   useEffect(() => {
     sceneRef.current?.setMatched(matched)
-  }, [matched, mode])
+  }, [matched, still, focused])
 
   // A badge that has just appeared, or whose name changed width, goes where the last frame asked.
   useLayoutEffect(() => {
@@ -130,7 +139,7 @@ export function GalaxyField({ mode, view, meta, fitKey, ariaLabel, search = null
 
   return (
     <div ref={boxRef} className="relative h-full w-full overflow-hidden bg-rx-field" data-testid={GALAXY_FIELD_TEST_ID} data-mode={mode}>
-      <canvas ref={canvasRef} className="block h-full w-full touch-none" role="application" aria-label={ariaLabel} data-testid="galaxy-canvas" />
+      <canvas ref={canvasRef} className={cn('block h-full w-full', !still && 'touch-none')} role={still ? 'img' : 'application'} aria-label={ariaLabel} data-testid="galaxy-canvas" />
       {hud !== null ? (
         <>
           <div ref={badgeRef} className="pointer-events-none absolute top-0 left-0" data-testid="snap-badge">

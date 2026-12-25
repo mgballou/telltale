@@ -17,9 +17,9 @@ import { flushSync } from 'react-dom'
 import { Tooltip } from '@/components/primitives/tooltip'
 import type { RunTooltipData } from '@/components/primitives/tooltip'
 
-import type { IndexRow } from '../reader/api'
+import type { GalaxyRow } from './layout'
 
-export const runTooltipOf = (row: IndexRow): RunTooltipData => ({
+export const runTooltipOf = (row: GalaxyRow): RunTooltipData => ({
   kind: 'run',
   costEstimate: row.costEstimate,
   tokensTotal: row.tokensTotal,
@@ -34,7 +34,7 @@ export const runTooltipOf = (row: IndexRow): RunTooltipData => ({
 })
 
 interface Shown {
-  readonly row: IndexRow
+  readonly row: GalaxyRow
   readonly anchor: { readonly x: number; readonly y: number }
   /** Hidden by a wheel zoom, Esc, F or a double-click until the pointer moves again. */
   readonly hidden: boolean
@@ -44,7 +44,7 @@ type Anchor = { readonly x: number; readonly y: number } | null
 
 export interface RunTooltip {
   /** For `GalaxyField`'s `onHoverRun`. */
-  readonly onHoverRun: (run: IndexRow | null, dotAnchor: Anchor) => void
+  readonly onHoverRun: (run: GalaxyRow | null, dotAnchor: Anchor) => void
   readonly tooltip: ReactElement
 }
 
@@ -65,7 +65,7 @@ export function useRunTooltip(): RunTooltip {
   }, [])
 
   const onHoverRun = useCallback(
-    (run: IndexRow | null, dotAnchor: Anchor) => {
+    (run: GalaxyRow | null, dotAnchor: Anchor) => {
       if (run === null || dotAnchor === null) {
         commit(null)
         return
