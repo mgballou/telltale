@@ -11,7 +11,6 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
 import { KeyHint } from '@/components/primitives/key-hint'
-
 import { cn } from '@/lib/utils'
 
 import type { ProjectGalaxy } from '../reader/api'

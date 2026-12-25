@@ -28,6 +28,12 @@ const BASELINE_PX = HEIGHT_PX - 4
 const BAND_A = 'rgba(167, 139, 250, 0.08)'
 const BAND_B = { neutral: 'rgba(255, 255, 255, 0.05)', good: 'rgba(74, 222, 128, 0.08)', bad: 'rgba(248, 113, 113, 0.08)' } as const
 
+// Canvas needs the color itself; looked up once, not per dot.
+const EDGE = tokenValue('--rx-fg-dim')
+const MUTED = tokenValue('--rx-fg-muted')
+const DOT_INSIDE = tokenValue('--rx-fg')
+const DOT_OUTSIDE = tokenValue('--rx-fg-dim')
+
 type Span = readonly [from: number, to: number]
 
 export interface SparkShape {
@@ -101,7 +107,7 @@ function draw(ctx: CanvasRenderingContext2D, buckets: ArcBuckets, shape: SparkSh
     ctx.fillRect(from, 0, to - from, HEIGHT_PX)
   }
   ctx.lineWidth = 1
-  ctx.strokeStyle = tokenValue('--rx-fg-dim')
+  ctx.strokeStyle = EDGE
   ctx.beginPath()
   for (const edge of shape.edges) {
     const x = Math.floor(edge) + 0.5
@@ -110,7 +116,7 @@ function draw(ctx: CanvasRenderingContext2D, buckets: ArcBuckets, shape: SparkSh
   }
   ctx.stroke()
   if (shape.dashes.length > 0) {
-    ctx.strokeStyle = tokenValue('--rx-fg-muted')
+    ctx.strokeStyle = MUTED
     ctx.setLineDash([3, 3])
     ctx.beginPath()
     for (const [from, to] of shape.dashes) {
@@ -123,9 +129,7 @@ function draw(ctx: CanvasRenderingContext2D, buckets: ArcBuckets, shape: SparkSh
   // A year of days leaves less than a dot's width each.
   const radius = Math.min(DOT_RADIUS_PX, Math.max(0.75, (width / Math.max(1, count)) * 0.45))
   buckets.clear()
-  for (const { x, y, inside } of shape.dots) {
-    buckets.add(tokenValue(shape.empty ? '--rx-fg-muted' : inside ? '--rx-fg' : '--rx-fg-dim'), 1, x, y, radius)
-  }
+  for (const { x, y, inside } of shape.dots) buckets.add(shape.empty ? MUTED : inside ? DOT_INSIDE : DOT_OUTSIDE, 1, x, y, radius)
   buckets.fill(ctx)
 }
 
