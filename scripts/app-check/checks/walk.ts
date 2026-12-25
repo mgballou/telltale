@@ -259,7 +259,7 @@ export default defineCheck({
 
     await ctx.step('mouse: About opens from Sources and closes', async () => {
       await openAbout(ctx, 'mouse')
-      // The picture is of the dialog alone: the table behind it holds folder paths.
+      // The Sources table shows behind the dialog. It holds only the made-up folders.
       await ctx.screenshot('11-about')
       await page.getByRole('dialog').getByRole('button', { name: /close/i }).click()
       await page.getByRole('dialog').waitFor({ state: 'detached' })
