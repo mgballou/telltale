@@ -127,6 +127,8 @@ describe('the formats', () => {
     expect(statusOf(broken, undefined, 'not-found')).toMatchObject({ label: 'folder missing', tone: 'error' })
     expect(statusOf(broken, undefined, 'permission-denied')).toMatchObject({ label: 'unreadable', tone: 'error' })
     expect(statusOf(DANA_CLAUDE, undefined, undefined)).toMatchObject({ label: 'ok', tone: 'ok' })
+    // Queued behind another scan: nothing has been read, so nothing is ok yet.
+    expect(statusOf({ ...DANA_CLAUDE, lastScannedAt: null }, undefined, undefined)).toMatchObject({ label: 'not scanned yet', tone: 'neutral' })
   })
 })
 
