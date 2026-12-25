@@ -13,8 +13,9 @@ import { sourceOfFolder } from '../src/reader/sources'
 import { hashOf, parseHash } from '../src/routes'
 import { billing, BILLING, entry, HOUR, NO_RATE, priced, PROJECTS, unmeasured, WEB } from './project-fixtures'
 
-// The Index canvas layers need a native drawing context, which jsdom lacks.
+// The canvas layers need a native drawing context, which jsdom lacks.
 vi.mock('../src/galaxy/galaxy-field', () => ({ GalaxyField: () => null }))
+vi.mock('../src/compare/sparkline', async (original) => ({ ...await original<object>(), Sparkline: () => null }))
 vi.mock('../src/strip/time-strip', () => ({ TimeStrip: () => null }))
 
 it('round trips a scoped comparison and both half-open periods', () => {

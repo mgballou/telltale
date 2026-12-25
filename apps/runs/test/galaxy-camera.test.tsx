@@ -52,6 +52,7 @@ function fakeContext(): CanvasRenderingContext2D {
     font: '',
     setTransform: noDraw,
     clearRect: noDraw,
+    fillRect: noDraw,
     beginPath: noDraw,
     moveTo: noDraw,
     lineTo: noDraw,
