@@ -6,10 +6,11 @@
 //   node scripts/app-check.mjs walk --timeout 300            1,000 runs
 //   node scripts/app-check.mjs walk --corpus --timeout 600   10,000 runs
 //
-// The corpus goes under %PUBLIC%, so no picture of the Sources table holds a user name. The
-// launch with no saved list is not walked: it scans this PC's own folders.
+// The corpus goes in a new folder under %PUBLIC%, so no picture of the Sources table holds a user
+// name, and the walk removes that folder alone. The launch with no saved list is not walked: it
+// scans this PC's own folders.
 import { strict as assert } from 'node:assert'
-import { readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 
 import appPackage from '../../../apps/runs/package.json' with { type: 'json' }
@@ -29,7 +30,15 @@ const MOVES = 120
 /** A frame this long was missed at 60 a second. */
 const LATE_MS = 25
 
-const corpusDir = join(process.env['PUBLIC'] ?? 'C:\\Users\\Public', 'telltale-walk')
+/** This walk's own folder: `prepare` makes it, and only it is ever removed. */
+let corpusDir = ''
+
+function removeCorpus(): void {
+  if (corpusDir === '') return
+  rmSync(corpusDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  corpusDir = ''
+}
+
 const hash = (ctx: CheckContext): Promise<string> => ctx.page.evaluate(() => decodeURIComponent(location.hash))
 const manifestOf = (): Manifest => JSON.parse(readFileSync(join(corpusDir, MANIFEST), 'utf8')) as Manifest
 
@@ -37,6 +46,16 @@ async function shot(ctx: CheckContext, name: string): Promise<void> {
   const spill = await ctx.page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
   assert.ok(spill <= 0, `${name}: the page is ${String(spill)} px wider than the window`)
   await ctx.screenshot(name)
+}
+
+/** Waits for "Did it ship?" to answer, "Unknown" included. An error in its place fails with what it says. */
+async function delivered(ctx: CheckContext): Promise<void> {
+  const screen = ctx.page.getByTestId('screen-delivery')
+  const why = screen.getByTestId('delivery-why')
+  const alert = screen.getByRole('alert')
+  await why.or(alert).first().waitFor()
+  if (await why.count() === 0) assert.fail(`"Did it ship?" did not answer: ${await alert.first().innerText()}`)
+  ctx.info('Did it ship?', (await screen.getByTestId('delivery-answer').innerText()).trim())
 }
 
 /** Frames a second with the pointer still: what this screen can show at all. */
@@ -144,7 +163,9 @@ export default defineCheck({
   flags: ['--corpus'],
   prepare(profile, args) {
     prepare(profile, ['--empty'])
-    rmSync(corpusDir, { recursive: true, force: true })
+    corpusDir = mkdtempSync(join(process.env['PUBLIC'] ?? 'C:\\Users\\Public', 'telltale-walk-'))
+    // After a failed launch or step `run` does not reach its end. The exit comes after the app is closed.
+    process.once('exit', removeCorpus)
     writeCorpus(corpusDir, teamPlan(args.includes('--corpus') ? LARGE : SMALL))
   },
   async run(ctx) {
@@ -221,7 +242,7 @@ export default defineCheck({
       await shot(ctx, '7-record')
       await noteClipped(ctx, clipped, '[data-testid="screen-record"]', 'tokens')
       await page.getByRole('button', { name: 'Did it ship?' }).click()
-      await page.locator('[data-testid="screen-delivery"]:not([data-state="loading"])').waitFor()
+      await delivered(ctx)
       await shot(ctx, '8-delivery')
       await crumb.click()
       await recordDrawn(ctx)
@@ -276,7 +297,7 @@ export default defineCheck({
       await page.keyboard.press('Enter')
       await recordDrawn(ctx)
       await page.getByRole('button', { name: 'Did it ship?' }).press('Enter')
-      await page.locator('[data-testid="screen-delivery"]:not([data-state="loading"])').waitFor()
+      await delivered(ctx)
       await page.keyboard.press('Escape')
       await recordDrawn(ctx)
       await page.keyboard.press('Escape')
@@ -313,6 +334,6 @@ export default defineCheck({
       assert.deepEqual(errors, [])
       return Promise.resolve()
     })
-    rmSync(corpusDir, { recursive: true, force: true })
+    removeCorpus()
   },
 })
