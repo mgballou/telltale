@@ -49,7 +49,7 @@ its shortcuts, and keeps your data.
 The `Installer` workflow (`.github/workflows/installer.yml`) builds the same file on GitHub
 and keeps it as a build result. Someone starts it by hand; it publishes no release.
 
-The app's webview starts with background networking off and no proxy
+The app's webview starts with background networking and component updates off, and no proxy
 (`additionalBrowserArgs` in `tauri.conf.json`): in the `installed` check's 90 s watch the app
 asked the network for nothing. A later
 feature that calls a server from the webview would skip the PC's proxy until that changes.

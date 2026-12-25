@@ -41,7 +41,8 @@ describe('the webview', () => {
   const { app } = JSON.parse(read('src-tauri/tauri.conf.json')) as { app: { windows: { additionalBrowserArgs?: string }[] } }
   const args = app.windows[0]?.additionalBrowserArgs?.split(' ') ?? []
 
-  it('makes no requests of its own: no Edge configuration fetch and no proxy discovery', () => {
+  it('makes no requests of its own: no Edge configuration fetch, component update or proxy discovery', () => {
+    expect(args).toContain('--disable-component-update')
     expect(args).toContain('--disable-background-networking')
     expect(args).toContain('--no-proxy-server')
   })
