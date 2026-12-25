@@ -416,9 +416,11 @@ mod tests {
             sub.to_string_lossy().into_owned(),
         ];
         let answer = common_dirs(&SourceHost::Windows, &cwds).expect("git runs");
-        let first = answer.dirs[0].clone().expect("a common dir");
+        let GitAnswer::Dir(first) = &answer.dirs[0] else {
+            panic!("no common dir: {:?}", answer.dirs[0]);
+        };
         assert!(first.ends_with(".git"), "{first}");
-        assert_eq!(answer.dirs[1].as_deref(), Some(first.as_str()));
+        assert_eq!(answer.dirs[1], answer.dirs[0]);
         let _ = fs::remove_dir_all(&repo);
     }
 }

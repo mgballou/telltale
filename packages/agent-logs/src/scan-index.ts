@@ -1264,7 +1264,7 @@ export class ScanIndex {
    * Rows of other sources in `snapshot` are ignored. A snapshot of another `format`
    * holds nothing usable and changes nothing. One of older prices migrates as on load:
    * its Codex runs are unmeasured until a scan rereads them. Projects merge: a cwd takes the
-   * snapshot's answer, and a project keeps the cwds it already knew.
+   * snapshot's answer and leaves the project that held it; a project keeps its other cwds.
    *
    * Pass `current: false` for a snapshot that may be older than the sources: a project it
    * lacks then keeps its galaxy center until a scan of them finishes.
