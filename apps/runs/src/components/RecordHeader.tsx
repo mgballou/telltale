@@ -12,6 +12,7 @@ import { costText, tokensText } from '@/lib/usage-format'
 import { countText, dateSpanText, durationText } from '@/lib/time-format'
 import { cn } from '@/lib/utils'
 
+import { Button } from './primitives/button'
 import { useHoverTip } from './primitives/tooltip'
 
 export interface RecordHeaderProps {
@@ -29,6 +30,7 @@ export interface RecordHeaderProps {
   readonly tokensTotal: Run['tokensTotal'];
   readonly costEstimate: Run['costEstimate'];
   readonly loading?: boolean;
+  readonly onDelivery?: () => void; // opens "Did it ship?" for this run's goal
 }
 
 export const RUNNER_TEXT: Readonly<Record<Run['runner'], string>> = { claude_code: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
@@ -54,7 +56,7 @@ export function headerFacts(p: RecordHeaderProps, timeZone?: string, now?: numbe
 }
 
 export function RecordHeader(props: RecordHeaderProps) {
-  const { title, tokensTotal, costEstimate, loading = false } = props
+  const { title, tokensTotal, costEstimate, loading = false, onDelivery } = props
   const cost = costText(costEstimate)
   const tip = useHoverTip(loading ? null : `price table ${costEstimate.priceTableVersion}`)
   const shownTitle = title.trim() === '' ? UNTITLED : title
@@ -77,18 +79,21 @@ export function RecordHeader(props: RecordHeaderProps) {
             {shownTitle}
           </h1>
         )}
-        <div data-testid="record-meta" className="mt-[4px] flex min-w-0 flex-wrap font-mono text-data text-rx-dim">
-          {headerFacts(props).map((f, i, all) => (
-            // The dot rides at the end of each fact, so a wrapped line never starts with one.
-            <span key={f.field} className="whitespace-nowrap">
-              <span data-field={f.field}>{loading ? '—' : f.text}</span>
-              {i < all.length - 1 ? (
-                <span aria-hidden="true" className="px-[6px]">
-                  ·
-                </span>
-              ) : null}
-            </span>
-          ))}
+        <div className="mt-[4px] flex min-w-0 flex-wrap items-center gap-x-[12px] gap-y-[4px]">
+          <div data-testid="record-meta" className="flex min-w-0 flex-wrap font-mono text-data text-rx-dim">
+            {headerFacts(props).map((f, i, all) => (
+              // The dot rides at the end of each fact, so a wrapped line never starts with one.
+              <span key={f.field} className="whitespace-nowrap">
+                <span data-field={f.field}>{loading ? '—' : f.text}</span>
+                {i < all.length - 1 ? (
+                  <span aria-hidden="true" className="px-[6px]">
+                    ·
+                  </span>
+                ) : null}
+              </span>
+            ))}
+          </div>
+          {onDelivery === undefined ? null : <Button size="sm" onClick={onDelivery}>Did it ship?</Button>}
         </div>
       </div>
       <div

@@ -10,6 +10,7 @@ import type { RunsTablePlace } from './project/runs-table'
 import { useRoute } from './routes'
 import type { Navigate, RecordNames, Route } from './routes'
 import { CompareScreen } from './routes/compare-screen'
+import { DeliveryScreen } from './routes/delivery-screen'
 import { CanvasBench } from './routes/canvas-bench'
 import { IndexScreen } from './routes/index-screen'
 import type { IndexSearch } from './routes/index-screen'
@@ -160,7 +161,9 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
         />
       )
     case 'record':
-      return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} />
+      return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} onDelivery={() => { navigate({ screen: 'delivery', runId: route.runId }) }} />
+    case 'delivery':
+      return <DeliveryScreen key={route.runId} client={reader?.client ?? null} runId={route.runId} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId }) }} />
     case 'project':
       return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} navigate={navigate} onProject={onProject} runsPlace={runsPlace} />
     case 'compare':

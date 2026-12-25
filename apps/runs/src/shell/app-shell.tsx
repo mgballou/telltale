@@ -48,23 +48,27 @@ export function AppShell({ appName, route, navigate, client, range: rangeProp, o
   const onProject = route.screen === 'project'
 
   const backProject = route.screen === 'record' ? recordProjectId : null
+  const backDelivery = route.screen === 'record' ? route.returnDeliveryId ?? null : null
+  const backRun = route.screen === 'delivery' ? route.runId : null
 
-  // Esc returns from a dot to Project, then to Index. A field or an open dialog keeps its own Esc.
+  // Esc returns from a dot to Project, then to Index; and from a run to the delivery that opened it, then to its run. A field or an open dialog keeps its own Esc.
   useEffect(() => {
-    if (!onProject && backProject === null) return
+    if (!onProject && backProject === null && backDelivery === null && backRun === null) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"]') !== null) return
       const target = event.target
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, [role="dialog"]') !== null)) {
         return
       }
-      navigate(backProject === null ? { screen: 'index' } : { screen: 'project', projectId: backProject })
+      if (backDelivery !== null) navigate({ screen: 'delivery', runId: backDelivery })
+      else if (backRun !== null) navigate({ screen: 'record', runId: backRun })
+      else navigate(backProject === null ? { screen: 'index' } : { screen: 'project', projectId: backProject })
     }
     window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('keydown', onKey)
     }
-  }, [onProject, backProject, navigate])
+  }, [onProject, backProject, backDelivery, backRun, navigate])
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-rx-bar text-rx-fg" data-testid="app-shell" data-screen={route.screen}>
