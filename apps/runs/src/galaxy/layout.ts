@@ -14,7 +14,7 @@
 
 import { modelFamilyOf } from 'agent-logs'
 
-import type { IndexRow, ProjectGalaxy } from '../reader/api'
+import type { CompareRow, IndexRow, ProjectGalaxy } from '../reader/api'
 
 /** The golden angle in radians, to five places. */
 export const GOLDEN_ANGLE = 2.39996
@@ -25,8 +25,23 @@ export const DOT_ZOOM_EXP = 0.55
 /** Sub-agent satellites drawn around one run, at most. */
 export const MAX_SATELLITES = 6
 
+/** What a dot and its tooltip read of a run. An `IndexRow` and a `CompareRow` both have it. */
+export type GalaxyRow = Pick<IndexRow, keyof CompareRow | 'unmeasuredTokens'>
+
+/** A project's galaxy as the field draws it: a `ProjectGalaxy`, or one period's runs of it. */
+export interface FieldGalaxy extends Omit<ProjectGalaxy, 'runs'> {
+  readonly runs: readonly { readonly row: GalaxyRow; readonly visible: boolean }[]
+}
+
+/** The galaxies a field shows, such as an `IndexView`. */
+export interface FieldView {
+  /** Concrete canvas colors for families that share a swatch in Compare. */
+  readonly modelColors?: ReadonlyMap<string, string>
+  readonly projectGalaxies: readonly FieldGalaxy[]
+}
+
 export interface GalaxyDot {
-  readonly row: IndexRow
+  readonly row: GalaxyRow
   /** Index of its galaxy in `GalaxyLayout.hulls`. */
   readonly galaxy: number
   readonly x: number
@@ -96,7 +111,7 @@ export function jitterOf(id: string): readonly [number, number] {
 }
 
 /** One dot per run of each galaxy, in the reply's order (newest first within a galaxy). */
-export function layoutGalaxies(galaxies: readonly ProjectGalaxy[]): GalaxyLayout {
+export function layoutGalaxies(galaxies: readonly FieldGalaxy[]): GalaxyLayout {
   const hulls: GalaxyHull[] = []
   const dots: GalaxyDot[] = []
   let minX = Number.POSITIVE_INFINITY
