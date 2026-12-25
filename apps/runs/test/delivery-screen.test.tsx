@@ -10,8 +10,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/App'
 import { chainOf, missingText } from '../src/delivery/chain'
 import { totalsText } from '../src/delivery/figures'
-import { linksNaming, misplacedIn, NOTHING_SAVED, readSaved, recordsFor, STORE_KEY } from '../src/delivery/goal-store'
-import type { SavedRecord } from '../src/delivery/goal-store'
+import { answersFor, commitsNaming, misplacedIn, NOTHING_SAVED, readSaved, STORE_KEY } from '../src/delivery/goal-store'
+import type { SavedAnswer } from '../src/delivery/goal-store'
 import { linkOf, runsFor } from '../src/delivery/record-form'
 import type { DeliveryView } from '../src/reader/delivery-types'
 import { hashOf, parseHash } from '../src/routes'
@@ -147,46 +147,55 @@ describe('the three made-up goals on the page', () => {
     await waitFor(() => { expect(steps()).toHaveLength(2) })
     await user.click(screen.getByRole('button', { name: 'Remove the link to 9c8b7a6' }))
     await waitFor(() => { expect(screen.queryAllByTestId('delivery-step')).toEqual([]) })
-    await user.click(screen.getByRole('button', { name: 'This run did the work' }))
-    await waitFor(() => { expect(steps()).toHaveLength(1) })
+    expect(screen.getByTestId('delivery-no-answer').textContent).toContain('No log shows an attempt yet')
+    expect(screen.queryByRole('button', { name: 'Record it' })).toBeNull()
   })
 
-  it.each([
-    ['9c8b7a6', true],
-    [EXPORT_PR, true],
-    ['9c8b7a6', false],
-  ] as const)('does not transfer an unlinked use to %s (remove the attempt: %s)', async (link, removeAttempt) => {
-    const { page, show, user } = await open(UNKNOWN.logs, UNKNOWN.unlinked)
+  it('counts a use again when the commit it was given for is linked again, and not for another', async () => {
+    const { user } = await open([...UNKNOWN.logs, ...CORRECTED.logs], UNKNOWN.unlinked)
     await answer('Unknown')
-    await user.click(screen.getByRole('button', { name: 'This run did the work' }))
+    await link(user, '9c8b7a6')
     await user.click(await screen.findByRole('button', { name: 'Record it' }))
     await answer('Shipped')
-
-    page.unmount()
-    show()
-    await answer('Shipped')
-    await user.click(screen.getByText('Record what the logs do not show'))
-
-    if (removeAttempt) {
-      await user.click(screen.getByRole('button', { name: 'Remove: This run did the work' }))
-      await answer('Unknown')
-    }
-    await user.type(screen.getByLabelText('Pull request address or commit'), link + '{Enter}')
-    await waitFor(() => { expect(steps().map((step) => step.textContent)).toEqual([
-      expect.stringContaining('Attempt 1: Handed over 9c8b7a6'),
-      expect.stringContaining('Merge'),
-    ]) })
+    await user.click(screen.getByRole('button', { name: 'Remove the link to 9c8b7a6' }))
+    await waitFor(() => { expect(screen.queryAllByTestId('delivery-step')).toEqual([]) })
+    await link(user, '5d6e7f8')
+    await waitFor(() => { expect(steps()).toHaveLength(1) })
     await answer('Unknown')
-    expect(screen.getByTestId('delivery-why').textContent).toContain('It was merged, which is not a use')
+    await user.click(screen.getByRole('button', { name: 'Remove the link to 5d6e7f8' }))
+    await waitFor(() => { expect(screen.queryAllByTestId('delivery-step')).toEqual([]) })
+    await link(user, '9c8b7a6')
+    await answer('Shipped')
+  })
 
-    await user.click(screen.getByRole('button', { name: 'Remove the link to ' + link }))
-    if (removeAttempt) {
-      await user.click(await screen.findByRole('button', { name: 'This run did the work' }))
-      await waitFor(() => { expect(steps()).toHaveLength(1) })
-      await answer('Unknown')
-    } else {
-      await answer('Shipped')
-    }
+  it.each(['abcdef1', 'https://github.com/example-org/example-app/pull/61'])('is not sure while no log shows any work for the linked %s', async (text) => {
+    const { user } = await open(UNKNOWN.logs, UNKNOWN.unmetered)
+    await answer('Unknown')
+    await user.click(screen.getByRole('button', { name: 'Record it' }))
+    await answer('Shipped')
+    await link(user, text)
+    await answer('Unknown')
+    expect(screen.getByTestId('delivery-why').textContent).toContain(`No log shows any work for the linked ${text}`)
+    expect(figure('Est. $ for each delivery')).toContain('Undefined')
+    expect(figure('Waiting since the last handoff')).toContain('Unknown')
+    await user.click(screen.getByRole('button', { name: `Remove the link to ${text}` }))
+    await answer('Shipped')
+  })
+
+  it('is not sure when a refusal of the last attempt cannot be placed', async () => {
+    const answers = [
+      { commit: '5d6e7f8', record: { kind: 'use', runId: CORRECTED.checker, at: null, result: 'worked', commit: '5d6e7f8' } },
+      // The run that refused it is no longer in the index.
+      { commit: '5d6e7f8', record: { kind: 'review', runId: UNKNOWN.unlinked, at: null, answer: 'changes-requested' } },
+    ]
+    store.set(STORE_KEY, JSON.stringify({ links: [], records: answers }))
+    const { user } = await open([...REFUSED.logs, ...CORRECTED.logs], REFUSED.writer)
+    await answer('Unknown')
+    expect(screen.getByTestId('delivery-why').textContent).toContain('An answer recorded for 5d6e7f8 could not be placed')
+    await openForm(user)
+    expect(screen.getByText(/A review asked for changes/, { selector: 'li' }).textContent).toContain('(5d6e7f8). Not counted')
+    await user.click(screen.getByRole('button', { name: 'Remove: A review asked for changes' }))
+    await answer('Shipped')
   })
 
   it('shows the manually linked correction and use from both sides of the goal', async () => {
@@ -309,61 +318,27 @@ describe('the three made-up goals on the page', () => {
     expect(steps()[2]?.textContent).toContain('Approved')
   })
 
-  it.each(['worked', 'approved', 'failed'])('keeps "%s" with a correction whose log shows no commit', async (what) => {
-    // The fix only opens a pull request, so its attempt has no commit to match.
+  it('joins a run to no goal when it tried results of two', async () => {
+    const tried = (commit: string) => ({ commit, record: { kind: 'use', runId: UNKNOWN.unlinked, at: null, result: 'worked', commit } })
+    store.set(STORE_KEY, JSON.stringify({ links: [], records: [tried('1a2b3c4'), tried('9c8b7a6')] }))
+    await open([...REFUSED.logs, ...UNKNOWN.logs], UNKNOWN.unlinked)
+    await answer('Unknown')
+    expect(screen.queryAllByTestId('delivery-step')).toEqual([])
+    expect(screen.getByTestId('delivery-why').textContent).toContain('No run is linked')
+  })
+
+  it('takes no answer for an attempt whose log shows no commit, and says so', async () => {
+    // The fix only opens a pull request, so nothing says which result an answer would be for.
     const fix = edited(edited(looseFix, 'git push', 'gh pr create --fill'), '   ad12345..5d6e7f8  retry -> retry', EXPORT_PR)
     const bare = { ...fix, text: fix.text.replace('git commit -am', 'echo').replace('[retry 5d6e7f8] Stop after three tries', 'ok') }
-    const checked = edited(checkerLog, 'git checkout 5d6e7f8', 'git checkout 1a2b3c4')
-    const { show, user } = await open([...REFUSED.logs, bare, checked], REFUSED.writer)
+    const { user } = await open([...REFUSED.logs, bare, checkerLog], REFUSED.writer)
     await answer('Not shipped')
     await link(user, EXPORT_PR)
     await answer('Unknown')
-    expect(steps()).toHaveLength(3)
-    expect(steps()[2]?.textContent).not.toContain('5d6e7f8')
-    await record(user, what, CORRECTED.checker)
-    await waitFor(() => { expect(steps()).toHaveLength(4) })
-    await user.click(screen.getByRole('button', { name: `Remove the link to ${EXPORT_PR}` }))
-    await waitFor(() => { expect(steps()).toHaveLength(2) })
-    await answer('Not shipped')
-    expect(screen.getByTestId('delivery-why').textContent).toContain('asked for changes to attempt 1')
-
-    // The run that checked it reads the goal as it is now, without the removed link.
-    visit(show, CORRECTED.checker)
-    await answer('Not shipped')
-    expect(steps()).toHaveLength(2)
-  })
-
-  it('does not count a use once the recorded attempt it tried is removed or replaced', async () => {
-    const { show, user } = await open([...REFUSED.logs, ...UNKNOWN.logs], UNKNOWN.unlinked)
-    const other = 'https://github.com/example-org/example-app/pull/60'
-    await answer('Unknown')
-    await link(user, other)
-    await user.click(await screen.findByRole('button', { name: 'This run did the work' }))
-    await user.click(await screen.findByRole('button', { name: 'Record it' }))
-    await answer('Shipped')
-    await user.click(screen.getByRole('button', { name: 'Remove: This run did the work' }))
-    await answer('Unknown')
-    expect(screen.queryAllByTestId('delivery-step')).toEqual([])
-
-    visit(show, UNKNOWN.unlinked)
-    await answer('Unknown')
-    await openForm(user)
-    await user.click(await screen.findByRole('button', { name: 'This run did the work' }))
-    await waitFor(() => { expect(steps()).toHaveLength(1) })
-    await answer('Unknown')
-  })
-
-  it('lets a removed link go when the run also says it did the work', async () => {
-    const { user } = await open(UNKNOWN.logs, UNKNOWN.unlinked)
-    const other = 'https://github.com/example-org/example-app/pull/60'
-    await answer('Unknown')
-    await link(user, other)
-    await user.click(await screen.findByRole('button', { name: 'This run did the work' }))
-    await user.click(await screen.findByRole('button', { name: 'Record it' }))
-    await answer('Shipped')
-    await user.click(screen.getByRole('button', { name: `Remove the link to ${other}` }))
-    await answer('Unknown')
-    expect(screen.queryAllByTestId('delivery-step')).toEqual([])
+    expect(steps()[2]?.textContent).toContain('commit not shown')
+    expect(screen.queryByRole('button', { name: 'Record it' })).toBeNull()
+    expect(screen.getByTestId('delivery-no-answer').textContent).toContain('No log shows the commit of attempt 2')
+    expect(next()).toContain('Hand attempt 2 over again')
   })
 
   it('says when the window cannot store a record', async () => {
@@ -387,68 +362,42 @@ describe('the three made-up goals on the page', () => {
 
 describe('what a person recorded', () => {
   const P1 = 'https://github.com/example-org/example-app/pull/1'
-  const P2 = 'https://github.com/example-org/example-app/pull/2'
-  const use = (pullRequests: readonly string[], commits: readonly string[] = []): SavedRecord => ({
-    openedFrom: 'claude_code:run', pullRequests, commits, record: { kind: 'use', runId: CORRECTED.checker, at: instant(5), result: 'worked', commit: null },
-    answers: { commit: null, runId: 'claude_code:run', at: instant(4) },
-  })
-  const saved = (...records: readonly SavedRecord[]) => ({ links: [], records })
+  const use = (commit: string): SavedAnswer => ({ commit, record: { kind: 'use', runId: CORRECTED.checker, at: instant(5), result: 'worked', commit } })
+  const saved = (...records: readonly SavedAnswer[]) => ({ links: [], records })
 
-  it('stays with its goal: another pull request opened from the same run does not get it', () => {
-    expect(recordsFor(saved(use([P1])), 'claude_code:run', { pullRequests: [P2], commits: ['bbbbbbb'] })).toEqual([])
-    expect(recordsFor(saved(use([P1])), 'claude_code:other', { pullRequests: [P1], commits: [] })).toHaveLength(1)
-    expect(recordsFor(saved(use([], ['aaaaaaa'])), 'claude_code:other', { pullRequests: [], commits: ['aaaaaaa1234'] })).toHaveLength(1)
-    expect(recordsFor(saved(use([])), 'claude_code:other', { pullRequests: [], commits: [] })).toEqual([])
+  it('stays with its commit: a shared pull request does not bring it', () => {
+    const one = saved(use('aaaaaaa'))
+    expect(answersFor(one, { pullRequests: [P1], commits: ['bbbbbbb'] })).toEqual([])
+    expect(answersFor(one, { pullRequests: [], commits: ['aaaaaaa1234'] })).toHaveLength(1)
+    expect(answersFor(one, { pullRequests: [P1], commits: [] })).toEqual([])
+    expect(commitsNaming(one, CORRECTED.checker)).toEqual(['aaaaaaa'])
+    expect(commitsNaming(one, REFUSED.writer)).toEqual([])
   })
 
-  it('keeps a review with the commit it answers, and "did the work" with every link it was said of', () => {
-    const review: SavedRecord = {
-      ...use([P1], ['aaaaaaa', 'bbbbbbb']),
-      record: { kind: 'review', runId: CORRECTED.checker, at: instant(5), answer: 'approved' },
-      answers: { commit: 'bbbbbbb', runId: REFUSED.writer, at: instant(4) },
-    }
-    expect(recordsFor(saved(review), 'claude_code:run', { pullRequests: [P1], commits: ['aaaaaaa', 'bbbbbbb1234'] })).toHaveLength(1)
-    expect(recordsFor(saved(review), 'claude_code:run', { pullRequests: [P1], commits: ['aaaaaaa'] })).toEqual([])
-    const did: SavedRecord = { ...use([P1, P2]), record: { kind: 'attempt', runId: REFUSED.writer, at: null }, answers: null }
-    expect(recordsFor(saved(did), 'claude_code:run', { pullRequests: [P2, P1], commits: ['aaaaaaa'] })).toHaveLength(1)
-    expect(recordsFor(saved(did), 'claude_code:run', { pullRequests: [P2], commits: [] })).toEqual([])
-  })
-
-  it('drops the earliest misplaced record first, and one the reader could not place only when its attempt is gone', async () => {
+  it('drops the earliest misplaced answer first, and one the reader could not place', async () => {
     const reader = await app(REFUSED.logs)
     const view = await reader.ask(REFUSED.goal)
     const [attempt] = view.attempts
     if (attempt === undefined) throw new Error('no attempt')
     const review = { runId: CORRECTED.checker, answer: 'approved', confirmed: true, source: 'recorded', separate: true } as const
-    const approval = (at: number | null, commit: string): SavedRecord => ({
-      ...use([P1]),
-      record: { kind: 'review', runId: CORRECTED.checker, at: at === null ? null : instant(at), answer: 'approved' },
-      answers: { commit, runId: REFUSED.writer, at: attempt.at },
+    const approval = (at: number | null, commit: string): SavedAnswer => ({
+      commit, record: { kind: 'review', runId: CORRECTED.checker, at: at === null ? null : instant(at), answer: 'approved' },
     })
     const held = { ...view, attempts: [{ ...attempt, reviews: [5, 6, 7].map((at) => ({ ...review, at: instant(at) })) }] }
     const [right, late, early] = [approval(5, '1a2b3c4'), approval(7, '5d6e7f8'), approval(6, '5d6e7f8')] as const
     expect(misplacedIn(held, [right, late, early])).toBe(early)
     expect(misplacedIn(held, [right])).toBeNull()
-    // One run can hand over two results with no commit in its log: only the time tells them apart.
-    const noCommit = { ...held, attempts: held.attempts.map((a) => ({ ...a, commit: null })) }
-    const answering = (at: number): SavedRecord => ({ ...right, answers: { commit: null, runId: REFUSED.writer, at: instant(at) } })
-    expect(misplacedIn(noCommit, [answering(attempt.at)])).toBeNull()
-    expect(misplacedIn(noCommit, [answering(attempt.at + 1)])).not.toBeNull()
-    // The checker's log is not in this index, and the record gives no time.
-    const gone = approval(null, '5d6e7f8')
+    expect(misplacedIn({ ...held, attempts: held.attempts.map((a) => ({ ...a, commit: null })) }, [right])).toBe(right)
+    // The checker's log is not in this index, and the answer gives no time.
+    const gone = approval(null, '1a2b3c4')
     expect(misplacedIn(view, [gone])).toBe(gone)
-    expect(misplacedIn(view, [approval(null, '1a2b3c4')])).toBeNull()
-  })
-
-  it('does not choose between two goals one run tried', () => {
-    expect(linksNaming(saved(use([P1])), CORRECTED.checker)).toEqual([{ kind: 'pull-request', address: P1 }])
-    expect(linksNaming(saved(use([P1]), use([P2])), CORRECTED.checker)).toEqual([])
   })
 
   it('reads back what it wrote, and drops only what is broken', () => {
-    const good = use([P1])
+    const good = use('aaaaaaa')
+    const did = { commit: 'aaaaaaa', record: { kind: 'attempt', runId: REFUSED.writer, at: null } }
     const link = { openedFrom: 'claude_code:run', link: { kind: 'commit', commit: 'aaaaaaa' } }
-    expect(readSaved(JSON.stringify({ links: [link, { openedFrom: 'x', link: { kind: 'commit', commit: 'main' } }], records: [good, { ...good, record: { kind: 'use' } }, { ...good, answers: undefined }, 7] })))
+    expect(readSaved(JSON.stringify({ links: [link, { openedFrom: 'x', link: { kind: 'commit', commit: 'main' } }], records: [good, { ...good, record: { kind: 'use' } }, { record: good.record }, did, 7] })))
       .toEqual({ links: [link], records: [good] })
     for (const text of [null, '{', '[]', '{"links":3}']) expect(readSaved(text)).toEqual(NOTHING_SAVED)
     expect(STORE_KEY).toBe('telltale:goals')

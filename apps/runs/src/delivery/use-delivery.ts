@@ -1,18 +1,18 @@
 // `getDeliveryView` for the goal one run belongs to, with what the person recorded about it.
-// Resolve log and manual links before selecting records. Refresh when the index or storage changes.
+// Resolve log and manual links before selecting answers. Refresh when the index or storage changes.
 
-import { instant, runId as runIdOf } from 'agent-logs'
+import { instant, runId as runIdOf, sameCommit } from 'agent-logs'
 import type { RunId } from 'agent-logs'
 import { useEffect, useState } from 'react'
 
 import type { ApiError, ReaderClient } from '../reader/api'
-import type { DeliveryView, GoalLink, GoalRecord } from '../reader/delivery-types'
-import { hasLink, isKeyed, keysAsLinks, linksNaming, misplacedIn, openersNaming, recordsFor } from './goal-store'
-import type { Saved, SavedLink, SavedRecord } from './goal-store'
+import type { DeliveryView, GoalLink } from '../reader/delivery-types'
+import { answersFor, commitsNaming, hasLink, isKeyed, keysAsLinks, linkText, misplacedIn, unsureOf } from './goal-store'
+import type { Saved, SavedAnswer, SavedLink } from './goal-store'
 
 export type DeliveryState =
   | { readonly kind: 'loading' }
-  | { readonly kind: 'view'; readonly view: DeliveryView; readonly links: readonly SavedLink[]; readonly records: readonly SavedRecord[]; readonly uncounted: ReadonlySet<SavedRecord> }
+  | { readonly kind: 'view'; readonly view: DeliveryView; readonly links: readonly SavedLink[]; readonly records: readonly SavedAnswer[]; readonly uncounted: ReadonlySet<SavedAnswer> }
   | { readonly kind: 'error'; readonly text: string }
 
 const LOADING: DeliveryState = { kind: 'loading' }
@@ -23,33 +23,20 @@ function errorText(error: ApiError): string {
   return `Could not answer for this run (${error.kind}).`
 }
 
-async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: AbortSignal): Promise<DeliveryState> {
-  const ask = (links: readonly GoalLink[], records: readonly GoalRecord[]) =>
-    client.getDeliveryView({ goal: { asked: null, links, records }, asOf: instant(Date.now()) }, { signal })
+type Ask = (links: readonly GoalLink[], answers?: readonly SavedAnswer[]) => ReturnType<ReaderClient['getDeliveryView']>
 
+interface Goal {
+  readonly view: DeliveryView
+  readonly links: readonly GoalLink[]             // all that the reader was asked with
+  readonly active: ReadonlySet<SavedLink>         // the manual ones among them
+}
+
+/** The goal `runId` belongs to, by its log, the manual links and `seed`. */
+async function goalOf(ask: Ask, runId: RunId, saved: Saved, seed: readonly GoalLink[]): Promise<Goal | ApiError> {
   const active = new Set(saved.links.filter((link) => link.openedFrom === runId))
-  const links: GoalLink[] = [{ kind: 'run', runId }, ...[...active].map(({ link }) => link)]
-  let reply = await ask(links, [])
-  if (!reply.ok) return { kind: 'error', text: errorText(reply.error) }
-  if (!isKeyed(reply.value) && reply.value.gaps.length === 0) {
-    let named = linksNaming(saved, runId)
-    const openers = named.length > 0 ? openersNaming(saved, runId) : []
-    if (openers.length > 0) {
-      // Keep only what the goal still has where the record was made: a link can be gone since.
-      const live: DeliveryView[] = []
-      for (const opener of openers) {
-        const source = await ask([{ kind: 'run', runId: runIdOf(opener) }, ...saved.links.filter((l) => l.openedFrom === opener).map((l) => l.link)], [])
-        if (source.ok) live.push(source.value)
-        else if (source.error.kind !== 'not-found') return { kind: 'error', text: errorText(source.error) }
-      }
-      named = named.filter((link) => live.some((view) => hasLink(view, link)))
-    }
-    if (named.length > 0) {
-      links.push(...named)
-      reply = await ask(links, [])
-      if (!reply.ok) return { kind: 'error', text: errorText(reply.error) }
-    }
-  }
+  const links: GoalLink[] = [{ kind: 'run', runId }, ...[...active].map(({ link }) => link), ...seed]
+  let reply = await ask(links)
+  if (!reply.ok) return reply.error
 
   // Follow manual links in both directions, expanding through the reader after each pass.
   // A run that only mentioned the goal or also belongs to another PR cannot lend it links.
@@ -62,36 +49,70 @@ async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: 
     const origins = new Set(saved.links
       .filter(({ openedFrom, link }) => !followed.has(openedFrom) && (participants.has(openedFrom) || hasLink(view, link)))
       .map(({ openedFrom }) => openedFrom))
-    if (origins.size === 0) break
     let grew = false
     for (const origin of origins) {
       followed.add(origin)
       const group = saved.links.filter(({ openedFrom }) => openedFrom === origin)
       const targets = group.map(({ link }) => link)
-      const source = await ask([{ kind: 'run', runId: runIdOf(origin) }, ...targets], [])
+      const source = await ask([{ kind: 'run', runId: runIdOf(origin) }, ...targets])
       // A stored link can outlive its source log.
       if (!source.ok && source.error.kind === 'not-found') continue
-      if (!source.ok) return { kind: 'error', text: errorText(source.error) }
+      if (!source.ok) return source.error
       for (const link of group) active.add(link)
       links.push(...targets, ...keysAsLinks(source.value))
       grew = true
     }
-    if (!grew) break
-    reply = await ask(links, [])
-    if (!reply.ok) return { kind: 'error', text: errorText(reply.error) }
+    if (!grew) return { view, links, active }
+    reply = await ask(links)
+    if (!reply.ok) return reply.error
+  }
+}
+
+async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: AbortSignal): Promise<DeliveryState> {
+  const ask: Ask = (links, answers = []) =>
+    client.getDeliveryView({ goal: { asked: null, links, records: answers.map((a) => a.record) }, asOf: instant(Date.now()) }, { signal })
+  const failed = (error: ApiError): DeliveryState => ({ kind: 'error', text: errorText(error) })
+
+  let goal = await goalOf(ask, runId, saved, [])
+  if ('kind' in goal) return failed(goal)
+  if (!isKeyed(goal.view) && goal.view.gaps.length === 0) {
+    // The run's own log ties it to nothing, but it may be recorded as having tried a result.
+    // Results of two goals name no single one, so then it stays without a goal.
+    const named = commitsNaming(saved, runId).map((commit): GoalLink => ({ kind: 'commit', commit }))
+    if (named.length > 0) {
+      const seeded = await goalOf(ask, runId, saved, named.slice(0, 1))
+      if ('kind' in seeded) return failed(seeded)
+      if (named.every((link) => hasLink(seeded.view, link))) goal = seeded
+    }
   }
 
-  const records = recordsFor(saved, runId, reply.value)
-  const uncounted = new Set<SavedRecord>()
-  while (records.length > 0) {
+  let { view } = goal
+  const records = answersFor(saved, view)
+  const uncounted = new Set<SavedAnswer>()
+  for (let done = records.length === 0; !done; ) {
     const counted = records.filter((r) => !uncounted.has(r))
-    reply = await ask(links, counted.map((r) => r.record))
-    if (!reply.ok) return { kind: 'error', text: errorText(reply.error) }
-    const misplaced = misplacedIn(reply.value, counted)
-    if (misplaced === null) break
-    uncounted.add(misplaced)
+    const reply = await ask(goal.links, counted)
+    if (!reply.ok) return failed(reply.error)
+    view = reply.value
+    const misplaced = misplacedIn(view, counted)
+    if (misplaced === null) done = true
+    else uncounted.add(misplaced)
   }
-  return { kind: 'view', view: reply.value, links: [...active], records, uncounted }
+
+  // What is left out can still turn the answer: say so in place of the answer.
+  const last = view.attempts.at(-1)?.commit ?? null
+  if (last !== null && [...uncounted].some(({ commit }) => sameCommit(commit, last))) {
+    view = unsureOf(view, 'use', `An answer recorded for ${last.slice(0, 7)} could not be placed in time, and it could change this`, 'Remove the entry that is not counted, or record it again.')
+  }
+  for (const { link } of view.status === 'unknown' ? [] : goal.active) {
+    const reply = await ask([link])
+    if (!reply.ok) return failed(reply.error)
+    if (reply.value.attempts.length > 0) continue
+    const name = linkText(link)
+    view = unsureOf(view, 'attempt', `No log shows any work for the linked ${name}, so it could be a later result that nobody has tried`, `Remove the link to ${name}, or look again once a run's log shows it.`)
+    break
+  }
+  return { kind: 'view', view, links: [...goal.active], records, uncounted }
 }
 
 export function useDelivery(client: ReaderClient | null, runId: string, saved: Saved): DeliveryState {

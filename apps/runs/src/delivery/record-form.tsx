@@ -1,17 +1,18 @@
 // What the person knows and the logs do not: a use, a review's answer or a missing link. The next
 // step asks for these, so this sits under it. Each one can be taken back.
 
-import { commitId, instant, pullRequestAddress, runId as runIdOf } from 'agent-logs'
+import { commitId, instant, pullRequestAddress } from 'agent-logs'
 import { useState } from 'react'
 import type { KeyboardEvent } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { Input, inputVariants } from '@/components/primitives/input'
 import { cn } from '@/lib/utils'
-import type { DeliveryRun, DeliveryView, GoalLink, GoalRecord } from '../reader/delivery-types'
+import type { DeliveryRun, DeliveryView, GoalLink } from '../reader/delivery-types'
 import { titleOf } from './chain-list'
 import { startText } from './figures'
-import type { SavedLink, SavedRecord } from './goal-store'
+import { answerFor, linkText, noAnswerWhy } from './goal-store'
+import type { SavedAnswer, SavedLink } from './goal-store'
 
 const WHAT = [
   { value: 'worked', label: 'Someone used it and it worked' },
@@ -41,8 +42,7 @@ export function linkOf(text: string): GoalLink | null {
   return commit === null ? null : { kind: 'commit', commit }
 }
 
-function savedText({ record }: SavedRecord): string {
-  if (record.kind === 'attempt') return 'This run did the work'
+function savedText({ record }: SavedAnswer): string {
   const what = record.kind === 'use' ? record.result : record.answer
   return WHAT.find((w) => w.value === what)?.label ?? what
 }
@@ -55,14 +55,16 @@ const SELECT = cn(inputVariants({ size: 'md' }), 'w-auto max-w-[min(100%,440px)]
 
 interface EventFieldsProps {
   readonly view: DeliveryView
-  readonly onRecord: (record: GoalRecord) => void
+  readonly onRecord: (answer: SavedAnswer) => void
 }
 
 function EventFields({ view, onRecord }: EventFieldsProps) {
   const [what, setWhat] = useState<What>('worked')
   const [by, setBy] = useState('')
   const last = view.attempts.at(-1)
-  if (last === undefined) return null
+  const why = noAnswerWhy(view)
+  const commit = last?.commit ?? null
+  if (last === undefined || commit === null) return why === null ? null : <p data-testid="delivery-no-answer" className="text-data text-rx-dim">{why}</p>
   const runs = runsFor(what, view)
   // The held choice can leave the list when the kind or the index changes.
   const chosen = runs.find((r) => r.runId === by) ?? (isUse(what) ? undefined : runs[0])
@@ -70,9 +72,9 @@ function EventFields({ view, onRecord }: EventFieldsProps) {
 
   const record = (): void => {
     if (isUse(what)) {
-      onRecord({ kind: 'use', runId: chosen?.runId ?? null, at: chosen === undefined ? instant(Date.now()) : null, result: what, commit: last.commit })
+      onRecord(answerFor(commit, { kind: 'use', runId: chosen?.runId ?? null, at: chosen === undefined ? instant(Date.now()) : null, result: what, commit }))
     } else if (chosen !== undefined) {
-      onRecord({ kind: 'review', runId: chosen.runId, at: null, answer: what })
+      onRecord(answerFor(commit, { kind: 'review', runId: chosen.runId, at: null, answer: what }))
     }
   }
 
@@ -99,17 +101,16 @@ function EventFields({ view, onRecord }: EventFieldsProps) {
 
 export interface RecordFormProps {
   readonly view: DeliveryView
-  readonly runId: string
   readonly links: readonly SavedLink[]
-  readonly records: readonly SavedRecord[]
-  readonly uncounted: ReadonlySet<SavedRecord>
+  readonly records: readonly SavedAnswer[]
+  readonly uncounted: ReadonlySet<SavedAnswer>
   readonly onLink: (link: GoalLink) => void
-  readonly onRecord: (record: GoalRecord) => void
+  readonly onRecord: (answer: SavedAnswer) => void
   readonly onRemoveLink: (link: SavedLink) => void
-  readonly onRemoveRecord: (record: SavedRecord) => void
+  readonly onRemoveRecord: (answer: SavedAnswer) => void
 }
 
-export function RecordForm({ view, runId, links, records, uncounted, onLink, onRecord, onRemoveLink, onRemoveRecord }: RecordFormProps) {
+export function RecordForm({ view, links, records, uncounted, onLink, onRecord, onRemoveLink, onRemoveRecord }: RecordFormProps) {
   const [text, setText] = useState('')
   const [invalid, setInvalid] = useState(false)
 
@@ -124,9 +125,6 @@ export function RecordForm({ view, runId, links, records, uncounted, onLink, onR
   return (
     <div className="space-y-4 px-4 pb-4">
       <EventFields view={view} onRecord={onRecord} />
-      {view.attempts.length > 0 ? null : (
-        <Button onClick={() => { onRecord({ kind: 'attempt', runId: runIdOf(runId), at: null }) }}>This run did the work</Button>
-      )}
       <div>
         <div className="flex max-w-[560px] items-center gap-3">
           <Input
@@ -146,12 +144,12 @@ export function RecordForm({ view, runId, links, records, uncounted, onLink, onR
         <ul aria-label="What you recorded" className="space-y-1">
           {records.map((r) => (
             <li key={JSON.stringify(r)} className="flex flex-wrap items-center gap-3 text-data text-rx-dim">
-              {savedText(r)}{uncounted.has(r) ? '. Not counted: it answers another attempt than the one it would now go to.' : ''}
+              {savedText(r)} ({r.commit.slice(0, 7)}){uncounted.has(r) ? '. Not counted: the reader could not place it on an attempt with that commit.' : ''}
               <Button size="sm" ariaLabel={`Remove: ${savedText(r)}`} onClick={() => { onRemoveRecord(r) }}>Remove</Button>
             </li>
           ))}
           {links.map((l) => {
-            const name = l.link.kind === 'pull-request' ? l.link.address : l.link.kind === 'commit' ? l.link.commit : l.link.runId
+            const name = linkText(l.link)
             return (
               <li key={JSON.stringify(l)} className="flex flex-wrap items-center gap-3 text-data text-rx-dim [overflow-wrap:anywhere]">
                 Linked {name}

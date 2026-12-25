@@ -10,7 +10,7 @@ import { SIGN } from '../delivery/chain'
 import type { Tone } from '../delivery/chain'
 import { ChainList, TONE_CLASS } from '../delivery/chain-list'
 import { totalsText } from '../delivery/figures'
-import { answersRecorded, isKeyed, isLocalRecord, loadSaved, refOf, storeSaved } from '../delivery/goal-store'
+import { loadSaved, noAnswerWhy, storeSaved } from '../delivery/goal-store'
 import type { Saved } from '../delivery/goal-store'
 import { RecordForm } from '../delivery/record-form'
 import { useDelivery } from '../delivery/use-delivery'
@@ -37,7 +37,7 @@ function Answer({ view }: { readonly view: DeliveryView }) {
         <p data-testid="delivery-why" className="mt-1 text-body text-rx-fg [overflow-wrap:anywhere]">{view.why}.</p>
       </div>
       <p data-testid="delivery-next" className="mt-3 text-brand text-rx-fg">
-        <span className="font-normal text-rx-dim">Next: </span>{view.next.text}
+        <span className="font-normal text-rx-dim">Next: </span>{(view.next.kind === 'use' || view.next.kind === 'review' ? noAnswerWhy(view) : null) ?? view.next.text}
       </p>
       <p data-testid="delivery-asked" className="mt-3 line-clamp-3 text-body text-rx-dim [overflow-wrap:anywhere]" title={asked.kind === 'unknown' ? undefined : asked.text}>
         {asked.kind === 'unknown' ? `What was asked is unknown: ${asked.why}.` : <>Asked: <span className="text-rx-fg">{asked.text}</span></>}
@@ -104,23 +104,17 @@ export function DeliveryScreen({ client, runId, onOpenRun }: DeliveryScreenProps
               </summary>
               <RecordForm
                 view={view}
-                runId={runId}
                 links={state.kind === 'view' ? state.links : []}
                 records={state.kind === 'view' ? state.records : []}
                 uncounted={state.kind === 'view' ? state.uncounted : new Set()}
                 onLink={(link) => { save({ ...saved, links: [...saved.links, { openedFrom: runId, link }] }) }}
-                onRecord={(record) => {
-                  const records = record.kind === 'attempt' && !isKeyed(view)
-                    ? saved.records.filter((r) => !isLocalRecord(r, runId))
-                    : saved.records
-                  const last = view.attempts.at(-1)
-                  const answers = record.kind === 'attempt' || last === undefined ? null : refOf(last)
-                  save({ ...saved, records: [...records, { openedFrom: runId, record, answers, pullRequests: view.pullRequests, commits: view.commits }] })
+                onRecord={(answer) => {
+                  // The same answer again takes the earlier one's place, and counts as the latest.
+                  const others = saved.records.filter((r) => JSON.stringify(r) !== JSON.stringify(answer))
+                  save({ ...saved, records: [...others, answer] })
                 }}
                 onRemoveLink={(link) => { save({ ...saved, links: saved.links.filter((l) => l !== link) }) }}
-                onRemoveRecord={(record) => {
-                  save({ ...saved, records: saved.records.filter((r) => r !== record && !answersRecorded(r, record)) })
-                }}
+                onRemoveRecord={(answer) => { save({ ...saved, records: saved.records.filter((r) => r !== answer) }) }}
               />
               {unsaved ? <p role="alert" className="px-4 pb-4 text-data text-bad">This window could not store that. It is lost when you leave this page.</p> : null}
             </details>

@@ -2,17 +2,18 @@
 // No log says "I used it and it worked", so without these no goal could ever read as shipped.
 //
 // The reader keeps no goals. The records stay in the app's own web storage, on this machine.
-// A record is kept with the pull requests and commits its goal had, so it is found again from
-// any run of that goal. A link joins the run it was added from to a pull request or commit.
-// A use or a review also names the attempt it answers. The reader places both by time alone, so
-// a link added or removed later could otherwise hand the answer to another attempt.
+// A link joins the run it was added from to a pull request or commit.
+//
+// **One rule for answers.** A use or a review is kept with the commit it was given for, and counts
+// only for an attempt that hands over that commit. A pull request, a run and a time can each stand
+// for more than one result, so none of them says which result an answer meant. An attempt whose
+// commit no log shows takes no recorded answer, and the page says so.
 
 import { commitId, instant, sameCommit } from 'agent-logs'
-import type { Instant, RunId } from 'agent-logs'
+import type { RunId } from 'agent-logs'
 
-import type { DeliveryAttempt, DeliveryView, GoalLink, GoalRecord } from '../reader/delivery-types'
+import type { DeliveryView, GoalLink, GoalRecord } from '../reader/delivery-types'
 import { checkDeliveryViewRequest } from '../reader/delivery-view'
-import { isTime } from '../reader/index-view'
 import { isObject } from '../reader/wire'
 
 /** What ties a goal's runs together, as `getDeliveryView` found it. */
@@ -23,36 +24,25 @@ export interface SavedLink {
   readonly link: GoalLink
 }
 
-/** Which attempt a use or a review answers: its commit, or its run and time when no log shows one. */
-export interface AttemptRef {
-  readonly commit: string | null
-  readonly runId: string | null
-  readonly at: Instant
-}
+/** A use or a review. That a run did the work is not one: it names no commit. */
+export type Answer = Exclude<GoalRecord, { kind: 'attempt' }>
 
-export interface SavedRecord extends GoalKeys {
-  readonly openedFrom: string
-  readonly record: GoalRecord
-  readonly answers: AttemptRef | null             // null only for an attempt
+export interface SavedAnswer {
+  readonly commit: string                         // the result it was given for
+  readonly record: Answer
 }
 
 export interface Saved {
   readonly links: readonly SavedLink[]
-  readonly records: readonly SavedRecord[]
+  readonly records: readonly SavedAnswer[]
 }
 
 export const STORE_KEY = 'telltale:goals'
 export const NOTHING_SAVED: Saved = { links: [], records: [] }
 
-const textsIn = (value: unknown): readonly string[] => (Array.isArray(value) ? value.filter((v) => typeof v === 'string') : [])
-
-function refIn(value: unknown): AttemptRef | null {
-  if (!isObject(value)) return null
-  const { commit, runId, at } = value
-  const known = typeof commit === 'string' ? commitId(commit) : null
-  if ((known === null && commit !== null) || (runId !== null && typeof runId !== 'string') || !isTime(at)) return null
-  return { commit: known, runId, at: instant(at) }
-}
+/** An answer to the result `commit`. A use names the commit to the reader too, which checks it. */
+export const answerFor = (commit: string, record: Answer): SavedAnswer =>
+  ({ commit, record: record.kind === 'use' ? { ...record, commit } : record })
 
 /** The reader's own check, on one link and one record at a time, so one bad entry drops alone. */
 function goalOf(links: readonly unknown[], records: readonly unknown[]) {
@@ -74,11 +64,10 @@ export function readSaved(text: string | null): Saved {
       const [source, target] = goalOf([{ kind: 'run', runId: openedFrom }, link], []).links
       return source?.kind === 'run' && target !== undefined ? [{ openedFrom: source.runId, link: target }] : []
     }),
-    records: items(raw['records']).flatMap(({ openedFrom, record, answers, pullRequests, commits }) => {
+    records: items(raw['records']).flatMap(({ commit, record }) => {
       const [checked] = goalOf([], [record]).records
-      const ref = refIn(answers)
-      if (typeof openedFrom !== 'string' || checked === undefined || (ref === null && checked.kind !== 'attempt')) return []
-      return [{ openedFrom, record: checked, answers: ref, pullRequests: textsIn(pullRequests), commits: textsIn(commits) }]
+      const known = typeof commit === 'string' ? commitId(commit) : null
+      return checked === undefined || checked.kind === 'attempt' || known === null ? [] : [answerFor(known, checked)]
     }),
   }
 }
@@ -103,13 +92,13 @@ export function storeSaved(saved: Saved): boolean {
 
 export const isKeyed = (keys: GoalKeys): boolean => keys.pullRequests.length > 0 || keys.commits.length > 0
 
-const sameGoal = (a: GoalKeys, b: GoalKeys): boolean =>
-  a.pullRequests.some((p) => b.pullRequests.includes(p)) || a.commits.some((c) => b.commits.some((d) => sameCommit(c, d)))
-
 export function hasLink(keys: GoalKeys, link: GoalLink): boolean {
   if (link.kind === 'pull-request') return keys.pullRequests.includes(link.address)
   return link.kind === 'commit' && keys.commits.some((commit) => sameCommit(commit, link.commit))
 }
+
+export const linkText = (link: GoalLink): string =>
+  link.kind === 'pull-request' ? link.address : link.kind === 'commit' ? link.commit : link.runId
 
 export function keysAsLinks(keys: GoalKeys): readonly GoalLink[] {
   return [
@@ -118,77 +107,57 @@ export function keysAsLinks(keys: GoalKeys): readonly GoalLink[] {
   ]
 }
 
-export const isLocalRecord = (record: SavedRecord, runId: string): boolean =>
-  record.openedFrom === runId && !isKeyed(record)
+/** The answers given for a commit of this goal. */
+export const answersFor = (saved: Saved, keys: GoalKeys): readonly SavedAnswer[] =>
+  saved.records.filter(({ commit }) => keys.commits.some((c) => sameCommit(c, commit)))
 
-export const refOf = ({ commit, runIds, at }: DeliveryAttempt): AttemptRef => ({ commit, runId: runIds[0] ?? null, at })
-
-/** Without a commit on both sides, only the same run at the same time is the same result. */
-function isAttempt(attempt: DeliveryAttempt, ref: AttemptRef): boolean {
-  const { commit, runId, at } = refOf(attempt)
-  if (commit !== null && ref.commit !== null) return sameCommit(commit, ref.commit)
-  return commit === ref.commit && runId === ref.runId && at === ref.at
-}
-
-/** True for a use or a review of the attempt this record stands for, which goes when it goes. */
-export const answersRecorded = (answer: SavedRecord, attempt: SavedRecord): boolean =>
-  attempt.record.kind === 'attempt' && answer.answers?.commit === null && answer.answers.runId === attempt.record.runId &&
-  (isKeyed(attempt) ? sameGoal(answer, attempt) : isLocalRecord(answer, attempt.openedFrom))
+/** The commits this run was recorded as having used or reviewed. */
+export const commitsNaming = (saved: Saved, runId: RunId): readonly string[] =>
+  saved.records.filter(({ record }) => record.runId === runId).map(({ commit }) => commit)
 
 /**
- * The earliest record that `view`, asked with these records, gives to another attempt than the
- * one it answers. One at a time, since a record in the wrong place also moves those after it.
+ * The earliest answer that `view`, asked with these answers, does not hold on its own commit. The
+ * reader places an answer by time alone. One at a time, since an answer in the wrong place also
+ * moves those after it.
  */
-export function misplacedIn(view: DeliveryView, records: readonly SavedRecord[]): SavedRecord | null {
-  let first: { readonly saved: SavedRecord; readonly at: number } | null = null
-  for (const saved of records) {
-    const { record, answers } = saved
-    // The reader itself checks a use that names its commit.
-    if (record.kind === 'attempt' || answers === null || (record.kind === 'use' && record.commit !== null)) continue
+export function misplacedIn(view: DeliveryView, answers: readonly SavedAnswer[]): SavedAnswer | null {
+  let first: { readonly answer: SavedAnswer; readonly at: number } | null = null
+  for (const answer of answers) {
+    const { commit, record } = answer
     const found = view.runs.find((run) => run.runId === record.runId)?.found
     const at = record.at ?? (found?.kind === 'indexed' ? (record.kind === 'use' ? found.startedAt : found.endedAt) : null)
     const holder = view.attempts.find((attempt) => record.kind === 'use'
-      ? attempt.uses.some((u) => u.runId === record.runId && u.at === at && u.result === record.result && u.commit === null)
+      ? attempt.uses.some((u) => u.runId === record.runId && u.at === at && u.result === record.result && u.commit === record.commit)
       : attempt.reviews.some((r) => r.runId === record.runId && r.at === at && r.answer === record.answer))
-    // One the reader could not place leaves its gap, unless its attempt is not here at all.
-    if (holder === undefined ? view.attempts.some((a) => isAttempt(a, answers)) : isAttempt(holder, answers)) continue
+    if (holder?.commit != null && sameCommit(holder.commit, commit)) continue
     const time = holder === undefined || at === null ? Infinity : at
-    if (first === null || time < first.at) first = { saved, at: time }
+    if (first === null || time < first.at) first = { answer, at: time }
   }
-  return first?.saved ?? null
+  return first?.answer ?? null
 }
 
-/** An unkeyed use or review needs the unkeyed attempt it was recorded against. */
-export function recordsFor(saved: Saved, openedFrom: string, keys: GoalKeys): readonly SavedRecord[] {
-  if (isKeyed(keys)) {
-    return saved.records.filter((savedRecord) => {
-      if (!sameGoal(savedRecord, keys)) return false
-      // "This run did the work" was said of every link the goal had then.
-      if (savedRecord.record.kind === 'attempt') return keysAsLinks(savedRecord).every((link) => hasLink(keys, link))
-      const commit = savedRecord.answers?.commit ?? null
-      return commit === null || hasLink(keys, { kind: 'commit', commit })
-    })
+/** Why no answer can be recorded for the last attempt, or null when one can. */
+export function noAnswerWhy({ attempts }: DeliveryView): string | null {
+  const last = attempts.at(-1)
+  if (last === undefined) return 'No log shows an attempt yet, so there is no result to record an answer for.'
+  if (last.commit !== null) return null
+  const name = `attempt ${String(last.number)}`
+  return `No log shows the commit of ${name}, so an answer recorded here could later count for another result. Hand ${name} over again in a run whose log shows the commit.`
+}
+
+/** The view when something recorded could turn its answer either way: no answer, and why. */
+export function unsureOf(view: DeliveryView, step: 'attempt' | 'use', why: string, next: string): DeliveryView {
+  const last = view.attempts.at(-1)
+  return {
+    ...view,
+    status: 'unknown',
+    why,
+    brokenHandoff: { step, state: 'unproven', attempt: last?.number ?? null, runId: last?.runIds.at(-1) ?? null, why },
+    next: { kind: 'link', text: next },
+    totals: {
+      ...view.totals,
+      openWait: view.status === 'shipped' ? { kind: 'unmeasured', why: 'It is not known whether this shipped' } : view.totals.openWait,
+      costPerDelivery: { kind: 'undefined', why: 'No delivery is verified, so there is nothing to divide the cost by' },
+    },
   }
-  const local = saved.records.filter((record) => isLocalRecord(record, openedFrom))
-  return local.some(({ record }) => record.kind === 'attempt') ? local : []
-}
-
-/** The runs a goal was opened from when a record named this run without a commit to go by. */
-export function openersNaming(saved: Saved, runId: RunId): readonly string[] {
-  const naming = saved.records.filter((r) => r.record.runId === runId && isKeyed(r))
-  return (naming[0]?.answers?.commit ?? null) === null ? [...new Set(naming.map((r) => r.openedFrom))] : []
-}
-
-/**
- * Links for a run whose own log ties it to nothing, but which a record names: the run that
- * tried the result. Records of two goals name no single one, so they give no link.
- */
-export function linksNaming(saved: Saved, runId: RunId): readonly GoalLink[] {
-  const naming = saved.records.filter((r) => r.record.runId === runId && isKeyed(r))
-  const [first] = naming
-  if (first === undefined || !naming.every((r) => sameGoal(first, r))) return []
-  // Seed a named use or review with the result it answers. The reader and live manual links can
-  // find the rest of the goal without restoring a link that has since been removed.
-  const commit = first.answers?.commit ?? null
-  return commit === null ? keysAsLinks(first) : [{ kind: 'commit', commit }]
 }
