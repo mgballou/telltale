@@ -221,7 +221,7 @@ export default defineCheck({
       await hold(2000)
       await page.goBack()
       await reads('unknown')
-      await say('The fix is in, but nobody has tried it yet.')
+      await say('The fix is in. Nothing yet shows that anyone used it.')
       await park()
       assert.match(await screenDelivery.getByTestId('delivery-broken').textContent() ?? '', /First unproven handoff/)
       await ctx.screenshot('delivery-fix-unused')
@@ -230,12 +230,12 @@ export default defineCheck({
 
     await ctx.step('recording that the fix was used reads Shipped', async () => {
       const where = screenDelivery.getByRole('combobox', { name: /^Where/ })
-      await say('Someone tried the fix. Record that it worked.')
+      await say('A later run used the fix. Record that it worked.')
       if (film) await where.evaluate((el) => { el.scrollIntoView({ block: 'center', behavior: 'smooth' }) })
       await hold(700)
       await point(where, 0.93)
       await where.selectOption(CHECKER)
-      await hold(1000)
+      await hold(2500)
       await press(screenDelivery.getByRole('button', { name: 'Record it', exact: true }))
       await reads('shipped')
       assert.equal(await screenDelivery.getByTestId('delivery-broken').count(), 0, 'A handoff is still marked')
