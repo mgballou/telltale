@@ -107,7 +107,10 @@ async function askFor(client: ReaderClient, runId: RunId, saved: Saved, signal: 
   for (const { link } of view.status === 'unknown' ? [] : goal.active) {
     const reply = await ask([link])
     if (!reply.ok) return failed(reply.error)
-    if (reply.value.attempts.length > 0) continue
+    // The reader makes an attempt from a lone review too, so look for the run that did the work.
+    if (reply.value.attempts.some((attempt) => attempt.runIds.length > 0)) continue
+    // Refused, the linked result did not ship either, whichever attempt it is.
+    if (view.status === 'not-shipped' && reply.value.status === 'not-shipped') continue
     const name = linkText(link)
     view = unsureOf(view, 'attempt', `No log shows any work for the linked ${name}, so it could be a later result that nobody has tried`, `Remove the link to ${name}, or look again once a run's log shows it.`)
     break

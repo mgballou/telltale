@@ -1,3 +1,4 @@
+import { NO_RUNS_TEXT } from '@/components/filter-bar'
 import { swatchColorOf } from '@/components/legend-rail'
 import { StackedBar } from '@/components/stacked-bar'
 import type { StatCellProps } from '@/components/StatCell'
@@ -7,6 +8,9 @@ import { costText, tokensExact, tokensShort } from '@/lib/usage-format'
 import type { ProjectView } from '../reader/api'
 import { RunsTable } from './runs-table'
 import type { RunsTableProps } from './runs-table'
+
+/** Runs that the hidden sources or filters leave out are not the same as no runs in range. */
+export const emptyRunsText = ({ runs }: ProjectView): string => (runs.length > 0 ? NO_RUNS_TEXT : 'No runs in range')
 
 function caption({ window, range }: ProjectView): string {
   const first = new Date(window.start)
@@ -50,7 +54,7 @@ export function TotalsTab({ view, runs }: { readonly view: ProjectView | null; r
       <div className="[&_[data-testid=stat-cell]]:min-w-0 [&_[data-testid=stat-cell]]:bg-rx-panel [&_[data-testid=stat-cell]]:px-2">
         <StatStrip layout="joined" loading={view === null} items={cells(view)} />
       </div>
-      <StackedBar title="BY MODEL" segments={models} loading={view === null} emptyMessage="No runs in range" />
+      <StackedBar title="BY MODEL" segments={models} loading={view === null} emptyMessage={view === null ? '' : emptyRunsText(view)} />
       <StackedBar title="BY TOOL" segments={tools} loading={view === null} emptyMessage="No steps recorded" />
       <RunsTable view={view} {...runs} />
     </div>

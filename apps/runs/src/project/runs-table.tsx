@@ -11,6 +11,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
 
+import { NO_RUNS_TEXT } from '@/components/filter-bar'
+import type { Narrowing } from '@/components/filter-bar'
 import { Table } from '@/components/table/table'
 import type { SortDirection, TableColumn, TableProps } from '@/components/table/table'
 import { durationText } from '@/lib/time-format'
@@ -25,6 +27,7 @@ const RUN_ROW_HEIGHT = 45
 export interface RunsTablePlace {
   readonly projectId: string
   readonly range: ProjectView['range']
+  readonly narrowing: Narrowing
   readonly sort: { readonly columnId: string; readonly direction: SortDirection }
   readonly scrollTop: number
   readonly runId: string | null
@@ -33,6 +36,7 @@ export interface RunsTablePlace {
 export interface RunsTableProps {
   readonly view: ProjectView | null
   readonly place: RefObject<RunsTablePlace | null>
+  readonly narrowing: Narrowing
   /** The run under the pointer, for the galaxy to ring; null off the rows. Keep it stable. */
   readonly onHoverRun: (runId: string | null) => void
   readonly onOpenRun: (runId: string) => void
@@ -92,16 +96,17 @@ const NEWEST_FIRST: RunsTablePlace['sort'] = { columnId: 'started', direction: '
 const NO_RUNS: readonly IndexRow[] = []
 const runIdOf = (row: IndexRow): string => row.runId
 
-function LoadedRuns({ view, place, onHoverRun, onOpenRun }: RunsTableProps & { readonly view: ProjectView }) {
+function LoadedRuns({ view, place, narrowing, onHoverRun, onOpenRun }: RunsTableProps & { readonly view: ProjectView }) {
   const rows = useMemo(() => view.runs.filter((run) => run.visible).map((run) => run.row), [view])
   const [start] = useState((): RunsTablePlace => {
     const left = place.current?.projectId === view.project.id ? place.current : null
     return {
       projectId: view.project.id,
       range: view.range,
+      narrowing,
       sort: left?.sort ?? NEWEST_FIRST,
-      // Another range has other rows, so it starts at its top.
-      scrollTop: left?.range === view.range ? left.scrollTop : 0,
+      // Another range, or another set of filters, has other rows, so it starts at its top.
+      scrollTop: left?.range === view.range && left.narrowing === narrowing ? left.scrollTop : 0,
       runId: left?.runId ?? null,
     }
   })
@@ -128,7 +133,7 @@ function LoadedRuns({ view, place, onHoverRun, onOpenRun }: RunsTableProps & { r
       rowHeight={RUN_ROW_HEIGHT}
       initialScrollTop={start.scrollTop}
       scrollTo={toTop}
-      emptyMessage="No runs in this time range."
+      emptyMessage={view.runs.length > 0 ? NO_RUNS_TEXT : 'No runs in this time range.'}
       onScroll={(scrollTop) => {
         keep({ scrollTop })
       }}

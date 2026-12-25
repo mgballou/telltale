@@ -17,7 +17,7 @@ import type { DeliveryView } from '../src/reader/delivery-types'
 import { hashOf, parseHash } from '../src/routes'
 import { app, closeApps } from './delivery-app'
 import type { MadeLog } from './delivery-fixtures'
-import { CORRECTED, EXPORT_PR, REFUSED, UNKNOWN } from './delivery-fixtures'
+import { CORRECTED, EXPORT_PR, REFUSED, RETRY_PR, UNKNOWN } from './delivery-fixtures'
 
 /** Node may define its own `localStorage`, so the tests bring a plain one. */
 let store: Map<string, string>
@@ -198,6 +198,30 @@ describe('the three made-up goals on the page', () => {
     await answer('Shipped')
   })
 
+  it('is not sure while the logs show only an approval of the linked pull request', async () => {
+    const other = 'https://github.com/example-org/example-app/pull/61'
+    const approval = edited(edited(refuserLog, RETRY_PR, other), '--request-changes', '--approve')
+    const { user } = await open([writerLog, approval], REFUSED.writer)
+    await answer('Unknown')
+    await user.click(screen.getByRole('button', { name: 'Record it' }))
+    await answer('Shipped')
+    await link(user, other)
+    await answer('Unknown')
+    expect(screen.getByTestId('delivery-why').textContent).toContain(`No log shows any work for the linked ${other}`)
+    await user.click(screen.getByRole('button', { name: `Remove the link to ${other}` }))
+    await answer('Shipped')
+  })
+
+  it('still says a change did not ship when its linked pull request was opened outside the logs and refused', async () => {
+    const unopened = edited(edited(writerLog, ' && gh pr create --fill', ''), `\\n${RETRY_PR}`, '')
+    expect(unopened.text).not.toContain(RETRY_PR)
+    const { user } = await open([unopened, refuserLog], REFUSED.writer)
+    await answer('Unknown')
+    await link(user, RETRY_PR)
+    await answer('Not shipped')
+    expect(screen.getByTestId('delivery-why').textContent).toContain('asked for changes to attempt 1')
+  })
+
   it('is not sure when a refusal of the last attempt cannot be placed', async () => {
     const answers = [
       { commit: '5d6e7f8', record: { kind: 'use', runId: CORRECTED.checker, at: null, result: 'worked', commit: '5d6e7f8' } },
@@ -276,6 +300,7 @@ describe('the three made-up goals on the page', () => {
     return show()
   }
   const edited = (log: MadeLog, from: string, to: string): MadeLog => ({ ...log, text: log.text.replaceAll(from, to) })
+  const [writerLog, refuserLog] = REFUSED.logs
   const [fixerLog, checkerLog] = CORRECTED.logs
   /** The fix, with nothing in its log that ties it to the refused change. */
   const looseFix = edited(fixerLog, '1a2b3c4..5d6e7f8', 'ad12345..5d6e7f8')
