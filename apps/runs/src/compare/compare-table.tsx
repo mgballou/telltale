@@ -1,8 +1,11 @@
+import { instant } from 'agent-logs'
 import type { CostEstimate } from 'agent-logs'
 
 import { ShadcnTable, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../components/table/shadcn-table'
 import type { CompareMetric, CompareView, DateRangeValue, PeriodSummary } from '../reader/api'
-import { Sparkline } from './sparkline'
+import { dateLabel } from './dates'
+import { isUnmeasured, Sparkline } from './sparkline'
+import type { SparklinePoint } from './sparkline'
 
 const labels = {
   runs: 'runs',
@@ -51,6 +54,40 @@ function figure(metric: CompareMetric, summary: PeriodSummary, period: DateRange
   }
 }
 
+/** One day's figure, written as the row's cells write theirs. */
+function dayFigure(key: CompareMetric['key'], value: number | null): string {
+  if (value === null) return 'unmeasured'
+  switch (key) {
+    case 'runs':
+      return value.toLocaleString('en-US') + (value === 1 ? ' run' : ' runs')
+    case 'tokens':
+      return value.toLocaleString('en-US') + ' tok'
+    case 'active':
+    case 'waitedOnYou':
+      return hours(value)
+    case 'costEstimate':
+      return dollars(value)
+  }
+}
+
+/** The chart in words: its lowest and highest day, the days left out, and the change between the periods. */
+function chartText({ key, dailySparkline }: CompareMetric, delta: number | null): string {
+  const lead = labels[key] + ' per day: '
+  if (isUnmeasured(dailySparkline)) return lead + 'unmeasured'
+  const known = dailySparkline.flatMap(p => p.value ?? [])
+  const missing = dailySparkline.length - known.length
+  const percent = delta === null ? 0 : Math.round(Math.abs(delta))
+  const change = delta === null ? 'no change figure between the periods'
+    : percent === 0 ? 'about the same in Period B'
+      : String(percent) + '% ' + (delta > 0 ? 'higher' : 'lower') + ' in Period B'
+  return [
+    lead + 'low ' + dayFigure(key, Math.min(...known)),
+    'high ' + dayFigure(key, Math.max(...known)),
+    ...(missing > 0 ? [String(missing) + (missing === 1 ? ' day' : ' days') + ' unmeasured'] : []),
+    change,
+  ].join(', ')
+}
+
 function MetricRow({ metric, view }: { metric: CompareMetric; view: CompareView }) {
   const a = figure(metric, view.summaryA, view.periodA)
   const b = figure(metric, view.summaryB, view.periodB)
@@ -59,6 +96,10 @@ function MetricRow({ metric, view }: { metric: CompareMetric; view: CompareView 
   const percent = delta === null ? '' : Math.abs(delta).toFixed(0) + '%'
   const change = delta === null ? '—' : (delta > 0 ? '+' : delta < 0 ? '-' : '') + percent
   const context = polarity === 'neutral' ? undefined : percent + (polarity === 'good' ? ' less' : ' more') + ' wait time'
+  const { start, end } = view.sparkWindow
+  const showYear = new Date(start).getFullYear() !== new Date(end - 1).getFullYear()
+  const pointText = ({ date, value }: SparklinePoint): string =>
+    dateLabel({ start: date, end: instant(date + 1) }, showYear) + ': ' + dayFigure(metric.key, value)
   const tone = { neutral: 'text-rx-dim', good: 'text-good', bad: 'text-bad' }
 
   return (
@@ -67,7 +108,10 @@ function MetricRow({ metric, view }: { metric: CompareMetric; view: CompareView 
       <TableCell className="text-right whitespace-normal">{a.text}</TableCell>
       <TableCell className="text-right whitespace-normal">{b.text}</TableCell>
       <TableCell className={'text-right ' + tone[polarity]} data-polarity={polarity} aria-label={context}>{change}</TableCell>
-      <TableCell><Sparkline /></TableCell>
+      <TableCell>
+        <Sparkline points={metric.dailySparkline} periodA={view.periodA} periodB={view.periodB}
+          tone={polarity} ariaLabel={chartText(metric, delta)} pointText={pointText} />
+      </TableCell>
     </TableRow>
   )
 }

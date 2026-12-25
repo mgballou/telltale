@@ -24,7 +24,7 @@ import type { ReactNode } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { KeyHint } from '@/components/primitives/key-hint'
-import { FilterBar } from '@/components/filter-bar'
+import { FilterBar, NO_RUNS_TEXT } from '@/components/filter-bar'
 import type { FilterBarChip } from '@/components/filter-bar'
 import { LegendRail, railItemsOf, rangeLabelOf } from '@/components/legend-rail'
 
@@ -32,6 +32,7 @@ import { GalaxyField } from '../galaxy/galaxy-field'
 import type { SearchMatches, ViewMeta } from '../galaxy/galaxy-scene'
 import { useRunTooltip } from '../galaxy/run-tooltip'
 import type { ApiError, IndexFilter, IndexView, ReaderClient, SearchResult, TimeRangeKey } from '../reader/api'
+import type { SearchScope } from '../search/use-search'
 import { brushForRequest } from '../strip/strip-layout'
 import type { DayPick } from '../strip/strip-layout'
 import type { StripMeta, StripSearch } from '../strip/strip-scene'
@@ -40,7 +41,7 @@ import { TimeStrip } from '../strip/time-strip'
 export const INDEX_HINT = 'scroll to zoom · F snap · ⌘K search'
 export const SCANNING_TEXT = 'Scanning logs…'
 export const NO_SOURCES_TEXT = 'No sources configured — open Sources to add log folders'
-export const NO_RUNS_TEXT = 'No runs match active filters'
+export { NO_RUNS_TEXT }
 /** The rail's cost before the first reply; it shows the Loading `—`, never this. */
 const NO_COST: CostEstimate = { kind: 'unmeasured', priceTableVersion: '', why: 'loading' }
 
@@ -49,6 +50,8 @@ interface Shown {
   readonly meta: ViewMeta
   /** The request's `asOf`: the strip's check asks `getIndexView` again with it. */
   readonly asOf?: number
+  /** The range, filters and hidden sources it was asked with. */
+  readonly scope?: SearchScope
 }
 
 export interface IndexState {
@@ -163,7 +166,7 @@ export function useIndexView(
         const scanning = scanningFromEvent ?? reply.meta.scanning
         const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning }
         setState((s) => ({
-          shown: { view: reply.value, meta, asOf },
+          shown: { view: reply.value, meta, asOf, scope: { range, filters: request.filters, hiddenSourceLabels } },
           error: keepError ? s.error : null,
           scanning,
           refreshingAfterScan: false,
@@ -227,10 +230,13 @@ export interface IndexScreenProps {
   readonly chips?: readonly FilterBarChip[]
   readonly onRemoveChip?: (id: string) => void
   readonly onResetFilters?: () => void
+  /** The unchecked source labels. The App owns them, since Project and Compare read them; left out, the screen keeps its own. */
+  readonly hiddenSources?: readonly string[]
+  readonly onHiddenSources?: (labels: readonly string[]) => void
   readonly search?: IndexSearch | null
-  /** Each reply the screen shows, so the palette can list the newest runs without asking. */
   readonly onOpenProject?: (id: string) => void
-  readonly onView?: (view: IndexView) => void
+  /** Each reply the screen shows and what it was asked with, so the palette can list the newest runs without asking. */
+  readonly onView?: (view: IndexView, scope: SearchScope) => void
 }
 
 const NO_CHIPS: readonly FilterBarChip[] = []
@@ -244,6 +250,8 @@ export function IndexScreen({
   chips = NO_CHIPS,
   onRemoveChip = NOTHING,
   onResetFilters = NOTHING,
+  hiddenSources,
+  onHiddenSources,
   search = null,
   onOpenProject,
   onView,
@@ -254,8 +262,10 @@ export function IndexScreen({
   const dropPick = useCallback(() => {
     setPicked(null)
   }, [])
-  const [unchecked, setUnchecked] = useState<ReadonlySet<string>>(() => new Set())
-  const hidden = useMemo(() => [...unchecked], [unchecked])
+  const [ownHidden, setOwnHidden] = useState(NO_HIDDEN)
+  const hidden = hiddenSources ?? ownHidden
+  const setHidden = onHiddenSources ?? setOwnHidden
+  const unchecked = useMemo(() => new Set(hidden), [hidden])
   const state = useIndexView(client, range, pick, dropPick, filters, hidden)
   const onPick = useCallback(
     (next: DayPick | null) => {
@@ -275,9 +285,10 @@ export function IndexScreen({
   useEffect(() => {
     onViewRef.current = onView
   }, [onView])
+  const shown = state.shown
   useEffect(() => {
-    if (view !== null) onViewRef.current?.(view)
-  }, [view])
+    if (shown?.scope !== undefined) onViewRef.current?.(shown.view, shown.scope)
+  }, [shown])
   const fieldSearch = useMemo<SearchMatches | null>(() => (search === null ? null : { seq: search.seq, runIds: new Set(search.result.matchedRunIds) }), [search])
   const stripSearch = useMemo<StripSearch | null>(
     () => (search === null ? null : { seq: search.seq, byDay: new Map(search.result.matchedByDay.map((d) => [Number(d.date), d.count])) }),
@@ -311,12 +322,8 @@ export function IndexScreen({
           sourceGroups={rail?.sources ?? []}
           loading={view === null || prompt === 'scanning'}
           onToggleSource={(label, enabled) => {
-            setUnchecked((was) => {
-              const next = new Set(was)
-              if (enabled) next.delete(label)
-              else next.add(label)
-              return next
-            })
+            const others = hidden.filter((l) => l !== label)
+            setHidden(enabled ? others : [...others, label])
           }}
         />
       </aside>
@@ -363,7 +370,7 @@ export function IndexScreen({
           {prompt === 'all-hidden' ? (
             <Prompt>
               <span className="bg-rx-field px-2">showing 0 of {view?.sourceGroups.length} sources · all hidden</span>
-              <Button onClick={() => { setUnchecked(new Set()) }}>Reset</Button>
+              <Button onClick={() => { setHidden(NO_HIDDEN) }}>Reset</Button>
             </Prompt>
           ) : null}
           {prompt === 'no-runs' ? (

@@ -52,6 +52,7 @@ function fakeContext(): CanvasRenderingContext2D {
     font: '',
     setTransform: noDraw,
     clearRect: noDraw,
+    fillRect: noDraw,
     beginPath: noDraw,
     moveTo: noDraw,
     lineTo: noDraw,
@@ -533,7 +534,7 @@ describe('hull geometry rides on the frame mark', () => {
   })
 })
 
-it.each(['F', 'double-click', 'history', 'Record Esc', 'Compare breadcrumb'] as const)('shows the full Project range with an Index filter active via %s', async (via) => {
+it.each(['F', 'double-click', 'history', 'Record Esc', 'Compare breadcrumb'] as const)('keeps an Index filter on Project via %s', async (via) => {
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(W)
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(H)
   window.history.replaceState(null, '', '#/')
@@ -614,12 +615,16 @@ it.each(['F', 'double-click', 'history', 'Record Esc', 'Compare breadcrumb'] as 
     await flush()
   })
   await screen.findByTestId('route-project')
-  await user.click(screen.getByText('24h'))
-
+  // Of the project's two runs, only the older ran Bash.
   await screen.findByLabelText('RUNS: 1')
-  expect(screen.queryByText('No runs in range')).toBeNull()
   screen.getByLabelText('EST.: $1.00')
   screen.getByLabelText('TOKENS: 1.0K')
+  screen.getByRole('button', { name: 'Remove tool: Bash' })
+  await user.click(screen.getByText('24h'))
+  await screen.findByLabelText('RUNS: 0')
+  expect(screen.getAllByText('No runs match active filters').length).toBeGreaterThan(0)
+  expect(screen.queryByText('No runs in range')).toBeNull()
   await user.keyboard('{Escape}')
-  await screen.findByRole('button', { name: 'Remove tool: Bash' })
+  await screen.findByTestId('route-index')
+  screen.getByRole('button', { name: 'Remove tool: Bash' })
 })

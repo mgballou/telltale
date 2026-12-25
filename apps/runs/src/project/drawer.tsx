@@ -14,17 +14,16 @@ interface DrawerProps {
   readonly view: ProjectView | null
   readonly runs: Omit<RunsTableProps, 'view'>
   readonly trends: TrendsTabProps
+  readonly onCompare: () => void
 }
 
-export function Drawer({ view, runs, trends }: DrawerProps) {
+export function Drawer({ view, runs, trends, onCompare }: DrawerProps) {
   const [tab, setTab] = useState<'totals' | 'trends'>('totals')
   return (
     <aside aria-label="Project details" className="flex h-full w-1/2 min-w-[480px] shrink-0 flex-col overflow-y-auto border-l border-rx-border bg-rx-bar px-4">
       <header className="flex shrink-0 items-center justify-between border-b border-rx-border pt-2">
         <Tabs variant="drawer" ariaLabel="Project views" items={TABS} value={tab} onValueChange={setTab} />
-        <span title="Period comparison is coming in a later release">
-          <Button disabled onClick={() => undefined}>Compare periods</Button>
-        </span>
+        <Button onClick={onCompare}>Compare periods</Button>
       </header>
       {tab === 'totals' ? <TotalsTab view={view} runs={runs} /> : <TrendsTab {...trends} />}
     </aside>
