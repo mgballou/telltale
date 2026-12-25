@@ -127,7 +127,7 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 10: delivery marks are rebuilt to discard push ranges from shared shell output.
  * - 11: delivery marks are rebuilt to keep merges that redirect input or name their method with `-m`.
  */
-export const SCAN_INDEX_FORMAT = 11
+export const SCAN_INDEX_FORMAT = 12
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500

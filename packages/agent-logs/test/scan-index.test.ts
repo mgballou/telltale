@@ -791,7 +791,7 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(11)
+    expect(SCAN_INDEX_FORMAT).toBe(12)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())
@@ -801,8 +801,11 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     expect(loaded.entries()).toEqual(index.entries())
   })
 
-  it('a rescan of a format-10 snapshot finds the merge that format missed', async () => {
-    const address = 'https://github.com/acme/tools/pull/7'
+  const address = 'https://github.com/acme/tools/pull/7'
+  it.each([
+    [10, `gh pr merge ${address}</dev/null`],
+    [11, `echo $((1<<2))\ngh pr merge ${address}`],
+  ])('a rescan of a format-%i snapshot finds the merge that format missed', async (format, command) => {
     const line = (type: string, second: number, content: object): string =>
       `${JSON.stringify({
         parentUuid: null,
@@ -818,7 +821,7 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     const files = memoryFileAccess(T0)
     files.put(
       absPath(`${CLAUDE_ROOT}/${SLUG}/00000000-0000-4000-8000-000000000901.jsonl`),
-      line('assistant', 1, { type: 'tool_use', id: 'toolu_901', name: 'Bash', input: { command: `gh pr merge ${address}</dev/null` } }) +
+      line('assistant', 1, { type: 'tool_use', id: 'toolu_901', name: 'Bash', input: { command } }) +
         line('user', 2, { type: 'tool_result', tool_use_id: 'toolu_901', content: '' }),
     )
     const id = runId('claude_code:00000000-0000-4000-8000-000000000901')
@@ -826,10 +829,10 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.entries.map((e) => e.runId)).toEqual([id])
-    // As format 10 saved it: the redirection was read as part of the address, so there is no mark.
+    // As that format saved it: it misread the command, so there is no mark.
     const old = {
       ...saved,
-      format: 10,
+      format,
       entries: saved.entries.map((e) => ({ ...e, delivery: { ...e.delivery, marks: [] } })),
     }
 
