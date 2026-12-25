@@ -149,6 +149,7 @@ export function statusOf(source: Source, progress: ScanProgress | undefined, roo
       return { label: parts[0] ?? 'warning', tone: 'warning', detail: parts.length > 1 ? parts.join(', ') : undefined }
     }
     case 'ok':
+      if (source.lastScannedAt === null) return { label: 'not scanned yet', tone: 'neutral', detail: undefined }
       return { label: 'ok', tone: 'ok', detail: undefined }
   }
 }
@@ -256,7 +257,7 @@ export function SourcesTable({
     {
       id: 'label',
       header: 'label',
-      width: '188px',
+      width: '162px',
       renderCell: (s) =>
         s.id === editingSourceId ? (
           <LabelEditor
@@ -292,7 +293,7 @@ export function SourcesTable({
     // Before its first scan a folder's counts are unknown, not zero.
     { id: 'files', header: 'files', align: 'right', width: '80px', renderCell: (s) => (s.lastScannedAt === null && s.fileCount === 0 ? '–' : formatCount(s.fileCount)) },
     { id: 'size', header: 'size', align: 'right', width: '84px', renderCell: (s) => (s.lastScannedAt === null && s.totalBytes === 0 ? '–' : formatBytes(s.totalBytes)) },
-    { id: 'range', header: 'range', width: '150px', renderCell: (s) => formatRange(s.minStartedAt, s.maxEndedAt) },
+    { id: 'range', header: 'range', width: '176px', renderCell: (s) => formatRange(s.minStartedAt, s.maxEndedAt) },
     {
       id: 'lastScan',
       header: 'last scan',

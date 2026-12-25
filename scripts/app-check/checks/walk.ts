@@ -89,6 +89,27 @@ async function frames(ctx: CheckContext, name: string, testId: string): Promise<
   assert.ok(late / gaps.length <= 0.05, `${name}: ${String(late)} of ${String(gaps.length)} frames came late`)
 }
 
+/** Notes the cells of a column, or the element, whose text runs past its box. */
+async function noteClipped(ctx: CheckContext, found: string[], scope: string, column: string | null): Promise<void> {
+  const seen = await ctx.page.evaluate(([at, header]) => {
+    const root = document.querySelector(at ?? '')
+    if (root === null) return null
+    const head = header === null ? undefined : [...root.querySelectorAll('th')].find((th) => th.textContent.trim().startsWith(header ?? ''))
+    const cells = header === null ? [root] : head === undefined ? [] : [...root.querySelectorAll(`tbody tr > td:nth-child(${String(head.cellIndex + 1)})`)]
+    const cut = cells.filter((cell) => [cell, ...cell.querySelectorAll('*')].some((el) => el.clientWidth > 0 && el.scrollWidth > el.clientWidth))
+    return { cells: cells.length, cut: cut.length, first: cut[0]?.textContent ?? '' }
+  }, [scope, column] as const)
+  const name = column ?? scope
+  assert.ok(seen !== null && seen.cells > 0, `Nothing to measure for ${name}`)
+  if (seen.cut > 0) found.push(`${name}: ${String(seen.cut)} of ${String(seen.cells)} cut off`)
+}
+
+async function timed(ctx: CheckContext, what: string, open: () => Promise<void>): Promise<void> {
+  const from = performance.now()
+  await open()
+  ctx.info('open', `${what}: ${(performance.now() - from).toFixed(0)} ms`)
+}
+
 async function atIndex(ctx: CheckContext): Promise<void> {
   await ctx.page.getByTestId('screen-index').waitFor()
 }
@@ -131,6 +152,7 @@ export default defineCheck({
     const errors: string[] = []
     page.on('pageerror', (err) => errors.push(err.message.split('\n')[0] ?? ''))
     const manifest = manifestOf()
+    const clipped: string[] = []
 
     await ctx.step('an empty source list says how to begin', async () => {
       await page.getByText('No sources configured — open Sources to add log folders', { exact: true }).waitFor()
@@ -153,6 +175,7 @@ export default defineCheck({
         await row.getByRole('textbox').waitFor({ state: 'detached' })
       }
       await shot(ctx, '3-sources')
+      await noteClipped(ctx, clipped, '[data-testid="screen-sources"]', 'range')
       await page.getByTestId('topbar-breadcrumb').getByRole('button', { name: 'All projects' }).click()
       await atIndex(ctx)
       await pickRange(ctx, 'All')
@@ -160,6 +183,7 @@ export default defineCheck({
       ctx.timing(`first scan of ${String(manifest.runs)} runs, from the first folder`, Date.now() - started)
       assert.equal(screen.state?.dots, manifest.runs, 'The Index does not draw every run')
       await shot(ctx, '4-index')
+      await noteClipped(ctx, clipped, '[data-testid="strip-caption"]', null)
       await idleRate(ctx)
       await frames(ctx, 'Index dots', 'galaxy-canvas')
     })
@@ -195,6 +219,7 @@ export default defineCheck({
       await recordDrawn(ctx)
       const record = await hash(ctx)
       await shot(ctx, '7-record')
+      await noteClipped(ctx, clipped, '[data-testid="screen-record"]', 'tokens')
       await page.getByRole('button', { name: 'Did it ship?' }).click()
       await page.locator('[data-testid="screen-delivery"]:not([data-state="loading"])').waitFor()
       await shot(ctx, '8-delivery')
@@ -208,18 +233,24 @@ export default defineCheck({
 
     await ctx.step('mouse: Compare periods opens this project’s two periods', async () => {
       const project = await hash(ctx)
-      await page.getByRole('button', { name: 'Compare periods' }).click()
-      await compareDrawn(ctx)
+      await timed(ctx, 'Compare periods, one project', async () => {
+        await page.getByRole('button', { name: 'Compare periods' }).click()
+        await compareDrawn(ctx)
+      })
       await shot(ctx, '9-compare')
       await frames(ctx, 'Compare dots', 'galaxy-canvas')
       await frames(ctx, 'Compare charts', 'sparkline')
-      await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('button').nth(1).click()
-      await page.locator(ROWS).first().waitFor()
+      await timed(ctx, 'back from Compare to the project', async () => {
+        await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('button').nth(1).click()
+        await page.locator(ROWS).first().waitFor()
+      })
       assert.equal(await hash(ctx), project)
       await page.getByRole('button', { name: 'Compare periods' }).click()
-      await page.getByRole('button', { name: 'Compare all projects' }).click()
-      await page.getByRole('button', { name: 'Compare all projects' }).waitFor({ state: 'detached' })
-      await compareDrawn(ctx)
+      await timed(ctx, 'Compare all projects', async () => {
+        await page.getByRole('button', { name: 'Compare all projects' }).click()
+        await page.getByRole('button', { name: 'Compare all projects' }).waitFor({ state: 'detached' })
+        await compareDrawn(ctx)
+      })
       assert.ok(!(await hash(ctx)).startsWith('#/compare/'), 'Compare still names one project')
       await shot(ctx, '10-compare-all')
       await page.getByTestId('topbar-breadcrumb').getByRole('button', { name: 'All projects' }).click()
@@ -271,6 +302,11 @@ export default defineCheck({
       await openAbout(ctx, 'keys')
       await page.keyboard.press('Escape')
       await page.getByRole('dialog').waitFor({ state: 'detached' })
+    })
+
+    await ctx.step('no date or token figure is cut off', () => {
+      assert.deepEqual(clipped, [], `Cut off: ${clipped.join('; ')}`)
+      return Promise.resolve()
     })
 
     await ctx.step('no screen threw an error', () => {

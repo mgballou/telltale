@@ -140,7 +140,7 @@ export function TimeStrip({ view, meta, timeZone, search = null, onPick, failure
     <div ref={rootRef} className="grid h-full min-h-0 grid-cols-[220px_minmax(0,1fr)]" data-testid="time-strip">
       <div className="flex min-w-0 flex-col justify-center gap-0.5 px-[var(--rx-space-lg)]">
         <span className="font-mono text-data text-rx-fg">{STRIP_TITLE}</span>
-        <span className="truncate font-mono text-micro text-rx-dim" data-testid="strip-caption">
+        <span className="font-mono text-micro text-rx-dim" data-testid="strip-caption">
           {captionOf(days, timeZone)}
         </span>
       </div>
