@@ -125,8 +125,8 @@ describe('RoutedScanHost', () => {
 
     const broken = new RoutedScanHost(() => [SHARE], rust(() => { throw new Error('wsl.exe hung') }))
     expect(await broken.gitCommonDirs([ORCHARD])).toEqual([false])
-    // With no source in WSL there is nobody to ask, now or later.
-    expect(await new RoutedScanHost(() => ['C:\\logs'], rust(() => wslReply)).gitCommonDirs([ORCHARD])).toEqual([null])
+    // With no source in WSL there is nobody to ask yet, which is not "no repository".
+    expect(await new RoutedScanHost(() => ['C:\\logs'], rust(() => wslReply)).gitCommonDirs([ORCHARD])).toEqual([false])
   })
 
   it('takes a missing Antigravity database as no rows only when the file is not there', async () => {
