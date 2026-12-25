@@ -12,6 +12,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { userEvent } from '@testing-library/user-event'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 
+import { APP_NAME } from '../src/app-name'
 import {
   formatBytes,
   formatLastScan,
@@ -768,4 +769,9 @@ describe('the storage panel when a preview goes stale', () => {
     await flush()
     expect(screen.queryByTestId('storage-preview')).toBeNull()
   })
+})
+
+it('calls the app by its name under the heading', async () => {
+  await mount([])
+  expect(screen.getByText(/reads session logs where they live/).textContent).toContain(`${APP_NAME} reads session logs`)
 })
