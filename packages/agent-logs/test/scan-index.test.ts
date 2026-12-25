@@ -18,6 +18,7 @@ import { absPath, dollars, instant, runId, sourceId } from '../src/primitives.js
 import { PRICES_VERSION } from '../src/pricing.js'
 import type { ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate } from '../src/scan-index.js'
 import { SCAN_INDEX_FORMAT, ScanIndex, WARM_RUNS, scanIndexSnapshotOf } from '../src/scan-index.js'
+import { HeadCache } from '../src/head-cache.js'
 import { RunAssembler } from '../src/assemble/run-assembler.js'
 import { readStepDetail } from '../src/assemble/step-detail.js'
 import type { Source } from '../src/types/source.js'
@@ -2546,5 +2547,47 @@ describe('ScanIndex: a rescan of more runs than stay warm', () => {
     await update(fresh, files, host())
     expect(byRun(index)).toEqual(byRun(fresh))
     expect(index._warm.size).toBeLessThanOrEqual(WARM_RUNS)
+  })
+})
+
+describe('ScanIndex: what a scan keeps of the heads it read', () => {
+  const LIMIT = 8 * 1024 * 1024
+  const paths = (count: number): readonly AbsPath[] =>
+    Array.from({ length: count }, (_, i) =>
+      absPath(`${CLAUDE_ROOT}/${SLUG}/00000000-0000-4000-8000-${(0x3000 + i).toString(16).padStart(12, '0')}.jsonl`),
+    )
+  /** A one-record run of exactly `size` bytes, padded with blank lines. */
+  const putRun = (files: MemoryFileAccess, path: AbsPath, size: number): void => {
+    const session = path.slice(path.lastIndexOf('/') + 1, -'.jsonl'.length)
+    const line = claudeLine(session, '00000000-0000-4000-8000-000000000a01', '2026-11-20T09:00:00.000Z')
+    files.put(path, `${line}${'\n'.repeat(size - line.length)}`)
+  }
+  const scan = async (count: number, size: number) => {
+    const files = memoryFileAccess(T0)
+    for (const path of paths(count)) putRun(files, path, size)
+    const keep = vi.spyOn(HeadCache.prototype, 'keep')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    expect(index.entries()).toHaveLength(count)
+    /** Files read from their start only once: the second use came from the cache. */
+    const reused = paths(count).filter((path) => files.reads.filter((r) => r.path === path && r.offset === 0).length === 1)
+    return { kept: keep.mock.calls.map(([, bytes]) => bytes.length), reused }
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('keeps no transcript that only assembly read whole', async () => {
+    const { kept, reused } = await scan(40, 512 * 1024)
+    expect(kept).toEqual([])
+    expect(reused).toEqual([])
+  })
+
+  it('holds at most 8 MiB of the files a head read took in whole', async () => {
+    const size = 60_000
+    const { reused } = await scan(150, size)
+    expect(reused.length * size).toBeLessThanOrEqual(LIMIT)
+    expect(reused.length).toBe(Math.floor(LIMIT / size))
   })
 })

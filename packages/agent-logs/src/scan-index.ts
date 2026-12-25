@@ -87,6 +87,7 @@ import { RunAssembler, UNREAD_MTIME } from './assemble/run-assembler.js'
 import { claudeLogPathOf } from './claude-head.js'
 import { codexLogPathOf } from './codex-head.js'
 import type { FileAccessReason } from './errors.js'
+import { HeadCache } from './head-cache.js'
 import type { JsonRecord } from './head.js'
 import { readFact } from './head.js'
 import { FileAccessError } from './errors.js'
@@ -1540,7 +1541,7 @@ class SourceScan {
   readonly #heads = new Map<AbsPath, SessionFile>()
   /** Warm runs this scan has planned to resume and not yet resumed: their assemblers stay. */
   readonly #resuming = new Set<RunId>()
-  readonly #completeHeadReads = new Map<AbsPath, Uint8Array>()
+  readonly #headCache = new HeadCache()
   readonly #headFiles: FileAccess
   /** Logs that could not be read in this update, and folders that could not be listed. */
   readonly #unreadable = new Set<AbsPath>()
@@ -1585,14 +1586,9 @@ class SourceScan {
       stat: (path) => this.files.stat(path),
       list: (path) => this.files.list(path),
       readRange: async (path, offset, length) => {
-        const whole = this.#completeHeadReads.get(path)
-        if (whole !== undefined && offset === 0 && whole.length <= length) {
-          this.#completeHeadReads.delete(path)
-          return whole
-        }
         const bytes = await this.files.readRange(path, offset, length)
         if (offset === 0 && bytes.length > 0 && this.#stats.get(path)?.sizeBytes === bytes.length) {
-          this.#completeHeadReads.set(path, bytes)
+          this.#headCache.keep(path, bytes)
         }
         return bytes
       },
@@ -2187,7 +2183,10 @@ class SourceScan {
     lines: number,
     before?: Hash,
   ): Promise<FedFile> {
-    return feedFile(this.#headFiles, assembler, runner, session, path, from, lines, this.#signal, (bytes) => {
+    const files: Pick<FileAccess, 'readRange'> = {
+      readRange: (file, offset, length) => this.#headCache.read(this.files, file, offset, length),
+    }
+    return feedFile(files, assembler, runner, session, path, from, lines, this.#signal, (bytes) => {
       this.#bytesDone += bytes
       this.#emit(false)
     }, before)
