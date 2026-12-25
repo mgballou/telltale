@@ -677,6 +677,42 @@ describe('scanIndexSnapshotOf', () => {
 })
 
 describe('ScanIndex: repricing', () => {
+  it.each(['restart', 'source adoption'] as const)('refreshes the stored missing-rate reason on %s without reading unchanged logs', async (path) => {
+    const files = tree()
+    files.put(codexRootFile, readFileSync(fixtureCodexRootFile, 'utf8')
+      .replace('"model":"gpt-6.2-sol"', '"model":"unknown-m"')
+      .split('\n')
+      .map((line) => line.includes('"response_id":"resp-d1-2"')
+        ? line.replace('"cache_write_input_tokens":0', '"cache_write_input_tokens":56')
+        : line)
+      .join('\n'))
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host(), { mode: 'full' })
+    const saved = fresh.snapshot()
+    const expected = fresh.entry(CODEX_RUN)?.costEstimate
+    expect(expected).toMatchObject({ kind: 'unpriced', why: 'no published rate for unknown-m' })
+    const stale = roundTrip({
+      ...saved,
+      entries: saved.entries.map((entry) => entry.runId === CODEX_RUN && entry.costEstimate.kind === 'unpriced'
+        ? { ...entry, costEstimate: { ...entry.costEstimate, why: 'no published rate for unknown-m; cache-write retention window not recorded for unknown-m' } }
+        : entry),
+    })
+
+    const index = ScanIndex.fromSnapshot(path === 'restart' ? stale : null)
+    if (path === 'restart') {
+      expect(index.repricedOnLoad).toBe(1)
+    } else {
+      const adopted = index.adoptSources(stale, SOURCES.map((item) => item.id))
+      expect(adopted.changedRunIds).toContain(CODEX_RUN)
+    }
+    const mark = files.reads.length
+    await update(index, files, host())
+    expect(index.entry(CODEX_RUN)?.costEstimate).toEqual(expected)
+    expect(index.snapshot().entries).toEqual(saved.entries)
+    expect(ScanIndex.fromSnapshot(roundTrip(index.snapshot())).repricedOnLoad).toBe(0)
+    expect(readSince(files, mark)).toEqual([])
+  })
+
   it.each(['priced', 'unpriced'] as const)('keeps a pending Codex rescan across a partial upgrade and reload with %s old cost', async (oldCostKind) => {
     const files = tree()
     const original = readFileSync(fixtureCodexRootFile, 'utf8')
@@ -918,7 +954,7 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(8)
+    expect(SCAN_INDEX_FORMAT).toBe(12)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())
@@ -926,6 +962,43 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     await update(loaded, files, host())
     expect(readSince(files, mark)).toEqual([])
     expect(loaded.entries()).toEqual(index.entries())
+  })
+
+  it('a rescan of a format-10 snapshot finds the merge that format missed', async () => {
+    const address = 'https://github.com/acme/tools/pull/7'
+    const line = (type: string, second: number, content: object): string =>
+      `${JSON.stringify({
+        parentUuid: null,
+        isSidechain: false,
+        cwd: REPO,
+        sessionId: '00000000-0000-4000-8000-000000000901',
+        version: '2.9.0',
+        uuid: `00000000-0000-4000-8000-00000000091${String(second)}`,
+        timestamp: `2026-11-20T10:00:0${String(second)}.000Z`,
+        type,
+        message: { role: type, content: [content] },
+      })}\n`
+    const files = memoryFileAccess(T0)
+    files.put(
+      absPath(`${CLAUDE_ROOT}/${SLUG}/00000000-0000-4000-8000-000000000901.jsonl`),
+      line('assistant', 1, { type: 'tool_use', id: 'toolu_901', name: 'Bash', input: { command: `gh pr merge ${address}</dev/null` } }) +
+        line('user', 2, { type: 'tool_result', tool_use_id: 'toolu_901', content: '' }),
+    )
+    const id = runId('claude_code:00000000-0000-4000-8000-000000000901')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const saved = roundTrip(index.snapshot())
+    expect(saved.entries.map((e) => e.runId)).toEqual([id])
+    // As format 10 saved it: the redirection was read as part of the address, so there is no mark.
+    const old = {
+      ...saved,
+      format: 10,
+      entries: saved.entries.map((e) => ({ ...e, delivery: { ...e.delivery, marks: [] } })),
+    }
+
+    const loaded = ScanIndex.fromSnapshot(scanIndexSnapshotOf(JSON.parse(JSON.stringify(old))))
+    await update(loaded, files, host(), { mode: 'incremental' })
+    expect(loaded.entry(id)?.delivery?.marks).toMatchObject([{ kind: 'merged', pullRequest: address, confirmed: true }])
   })
 })
 

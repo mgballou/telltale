@@ -24,6 +24,19 @@ The Windows helper in `scripts/win.py` runs Vite in WSL and Windows Cargo on a W
 filesystem. It serializes Windows builds and app checks with the shared build lock. Do not
 wrap it in another `flock` on the same lock.
 
+## Look at the delivery screen
+
+`Did it ship?` on a run opens the delivery screen. To see its three answers over made-up logs
+in a browser, with the real reader and no Windows build:
+
+```sh
+pnpm --filter agent-logs build && pnpm --filter runs dev
+# then open http://localhost:1420/test/delivery-preview/index.html
+```
+
+`node scripts/app-check-m2/delivery-corpus.ts --out <folder>` writes the same logs for the
+built app; `--fixed` adds the fix and the run that tried it.
+
 ## Checks
 
 ```sh

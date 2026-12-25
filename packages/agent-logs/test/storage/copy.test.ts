@@ -7,12 +7,13 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { nodeFileAccess } from '../../src/node/file-access-node.js'
 import { nodeStorageDisk } from '../../src/node/storage-disk.js'
-import { absPath, type AbsPath } from '../../src/primitives.js'
+import { absPath, instant, type AbsPath } from '../../src/primitives.js'
 import { ScanIndex } from '../../src/scan-index.js'
 import { StorageGuardError } from '../../src/storage/guard.js'
 import { copyPlanOf } from '../../src/storage/plan.js'
 import type { CopyProgress } from '../../src/storage/store.js'
 import { CopyStore, StorageError } from '../../src/storage/store.js'
+import { encodeManifest } from '../../src/storage/manifest.js'
 import { withStoredCopies } from '../../src/storage/stored-files.js'
 import {
   AGY_RUN,
@@ -118,6 +119,28 @@ describe('the estimate', () => {
 })
 
 describe('the copy', () => {
+  it('reopens a manifest larger than one native read through bounded reads', async () => {
+    const w = make()
+    const original = absPath(`/${'x'.repeat(17 * 1024 * 1024)}`)
+    const manifest = encodeManifest([{
+      stored: 'home/missing.jsonl', original, sourceId: w.sources[0]?.id ?? ('' as never),
+      runner: 'codex', runId: null, cwds: [], sizeBytes: 0, mtimeMs: instant(0), complete: true,
+    }], [])
+    expect(manifest.length).toBeGreaterThan(16 * 1024 * 1024)
+    await disk.makeRoot(w.storage)
+    await disk.create(absPath(join(w.storage, 'manifest.json')), manifest)
+    const capped: typeof disk = {
+      ...disk,
+      readRange: (path, offset, length) => {
+        if (length > 16 * 1024 * 1024) throw new Error('native read limit exceeded')
+        return disk.readRange(path, offset, length)
+      },
+    }
+    const reopened = await CopyStore.open(capped, w.storage)
+    expect(reopened.copies()).toHaveLength(1)
+    expect(reopened.copies()[0]?.original).toBe(original)
+  })
+
   it('mirrors the logs below $HOME, byte for byte', async () => {
     const w = make()
     const store = await copyAll(w, await w.scan())
@@ -267,7 +290,9 @@ describe('the copy', () => {
     await w.scan(index)
     const reopened = await openStore(w)
     expect(await reopened.copy(files, planFor(w, index))).toMatchObject({ copiedFiles: 1, skipped: [] })
-    expect(readFileSync(join(w.storage, 'home', relative(w.home, path)))).toEqual(readFileSync(path))
+    const saved = reopened.copyOf(absPath(path))
+    if (saved === null) throw new Error('replacement missing')
+    expect(Buffer.from(await reopened.readCopy(saved, 0, saved.sizeBytes))).toEqual(readFileSync(path))
   })
 
   it('excludes a run whose cwd changes before a complete appended line in an incremental rewrite', async () => {
@@ -386,7 +411,9 @@ describe('the copy', () => {
     await w.scan(index)
     await store.copy(files, planFor(w, index))
 
-    expect(readFileSync(join(w.storage, 'home', relative(w.home, sidecar)), 'utf8')).toBe(updated)
+    const saved = store.copyOf(absPath(sidecar))
+    if (saved === null) throw new Error('replacement sidecar missing')
+    expect(Buffer.from(await store.readCopy(saved, 0, saved.sizeBytes)).toString()).toBe(updated)
   })
 
   it('skips a rewrite made after the initial progress event', async () => {
@@ -449,8 +476,9 @@ describe('the copy', () => {
     const reopened = await openStore(w)
     await reopened.copy(files, plan)
 
-    expect(readFileSync(copyPath)).toEqual(expected)
-    expect(reopened.copyOf(absPath(sidecar))).toMatchObject({ complete: true, sizeBytes: expected.length })
+    const saved = reopened.copyOf(absPath(sidecar))
+    expect(saved).toMatchObject({ complete: true, sizeBytes: expected.length })
+    if (saved !== null) expect(Buffer.from(await reopened.readCopy(saved, 0, saved.sizeBytes))).toEqual(expected)
     expect(reopened.storedCopyBytes).toBe(initial.storedCopyBytes)
   })
 
@@ -595,17 +623,37 @@ describe('what a stopped copy leaves', () => {
   const main = (w: World): string => join(w.claude, SLUG, `${MAIN_ID}.jsonl`)
   const copyOfMain = (w: World): string => join(w.storage, 'home', relative(w.home, main(w)))
 
-  it('is listed before it is written', async () => {
+  it('reopens a format 1 manifest without digests or cleanup paths', async () => {
     const w = make()
-    const store = await openStore(w)
+    const store = await copyAll(w, await w.scan())
+    const path = absPath(main(w))
+    const rows = store.copies().map((row) => ({ ...row, copyDigest: undefined }))
+    writeFileSync(join(w.storage, 'manifest.json'), JSON.stringify({ format: 1, copies: rows }))
+    const reopened = await openStore(w)
+    const saved = reopened.copyOf(path)
+    if (saved === null) throw new Error('legacy copy missing')
+    expect(saved.copyDigest).toBeUndefined()
+    expect(Buffer.from(await reopened.readCopy(saved, 0, saved.sizeBytes))).toEqual(readFileSync(copyOfMain(w)))
+  })
+
+  it('lists each staged path for cleanup before its first write', async () => {
+    const w = make()
     const plan = planFor(w, await w.scan())
     let listed = 0
-    await store.copy(files, plan, {
-      onProgress: (p) => {
-        if (p.bytesDone !== 0) return
-        listed = (JSON.parse(readFileSync(join(w.storage, 'manifest.json'), 'utf8')) as { copies: unknown[] }).copies.length
+    const store = await CopyStore.open({
+      ...disk,
+      async create(path, bytes) {
+        if (path.endsWith('.partial') && !path.endsWith('manifest.json.partial')) {
+          const manifest = JSON.parse(readFileSync(join(w.storage, 'manifest.json'), 'utf8')) as { cleanup: string[] }
+          const partial = relative(w.storage, path)
+          expect(manifest.cleanup).toContain(partial)
+          expect(manifest.cleanup).toContain(partial.slice(0, -'.partial'.length))
+          listed += 1
+        }
+        await disk.create(path, bytes)
       },
-    })
+    }, w.storage)
+    await store.copy(files, plan)
     expect(listed).toBe(plan.files.length + plan.files.filter((f) => f.metaBytes > 0).length)
   })
 
@@ -632,7 +680,7 @@ describe('what a stopped copy leaves', () => {
     expect(existsSync(copyOfMain(w))).toBe(false)
   })
 
-  it('keeps a replacement incomplete if the manifest save is interrupted after rename', async () => {
+  it('keeps the committed copy if manifest publication fails after a replacement rename', async () => {
     const w = make()
     const index = await w.scan()
     const originalStore = await copyAll(w, index)
@@ -653,7 +701,7 @@ describe('what a stopped copy leaves', () => {
     const interruptedDisk = {
       ...disk,
       async rename(from: AbsPath, to: AbsPath): Promise<void> {
-        if (to === destination && !replaced) {
+        if (to !== manifest && !replaced) {
           await disk.rename(from, to)
           replaced = true
           return
@@ -666,14 +714,9 @@ describe('what a stopped copy leaves', () => {
     await expect(store.copy(files, planFor(w, index))).rejects.toThrow('simulated interruption')
 
     const reopened = await openStore(w)
-    expect(readFileSync(destination)).toEqual(replacement)
-    expect(reopened.copies().find((copy) => copy.original === original)).toMatchObject({
-      complete: false,
-      mtimeMs: Math.round(statSync(original).mtimeMs),
-    })
-    expect(reopened.storedCopyBytes).toBe(
-      reopened.copies().filter((copy) => copy.complete && copy.original !== original).reduce((bytes, copy) => bytes + copy.sizeBytes, 0),
-    )
+    expect(readFileSync(destination, 'utf8')).toBe(before)
+    expect(reopened.copyOf(original)).toEqual(originalCopy)
+    expect(reopened.storedCopyBytes).toBe(originalStore.storedCopyBytes)
   })
 
   it('keeps the prior copy readable when replacement is cancelled before rename', async () => {

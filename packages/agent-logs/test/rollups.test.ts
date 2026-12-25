@@ -139,6 +139,14 @@ describe('costEstimateOf', () => {
     })
   })
 
+  it('reports a missing rate even when cache-write retention is unknown', () => {
+    expect(
+      costEstimateOf([
+        { model: 'unknown-m', tokens: usage({ cacheWriteUnknownTokens: 56 }), at: AFTER_ARGON_CHANGE },
+      ]),
+    ).toMatchObject({ kind: 'unpriced', why: 'no published rate for unknown-m' })
+  })
+
   it('reports unknown cache-write retention instead of claiming the model has no rate', () => {
     expect(
       costEstimateOf([

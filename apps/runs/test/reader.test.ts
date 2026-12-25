@@ -9,8 +9,9 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { absPath, instant, projectId } from 'agent-logs'
+import { absPath, instant, projectId, scanIndexSnapshotOf } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, FileStat, SourceId } from 'agent-logs'
+import { nodeStorageDisk } from 'agent-logs/node'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { ApiError, ReaderClient, ReaderEvent, ReplyMessage, ScanId, Transport } from '../src/reader/api'
@@ -205,7 +206,9 @@ function start(services: ReaderHostServices): Harness {
   const seen: Seen[] = []
   const wire: unknown[] = []
   windowSide.addEventListener('message', (e) => wire.push(e.data))
-  serveBridge(windowSide, services, (note) => notes.push(note))
+  const storage = mkdtempSync(join(tmpdir(), 'runs-empty-storage-'))
+  cleanups.push(() => { rmSync(storage, { recursive: true, force: true }) })
+  serveBridge(windowSide, { ...services, storageRoot: () => Promise.resolve(absPath(storage)), storageDisk: nodeStorageDisk() }, (note) => notes.push(note))
   const client = readerClient(workerTransport(windowSide))
   const waiters: (() => void)[] = []
   client.subscribe((event) => {
@@ -402,6 +405,32 @@ describe('the reader', () => {
     const again = start(nodeServices(folders, snapshot))
     await again.next('scan-finished')
     expect(again.service.runCount).toBe(3 + EXTRA_RUNS)
+  }, 20_000)
+
+  it('sends index-changed when a price reread is cancelled partway', async () => {
+    const { folders } = corpus()
+    const snapshot = { bytes: new Uint8Array(0) }
+    const first = start(nodeServices(folders, snapshot))
+    await first.next('scan-finished')
+    // Under older prices every Codex run waits to be read again. Its files, steps and tokens stay as they were.
+    const saved = JSON.parse(new TextDecoder().decode(snapshot.bytes)) as object
+    snapshot.bytes = new TextEncoder().encode(JSON.stringify({ ...saved, pricesVersion: '2026-01-01' }))
+
+    const h = start(nodeServices(folders, snapshot, { readDelayMs: 20 }))
+    const started = await h.next('scan-started')
+    const id = started.event.kind === 'scan-started' ? started.event.scanId : ('' as ScanId)
+    // Let some rereads land first. Only Codex has files to read again.
+    while (!h.seen.some((s) => s.event.kind === 'scan-progress' && s.event.progress.bytesDone > (s.event.progress.bytesTotal ?? Infinity) / 4)) {
+      await h.next('scan-progress', h.seen.length)
+    }
+    expect(await h.client.cancelScan({ scanId: id })).toMatchObject({ ok: true, value: { cancelled: true } })
+    expect((await h.next('scan-finished')).event).toMatchObject({ outcome: 'cancelled' })
+
+    const after = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(snapshot.bytes)))
+    const costs = (after?.entries ?? []).filter((e) => e.runner === 'codex').map((e) => e.costEstimate.kind)
+    expect(costs).toContain('priced')
+    expect(costs).toContain('unmeasured')
+    expect(h.seen.find((s) => s.event.kind === 'index-changed')?.event).toMatchObject({ projectIds: 'all', runIds: 'all' })
   }, 20_000)
 
   it('a full rescan of no sources, or of one, keeps the other sources\' runs', async () => {

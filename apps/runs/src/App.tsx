@@ -1,14 +1,21 @@
+import type { Project } from 'agent-logs'
 import { invoke } from '@tauri-apps/api/core'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { RefObject } from 'react'
 
 import { APP_NAME } from './app-name'
-import type { IndexView } from './reader/api'
+import { FilterBar } from './components/filter-bar'
+import type { CompareView, IndexView } from './reader/api'
 import type { StartedReader } from './reader/start-reader'
-import { ComingScreen, useRoute } from './routes'
+import type { RunsTablePlace } from './project/runs-table'
+import { useRoute } from './routes'
 import type { Navigate, RecordNames, Route } from './routes'
+import { CompareScreen } from './routes/compare-screen'
+import { DeliveryScreen } from './routes/delivery-screen'
 import { CanvasBench } from './routes/canvas-bench'
 import { IndexScreen } from './routes/index-screen'
 import type { IndexSearch } from './routes/index-screen'
+import { ProjectScreen } from './routes/project-screen'
 import { RecordScreen } from './routes/record-screen'
 import { Gallery } from './routes/gallery'
 import { SourcesScreen } from './routes/sources'
@@ -22,11 +29,14 @@ import { SearchReadout } from './search-readout'
 import { SourcesReadout } from './sources-readout'
 import { chipOfFile, chipOfSuggestion, chipOfTool, filtersOf, withChip, withoutChip } from './search/filter-chips'
 import type { FilterChip } from './search/filter-chips'
-import { recentRuns } from './search/palette-items'
 import { SearchPalette } from './search/search-palette'
+import { useRecentRuns } from './search/use-recent-runs'
+import type { ScopedView } from './search/use-recent-runs'
 import { useSearch } from './search/use-search'
+import type { SearchScope } from './search/use-search'
 import { AppShell } from './shell/app-shell'
 import type { TimeRangeKey } from './shell/top-bar'
+import { useSourcesSummary } from './shell/use-sources-summary'
 
 interface ProfileInfo {
   readonly appName: string
@@ -104,20 +114,42 @@ interface ScreenProps {
   readonly range: TimeRangeKey
   readonly profile: ProfileInfo | null
   readonly reader: StartedReader | null
+  readonly onProject: (project: Project | null) => void
+  readonly runsPlace: RefObject<RunsTablePlace | null>
+  readonly onCompareProject: (project: CompareView['scopeProject']) => void
   readonly onRecordNames: (names: RecordNames | null) => void
   readonly chips: readonly FilterChip[]
   readonly onChips: (update: (chips: readonly FilterChip[]) => readonly FilterChip[]) => void
+  readonly hiddenSources: readonly string[]
+  readonly onHiddenSources: (labels: readonly string[]) => void
+  readonly sourceLabels: readonly string[]
   readonly search: IndexSearch | null
-  readonly onView: (view: IndexView) => void
+  readonly onView: (view: IndexView, scope: SearchScope) => void
 }
 
-const NO_HIDDEN_LABELS: readonly string[] = []
 const NO_CHIPS: readonly FilterChip[] = []
+const NO_HIDDEN: readonly string[] = []
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
-function Screen({ route, navigate, range, profile, reader, onRecordNames, chips, onChips, search, onView }: ScreenProps) {
+function Screen({ route, navigate, range, profile, reader, onProject, runsPlace, onCompareProject, onRecordNames, chips, onChips, hiddenSources, onHiddenSources, sourceLabels, search, onView }: ScreenProps) {
   const filters = useMemo(() => filtersOf(chips), [chips])
   const barChips = useMemo(() => chips.map((c) => ({ id: c.id, label: c.label, title: c.filter.value })), [chips])
+  const narrowing = useMemo(() => ({ filters, hiddenSourceLabels: hiddenSources }), [filters, hiddenSources])
+  const removeChip = (id: string): void => {
+    onChips((c) => withoutChip(c, id))
+  }
+  // Project and Compare share this one line; a cleared filter is cleared on the Index too.
+  const filterBar = (
+    <FilterBar
+      sources={{ labels: sourceLabels, hidden: hiddenSources }}
+      chips={barChips}
+      onRemoveChip={removeChip}
+      onResetAll={() => {
+        onChips(() => NO_CHIPS)
+        onHiddenSources(NO_HIDDEN)
+      }}
+    />
+  )
   switch (route.screen) {
     case 'gallery':
       return <Gallery />
@@ -139,21 +171,27 @@ function Screen({ route, navigate, range, profile, reader, onRecordNames, chips,
           }}
           filters={filters}
           chips={barChips}
-          onRemoveChip={(id) => {
-            onChips((c) => withoutChip(c, id))
-          }}
+          onRemoveChip={removeChip}
           onResetFilters={() => {
             onChips(() => NO_CHIPS)
           }}
+          hiddenSources={hiddenSources}
+          onHiddenSources={onHiddenSources}
           search={search}
+          onOpenProject={(projectId) => {
+            navigate({ screen: 'project', projectId })
+          }}
           onView={onView}
         />
       )
     case 'record':
-      return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} />
+      return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} onDelivery={() => { navigate({ screen: 'delivery', runId: route.runId }) }} />
+    case 'delivery':
+      return <DeliveryScreen key={route.runId} client={reader?.client ?? null} runId={route.runId} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId }) }} />
     case 'project':
+      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onProject} runsPlace={runsPlace} />
     case 'compare':
-      return <ComingScreen screen={route.screen} />
+      return <CompareScreen client={reader?.client ?? null} route={route} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onCompareProject} />
   }
 }
 
@@ -164,26 +202,45 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const profile = useProfile()
   const [route, navigate] = useRoute()
   const [range, setRange] = useState<TimeRangeKey>('30d')
-  // The Record screen names its project and title for the breadcrumb once getRecordView answers.
+  const [project, setProject] = useState<Project | null>(null)
   const [recordNames, setRecordNames] = useState<RecordNames | null>(null)
+  // Project unmounts while a run is open. Its runs table finds its sort and scroll here on the way
+  // back; any other screen forgets them, so the next visit opens newest first.
+  const runsPlace = useRef<RunsTablePlace | null>(null)
+  useEffect(() => {
+    if (route.screen !== 'project' && route.screen !== 'record') runsPlace.current = null
+  }, [route.screen])
   const onRecordNames = useCallback((names: RecordNames | null) => {
     setRecordNames(names)
   }, [])
 
+  const [scopeProject, setScopeProject] = useState<CompareView['scopeProject']>(null)
+  const compareProject = route.screen === 'compare' && scopeProject?.id === route.projectId ? scopeProject?.name : undefined
   const client = reader?.client ?? null
+  const sources = useSourcesSummary(client)
 
   // The search palette and the filter chips its picks add.
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [chips, setChips] = useState<readonly FilterChip[]>(NO_CHIPS)
-  // The Index's newest reply: the empty palette lists its newest runs without asking the reader.
-  const [heldView, setHeldView] = useState<IndexView | null>(null)
+  // The source labels unchecked on the Index. With the chips, they narrow Project and Compare too.
+  const [hiddenSources, setHiddenSources] = useState(NO_HIDDEN)
+  // The Index's newest reply while it is on screen: the empty palette lists its newest runs without
+  // asking the reader. Off the Index nothing refreshes it, so it is dropped.
+  const [heldView, setHeldView] = useState<ScopedView | null>(null)
+  useEffect(() => {
+    if (route.screen !== 'index') setHeldView(null)
+  }, [route.screen])
+  const onView = useCallback((view: IndexView, scope: SearchScope) => {
+    setHeldView({ view, scope })
+  }, [])
   const zone = useMemo(timeZone, [])
   const filters = useMemo(() => filtersOf(chips), [chips])
-  const searchScope = useMemo(() => ({ range, filters, hiddenSourceLabels: NO_HIDDEN_LABELS }), [range, filters])
+  const searchScope = useMemo(() => ({ range, filters, hiddenSourceLabels: hiddenSources }), [range, filters, hiddenSources])
   const searched = useSearch(client, paletteOpen, query, searchScope, zone)
-  const recent = useMemo(() => recentRuns(heldView), [heldView])
+  const recent = useRecentRuns(client, paletteOpen, searchScope, zone, heldView)
   const hasQuery = query.trim() !== ''
+  const recentError = recent.error === null ? null : `Could not read the recent runs (${recent.error.kind}).`
   const { result, seq } = searched
   const indexSearch = useMemo<IndexSearch | null>(() => (paletteOpen && hasQuery && result !== null ? { seq, result } : null), [paletteOpen, hasQuery, result, seq])
 
@@ -219,31 +276,49 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   }
 
   return (
-    <AppShell appName={APP_NAME} route={route} navigate={navigate} client={client} range={range} onRangeChange={setRange} recordNames={recordNames} onOpenSearch={openSearch}>
+    <AppShell
+      appName={APP_NAME}
+      route={route}
+      navigate={navigate}
+      client={client}
+      sources={sources}
+      range={range}
+      onRangeChange={setRange}
+      projectName={route.screen === 'project' && project?.id === route.projectId ? project.name : undefined}
+      recordProjectId={route.screen === 'record' ? route.returnProjectId ?? null : null}
+      compareProject={compareProject}
+      recordNames={recordNames}
+      onOpenSearch={openSearch}
+    >
       <Screen
         route={route}
         navigate={navigate}
         range={range}
         profile={profile}
         reader={reader}
+        onProject={setProject}
+        runsPlace={runsPlace}
+        onCompareProject={setScopeProject}
         onRecordNames={onRecordNames}
         chips={chips}
         onChips={setChips}
+        hiddenSources={hiddenSources}
+        onHiddenSources={setHiddenSources}
+        sourceLabels={sources.labels}
         search={indexSearch}
-        onView={setHeldView}
+        onView={onView}
       />
       <SearchPalette
         open={paletteOpen}
         query={query}
         results={result}
-        recent={recent}
-        loading={searched.loading}
-        error={searched.error === null ? null : `Search failed (${searched.error.kind}).`}
+        recent={recent.rows}
+        loading={hasQuery ? searched.loading : recent.loading}
+        error={!hasQuery ? recentError : searched.error === null ? null : `Search failed (${searched.error.kind}).`}
         onOpenChange={setPaletteOpen}
         onQueryChange={setQuery}
         onSelectRun={(row) => {
           setPaletteOpen(false)
-          // The only jump from anywhere straight to a run.
           navigate({ screen: 'record', runId: row.runId })
         }}
         onSelectFile={(hit) => {

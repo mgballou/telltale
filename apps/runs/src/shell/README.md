@@ -6,7 +6,7 @@
 - `top-bar.tsx`: `TopBar`.
 - `use-sources-summary.ts`: asks the reader for `getSourcesView` when the shell mounts, on `sources-changed` and on each scan event. It learns of a scan from `scan-started` and `scan-finished`, or from `getScanStatus` when the shell mounts mid-scan.
 - `source-status.ts`: the dot rule. A running scan shows a neutral dot. Otherwise the worst source status shows: red for error, amber for warning, nothing for ok.
-- `../routes/index.tsx`: hash routes `#/`, `#/project/<id>`, `#/run/<id>`, `#/compare` and `#/sources`, the breadcrumbs, and the placeholder screens.
+- `../routes/index.tsx`: hash routes `#/`, `#/project/<id>`, `#/run/<id>`, `#/compare`, `#/sources` and `#/delivery/<id>`, the breadcrumbs, and the placeholder screens.
 
 ## Choices made here
 

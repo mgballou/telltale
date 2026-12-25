@@ -5,7 +5,7 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { absPath, instant, joinPath } from 'agent-logs'
-import type { AbsPath, AgySummaryRow, FileStat } from 'agent-logs'
+import type { AbsPath, AgySummaryRow, FileStat, StorageDisk } from 'agent-logs'
 
 import type { ListedEntry, ReaderHostServices, SourceFolder } from './bridge'
 import { asFolders, asListing } from './bridge'
@@ -120,6 +120,27 @@ export function defaultRootsOf(distros: readonly WslSource[]): readonly DefaultR
 export function tauriServices(invoke: RawInvoke = tauriInvoke): ReaderHostServices {
   let folders: readonly SourceFolder[] = []
   const host = new RoutedScanHost(() => folders.map((f) => f.path), invoke)
+  const storageDisk: StorageDisk = {
+    entry: async (path) => {
+      const value = await invoke('storage_entry', { path })
+      if (!isObject(value) || typeof value['sizeBytes'] !== 'number') return null
+      const kind = value['kind']
+      if (kind !== 'file' && kind !== 'directory' && kind !== 'link' && kind !== 'other') return null
+      return { kind, sizeBytes: value['sizeBytes'] }
+    },
+    names: async (dir) => {
+      const value = await invoke('storage_names', { dir })
+      return Array.isArray(value) ? value.filter((name): name is string => typeof name === 'string') : []
+    },
+    makeRoot: async () => { await invoke('storage_make_root') },
+    makeDir: async (dir) => { await invoke('storage_make_dir', { dir }) },
+    create: async (path, bytes) => { await invoke('storage_create', { path, bytes }) },
+    append: async (path, bytes) => { await invoke('storage_append', { path, bytes }) },
+    readRange: async (path, offset, length) => bytesOf(await invoke('storage_read_range', { path, offset, length })),
+    rename: async (from, to) => { await invoke('storage_rename', { from, to }) },
+    removeFile: async (path) => { await invoke('storage_remove_file', { path }) },
+    removeEmptyDir: async (dir) => { await invoke('storage_remove_empty_dir', { dir }) },
+  }
   return {
     stat: async (path) => statOf(await invoke('reader_stat', { path })),
     list: async (path): Promise<readonly ListedEntry[]> => {
@@ -187,10 +208,20 @@ export function tauriServices(invoke: RawInvoke = tauriInvoke): ReaderHostServic
     },
     sourceDefaults: async (): Promise<SourceDefaults> => {
       const [name, distros] = await Promise.all([
-        invoke('machine_name').catch(() => null),
-        wslSources(invoke).catch((): readonly WslSource[] => []),
+        invoke('machine_name'),
+        wslSources(invoke),
       ])
-      return { machineName: typeof name === 'string' ? name : null, roots: defaultRootsOf(distros) }
+      if (name !== null && typeof name !== 'string') throw new Error('Invalid machine name reply')
+      if (distros.some((distro) => distro.running && distro.home === null)) {
+        throw new Error('Discovery could not read the home directory of a running WSL distro')
+      }
+      return { machineName: name, roots: defaultRootsOf(distros) }
     },
+    storageRoot: async () => {
+      const root = await invoke('storage_root')
+      if (typeof root !== 'string') throw new Error('App storage path was not returned')
+      return absPath(root)
+    },
+    storageDisk,
   }
 }

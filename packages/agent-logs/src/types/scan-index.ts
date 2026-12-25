@@ -10,6 +10,7 @@ import type {
   RunId,
   SourceId,
 } from '../primitives.js'
+import type { RunDelivery } from '../delivery/marks.js'
 import type { RunnerKind } from '../runner.js'
 import type { ToolCategory } from './step.js'
 import type { CostEstimate, ModelCount, ModelTokens, UsageMeasurement } from './usage.js'
@@ -58,4 +59,6 @@ export interface ScanIndexEntry {
   readonly costEstimate: CostEstimate
   readonly filesTouched: readonly AbsPath[]
   readonly toolsUsed: readonly string[]
+  /** Pull requests and commits the run worked on. Every scanned entry has it; absent means not read. */
+  readonly delivery?: RunDelivery
 }
