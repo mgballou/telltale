@@ -398,6 +398,26 @@ async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>> |
   const peak = memory.stop()
 
   reportScan(ctx, stream, startIndex, 'cold scan')
+  {
+    const rows = new Map<string, { planned: number | null; last: number }>()
+    for (const e of stream.of('scan-progress', startIndex)) {
+      const p = e.detail['progress']
+      if (!isRecord(p)) continue
+      const row = rows.get(str(p['sourceId'])) ?? { planned: null, last: e.at }
+      if (row.planned === null && typeof p['bytesTotal'] === 'number') row.planned = e.at
+      row.last = e.at
+      rows.set(str(p['sourceId']), row)
+    }
+    let prep = 0
+    let assembly = 0
+    let end = started.at
+    for (const row of rows.values()) {
+      prep += (row.planned ?? row.last) - end
+      assembly += row.last - (row.planned ?? row.last)
+      end = row.last
+    }
+    ctx.info('where the time goes', `find, stat and head reads ${secs(prep)}; assembly ${secs(assembly)}; after the last source ${secs(finished.at - end)}; ${String(rows.size)} sources`)
+  }
   ctx.info('peak memory', `${mb(peak.sampledPeak)} largest sampled working set over ${String(peak.processes)} processes; ${mb(peak.processPeaks)} if every process peaked at once`)
 
   await ctx.step('progress kept to ten a second', () => {
