@@ -325,12 +325,13 @@ describe('ScanIndex: the first scan', () => {
     const restored = ScanIndex.fromSnapshot(roundTrip(first.snapshot()))
     const recovered: ScanHost = {
       ...host(),
-      gitCommonDir: (cwd) => Promise.resolve(absPath(`${cwd}/.git`)),
+      // Not where the failed scan guessed, so a saved guess cannot pass.
+      gitCommonDir: (cwd) => Promise.resolve(absPath(`/mnt${cwd}/.git`)),
     }
     await update(restored, files, recovered)
 
-    expect(projectRootOfRun(restored, firstRun)).toBe('/tmp/repo-one')
-    expect(projectRootOfRun(restored, secondRun)).toBe('/tmp/repo-two')
+    expect(projectRootOfRun(restored, firstRun)).toBe('/mnt/tmp/repo-one')
+    expect(projectRootOfRun(restored, secondRun)).toBe('/mnt/tmp/repo-two')
   })
 
   it('keeps a recovered cwd only in its repository across a second reload', async () => {
@@ -357,6 +358,49 @@ describe('ScanIndex: the first scan', () => {
     await update(again, files, cached)
     expect(cached.gitCalls).not.toContain('/tmp/subrepo')
     expect(projectRootOfRun(again, added)).toBe('/mnt/canonical')
+  })
+
+  it('takes a folder out of its old project when it adopts a corrected snapshot', async () => {
+    const files = tree()
+    putClaudeRun(files, '/tmp/one', 'a17')
+    putClaudeRun(files, '/tmp/two', 'a18')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const cwdsOf = (of: ScanIndex, root: string): readonly string[] | undefined => of.projects().find((p) => p.repoRoot === root)?.worktreePaths
+    expect(cwdsOf(index, '/tmp')).toEqual(['/tmp/one', '/tmp/two'])
+
+    const base = host()
+    const other = ScanIndex.fromSnapshot(null)
+    await update(other, files, {
+      ...base,
+      gitCommonDir: (cwd) => cwd === '/tmp/two' ? Promise.resolve(absPath('/mnt/canonical/.git')) : base.gitCommonDir(cwd),
+    })
+    index.adoptSources(roundTrip(other.snapshot()), SOURCES.map((s) => s.id))
+    expect(cwdsOf(index, '/tmp')).toEqual(['/tmp/one'])
+    expect(cwdsOf(index, '/mnt/canonical')).toEqual(['/tmp/two'])
+
+    const again = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    const added = putClaudeRun(files, '/tmp/two', 'a19', 'later')
+    const cached = host()
+    await update(again, files, cached)
+    expect(cached.gitCalls).not.toContain('/tmp/two')
+    expect(projectRootOfRun(again, added)).toBe('/mnt/canonical')
+  })
+
+  it('files .worktrees folders by name while Git cannot be asked, and saves nothing', async () => {
+    const files = tree()
+    const alpha = putClaudeRun(files, '/tmp/.worktrees/app-alpha', 'a1a')
+    const beta = putClaudeRun(files, '/tmp/.worktrees/app-beta', 'a1b')
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, { ...host(), gitCommonDir: () => Promise.reject(new Error('git timed out')) })
+    expect(projectRootOfRun(first, alpha)).toBe('/tmp/app')
+    expect(projectRootOfRun(first, beta)).toBe('/tmp/app')
+    expect(first.projects().find((p) => p.repoRoot === '/tmp/app')?.worktreePaths).toEqual([])
+
+    const restored = ScanIndex.fromSnapshot(roundTrip(first.snapshot()))
+    await update(restored, files, { ...host(), gitCommonDir: (cwd) => Promise.resolve(absPath(`${cwd}/.git`)) })
+    expect(projectRootOfRun(restored, alpha)).toBe('/tmp/.worktrees/app-alpha')
+    expect(projectRootOfRun(restored, beta)).toBe('/tmp/.worktrees/app-beta')
   })
 
   it('keeps a run grouped when its log moves between folders', async () => {

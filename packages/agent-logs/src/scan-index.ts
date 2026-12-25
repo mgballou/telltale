@@ -1301,6 +1301,8 @@ export class ScanIndex {
         for (const cwd of p.worktreePaths) known.cwds.add(cwd)
       }
       for (const cwd of p.worktreePaths) {
+        const old = this.#cwdProject.get(cwd)
+        if (old !== undefined && old !== p.id) this.#projects.get(old)?.cwds.delete(cwd)
         this.#cwdProject.set(cwd, p.id)
         this.#guessedProject.delete(cwd)
       }
