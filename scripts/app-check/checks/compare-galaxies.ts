@@ -18,10 +18,15 @@ interface Field {
 /** Opens the largest project's two weeks, Period A first, and waits for the table. */
 export async function openWeeks(ctx: CheckContext): Promise<void> {
   await openProject(ctx, 'double-click')
+  await showWeeks(ctx)
+}
+
+/** Shows those two weeks for the project, or the scope, already open. */
+export async function showWeeks(ctx: CheckContext): Promise<void> {
   await ctx.page.evaluate((fixed) => {
     const today = fixed ? new Date(2026, 10, 21) : new Date()
     const at = (offset: number) => String(new Date(today.getFullYear(), today.getMonth(), today.getDate() + offset).getTime())
-    location.hash = `${location.hash.replace('#/project/', '#/compare/')}?a=${at(-13)},${at(-6)}&b=${at(-6)},${at(1)}`
+    location.hash = `${location.hash.replace('#/project/', '#/compare/').replace(/\?.*/, '')}?a=${at(-13)},${at(-6)}&b=${at(-6)},${at(1)}`
   }, ctx.args.includes('--spec-dataset'))
   await ctx.page.locator('td[data-polarity]').first().waitFor()
 }
