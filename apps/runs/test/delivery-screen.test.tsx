@@ -3,7 +3,7 @@
 
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
-import { instant } from 'agent-logs'
+import { instant, runId } from 'agent-logs'
 import type { RunId } from 'agent-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -17,7 +17,7 @@ import type { DeliveryView } from '../src/reader/delivery-types'
 import { hashOf, parseHash } from '../src/routes'
 import { app, closeApps } from './delivery-app'
 import type { MadeLog } from './delivery-fixtures'
-import { CORRECTED, EXPORT_PR, REFUSED, RETRY_PR, UNKNOWN } from './delivery-fixtures'
+import { CORRECTED, EXPORT_PR, proposedFix, REFUSED, RETRY_PR, UNKNOWN } from './delivery-fixtures'
 
 /** Node may define its own `localStorage`, so the tests bring a plain one. */
 let store: Map<string, string>
@@ -450,6 +450,136 @@ describe('the three made-up goals on the page', () => {
     await user.click(screen.getByRole('button', { name: 'Remove the link to 5d6e7f8' }))
     await waitFor(() => { expect(steps()).toHaveLength(3) })
     expect(steps()[2]?.textContent).toContain('Approved')
+  })
+
+  /** The same log as another run's: its number, its pull request and its hour. */
+  const moved = (log: MadeLog, to: string, start: string, address = RETRY_PR): MadeLog => {
+    const [from = ''] = /7\d\d(?=\.jsonl)/.exec(log.path) ?? []
+    const [hour = ''] = /2026-11-\d\dT\d\d/.exec(log.text) ?? []
+    return { ...edited(edited(edited(log, from, to), RETRY_PR, address), hour, start), path: log.path.replace(from, to), runId: runId(log.runId.replace(from, to)) }
+  }
+  const mergeAt = (start: string, tail = ''): MadeLog =>
+    moved(edited(refuserLog, `gh pr review ${RETRY_PR} --request-changes --body \\"It retries forever.\\"`, `gh pr merge ${RETRY_PR} --squash${tail}`), '708', start)
+  const why = (): string | null => screen.getByTestId('delivery-why').textContent
+  /** The fix by a run that checked out the pull request, which no log shows being opened. */
+  const checkedOutFix = proposedFix('git push', '   ad12345..5d6e7f8  retry -> retry')
+
+  it.each([
+    ['approved', 'Unknown', [laterApproval]],
+    ['refused, and merged after the use', 'Not shipped', [refuserLog, mergeAt('2026-11-12T10')]],
+  ])('does not send the person to the link of the attempt when its own run checked out a pull request that was %s', async (_name, before, logs) => {
+    const { show, user } = await open([checkedOutFix, checkerLog, ...logs], CORRECTED.fixer)
+    await answer(before)
+    await link(user, '5d6e7f8')
+    await record(user, 'worked', CORRECTED.checker)
+    await waitFor(() => { expect(why()).toContain(`No log shows any work for ${RETRY_PR}`) })
+    await answer('Unknown')
+    expect(stepTexts()).toContain('Handed over 5d6e7f8')
+    expect(stepTexts()).not.toContain('Approved')
+    expect(next()).toBe(`Next: Look again once a run's log shows work for ${RETRY_PR}.`)
+    visit(show, CORRECTED.checker)
+    await waitFor(() => { expect(next()).toBe(`Next: Look again once a run's log shows work for ${RETRY_PR}.`) })
+  })
+
+  it('names the link to remove when a run that made no attempt brought the pull request', async () => {
+    const { user } = await open([writerLog, moved(approvalLog, '702', '2026-11-10T10', OTHER_PR)], REFUSED.refuser)
+    await answer('Unknown')
+    await link(user, '1a2b3c4')
+    await waitFor(() => { expect(why()).toContain(`No log shows any work for ${OTHER_PR}`) })
+    expect(next()).toContain(`Remove the link that joins ${OTHER_PR} to this result`)
+  })
+
+  const otherWork = edited(moved(writerLog, '706', '2026-11-10T08', OTHER_PR), '1a2b3c4', 'aaa1111')
+  const otherApproval = moved(approvalLog, '707', '2026-11-11T12', OTHER_PR)
+
+  it('does not let the approval of a worked pull request lift a refusal recorded on a commit tied to none', async () => {
+    const { user } = await open([looseFix, checkerLog, otherWork, otherApproval], CORRECTED.fixer)
+    await answer('Unknown')
+    await record(user, 'changes-requested', CORRECTED.checker)
+    await answer('Not shipped')
+    await record(user, 'worked', CORRECTED.checker)
+    await waitFor(() => { expect(stepTexts()).toContain('It worked') })
+    await answer('Not shipped')
+    await link(user, OTHER_PR)
+    await waitFor(() => { expect(stepTexts()).toContain('aaa1111') })
+    await answer('Unknown')
+    expect(why()).toContain(`The logs do not show that the approval of ${OTHER_PR} was given for this result`)
+    expect(stepTexts()).toContain('Asked for changes')
+    expect(stepTexts()).not.toContain('Approved')
+    await user.click(screen.getByRole('button', { name: `Remove the link to ${OTHER_PR}` }))
+    await answer('Not shipped')
+  })
+
+  it('does not let one worked pull request lift the refusal of another on a commit tied to neither', async () => {
+    const refusedWork = edited(moved(writerLog, '709', '2026-11-10T07', EXPORT_PR), '1a2b3c4', 'bbb2222')
+    const refusal = moved(refuserLog, '710', '2026-11-11T10', EXPORT_PR)
+    const { user } = await open([looseFix, checkerLog, otherWork, otherApproval, refusedWork, refusal], CORRECTED.fixer)
+    await answer('Unknown')
+    await record(user, 'worked', CORRECTED.checker)
+    await answer('Shipped')
+    await link(user, EXPORT_PR)
+    await answer('Not shipped')
+    await link(user, OTHER_PR)
+    await waitFor(() => { expect(stepTexts()).toContain('aaa1111') })
+    await answer('Unknown')
+    expect(stepTexts()).not.toContain('Approved')
+  })
+
+  it('lets a pull request lift its own refusal of a linked correction, and a person lift any', async () => {
+    const refusedAgain = moved(refuserLog, '711', '2026-11-11T10')
+    const approvedLast = moved(approvalLog, '712', '2026-11-11T12')
+    const { page, user } = await open([writerLog, looseFix, checkerLog, refusedAgain, approvedLast], CORRECTED.fixer)
+    await answer('Unknown')
+    await record(user, 'worked', CORRECTED.checker)
+    await link(user, RETRY_PR)
+    await waitFor(() => { expect(stepTexts()).toContain('Asked for changes') })
+    await answer('Shipped')
+    expect(stepTexts()).toContain('Approved')
+    page.unmount()
+    closeApps()
+
+    store.clear()
+    const judge = moved(checkerLog, '713', '2026-11-11T13')
+    const again = await open([looseFix, checkerLog, judge, otherWork, otherApproval], CORRECTED.fixer)
+    await answer('Unknown')
+    await record(again.user, 'changes-requested', CORRECTED.checker)
+    await answer('Not shipped')
+    await record(again.user, 'worked', CORRECTED.checker)
+    await record(again.user, 'approved', judge.runId)
+    await answer('Shipped')
+    await link(again.user, OTHER_PR)
+    await waitFor(() => { expect(stepTexts()).toContain('aaa1111') })
+    await answer('Shipped')
+    expect(stepTexts().match(/Approved/g)).toHaveLength(1)
+  })
+
+  it.each([
+    ['after the use', 'Unknown', mergeAt('2026-11-12T10')],
+    ['between the correction and the use', 'Unknown', mergeAt('2026-11-11T10')],
+    ['after the use, as far as the log shows', 'Unknown', mergeAt('2026-11-12T10', '; true')],
+    ['before the correction', 'Shipped', mergeAt('2026-11-10T12')],
+  ])('reads a linked pull request with no logged work, refused and then merged %s, as %s', async (_name, status, merge) => {
+    expect(merge.text).toContain('gh pr merge')
+    const { show, user } = await open([refuserLog, looseFix, checkerLog, merge], CORRECTED.fixer)
+    await answer('Unknown')
+    await record(user, 'worked', CORRECTED.checker)
+    await answer('Shipped')
+    await link(user, RETRY_PR)
+    await waitFor(() => { expect(stepTexts()).toContain('Merge') })
+    await answer(status)
+    if (status === 'Unknown') expect(next()).toContain(`Remove the link to ${RETRY_PR}`)
+    visit(show, REFUSED.refuser)
+    await answer(status)
+  })
+
+  it('reads that merge the same when the commit is linked from the run that refused', async () => {
+    const { user } = await open([refuserLog, looseFix, checkerLog, mergeAt('2026-11-12T10')], REFUSED.refuser)
+    await answer('Not shipped')
+    await link(user, '5d6e7f8')
+    await record(user, 'worked', CORRECTED.checker)
+    await waitFor(() => { expect(stepTexts()).toContain('It worked') })
+    await answer('Unknown')
+    expect(next()).toContain(`Remove the link that joins ${RETRY_PR} to this result`)
   })
 
   it('joins a run to no goal when it tried results of two', async () => {
