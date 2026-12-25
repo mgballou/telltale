@@ -9,13 +9,18 @@ import type { ScanIndexEntry } from 'agent-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { App } from '../src/App'
+import { compareColorOf, compareModelColors, EXTRA_MODEL_COLORS } from '../src/compare/model-colors'
+import { ALPHA_STEPS, alphaStepIndex } from '../src/canvas'
 import { sparkShape } from '../src/compare/sparkline'
 import type { SparklineState } from '../src/compare/sparkline'
 import type { GalaxyFieldState } from '../src/galaxy/galaxy-scene'
+import { brightnessOf } from '../src/galaxy/layout'
 import type { EventMessage, ReplyMessage } from '../src/reader/api'
 import { readerClient } from '../src/reader/client'
 import { checkCompareViewRequest, compareViewOf } from '../src/reader/compare-view'
 import { hashOf } from '../src/routes'
+import { MODEL_PALETTE, SURFACES } from '../src/tokens/tokens'
+import { apart, blend, deltaE2000 } from './color-distance'
 import { billing, entry, HOUR, PROJECTS, tools, unmeasured, WEB } from './project-fixtures'
 
 const W = 300
@@ -53,7 +58,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
-  document.documentElement.style.removeProperty('--rx-model-luna')
+  for (const token of SWATCHES.keys()) document.documentElement.style.removeProperty(token)
   vi.useRealTimers()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
@@ -92,11 +97,81 @@ function mount(entries: readonly ScanIndexEntry[], hash = SCOPED): void {
 
 const OPUS = { primaryModel: 'claude-opus-5' }
 const LUNA = { primaryModel: 'gpt-6-luna' }
+/** The app's six model swatches, token to hex. */
+const SWATCHES = new Map<string, string>(MODEL_PALETTE.tokens.map(({ name, value }) => [name, value]))
 /** A week of mostly opus, then a week of mostly luna. */
 const moved = (): ScanIndexEntry[] => [
   ...[8, 9, 10].map((d) => entry(day(d, 9), OPUS)), entry(day(11, 9), LUNA),
   entry(day(15, 9), OPUS), ...[16, 17, 18].map((d) => entry(day(d, 9), LUNA)),
 ]
+
+describe('the model colors', () => {
+  const DEFAULTS = [...SWATCHES.values()]
+  const mixOf = (counts: Readonly<Record<string, number>>) => {
+    const total = Object.values(counts).reduce((sum, n) => sum + n, 0)
+    return Object.entries(counts).map(([family, runCount]) => ({ family, models: [family], runCount, sharePercent: 100 * runCount / total }))
+  }
+  const colorsOf = (a: Readonly<Record<string, number>>, b: Readonly<Record<string, number>>): Map<string, string> => {
+    const overrides = compareModelColors({ modelMixA: mixOf(a), modelMixB: mixOf(b) })
+    return new Map(Object.keys({ ...a, ...b }).map((family) => {
+      const color = compareColorOf(family, overrides)
+      const token = /^var\((--rx-model-\w+)\)$/.exec(color)?.[1]
+      return [family, SWATCHES.get(token ?? '') ?? color]
+    }))
+  }
+
+  it('measures distance as the published CIEDE2000 pairs do', () => {
+    expect(deltaE2000([50, 2.6772, -79.7751], [50, 0, -82.7485])).toBeCloseTo(2.0425, 4)
+    expect(deltaE2000([50, 2.5, 0], [73, 25, -18])).toBeCloseTo(27.1492, 4)
+    expect(deltaE2000([2.0776, 0.0795, -1.135], [0.9033, -0.0636, -0.5514])).toBeCloseTo(0.9082, 4)
+  })
+
+  it('keeps every extra color clear of the six swatches and of the others', () => {
+    expect(DEFAULTS).toHaveLength(6)
+    for (const [i, extra] of EXTRA_MODEL_COLORS.entries()) {
+      for (const other of [...DEFAULTS, ...EXTRA_MODEL_COLORS.slice(0, i)]) expect(apart(extra, other), `${extra} beside ${other}`).toBeGreaterThan(20)
+    }
+  })
+
+  it('keeps an aged dot of one color from passing for a new dot of another', () => {
+    const field = SURFACES.tokens.find(({ name }) => name === '--rx-bg-field')?.value ?? ''
+    const faintest = alphaStepIndex(brightnessOf(1))
+    expect(faintest).toBeLessThan(ALPHA_STEPS)
+    const all = [...DEFAULTS, ...EXTRA_MODEL_COLORS]
+    for (const aged of all) {
+      for (let step = faintest; step < ALPHA_STEPS; step += 1) {
+        const seen = blend(aged, field, step / ALPHA_STEPS)
+        for (const fresh of all) {
+          if (fresh !== aged) expect(apart(seen, fresh), `${aged} at ${String(step)}/${String(ALPHA_STEPS)} beside ${fresh}`).toBeGreaterThan(14)
+        }
+      }
+    }
+  })
+
+  it.each([
+    ['two opus and two sol versions', ['claude-opus-4-8', 'claude-opus-5', 'gpt-6.1-sol', 'gpt-6.2-sol']],
+    ['three amber models beside a sol', ['gpt-5.1', 'gpt-5.2', 'gpt-5.3', 'gpt-6.1-sol']],
+    ['gray models beside every swatch', ['claude-fable-5', 'claude-haiku-5-5', 'claude-mythos-5', 'claude-opus-5', 'claude-sonnet-5', 'gemini-4-argon', 'gemini-4-neon', 'gpt-6-luna', 'gpt-6-sol']],
+  ])('tells %s apart', (_name, models) => {
+    const colors = [...colorsOf(Object.fromEntries(models.map((m) => [m, 1])), {})]
+    for (const [i, [a, colorA]] of colors.entries()) {
+      // The default swatches themselves are 16 apart at the closest, opus beside gray.
+      for (const [b, colorB] of colors.slice(0, i)) expect(apart(colorA, colorB), `${a} beside ${b}`).toBeGreaterThan(16)
+    }
+  })
+
+  it('gives the colors to the largest shares when there are too many models', () => {
+    // Twelve one-run models sort before the two that hold nearly all the runs. Period B is small,
+    // so the model that fills it has fewer runs than it would need to win on count.
+    const few = Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`gpt-5.${String(i + 10)}`, 5]))
+    const colors = colorsOf({ ...few, 'gpt-6.1-luna': 400 }, { 'gpt-6.2-luna': 3 })
+    const [a, b] = [colors.get('gpt-6.1-luna') ?? '', colors.get('gpt-6.2-luna') ?? '']
+    expect(apart(a, b)).toBeGreaterThan(20)
+    expect([...colors].filter(([, color]) => color === a || color === b).map(([family]) => family)).toEqual(['gpt-6.1-luna', 'gpt-6.2-luna'])
+    // One amber holder, eight extra colors, and five small models left on amber.
+    expect(new Set(colors.values()).size).toBe(1 + EXTRA_MODEL_COLORS.length)
+  })
+})
 
 describe('the mix bars', () => {
   const bars = (title: string): (string | null)[][] =>
@@ -265,6 +340,31 @@ describe('the period galaxies', () => {
     expect(new Set(barColors).size, 'the two 100% bars need different colors').toBe(2)
     expect(keyColors).toEqual(barColors)
     for (const [i, colors] of canvasColors.entries()) expect(colors).toContain(barColors[i])
+  })
+
+  it.each([SCOPED, '#/compare'])('shows a near-complete switch between two sol models beside two opus models on %s', async (hash) => {
+    for (const [token, hex] of SWATCHES) document.documentElement.style.setProperty(token, hex)
+    const SOLS = ['gpt-6.1-sol', 'gpt-6.2-sol'] as const
+    mount(SOLS.flatMap((sol, week) => ['claude-opus-4-8', 'claude-opus-5', ...Array.from({ length: 38 }, () => sol)]
+      .map((primaryModel, i) => entry(day(8 + 7 * week + i % 7, 1 + i % 20), { primaryModel }))), hash)
+    const cards = await Promise.all([card('Nov 8 – 14 · 40 runs'), card('Nov 15 – 21 · 40 runs')])
+    await Promise.all(cards.map((el) => drawnDots(el, 40)))
+    const key = within(screen.getByRole('list', { name: 'Models' }))
+    const mix = within(screen.getByRole('region', { name: 'MODEL MIX' }))
+    const plain = (color: string): string => {
+      const token = /^var\((--.+)\)$/.exec(color)?.[1]
+      return token === undefined ? color : document.documentElement.style.getPropertyValue(token)
+    }
+    const barColors = SOLS.map((sol) => plain(mix.getByRole('listitem', { name: `${sol}: 95%` }).style.backgroundColor))
+    const keyColors = SOLS.map((sol) => plain(key.getByText(sol).closest('li')?.querySelector<HTMLElement>('span')?.style.backgroundColor ?? ''))
+    expect(apart(barColors[0] ?? '', barColors[1] ?? ''), barColors.join(' beside ')).toBeGreaterThan(20)
+    expect(keyColors).toEqual(barColors)
+    for (const [i, el] of cards.entries()) {
+      const painted = [...(fills.get(canvasOf(el) as HTMLCanvasElement) ?? [])].filter((color) => color.startsWith('#'))
+      const gaps = barColors.map((bar) => Math.min(...painted.map((color) => apart(color, bar))))
+      expect(gaps[i], `card ${String(i)} paints its own sol model`).toBeLessThan(0.5)
+      expect(gaps[1 - i], `card ${String(i)} paints nothing like the other`).toBeGreaterThan(20)
+    }
   })
 
   it('draws each period on one scale, with one key for the models of both', async () => {
