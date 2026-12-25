@@ -68,6 +68,7 @@ export interface DeliveryReview {
   readonly answer: ReviewAnswer
   readonly confirmed: boolean                     // false: the log does not show that the review was sent
   readonly source: EvidenceSource
+  readonly pullRequest: string | null             // the one it was sent to; null when recorded by hand
   readonly separate: boolean                      // false: a run that made the attempt; its approval does not count
 }
 

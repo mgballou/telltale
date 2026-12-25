@@ -491,6 +491,8 @@ describe('the three made-up goals on the page', () => {
 
   const otherWork = edited(moved(writerLog, '706', '2026-11-10T08', OTHER_PR), '1a2b3c4', 'aaa1111')
   const otherApproval = moved(approvalLog, '707', '2026-11-11T12', OTHER_PR)
+  const refusedWork = edited(moved(writerLog, '709', '2026-11-10T07', EXPORT_PR), '1a2b3c4', 'bbb2222')
+  const refusal = moved(refuserLog, '710', '2026-11-11T10', EXPORT_PR)
 
   it('does not let the approval of a worked pull request lift a refusal recorded on a commit tied to none', async () => {
     const { user } = await open([looseFix, checkerLog, otherWork, otherApproval], CORRECTED.fixer)
@@ -511,8 +513,6 @@ describe('the three made-up goals on the page', () => {
   })
 
   it('does not let one worked pull request lift the refusal of another on a commit tied to neither', async () => {
-    const refusedWork = edited(moved(writerLog, '709', '2026-11-10T07', EXPORT_PR), '1a2b3c4', 'bbb2222')
-    const refusal = moved(refuserLog, '710', '2026-11-11T10', EXPORT_PR)
     const { user } = await open([looseFix, checkerLog, otherWork, otherApproval, refusedWork, refusal], CORRECTED.fixer)
     await answer('Unknown')
     await record(user, 'worked', CORRECTED.checker)
@@ -523,6 +523,84 @@ describe('the three made-up goals on the page', () => {
     await waitFor(() => { expect(stepTexts()).toContain('aaa1111') })
     await answer('Unknown')
     expect(stepTexts()).not.toContain('Approved')
+  })
+
+  /** What the page says, once it has an answer. */
+  const said = async () => {
+    await screen.findAllByTestId('delivery-step')
+    return { status: screen.getByRole('heading', { level: 1 }).textContent, why: why(), next: next(), steps: steps().map((step) => step.textContent) }
+  }
+
+  it.each([
+    ['41, then 61, with 41 approved last', RETRY_PR, OTHER_PR, RETRY_PR],
+    ['41, then 61, with 61 approved last', RETRY_PR, OTHER_PR, OTHER_PR],
+    ['61, then 41, with 41 approved last', OTHER_PR, RETRY_PR, RETRY_PR],
+    ['61, then 41, with 61 approved last', OTHER_PR, RETRY_PR, OTHER_PR],
+  ])('does not let two worked pull requests lift a refusal recorded by hand: linked %s', async (_name, first, second, later) => {
+    const approvals = [RETRY_PR, OTHER_PR].map((address, i) => moved(approvalLog, String(715 + i), `2026-11-11T${address === later ? '13' : '12'}`, address))
+    const { user } = await open([looseFix, checkerLog, writerLog, otherWork, ...approvals], CORRECTED.fixer)
+    await answer('Unknown')
+    await record(user, 'changes-requested', CORRECTED.checker)
+    await answer('Not shipped')
+    await record(user, 'worked', CORRECTED.checker)
+    await waitFor(() => { expect(stepTexts()).toContain('It worked') })
+    await link(user, first)
+    await answer('Unknown')
+    await link(user, second)
+    await waitFor(() => { expect(stepTexts()).toContain('aaa1111') })
+    await waitFor(() => { expect(stepTexts()).toContain('1a2b3c4') })
+    await answer('Unknown')
+    expect(why()).toContain(`The logs do not show that the approval of ${later} was given for this result`)
+    expect(stepTexts()).toContain('Asked for changes')
+    expect(stepTexts()).not.toContain('Approved')
+    await user.click(screen.getByRole('button', { name: `Remove the link to ${first}` }))
+    await waitFor(() => { expect(why()).toContain(`the approval of ${second}`) })
+    await answer('Unknown')
+    expect(stepTexts()).not.toContain('Approved')
+    await user.click(screen.getByRole('button', { name: `Remove the link to ${second}` }))
+    await answer('Not shipped')
+  })
+
+  const retryApproval = moved(approvalLog, '712', '2026-11-11T13')
+  const exportApproval = moved(approvalLog, '714', '2026-11-11T14', EXPORT_PR)
+  const byHand = { commit: '5d6e7f8', record: { kind: 'review', runId: CORRECTED.checker, at: null, answer: 'changes-requested' } }
+  /** One command that approves the export, refuses it, and approves another pull request. */
+  const mixed = edited(refusal, `gh pr review ${EXPORT_PR} --request-changes`, `gh pr review ${EXPORT_PR} --approve && gh pr review ${OTHER_PR} --approve && gh pr review ${EXPORT_PR} --request-changes`)
+  const mixedLast = edited(refusal, `gh pr review ${EXPORT_PR} --request-changes --body \\"It retries forever.\\"`, `gh pr review ${EXPORT_PR} --approve && gh pr review ${EXPORT_PR} -r && gh pr review ${OTHER_PR} --approve`)
+
+  it.each<[string, string, number, readonly MadeLog[], readonly object[]]>([
+    ['a refusal by hand and two approvals', 'Unknown', 0, [writerLog, retryApproval, otherWork, otherApproval, refusedWork], [byHand]],
+    ['a refusal by hand, one from a log, and three approvals', 'Unknown', 0, [writerLog, retryApproval, otherWork, otherApproval, refusedWork, refusal, exportApproval], [byHand]],
+    ['a refusal from a log and two approvals of others', 'Unknown', 0, [writerLog, retryApproval, otherWork, otherApproval, refusedWork, refusal], []],
+    ['a refusal from a log that its own pull request lifts last', 'Shipped', 1, [writerLog, retryApproval, otherWork, otherApproval, refusedWork, refusal, exportApproval], []],
+    ['a refusal by hand and an approval with no logged work', 'Unknown', 0, [retryApproval, otherWork, otherApproval, refusedWork, exportApproval], [byHand]],
+    ['reviews of two in one command, the refusal last', 'Not shipped', 2, [writerLog, otherWork, refusedWork, mixed], []],
+    ['reviews of two in one command, the approval of another last', 'Unknown', 1, [writerLog, otherWork, refusedWork, mixedLast], []],
+  ])('says the same whatever order three pull requests are linked in, and with each left out: %s', async (_name, status, approvals, logs, records) => {
+    const all = [RETRY_PR, OTHER_PR, EXPORT_PR]
+    const used = { commit: '5d6e7f8', record: { kind: 'use', runId: CORRECTED.checker, at: null, result: 'worked', commit: '5d6e7f8' } }
+    const { page, show } = await open([looseFix, checkerLog, ...logs], CORRECTED.fixer)
+    page.unmount()
+    const ordersOf = (links: readonly string[]): readonly (readonly string[])[] =>
+      links.length < 2 ? [links] : links.flatMap((one) => ordersOf(links.filter((other) => other !== one)).map((rest) => [one, ...rest]))
+    const sayings = async (links: readonly string[]) => {
+      const heard: Awaited<ReturnType<typeof said>>[] = []
+      for (const order of ordersOf(links)) {
+        store.set(STORE_KEY, JSON.stringify({ links: order.map((address) => ({ openedFrom: CORRECTED.fixer, link: { kind: 'pull-request', address } })), records: [...records, used] }))
+        visit(show, CORRECTED.fixer)
+        heard.push(await said())
+      }
+      return heard
+    }
+    const [first, ...rest] = await sayings(all)
+    expect(first?.status).toContain(status)
+    expect(first?.steps.filter((step) => step.includes('Approved'))).toHaveLength(approvals)
+    for (const other of rest) expect(other).toEqual(first)
+    for (const left of all) {
+      const [one, two] = await sayings(all.filter((address) => address !== left))
+      expect(two).toEqual(one)
+      if (records.length > 0) expect(one?.status).not.toContain('Shipped')
+    }
   })
 
   it('lets a pull request lift its own refusal of a linked correction, and a person lift any', async () => {
@@ -643,7 +721,7 @@ describe('what a person recorded', () => {
     const view = await reader.ask(REFUSED.goal)
     const [attempt] = view.attempts
     if (attempt === undefined) throw new Error('no attempt')
-    const review = { runId: CORRECTED.checker, answer: 'approved', confirmed: true, source: 'recorded', separate: true } as const
+    const review = { runId: CORRECTED.checker, answer: 'approved', confirmed: true, source: 'recorded', pullRequest: null, separate: true } as const
     const approval = (at: number | null, commit: string): SavedAnswer => ({
       commit, record: { kind: 'review', runId: CORRECTED.checker, at: at === null ? null : instant(at), answer: 'approved' },
     })
@@ -684,7 +762,7 @@ describe('the words for each fact', () => {
     const view = await shipped()
     const [first] = view.attempts
     if (first === undefined) throw new Error('no attempt')
-    const review = { runId: REFUSED.writer, at: first.at, answer: 'approved', confirmed: true, source: 'log', separate: true } as const
+    const review = { runId: REFUSED.writer, at: first.at, answer: 'approved', confirmed: true, source: 'log', pullRequest: RETRY_PR, separate: true } as const
     const of = (more: object) => chainOf({ ...view, attempts: [{ ...first, reviews: [{ ...review, ...more }] }] })[1]
     expect(of({})).toMatchObject({ tone: 'good' })
     expect(of({ separate: false })).toMatchObject({ tone: 'unsure', notes: [expect.stringContaining('does not count')] })
