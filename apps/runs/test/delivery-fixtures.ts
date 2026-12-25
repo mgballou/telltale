@@ -99,7 +99,7 @@ const refuser = claudeLog({
   commands: [[`gh pr review ${RETRY_PR} --request-changes --body "It retries forever."`, '']],
 })
 export const REFUSED = {
-  logs: [writer, refuser],
+  logs: [writer, refuser] as const,
   goal: { asked: 'Uploads survive a dropped connection', links: [{ kind: 'pull-request', address: RETRY_PR }], records: [] } satisfies DeliveryGoal,
   writer: writer.runId,
   refuser: refuser.runId,
