@@ -14,10 +14,14 @@ node scripts/app-check.mjs --help                # every option
 
 A failed check exits 1 and prints `FAILED at step "<name>": <reason>`. A usage mistake exits 2.
 
+## The Windows desktop
+
+`runs.exe` cannot open a window in Windows session 0, and a shell with no desktop terminal behind it (a service, a boot task) reaches that session. Before anything else the script asks Windows which session the shell reaches. If it is not a desktop, it tries each socket in `/run/WSL/`, sets `WSL_INTEROP` to the first one that is, and says so. If none is, it fails at step `desktop session` and reports Windows free memory.
+
 ## What it does
 
 1. `scripts/app-check.mjs` (WSL Node) takes `browser.lock`, then starts `driver.ts` under Windows Node 26 (`/mnt/c/Program Files/nodejs/node.exe`). Node strips the TypeScript types itself.
-2. The driver launches `runs.exe` with `RUNS_PROFILE=<scratch folder in Windows %TEMP%>` and `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<free port>`, attaches Playwright with `chromium.connectOverCDP`, and runs the check. The driver launches the app, so one clock times launch to first paint.
+2. The driver launches `runs.exe` with `RUNS_PROFILE=<scratch folder in Windows %TEMP%>` and `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<free port>`, attaches Playwright with `chromium.connectOverCDP`, and runs the check. It gives the webview 30 s to appear, apart from `--timeout`, and stops as soon as the app exits. The app's error output goes to `app-stderr.log` in the output folder; a failed check prints its last 20 lines. The driver launches the app, so one clock times launch to first paint.
 3. It prints one line per step, timing, screenshot and recording, then stops the app (`taskkill /T`) and deletes the scratch profile (`--keep-profile` keeps it).
 4. With `--record <s>`, the driver saves CDP `Page.startScreencast` frames. The host joins them with `ffmpeg` (H.264, 30 fps) and measures the file with `ffprobe`. The recording shows the webview, not the OS window frame, and lasts at least `<s>` seconds.
 
