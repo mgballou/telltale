@@ -193,6 +193,21 @@ describe('delivery marks', () => {
     expect(marks([[review, 'Process exited with code 1\n']], 'codex')).toEqual([])
   })
 
+  it.each([
+    '--squash 2>&1', '--squash >/dev/null', '--squash > /dev/null', '--squash 2>> merge.log', '--squash &> merge.log', '--squash >& merge.log',
+    '--squash < /dev/null', '--squash >/dev/null 2>&1', '--squash>/dev/null', '--squash> merge.log', '--squash&>merge.log',
+  ])('does not read a redirection as the name of the pull request: %s', (args) => {
+    const merged = { kind: 'merged', pullRequest: PR, confirmed: true }
+    expect(marks([OPEN, [`gh pr merge ${args}`, '']]).at(-1)).toEqual(merged)
+    expect(marks([[`gh pr merge ${args} ${PR}`, '']])).toEqual([merged])
+  })
+
+  it('keeps a body that starts like a redirection as the value of its flag', () => {
+    for (const body of ['> quoted', '>']) {
+      expect(marks([OPEN, [`gh pr review --approve --body "${body}" ${OTHER}`, '']]).at(-1)).toMatchObject({ kind: 'reviewed', pullRequest: OTHER })
+    }
+  })
+
   it('does not take auto-merge for a merge', () => {
     expect(marks([[`gh pr merge ${PR} --auto --squash`, '']])).toEqual([])
     expect(marks([[`gh pr merge ${PR} --squash`, '']])).toEqual([{ kind: 'merged', pullRequest: PR, confirmed: true }])
