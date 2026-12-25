@@ -195,9 +195,21 @@ pub fn run_program(
     input: &[u8],
     timeout: Duration,
 ) -> Result<Finished, String> {
+    run_program_with_env(program, args, &[], input, timeout)
+}
+
+/// `run_program` with `env` added to what the app's own environment holds.
+pub fn run_program_with_env(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    input: &[u8],
+    timeout: Duration,
+) -> Result<Finished, String> {
     let mut child = quiet(
         Command::new(program)
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
