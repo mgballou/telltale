@@ -238,7 +238,6 @@ export default defineCheck({
       await hold(1000)
       await press(screenDelivery.getByRole('button', { name: 'Record it', exact: true }))
       await reads('shipped')
-      await say('Now it reads Shipped.')
       assert.equal(await screenDelivery.getByTestId('delivery-broken').count(), 0, 'A handoff is still marked')
       assert.equal(await screenDelivery.getByTestId('delivery-step').count(), 4)
       const inView = await screenDelivery.getByTestId('delivery-answer').evaluate((el) => {
@@ -246,8 +245,10 @@ export default defineCheck({
         return box.top >= (el.closest('main')?.getBoundingClientRect().top ?? 0) && box.bottom <= innerHeight
       })
       ctx.info('the new answer is on screen after recording', inView ? 'yes' : 'no')
-      await hold(600)
       if (film) await screenDelivery.getByTestId('delivery-answer').evaluate((el) => { el.closest('main')?.scrollTo({ top: 0, behavior: 'smooth' }) })
+      await hold(500)
+      // Only now is the new heading on screen.
+      await say('Now it reads Shipped.')
       await park()
       await hold(500)
       await ctx.screenshot('delivery-shipped')
