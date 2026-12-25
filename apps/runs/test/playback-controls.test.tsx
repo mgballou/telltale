@@ -134,7 +134,7 @@ describe('the long run’s controls', () => {
     expect(screen.getAllByTestId('turn-tick')[2]?.style.left).toBe(`${String(uOf(AXIS, at(41)) * 100)}%`)
     expect(screen.getAllByTestId('turn-tick')[2]?.getAttribute('title')).toBe('made-up ask 2')
     expect(screen.getByText('your turns')).toBeTruthy()
-    expect(within(screen.getByRole('list', { name: 'River legend' })).getAllByRole('listitem')).toHaveLength(6)
+    expect(within(screen.getByRole('list', { name: 'River legend' })).getAllByRole('listitem')).toHaveLength(7)
     expect(screen.getByTestId('minimap')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Play' })).toBeTruthy()
   })

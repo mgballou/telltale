@@ -12,6 +12,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { userEvent } from '@testing-library/user-event'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
 
+import { APP_NAME } from '../src/app-name'
 import {
   formatBytes,
   formatLastScan,
@@ -22,7 +23,6 @@ import {
 } from '../src/components/SourcesTable'
 import type { ReaderClient, ReaderEvent, Reply, ReplyMeta, RescanRequest, ScanId, ScanStatus, SourcesView } from '../src/reader/api'
 import { sourceOfFolder } from '../src/reader/sources'
-import { APP_NAME } from '../src/app-name'
 import { errorText, SOURCES_FOOTER, SourcesScreen } from '../src/routes/sources'
 
 const APP = resolve(import.meta.dirname, '..')
@@ -245,6 +245,14 @@ async function mount(sources: readonly Source[], pick: string | null = null): Pr
   await flush()
   return s
 }
+
+describe('the app\u2019s name on Sources', () => {
+  it('is the current one in the intro and in the unreadable-folder message', async () => {
+    await mount([])
+    expect(screen.getByRole('heading', { level: 1 }).parentElement?.textContent).toContain(`${APP_NAME} reads session logs`)
+    expect(errorText({ kind: 'source-unreadable', path: 'D:\\logs', reason: 'denied' } as never, [])).toBe(`${APP_NAME} cannot read D:\\logs (denied).`)
+  })
+})
 
 describe('the Sources screen', () => {
   it('lists one row per folder, two rows sharing a label, with files and size right-aligned', async () => {
@@ -770,13 +778,5 @@ describe('the storage panel when a preview goes stale', () => {
     await act(async () => { for (const answer of late) answer(); await Promise.resolve() })
     await flush()
     expect(screen.queryByTestId('storage-preview')).toBeNull()
-  })
-})
-
-describe('the app\u2019s name on Sources', () => {
-  it('is the current one in the intro and in the unreadable-folder message', async () => {
-    await mount([])
-    expect(screen.getByRole('heading', { level: 1 }).parentElement?.textContent).toContain(`${APP_NAME} reads session logs`)
-    expect(errorText({ kind: 'source-unreadable', path: 'D:\\logs', reason: 'denied' } as never, [])).toBe(`${APP_NAME} cannot read D:\\logs (denied).`)
   })
 })
