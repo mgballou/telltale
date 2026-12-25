@@ -485,6 +485,7 @@ describe('the Sources screen', () => {
     await userEvent.click(within(rowOf(DANA_CODEX)).getByRole('button', { name: `Remove ${DANA_CODEX.rootPath}` }))
     let dialog = screen.getByRole('dialog')
     expect(within(dialog).getByTestId('remove-source-dialog').textContent).toContain(DANA_CODEX.rootPath)
+    expect(within(dialog).getByTestId('remove-source-dialog').textContent).toContain('Telltale forgets the ')
     await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(s.calls).toHaveLength(1)

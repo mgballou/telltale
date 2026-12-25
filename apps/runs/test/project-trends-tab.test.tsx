@@ -10,6 +10,7 @@ import { duration, modelFamilyOf } from 'agent-logs'
 import type { ScanIndexEntry } from 'agent-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { assertNoPlanText } from '../../../scripts/app-check-m2/plan-text.ts'
 import { App } from '../src/App'
 import type { GalaxyFieldState } from '../src/galaxy/galaxy-scene'
 import { DOTS_MAX, dotColors, unitsPerDot } from '../src/project/dot-chart'
@@ -158,6 +159,7 @@ const METRICS = ['runs', 'tokens', 'activeHours'] as const
 const box = (metric: (typeof METRICS)[number]): HTMLElement => within(screen.getByTestId(`trend-${metric}`)).getByTestId('dot-chart')
 const drawn = (metric: (typeof METRICS)[number]): DotChartState => JSON.parse(box(metric).dataset['state'] ?? '{}') as DotChartState
 const field = (): GalaxyFieldState => JSON.parse(screen.getByTestId('galaxy-field').dataset['state'] ?? '{}') as GalaxyFieldState
+const HINT = 'Hover a day, click to keep it, or use ←/→'
 const readout = (): string => screen.getByTestId('trend-readout').textContent
 const headings = (): string[] => METRICS.map((m) => within(screen.getByTestId(`trend-${m}`)).getByRole('heading').textContent)
 
@@ -270,7 +272,7 @@ it('moves one crosshair over all three charts, reads the day and rings its runs 
     entry(at(2)),
   ])
   await openTrends(opened)
-  expect(readout()).toBe('Hover a day or use ←/→')
+  expect(readout()).toBe(HINT)
   hover('tokens', 22)
   expect(readout()).toBe('Nov 14 · 2 runs · 13.0M tok · 2h 24m active · Est. $38.00')
   await waitFor(() => {
@@ -297,7 +299,7 @@ it('moves one crosshair over all three charts, reads the day and rings its runs 
   for (const { r } of whiteRings()) expect(r).toBeGreaterThan(3)
   expect(field()).toMatchObject({ searchActive: false, dots: 3 })
   fireEvent.pointerLeave(box('tokens'))
-  expect(readout()).toBe('Hover a day or use ←/→')
+  expect(readout()).toBe(HINT)
   await waitFor(() => {
     expect(METRICS.map((m) => drawn(m).crosshairX)).toEqual([null, null, null])
     expect(field().matchedRings).toBe(0)
@@ -333,7 +335,7 @@ it('steps day by day with the arrow keys, says each day in a live region, and le
   act(() => {
     box('tokens').blur()
   })
-  expect(live.textContent).toBe('Hover a day or use ←/→')
+  expect(live.textContent).toBe(HINT)
 })
 
 it('keeps a clicked day while the pointer crosses the charts to the galaxy, until another pick or blur', async () => {
@@ -362,7 +364,7 @@ it('keeps a clicked day while the pointer crosses the charts to the galaxy, unti
   act(() => {
     box('activeHours').blur()
   })
-  expect(readout()).toBe('Hover a day or use ←/→')
+  expect(readout()).toBe(HINT)
   hover('runs', 28)
   expect(readout()).toMatch(/^Nov 20 · /)
 })
@@ -378,7 +380,7 @@ it('follows the pointer over a focused chart until a day is picked', async () =>
   hover('runs', 27)
   expect(readout()).toBe('Nov 19 · 0 runs')
   fireEvent.pointerLeave(box('runs'))
-  expect(readout()).toBe('Hover a day or use ←/→')
+  expect(readout()).toBe(HINT)
 })
 
 it('keeps a clicked day over a refresh, and follows the pointer again once the day is off the charts', async () => {
@@ -396,7 +398,7 @@ it('keeps a clicked day over a refresh, and follows the pointer again once the d
   await waitFor(() => {
     expect(drawn('runs').columns.at(-1)?.start).toBe(Date.parse('2026-11-22T00:00:00Z'))
   })
-  expect(readout()).toBe('Hover a day or use ←/→')
+  expect(readout()).toBe(HINT)
   hover('runs', 27)
   expect(readout()).toMatch(/^Nov 20 · 1 run · /)
 })
@@ -460,6 +462,43 @@ it('says so when the period is empty, and when the reader fails, then recovers',
   })
 })
 
+it.each(['clicked', 'arrowed to', 'hovered'] as const)('lets go of a day %s before the reader failed', async (how) => {
+  const opened = open([entry(at(1))])
+  await openTrends(opened)
+  if (how === 'clicked') await clickDay(opened, 'runs', 28)
+  if (how === 'hovered') hover('runs', 28)
+  if (how === 'arrowed to') {
+    box('runs').focus()
+    await opened.user.keyboard('{ArrowLeft}{ArrowLeft}')
+  }
+  expect(readout()).toMatch(/^Nov 20 · 1 run · /)
+  opened.failing.now = true
+  act(opened.indexChanged)
+  await screen.findByRole('alert')
+  opened.failing.now = false
+  act(opened.indexChanged)
+  await waitFor(() => {
+    expect(drawn('runs').columns[28]?.value).toBe(1)
+  })
+  expect(METRICS.map(box)).not.toContain(document.activeElement)
+  expect(readout()).toBe(HINT)
+  await waitFor(() => {
+    expect(field().matchedRings).toBe(0)
+    expect(METRICS.map((m) => drawn(m).crosshairX)).toEqual([null, null, null])
+  })
+  // The charts still work: a new click is kept.
+  await clickDay(opened, 'runs', 28)
+  hover('runs', 3)
+  expect(readout()).toMatch(/^Nov 20 · 1 run · /)
+})
+
+it('names the week in the hint', async () => {
+  const opened = open([entry(at(1))])
+  await openTrends(opened)
+  await opened.user.click(screen.getByRole('tab', { name: 'per week' }))
+  expect(readout()).toBe('Hover a week, click to keep it, or use ←/→')
+})
+
 it('takes the rings off when the tab closes', async () => {
   const opened = open([entry(at(1))])
   await openTrends(opened)
@@ -470,6 +509,44 @@ it('takes the rings off when the tab closes', async () => {
   await opened.user.click(screen.getByRole('tab', { name: 'Totals & runs' }))
   await waitFor(() => {
     expect(field().matchedRings).toBe(0)
+  })
+})
+
+describe('the app check for plan text', () => {
+  const drawer = (): HTMLElement => screen.getByLabelText('Project details')
+  /** The check on this drawer: Playwright's `evaluate` hands the function the element. */
+  const check = () => assertNoPlanText({ evaluate: (read) => Promise.resolve(read(drawer())) })
+  const planned = () => open([entry(at(1), { title: 'Plan the cutover', sourceLabel: 'plan-box', primaryModel: 'made-up-plan-model' })])
+
+  it('allows the word in a source, a model or a run title', async () => {
+    const opened = planned()
+    const segment = await screen.findByText('made-up-plan-model 1')
+    // jsdom has no layout, so the virtual table draws no row of its own.
+    const row = drawer().querySelector('tbody')?.insertRow()
+    if (row !== undefined) row.insertCell().textContent = 'Plan the cutover'
+    expect(drawer().contains(segment)).toBe(true)
+    expect(drawer().textContent).toContain('Plan the cutover')
+    await check()
+    await openTrends(opened)
+    await screen.findByText('made-up-plan-model')
+    await check()
+    screen.getByRole('combobox', { name: 'Split by' }).focus()
+    await opened.user.keyboard('{Enter}{ArrowDown}{Enter}')
+    await screen.findByText('plan-box')
+    await check()
+    // It reads a copy, so the drawer on show keeps its labels.
+    screen.getByText('plan-box')
+  })
+
+  it.each(['plan 40%', 'Window %'])('still rejects %s in the app’s own text', async (text) => {
+    await openTrends(planned())
+    for (const place of [screen.getByTestId('trend-readout'), within(screen.getByTestId('trend-runs')).getByRole('heading'), drawer()]) {
+      const extra = place.appendChild(document.createElement('span'))
+      extra.textContent = text
+      await expect(check()).rejects.toThrow('plan')
+      extra.remove()
+    }
+    await check()
   })
 })
 

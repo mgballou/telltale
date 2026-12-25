@@ -95,6 +95,29 @@ function drawCaption(text: string): void {
   caption.textContent = text
 }
 
+export interface ShownFigure {
+  readonly label: string
+  readonly value: string
+}
+
+/** What the totals panel must read when no log in the goal holds usage and nothing has shipped. */
+const NOTHING_MEASURED: readonly ShownFigure[] = [
+  { label: 'Est. $', value: 'Unknown' },
+  { label: 'Tokens', value: 'Unknown' },
+  { label: 'Est. $ for each delivery', value: 'Undefined' },
+]
+
+/**
+ * Fails unless each figure nobody measured says so. It names the figures, since a zero elsewhere
+ * in the panel can be true: no retries, no time waited.
+ */
+export function assertNothingMeasured(shown: readonly ShownFigure[]): void {
+  for (const { label, value } of NOTHING_MEASURED) {
+    const got = shown.find((figure) => figure.label === label)?.value ?? 'nothing'
+    assert.equal(got, value, `A figure nobody measured: "${label}" reads ${got}, expected ${value}`)
+  }
+}
+
 export default defineCheck({
   description: 'Ask "Did it ship?" from the start screen over made-up logs and check all three answers',
   flags: ['--film'],
@@ -265,6 +288,8 @@ export default defineCheck({
       await say('A merge is not a use, so: Unknown.')
       const text = await screenDelivery.textContent() ?? ''
       assert.doesNotMatch(text, /\$0|(^|\D)0 tok/, 'A figure nobody measured reads as zero')
+      assertNothingMeasured(await screenDelivery.getByTestId('delivery-figure').evaluateAll((figures) =>
+        figures.map((el) => ({ label: el.getAttribute('data-label') ?? '', value: el.querySelector('dd')?.textContent ?? '' }))))
       await park()
       await ctx.screenshot('delivery-unknown')
       await hold(LAST_HOLD_MS)

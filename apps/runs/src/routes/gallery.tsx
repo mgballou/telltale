@@ -14,6 +14,7 @@ import { KeyHint } from '@/components/primitives/key-hint'
 import { Modal, ModalErrorBanner } from '@/components/primitives/modal'
 import { Tabs, type TabItem } from '@/components/primitives/tabs'
 
+import { APP_NAME } from '../app-name'
 import { PickerGallery } from '../compare/compare-picker'
 import { CheckboxGallery, RailGallery } from './gallery-rail'
 import { TableGallery } from './gallery-table'
@@ -289,7 +290,7 @@ function ModalGallery() {
       <Modal
         open={addOpen}
         title="Add a folder"
-        description="Runs reads session logs where they live. Nothing is copied unless you turn on storage."
+        description={`${APP_NAME} reads session logs where they live. Nothing is copied unless you turn on storage.`}
         width="md"
         onOpenChange={setAddOpen}
         footer={
@@ -321,7 +322,7 @@ function ModalGallery() {
       <Modal
         open={removeOpen}
         title="Remove ci-vm-02?"
-        description="Runs stops reading /mnt/ci-vm-02/.claude/projects. The logs stay where they are."
+        description={`${APP_NAME} stops reading /mnt/ci-vm-02/.claude/projects. The logs stay where they are.`}
         width="sm"
         closeOnBackdrop={false}
         onOpenChange={setRemoveOpen}
