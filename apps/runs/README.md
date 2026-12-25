@@ -41,7 +41,8 @@ the Windows disk, and the command prints its path and size:
 It installs for one user, so Windows asks for no admin rights. If the PC lacks WebView2, the
 setup file downloads it. `/S` installs without windows, and `/S /D=<folder>` picks the folder;
 `/D` comes last and takes no quotes. `uninstall.exe /S` in that folder removes the program and
-its shortcuts, and keeps your data.
+its shortcuts, and keeps your data. One registry key that records the install folder,
+`HKCU\Software\runs\Telltale`, stays behind.
 
 **The setup file is not signed, so Windows warns** before it runs a downloaded copy:
 "Windows protected your PC". Choose **More info**, then **Run anyway**.
