@@ -1,11 +1,13 @@
 import { instant, projectId } from 'agent-logs'
 import type { Project } from 'agent-logs'
 import { useEffect, useMemo, useState } from 'react'
+import type { RefObject } from 'react'
 
 import { GalaxyField } from '../galaxy/galaxy-field'
 import type { ViewMeta } from '../galaxy/galaxy-scene'
 import { useRunTooltip } from '../galaxy/run-tooltip'
 import { Drawer } from '../project/drawer'
+import type { RunsTablePlace } from '../project/runs-table'
 import type { ProjectView, ProjectViewRequest, ReaderClient, TimeRangeKey } from '../reader/api'
 import type { Navigate } from './index'
 
@@ -15,6 +17,8 @@ interface ProjectProps {
   readonly range: TimeRangeKey
   readonly navigate: Navigate
   readonly onProject: (project: Project | null) => void
+  /** The runs table's sort and scroll, which outlive this screen while a run is open. */
+  readonly runsPlace: RefObject<RunsTablePlace | null>
 }
 
 interface Shown {
@@ -24,11 +28,15 @@ interface Shown {
   readonly meta: ViewMeta
 }
 
-export function ProjectScreen({ client, id, range, navigate, onProject }: ProjectProps) {
+export function ProjectScreen({ client, id, range, navigate, onProject, runsPlace }: ProjectProps) {
   const [shown, setShown] = useState<Shown | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [bucketRuns, setBucketRuns] = useState<ReadonlySet<string> | null>(null)
+  const [hoveredRunId, setHoveredRunId] = useState<string | null>(null)
   const { onHoverRun, tooltip } = useRunTooltip()
+  const openRun = (runId: string): void => {
+    navigate({ screen: 'record', runId, returnProjectId: id })
+  }
 
   useEffect(() => {
     if (client === null) {
@@ -100,9 +108,10 @@ export function ProjectScreen({ client, id, range, navigate, onProject }: Projec
               fitKey={range}
               ariaLabel={`${view?.project.name ?? 'Project'} · ${String(view?.totals.runCount ?? 0)} runs · Ctrl+K to search`}
               matched={bucketRuns}
+              hoveredRunId={hoveredRunId}
               onHoverRun={onHoverRun}
               onClickRun={(row) => {
-                navigate({ screen: 'record', runId: row.runId, returnProjectId: id })
+                openRun(row.runId)
               }}
             >
               {view === null || view.totals.runCount === 0 ? (
@@ -112,7 +121,11 @@ export function ProjectScreen({ client, id, range, navigate, onProject }: Projec
               ) : null}
             </GalaxyField>
           </div>
-          <Drawer view={view} trends={{ client, scope: current?.request ?? null, onBucketRuns: setBucketRuns }} />
+          <Drawer
+            view={view}
+            runs={{ place: runsPlace, onHoverRun: setHoveredRunId, onOpenRun: openRun }}
+            trends={{ client, scope: current?.request ?? null, onBucketRuns: setBucketRuns }}
+          />
           {tooltip}
         </>
       )}

@@ -131,7 +131,7 @@ const hover = (metric: (typeof METRICS)[number], i: number): void => {
 
 it('asks for trends only when the tab opens, a control changes or the index does', async () => {
   const opened = open([entry(at(1))])
-  await screen.findByText('$1.00')
+  await screen.findByLabelText('EST.: $1.00')
   act(opened.indexChanged)
   expect(opened.asks).toEqual([])
   await openTrends(opened)
@@ -177,7 +177,7 @@ it.each([
   vi.setSystemTime(new Date(before))
   const opened = open([entry(Date.parse(run))])
   if (range !== '30d') await opened.user.click(screen.getByText(range))
-  await screen.findByText('$1.00')
+  await screen.findByLabelText('EST.: $1.00')
   vi.setSystemTime(new Date(after))
   await openTrends(opened, buckets)
   expect(field().dots).toBe(1)
