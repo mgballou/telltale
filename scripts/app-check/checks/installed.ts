@@ -1,15 +1,16 @@
 // `installed`: an installed app, with no developer tools on its PATH, reads made-up log folders
 // and asks nothing of the network.
 //
-//   node scripts/app-check.mjs installed --exe <installed runs.exe> --bare-path
+//   node scripts/app-check.mjs installed --exe <installed runs.exe> --bare-path --timeout 40
 //
 // Before launch it copies the fixture logs into the scratch profile and saves a source list that
 // names only those folders, so the app looks for no other logs on this PC. The webview writes a
-// net log from its start. The check also watches the TCP connections of the app's processes.
+// net log from its start. The check also watches the TCP connections of the app's processes for
+// 90 s, long enough for the webview's delayed tasks to run.
 
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 import { openSources, readScreen, sleep } from '../../app-check-m1/sources.ts'
 import { SOURCES_CONFIG } from '../../app-check-m1/scan.ts'
@@ -22,13 +23,15 @@ const FOLDERS = [
   { runner: 'claude_code', fixture: 'claude', path: join('.claude', 'projects') },
   { runner: 'codex', fixture: 'codex', path: join('.codex', 'sessions') },
 ] as const
+/** The webview's own updater first runs a minute after it starts. */
+const WATCH_SECONDS = 90
 const netLog = (profile: string): string => join(profile, 'netlog.json')
 
-/** TCP connections leaving the PC, held by the app or a process it started, sampled for about 15 s. */
+/** TCP connections leaving the PC, held by the app or a process it started, sampled over the watch. */
 function outsideConnections(pid: number): string[] {
   const script = `
 $seen = @{}
-$end = (Get-Date).AddSeconds(15)
+$end = (Get-Date).AddSeconds(${String(WATCH_SECONDS)})
 while ((Get-Date) -lt $end) {
   $all = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId
   $ids = @(${String(pid)})
@@ -46,6 +49,12 @@ $seen.Keys`
   return lines.slice(1)
 }
 
+/** The program file of a running process. */
+function programPath(pid: number): string {
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${String(pid)}).Path`], { encoding: 'utf8' })
+  return result.stdout.trim()
+}
+
 export default defineCheck({
   description: 'An installed app reads made-up log folders and makes no network request (use with --exe and --bare-path).',
   prepare(profile) {
@@ -61,6 +70,15 @@ export default defineCheck({
   browserArgs: (profile) => [`--log-net-log=${netLog(profile)}`],
   async run(ctx) {
     const { page, timeoutSeconds } = ctx
+    await ctx.step('the app is an installed one, on a bare PATH', () => {
+      if (!ctx.barePath) return Promise.reject(new Error('Run with --bare-path: a developer PATH could be holding the app up'))
+      const exe = programPath(ctx.pid)
+      if (!existsSync(join(dirname(exe), 'uninstall.exe'))) {
+        return Promise.reject(new Error(`Run with --exe <installed runs.exe>: "${exe}" has no uninstaller beside it`))
+      }
+      ctx.info('program', exe)
+      return Promise.resolve()
+    })
     await ctx.step('the Index draws the made-up runs', async () => {
       // The first page can still be loading; a read then lands in a context that goes away.
       await page.waitForLoadState('load')
@@ -94,8 +112,11 @@ export default defineCheck({
       return Promise.resolve()
     })
     await ctx.step('no page or webview request leaves the PC', async () => {
-      await sleep(2000)
       const loaded: unknown = await page.evaluate("performance.getEntriesByType('resource').map((entry) => entry.name)")
+      // The webview writes its log in batches; a reload pushes the events of the watch to disk.
+      await page.reload()
+      await page.getByTestId('app-name').waitFor()
+      await sleep(3000)
       const fromPage = Array.isArray(loaded) ? loaded.filter((name): name is string => typeof name === 'string' && isOutside(name)) : []
       const log = readFileSync(netLog(ctx.profile), 'utf8')
       if (!log.includes('"events"')) throw new Error('The webview wrote no net log')

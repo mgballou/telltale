@@ -10,6 +10,8 @@ export interface CheckContext {
   readonly profile: string
   /** Windows path of the check's output folder, outside the repo: screenshots and anything the check writes. */
   readonly outDir: string
+  /** Whether the app got Windows system folders as its whole PATH (`--bare-path`). */
+  readonly barePath: boolean
   /** Process id of runs.exe. */
   readonly pid: number
   /** Seconds a wait may take before the step fails. */

@@ -9,6 +9,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { UsageError, parseArgs } from '../args.ts'
 import { isFrameManifest, parseEvent } from '../events.ts'
 import { listChecks } from '../host.ts'
+import installed from '../checks/installed.ts'
+import type { CheckContext } from '../check-api.ts'
 import { launchEnv } from '../launch-env.ts'
 import { outsideRequests } from '../netlog.ts'
 import { isInside, isWindowsPath, toWindowsPath, toWslPath } from '../paths.ts'
@@ -82,6 +84,24 @@ describe('an installed app', () => {
       '{"params":{"url":"https://exa',
     ].join('\n')
     expect(outsideRequests(log)).toEqual(['https://example.com/a?b=1', 'wss://example.org/s'])
+  })
+})
+
+describe('the installed check', () => {
+  it('names a host the webview looked up, not only addresses it asked for', () => {
+    const log = [
+      '{"constants":{},"events": [',
+      '{"params":{"host":"http://tauri.localhost"},"type":4},',
+      '{"params":{"host":"wpad:80"},"type":4},',
+      '{"params":{"host":"https://example.com:443"},"type":4},',
+      '{"params":{"host":"wpad:80"},"type":4},',
+    ].join('\n')
+    expect(outsideRequests(log)).toEqual(['lookup of wpad', 'lookup of example.com'])
+  })
+
+  it('refuses to pass an app launched with the PATH of a developer', async () => {
+    const context = { barePath: false, step: <T>(_name: string, fn: () => Promise<T>): Promise<T> => fn() }
+    await expect(installed.run(context as unknown as CheckContext)).rejects.toThrow('--bare-path')
   })
 })
 

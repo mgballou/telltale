@@ -12,12 +12,17 @@ export function isOutside(address: string): boolean {
   }
 }
 
-/** Every outside address the log names, once each. Reads text, so a log cut short still counts. */
+/** Every outside address the log asks for, and every outside name it looks up, once each. Reads text, so a log cut short still counts. */
 export function outsideRequests(log: string): string[] {
   const found = new Set<string>()
-  for (const match of log.matchAll(/"(?:url|original_url)":"((?:[^"\\]|\\.)*)"/g)) {
-    const address = match[1] ?? ''
-    if (isOutside(address)) found.add(address)
+  for (const [, key, value = ''] of log.matchAll(/"(url|original_url|host)":"((?:[^"\\]|\\.)*)"/g)) {
+    if (key !== 'host') {
+      if (isOutside(value)) found.add(value)
+      continue
+    }
+    // A name lookup leaves the PC even when no request follows, as proxy discovery (`wpad`) does.
+    const address = value.includes('://') ? value : `http://${value}`
+    if (isOutside(address)) found.add(`lookup of ${new URL(address).hostname}`)
   }
   return [...found]
 }

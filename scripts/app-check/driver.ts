@@ -275,6 +275,7 @@ async function main(): Promise<number> {
       page: livePage,
       profile: job.profile,
       outDir: job.outDir,
+      barePath: job.barePath === true,
       pid,
       timeoutSeconds: job.timeoutSeconds,
       args,
