@@ -24,6 +24,35 @@ The Windows helper in `scripts/win.py` runs Vite in WSL and Windows Cargo on a W
 filesystem. It serializes Windows builds and app checks with the shared build lock. Do not
 wrap it in another `flock` on the same lock.
 
+## Build the installer
+
+```sh
+pnpm --filter runs build:installer
+```
+
+This needs the same tools as the build above, plus Node.js 26 for Windows. The first run
+installs the pinned Tauri CLI for Windows, and Tauri downloads NSIS. The setup file lands on
+the Windows disk, and the command prints its path and size:
+
+```text
+%LOCALAPPDATA%\run-explorer-build\target\release\bundle\nsis\Telltale_<version>_x64-setup.exe
+```
+
+It installs for one user, so Windows asks for no admin rights. If the PC lacks WebView2, the
+setup file downloads it. `/S` installs without windows, and `/S /D=<folder>` picks the folder;
+`/D` comes last and takes no quotes. `uninstall.exe /S` in that folder removes the program and
+its shortcuts, and keeps your data.
+
+**The setup file is not signed, so Windows warns** before it runs a downloaded copy:
+"Windows protected your PC". Choose **More info**, then **Run anyway**.
+
+The `Installer` workflow (`.github/workflows/installer.yml`) builds the same file on GitHub
+and keeps it as a build result. Someone starts it by hand; it publishes no release.
+
+The app's webview starts with background networking off and no proxy
+(`additionalBrowserArgs` in `tauri.conf.json`), so it asks the network for nothing. A later
+feature that calls a server from the webview would skip the PC's proxy until that changes.
+
 ## Look at the delivery screen
 
 `Did it ship?` on a run opens the delivery screen. To see its three answers over made-up logs
