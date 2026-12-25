@@ -3,7 +3,7 @@
 // keeps its root, runner, label, the host it lives on and when its last scan
 // finished. Everything here is pure: the reader service reads and writes the bytes.
 
-import { absPath, isAbsolutePath } from 'agent-logs'
+import { absPath, isAbsolutePath, sourceId } from 'agent-logs'
 import type { AbsPath, Source, SourceId } from 'agent-logs'
 
 import type { ApiError } from '../api'
@@ -32,9 +32,16 @@ export interface SourceEntry {
 export interface SourcesConfig {
   readonly format: typeof SOURCES_CONFIG_FORMAT
   readonly sources: readonly SourceEntry[]
+  /** Removed sources whose stored copies still need deletion. */
+  readonly pendingSourceDeletions?: readonly SourceId[]
+  /** Ignore native registrations of removed sources until they are explicitly added again. */
+  readonly removedSources?: readonly SourceId[]
+  /** Persisted choices only; estimates and byte totals are recomputed from the index and store. */
+  readonly storagePolicy?: { readonly keepCopy: boolean; readonly excludePatterns: readonly string[]; readonly purgeStoredCopy?: boolean }
 }
 
-export const EMPTY_CONFIG: SourcesConfig = { format: SOURCES_CONFIG_FORMAT, sources: [] }
+export const DEFAULT_STORAGE_POLICY: NonNullable<SourcesConfig['storagePolicy']> = { keepCopy: false, excludePatterns: [] }
+export const EMPTY_CONFIG: SourcesConfig = { format: SOURCES_CONFIG_FORMAT, sources: [], storagePolicy: DEFAULT_STORAGE_POLICY }
 
 /** What the bytes held: no file yet, a config, or something that is not one. */
 export type ConfigRead =
@@ -46,6 +53,8 @@ const RUNNERS: readonly SourceRunner[] = ['claude_code', 'codex', 'agy', 'mixed'
 
 type Loose = Readonly<Record<string, unknown>>
 const isObject = (v: unknown): v is Loose => typeof v === 'object' && v !== null && !Array.isArray(v)
+const isPatterns = (v: unknown): v is readonly string[] =>
+  Array.isArray(v) && v.every((pattern) => typeof pattern === 'string' && pattern.length > 0 && pattern.trim() === pattern)
 
 function hostOf(v: unknown): SourceHost | null {
   if (!isObject(v)) return null
@@ -75,6 +84,11 @@ function entryOf(v: unknown): SourceEntry | null {
   }
 }
 
+function savedSourceIds(value: unknown): readonly SourceId[] {
+  if (!Array.isArray(value)) return []
+  return [...new Set(value.filter((id): id is string => typeof id === 'string' && /^src-[0-9a-f]{16}$/u.test(id)).map(sourceId))]
+}
+
 /** Reads the saved config. An entry that fails its check, or repeats a root, is dropped and counted. */
 export function readSourcesConfig(bytes: Uint8Array): ConfigRead {
   if (bytes.length === 0) return { state: 'none' }
@@ -93,7 +107,27 @@ export function readSourcesConfig(bytes: Uint8Array): ConfigRead {
     const entry = entryOf(item)
     if (entry !== null && sources.every((s) => s.id !== entry.id)) sources.push(entry)
   }
-  return { state: 'loaded', config: { format: SOURCES_CONFIG_FORMAT, sources }, dropped: raw.length - sources.length }
+  const savedPolicy = parsed['storagePolicy']
+  const storagePolicy =
+    isObject(savedPolicy) &&
+    typeof savedPolicy['keepCopy'] === 'boolean' &&
+    isPatterns(savedPolicy['excludePatterns'])
+      ? { keepCopy: savedPolicy['keepCopy'], excludePatterns: savedPolicy['excludePatterns'], ...(savedPolicy['purgeStoredCopy'] === true ? { purgeStoredCopy: true } : {}) }
+      : DEFAULT_STORAGE_POLICY
+  const pendingSourceDeletions = savedSourceIds(parsed['pendingSourceDeletions'])
+  // Earlier builds only recorded removals of WSL sources.
+  const removedSources = [...new Set([
+    ...savedSourceIds(parsed['removedSources']),
+    ...savedSourceIds(parsed['removedWslSources']),
+  ])]
+  const config: SourcesConfig = {
+    format: SOURCES_CONFIG_FORMAT,
+    sources,
+    storagePolicy,
+    ...(pendingSourceDeletions.length > 0 ? { pendingSourceDeletions } : {}),
+    ...(removedSources.length > 0 ? { removedSources } : {}),
+  }
+  return { state: 'loaded', config, dropped: raw.length - sources.length }
 }
 
 export const encodeSourcesConfig = (config: SourcesConfig): Uint8Array =>

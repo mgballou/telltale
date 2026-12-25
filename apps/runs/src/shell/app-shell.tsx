@@ -10,6 +10,7 @@ import type { ReaderClient } from '../reader/api'
 import { TopBar } from './top-bar'
 import type { TimeRangeKey } from './top-bar'
 import { useSourcesSummary } from './use-sources-summary'
+import type { SourcesSummary } from './use-sources-summary'
 
 /** macOS draws its traffic lights over a framed window's top-left corner; Windows draws its own title bar. */
 const MAC_WINDOW_INSET = 72
@@ -23,9 +24,15 @@ export interface AppShellProps {
   readonly route: Route
   readonly navigate: Navigate
   readonly client: ReaderClient | null
+  /** What the reader says of the sources. The App owns it, since Project and Compare count them; left out, the shell asks. */
+  readonly sources?: SourcesSummary
   /** The range in force. The App owns it, since the Index reads it; left out, the shell keeps its own. */
   readonly range?: TimeRangeKey
   readonly onRangeChange?: (range: TimeRangeKey) => void
+  /** Escape returns to this project when a dot opened the current record. */
+  readonly recordProjectId?: string | null
+  readonly projectName?: string | undefined
+  readonly compareProject?: string | undefined
   /** The Record screen's project and title for the breadcrumb; null until its call answers. */
   readonly recordNames?: RecordNames | null
   /** The top bar's search trigger. */
@@ -35,36 +42,43 @@ export interface AppShellProps {
 
 const NOTHING = (): void => undefined
 
-export function AppShell({ appName, route, navigate, client, range: rangeProp, onRangeChange, recordNames = null, onOpenSearch = NOTHING, children }: AppShellProps) {
+export function AppShell({ appName, route, navigate, client, sources: sourcesProp, range: rangeProp, onRangeChange, recordProjectId = null, projectName, compareProject, recordNames = null, onOpenSearch = NOTHING, children }: AppShellProps) {
   // ui.range feeds getIndexView and getProjectView.
   const [ownRange, setOwnRange] = useState<TimeRangeKey>('30d')
   const range = rangeProp ?? ownRange
   const setRange = onRangeChange ?? setOwnRange
-  const sources = useSourcesSummary(client)
+  const ownSources = useSourcesSummary(sourcesProp === undefined ? client : null)
+  const sources = sourcesProp ?? ownSources
   const onProject = route.screen === 'project'
 
-  // Esc returns from Project to Index. A field or an open dialog keeps its own Esc.
+  const backProject = route.screen === 'record' ? recordProjectId : null
+  const backDelivery = route.screen === 'record' ? route.returnDeliveryId ?? null : null
+  const backRun = route.screen === 'delivery' ? route.runId : null
+
+  // Esc returns from a dot to Project, then to Index; and from a run to the delivery that opened it, then to its run. A field or an open dialog keeps its own Esc.
   useEffect(() => {
-    if (!onProject) return
+    if (!onProject && backProject === null && backDelivery === null && backRun === null) return
     const onKey = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.defaultPrevented) return
+      if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"]') !== null) return
       const target = event.target
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, [role="dialog"]') !== null)) {
         return
       }
-      navigate({ screen: 'index' })
+      if (backDelivery !== null) navigate({ screen: 'delivery', runId: backDelivery })
+      else if (backRun !== null) navigate({ screen: 'record', runId: backRun })
+      else navigate(backProject === null ? { screen: 'index' } : { screen: 'project', projectId: backProject })
     }
     window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('keydown', onKey)
     }
-  }, [onProject, navigate])
+  }, [onProject, backProject, backDelivery, backRun, navigate])
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-rx-bar text-rx-fg" data-testid="app-shell" data-screen={route.screen}>
       <TopBar
         appName={appName}
-        breadcrumbs={breadcrumbsFor(route, navigate, recordNames)}
+        breadcrumbs={breadcrumbsFor(route, navigate, recordNames, projectName, compareProject)}
         showEscProjectButton={onProject}
         range={range}
         rangeTabsActive={rangeTabsActive(route)}

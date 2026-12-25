@@ -1,6 +1,6 @@
 # Primitives
 
-`Button`, `Badge`, `Chip`, `KeyHint`, `Tabs`, `Input`, `Modal`, `Checkbox`, `ColorLegend` and `Tooltip` (the run card over the field, the step card over the river): the app's shared controls.
+`Button`, `Badge`, `Chip`, `KeyHint`, `Tabs`, `Select`, `Input`, `Modal`, `Checkbox`, `ColorLegend` and `Tooltip` (the run card over the field, the step card over the river): the app's shared controls.
 
 ## The gallery check
 
@@ -24,6 +24,7 @@ The three faults it caught:
 | `Badge` | `shadcn add badge` | Inline status text. The props have no switch for a framed form. |
 | `KeyHint` | Bespoke | `inline` is a `<kbd>`. A clickable one is a framed button named by `label`. `hud` and `snapBadge` are `aria-hidden`. |
 | `Tabs` | `shadcn add tabs` (Radix) | A switcher with no panels. Selection follows focus. Arrow keys, Home and End, and disabled tabs are skipped. |
+| `Select` | shadcn's Select shape (Radix) | A 24px trigger with a muted prefix, and a flat popup list. Not in the gallery yet. |
 | `Input` | `shadcn add input` | `onChange` hands back the string. |
 | `Modal` | `shadcn add dialog` (Radix) | Focus trap, Esc, and focus back to the opener. Centered by layout, not `translate`, so its hairlines stay crisp. |
 | `Checkbox` | `shadcn add checkbox` (Radix) | Restyled flat with tokens: a 14px box and a hairline outline. The rail's SOURCE rows. |

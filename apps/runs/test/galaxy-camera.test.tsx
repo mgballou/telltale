@@ -3,15 +3,24 @@
 // the `runs:camera-move` mark — with a recording 2D context and a hand-run requestAnimationFrame
 // whose clock is also `performance.now()`. The real check is `node scripts/app-check.mjs camera`.
 
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { userEvent } from '@testing-library/user-event'
+import { duration } from 'agent-logs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { App } from '../src/App'
 import { GalaxyField } from '../src/galaxy/galaxy-field'
 import { GalaxyScene, readPalette } from '../src/galaxy/galaxy-scene'
 import type { SnapHudView } from '../src/galaxy/galaxy-scene'
 import { HULL_PAD } from '../src/galaxy/layout'
 import { useRunTooltip } from '../src/galaxy/run-tooltip'
-import type { IndexView } from '../src/reader/api'
+import type { EventMessage, IndexView, ReplyMessage } from '../src/reader/api'
+import { checkCompareViewRequest, compareViewOf } from '../src/reader/compare-view'
+import { readerClient } from '../src/reader/client'
+import { checkIndexViewRequest, indexRowOf, indexViewOf } from '../src/reader/index-view'
+import { checkProjectViewRequest, projectViewOf } from '../src/reader/project-view'
+import { checkSearchRequest, SearchIndex } from '../src/reader/search'
+import { DAY, entry, PROJECTS, tools, unmeasured, WEB } from './project-fixtures'
 import { galaxy, project, runsOf, viewOf } from './galaxy-fixtures'
 
 const W = 1000
@@ -43,6 +52,7 @@ function fakeContext(): CanvasRenderingContext2D {
     font: '',
     setTransform: noDraw,
     clearRect: noDraw,
+    fillRect: noDraw,
     beginPath: noDraw,
     moveTo: noDraw,
     lineTo: noDraw,
@@ -100,6 +110,9 @@ beforeEach(() => {
       observe(): void {
         // Sizes are fixed in these tests; nothing resizes.
       }
+      unobserve(): void {
+        // Nothing to let go of.
+      }
       disconnect(): void {
         // Nothing to let go of.
       }
@@ -113,6 +126,7 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
   document.body.innerHTML = ''
 })
 
@@ -379,11 +393,11 @@ describe('snap HUD', () => {
 describe('the run tooltip through the camera', () => {
   const noSnap = (): undefined => undefined
   const VIEW = bigAndTiny()
-  function Field() {
+  function Field({ mode = 'index', view = VIEW }: { mode?: 'index' | 'project'; view?: IndexView }) {
     const { onHoverRun, tooltip } = useRunTooltip()
     return (
       <>
-        <GalaxyField mode="index" view={VIEW} meta={META} fitKey="30d" ariaLabel="field" onHoverRun={onHoverRun} onSnapProject={noSnap} />
+        <GalaxyField mode={mode} view={view} meta={META} fitKey="30d" ariaLabel="field" onHoverRun={onHoverRun} onSnapProject={noSnap} />
         {tooltip}
       </>
     )
@@ -401,6 +415,29 @@ describe('the run tooltip through the camera', () => {
       await flush()
       await flush()
     })
+
+  it.each(['index', 'project'] as const)('refreshes usage under a stationary pointer in %s mode', async (mode) => {
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(W)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(H)
+    const missing = unmeasured(Date.now())
+    const measured = entry(Date.now(), { runId: missing.runId })
+    const view = (row: ReturnType<typeof indexRowOf>) => viewOf([
+      galaxy(project(WEB, 'web-app', 0, 0, 1), [{ row, visible: true }]),
+    ])
+    const field = render(<Field mode={mode} view={view(indexRowOf(missing))} />)
+    await frames()
+    const canvas = screen.getByTestId('galaxy-canvas')
+    if (!(canvas instanceof HTMLCanvasElement)) throw new Error('no canvas')
+    pointer(canvas, 'pointermove', W / 2, H / 2)
+    await frames()
+    expect(tip()?.textContent).toContain('tokens unmeasured')
+
+    field.rerender(<Field mode={mode} view={view(indexRowOf(measured))} />)
+    await frames()
+    expect(fieldState().hovered).toBe(missing.runId)
+    expect(tip()?.textContent).toContain('1.0K tok')
+    expect(tip()?.textContent).toContain('$1.00')
+  })
 
   it('hides on Esc, F and a double-click, stays hidden through the ease, and comes back on the next move', async () => {
     vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(W)
@@ -495,4 +532,99 @@ describe('hull geometry rides on the frame mark', () => {
     expect(HULL_PAD).toBeGreaterThan(1)
     m.scene.destroy()
   })
+})
+
+it.each(['F', 'double-click', 'history', 'Record Esc', 'Compare breadcrumb'] as const)('keeps an Index filter on Project via %s', async (via) => {
+  vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(W)
+  vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(H)
+  window.history.replaceState(null, '', '#/')
+  const inputs = {
+    entries: [entry(Date.now() - 3 * DAY, { toolsUsed: ['Bash'], toolCounts: tools({ Command: 1 }) }), entry(Date.now() - 60_000)],
+    projects: PROJECTS,
+    sources: [],
+  }
+  const search = new SearchIndex(inputs)
+  const meta = { indexVersion: 1, scanning: false, elapsed: duration(1) }
+  let receive: (message: EventMessage | ReplyMessage) => void
+  const client = readerClient({
+    onMessage(handler) {
+      receive = handler
+      return () => undefined
+    },
+    send(message) {
+      if (!('call' in message)) return
+      if (message.call === 'getIndexView') {
+        const request = checkIndexViewRequest(message.params)
+        if (!request.ok) throw new Error(request.error.kind)
+        const reply = indexViewOf(request.value, inputs)
+        receive(reply.ok ? { id: message.id, ok: true, result: reply.value, meta } : { id: message.id, ...reply })
+      }
+      if (message.call === 'getProjectView') {
+        const request = checkProjectViewRequest(message.params)
+        if (!request.ok) throw new Error(request.error.kind)
+        const reply = projectViewOf(request.value, inputs)
+        receive(reply.ok ? { id: message.id, ok: true, result: reply.value, meta } : { id: message.id, ...reply })
+      }
+      if (message.call === 'getCompareView') {
+        const request = checkCompareViewRequest(message.params)
+        if (!request.ok) throw new Error(request.error.kind)
+        const reply = compareViewOf(request.value, inputs)
+        receive(reply.ok ? { id: message.id, ok: true, result: reply.value, meta } : { id: message.id, ...reply })
+      }
+      if (message.call === 'search') {
+        const request = checkSearchRequest(message.params)
+        if (!request.ok) throw new Error(request.error.kind)
+        receive({ id: message.id, ok: true, result: search.search(request.value), meta })
+      }
+    },
+  })
+  Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: noDraw })
+  const user = userEvent.setup()
+  render(<App reader={{ client, onNote: () => () => undefined }} />)
+  await act(flush)
+  await user.click(screen.getByTestId('topbar-search'))
+  await user.type(screen.getByTestId('search-palette-input'), 'Bash')
+  await user.click(await screen.findByRole('option', { name: /Bash/ }))
+  await screen.findByRole('button', { name: 'Remove tool: Bash' })
+  await act(async () => {
+    runFrames()
+    await flush()
+  })
+
+  const canvas = screen.getByTestId('galaxy-canvas')
+  if (!(canvas instanceof HTMLCanvasElement)) throw new Error('no canvas')
+  if (via === 'F') {
+    await user.keyboard('f')
+  } else if (via === 'double-click') {
+    pointer(canvas, 'dblclick', W / 2, H / 2)
+  } else if (via === 'Record Esc') {
+    window.history.pushState({ returnProjectId: WEB }, '', `#/run/${inputs.entries[0]?.runId ?? ''}`)
+    fireEvent.popState(window)
+    await screen.findByTestId('route-record')
+    await user.keyboard('{Escape}')
+  } else if (via === 'Compare breadcrumb') {
+    window.history.pushState(null, '', `#/compare/${encodeURIComponent(WEB)}`)
+    fireEvent.popState(window)
+    await user.click(await screen.findByRole('button', { name: 'web-app' }))
+  } else {
+    window.history.pushState(null, '', `#/project/${encodeURIComponent(WEB)}`)
+    fireEvent.popState(window)
+  }
+  await act(async () => {
+    runFrames()
+    await flush()
+  })
+  await screen.findByTestId('route-project')
+  // Of the project's two runs, only the older ran Bash.
+  await screen.findByLabelText('RUNS: 1')
+  screen.getByLabelText('EST.: $1.00')
+  screen.getByLabelText('TOKENS: 1.0K')
+  screen.getByRole('button', { name: 'Remove tool: Bash' })
+  await user.click(screen.getByText('24h'))
+  await screen.findByLabelText('RUNS: 0')
+  expect(screen.getAllByText('No runs match active filters').length).toBeGreaterThan(0)
+  expect(screen.queryByText('No runs in range')).toBeNull()
+  await user.keyboard('{Escape}')
+  await screen.findByTestId('route-index')
+  screen.getByRole('button', { name: 'Remove tool: Bash' })
 })

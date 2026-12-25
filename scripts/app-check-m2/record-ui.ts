@@ -229,10 +229,14 @@ export async function timed(ctx: CheckContext, act: () => Promise<void>): Promis
   })()`)
   await act()
   const got: unknown = await ctx.page.evaluate('(() => { const s = window.__rxFrames; s.on = false; return { t: s.t, d: s.d } })()')
-  const t = numbers(isRecord(got) ? got['t'] : [])
+  return frameTiming(numbers(isRecord(got) ? got['t'] : []), numbers(isRecord(got) ? got['d'] : []))
+}
+
+/** Frame timing from the animation-frame timestamps (ms) and the river's draw times (ms). */
+export function frameTiming(t: readonly number[], draws: readonly number[]): FrameTiming {
   const gaps = t.slice(1).map((v, i) => v - (t[i] ?? v))
   const total = (t.at(-1) ?? 0) - (t[0] ?? 0)
-  return { frames: t.length, fps: total > 0 ? (gaps.length * 1000) / total : 0, p95: percentile(gaps, 0.95), slowest: Math.max(0, ...gaps), draw95: percentile(numbers(isRecord(got) ? got['d'] : []), 0.95) }
+  return { frames: t.length, fps: total > 0 ? (gaps.length * 1000) / total : 0, p95: percentile(gaps, 0.95), slowest: Math.max(0, ...gaps), draw95: percentile(draws, 0.95) }
 }
 
 export const timingText = (f: FrameTiming): string => `${f.fps.toFixed(1)} fps over ${String(f.frames)} frames; frame p95 ${f.p95.toFixed(1)} ms, slowest ${f.slowest.toFixed(1)} ms; river draw p95 ${Number.isNaN(f.draw95) ? '—' : `${f.draw95.toFixed(1)} ms`}`

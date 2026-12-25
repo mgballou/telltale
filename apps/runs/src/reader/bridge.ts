@@ -7,9 +7,9 @@
 // window -> worker: `{ bridgeReply, ... }`, `{ bridgeSources }` and `{ bridgeWslLine }`
 
 import { absPath, FileAccessError, instant, runId } from 'agent-logs'
-import type { AbsPath, AgySummaryRow, FileAccessReason, FileStat, RunId, ScanHost } from 'agent-logs'
+import type { AbsPath, AgySummaryRow, DiskEntry, FileAccessReason, FileStat, RunId, ScanHost, StorageDisk } from 'agent-logs'
 
-import type { SourceHost } from './host'
+import type { GitAnswer, SourceHost } from './host'
 import type { ReaderNote, SnapshotStore, WslReaderPort, WslRun } from './service'
 import type { DefaultRoot, SourceDefaults } from './sources/config'
 import { isObject } from './wire'
@@ -37,7 +37,9 @@ export interface ReaderHostServices {
   stat(path: AbsPath): Promise<FileStat | null>
   list(path: AbsPath): Promise<readonly ListedEntry[]>
   read(path: AbsPath, offset: number, length: number): Promise<Uint8Array>
-  gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly (AbsPath | null)[]>
+  /** One answer per `cwd`, in order. */
+  gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly GitAnswer[]>
+  /** Rejects when the rows are there but cannot be read. */
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
   readSnapshot(): Promise<Uint8Array>
   writeSnapshot(bytes: Uint8Array): Promise<void>
@@ -54,6 +56,9 @@ export interface ReaderHostServices {
   sourceDefaults(): Promise<SourceDefaults>
   /** The reader inside WSL (`wsl_reader_scan`); absent where there is no WSL. */
   readonly wsl?: WslReaderPort
+  /** App-owned storage, separate from the read-only source-folder capability. */
+  readonly storageRoot?: () => Promise<AbsPath>
+  readonly storageDisk?: StorageDisk
 }
 
 export type BridgeRequest =
@@ -73,6 +78,17 @@ export type BridgeRequest =
   | { readonly op: 'wsl-scan'; readonly distro: string; readonly job: unknown }
   | { readonly op: 'wsl-stop'; readonly distro: string }
   | { readonly op: 'wsl-index'; readonly distro: string }
+  | { readonly op: 'storage-root' }
+  | { readonly op: 'storage-entry'; readonly path: string }
+  | { readonly op: 'storage-names'; readonly path: string }
+  | { readonly op: 'storage-make-root' }
+  | { readonly op: 'storage-make-dir'; readonly path: string }
+  | { readonly op: 'storage-create'; readonly path: string; readonly bytes: Uint8Array }
+  | { readonly op: 'storage-append'; readonly path: string; readonly bytes: Uint8Array }
+  | { readonly op: 'storage-read'; readonly path: string; readonly offset: number; readonly length: number }
+  | { readonly op: 'storage-rename'; readonly from: string; readonly to: string }
+  | { readonly op: 'storage-remove-file'; readonly path: string }
+  | { readonly op: 'storage-remove-dir'; readonly path: string }
 
 export interface BridgeError {
   readonly reason: FileAccessReason | null
@@ -236,6 +252,22 @@ function asRequest(v: unknown): BridgeRequest | null {
     case 'wsl-stop':
     case 'wsl-index':
       return isString(v['distro']) ? { op: v['op'], distro: v['distro'] } : null
+    case 'storage-root':
+    case 'storage-make-root':
+      return { op: v['op'] }
+    case 'storage-entry':
+    case 'storage-names':
+    case 'storage-make-dir':
+    case 'storage-remove-file':
+    case 'storage-remove-dir':
+      return isString(path) ? { op: v['op'], path } : null
+    case 'storage-create':
+    case 'storage-append':
+      return isString(path) && bytes instanceof Uint8Array ? { op: v['op'], path, bytes } : null
+    case 'storage-read':
+      return isString(path) && isCount(offset) && isCount(length) ? { op: 'storage-read', path, offset, length } : null
+    case 'storage-rename':
+      return isString(v['from']) && isString(v['to']) ? { op: 'storage-rename', from: v['from'], to: v['to'] } : null
     default:
       return null
   }
@@ -360,6 +392,58 @@ async function perform(
       const bytes = owned(await services.wsl.readIndex(request.distro))
       return { value: bytes, transfer: [bytes.buffer] }
     }
+    case 'storage-root': {
+      if (services.storageRoot === undefined) throw new Error('App storage is unavailable')
+      return { value: await services.storageRoot(), transfer: [] }
+    }
+    case 'storage-entry': {
+      if (services.storageDisk === undefined) throw new Error('App storage is unavailable')
+      return { value: await services.storageDisk.entry(absPath(request.path)), transfer: [] }
+    }
+    case 'storage-names': {
+      if (services.storageDisk === undefined) throw new Error('App storage is unavailable')
+      return { value: await services.storageDisk.names(absPath(request.path)), transfer: [] }
+    }
+    case 'storage-make-root': {
+      if (services.storageDisk === undefined || services.storageRoot === undefined) throw new Error('App storage is unavailable')
+      await services.storageDisk.makeRoot(await services.storageRoot())
+      return { value: null, transfer: [] }
+    }
+    case 'storage-make-dir': {
+      if (services.storageDisk === undefined) throw new Error('App storage is unavailable')
+      await services.storageDisk.makeDir(absPath(request.path))
+      return { value: null, transfer: [] }
+    }
+    case 'storage-create': {
+      if (services.storageDisk === undefined) throw new Error('App storage is unavailable')
+      await services.storageDisk.create(absPath(request.path), request.bytes)
+      return { value: null, transfer: [] }
+    }
+    case 'storage-append': {
+      if (services.storageDisk === undefined) throw new Error('App storage is unavailable')
+      await services.storageDisk.append(absPath(request.path), request.bytes)
+      return { value: null, transfer: [] }
+    }
+    case 'storage-read': {
+      if (services.storageDisk === undefined) throw new Error('App storage is unavailable')
+      const bytes = owned(await services.storageDisk.readRange(absPath(request.path), request.offset, request.length))
+      return { value: bytes, transfer: [bytes.buffer] }
+    }
+    case 'storage-rename': {
+      if (services.storageDisk === undefined) throw new Error('App storage is unavailable')
+      await services.storageDisk.rename(absPath(request.from), absPath(request.to))
+      return { value: null, transfer: [] }
+    }
+    case 'storage-remove-file': {
+      if (services.storageDisk === undefined) throw new Error('App storage is unavailable')
+      await services.storageDisk.removeFile(absPath(request.path))
+      return { value: null, transfer: [] }
+    }
+    case 'storage-remove-dir': {
+      if (services.storageDisk === undefined) throw new Error('App storage is unavailable')
+      await services.storageDisk.removeEmptyDir(absPath(request.path))
+      return { value: null, transfer: [] }
+    }
   }
 }
 
@@ -477,6 +561,8 @@ export interface WorkerBridge {
   closeFolder(path: AbsPath): Promise<readonly SourceFolder[]>
   defaults(): Promise<SourceDefaults>
   readonly wsl: WslReaderPort
+  readonly storageRoot: () => Promise<AbsPath>
+  readonly storageDisk: StorageDisk
 }
 
 function asWslRun(v: unknown): WslRun {
@@ -528,23 +614,41 @@ export function workerBridge(port: Port): WorkerBridge {
       port.postMessage({ bridge: id, request }, transfer)
     })
 
+  const storageBytes = async (op: 'storage-create' | 'storage-append', path: AbsPath, input: Uint8Array): Promise<void> => {
+    const bytes = new Uint8Array(input)
+    await ask({ op, path, bytes }, [bytes.buffer])
+  }
+  const storageEntry = async (path: AbsPath): Promise<DiskEntry | null> => {
+    const value = await ask({ op: 'storage-entry', path })
+    if (value === null) return null
+    if (!isObject(value) || typeof value['sizeBytes'] !== 'number') return null
+    const kind = value['kind']
+    if (kind !== 'file' && kind !== 'directory' && kind !== 'link' && kind !== 'other') return null
+    return { kind, sizeBytes: value['sizeBytes'] }
+  }
+  const storageNames = async (dir: AbsPath): Promise<readonly string[]> => {
+    const value = await ask({ op: 'storage-names', path: dir })
+    return Array.isArray(value) ? value.filter(isString) : []
+  }
+
   // git calls made in one turn go to the window as one batch, so Rust starts `wsl.exe` once.
-  let gitBatch: { cwd: AbsPath; resolve: (d: AbsPath | null) => void }[] = []
+  let gitBatch: { cwd: AbsPath; resolve: (d: AbsPath | null) => void; reject: (e: Error) => void }[] = []
   const flushGit = (): void => {
     const batch = gitBatch
     gitBatch = []
     const cwds = [...new Set(batch.map((b) => b.cwd))]
     ask({ op: 'git', cwds }).then(
       (value) => {
-        const dirs = Array.isArray(value) ? value : []
-        const answers = new Map(cwds.map((cwd, i): [AbsPath, AbsPath | null] => {
-          const dir: unknown = dirs[i]
-          return [cwd, typeof dir === 'string' ? absPath(dir) : null]
-        }))
-        for (const b of batch) b.resolve(answers.get(b.cwd) ?? null)
+        const dirs: readonly unknown[] = Array.isArray(value) ? value : []
+        for (const b of batch) {
+          const dir = dirs[cwds.indexOf(b.cwd)]
+          if (typeof dir === 'string') b.resolve(absPath(dir))
+          else if (dir === null) b.resolve(null)
+          else b.reject(new Error(`git could not be asked about ${b.cwd}`))
+        }
       },
-      () => {
-        for (const b of batch) b.resolve(null)
+      (thrown: unknown) => {
+        for (const b of batch) b.reject(thrown instanceof Error ? thrown : new Error(String(thrown)))
       },
     )
   }
@@ -555,9 +659,9 @@ export function workerBridge(port: Port): WorkerBridge {
     read: async (path, offset, length) => asBytes(await ask({ op: 'read', path, offset, length })),
     host: {
       gitCommonDir: (cwd) =>
-        new Promise((resolve) => {
+        new Promise((resolve, reject) => {
           if (gitBatch.length === 0) setTimeout(flushGit, 0)
-          gitBatch.push({ cwd, resolve })
+          gitBatch.push({ cwd, resolve, reject })
         }),
       agySummaries: async (root) => {
         const rows = await ask({ op: 'agy', root })
@@ -602,6 +706,23 @@ export function workerBridge(port: Port): WorkerBridge {
         await ask({ op: 'wsl-stop', distro })
       },
       readIndex: async (distro) => asBytes(await ask({ op: 'wsl-index', distro })),
+    },
+    storageRoot: async () => {
+      const value = await ask({ op: 'storage-root' })
+      if (!isString(value)) throw new Error('App storage path was not returned')
+      return absPath(value)
+    },
+    storageDisk: {
+      entry: storageEntry,
+      names: storageNames,
+      makeRoot: async () => { await ask({ op: 'storage-make-root' }) },
+      makeDir: async (dir) => { await ask({ op: 'storage-make-dir', path: dir }) },
+      create: (path, bytes) => storageBytes('storage-create', path, bytes),
+      append: (path, bytes) => storageBytes('storage-append', path, bytes),
+      readRange: async (path, offset, length) => asBytes(await ask({ op: 'storage-read', path, offset, length })),
+      rename: async (from, to) => { await ask({ op: 'storage-rename', from, to }) },
+      removeFile: async (path) => { await ask({ op: 'storage-remove-file', path }) },
+      removeEmptyDir: async (dir) => { await ask({ op: 'storage-remove-dir', path: dir }) },
     },
   }
 }

@@ -14,6 +14,7 @@ import { KeyHint } from '@/components/primitives/key-hint'
 import { Modal, ModalErrorBanner } from '@/components/primitives/modal'
 import { Tabs, type TabItem } from '@/components/primitives/tabs'
 
+import { PickerGallery } from '../compare/compare-picker'
 import { CheckboxGallery, RailGallery } from './gallery-rail'
 import { TableGallery } from './gallery-table'
 import { BUTTON_ROWS, BUTTON_STATES, INPUT_CELLS, buttonId, type GalleryState } from './gallery-ids'
@@ -376,6 +377,9 @@ export function Gallery() {
       </Section>
       <Section id="gallery-rail" title="Tooltip · LegendRail">
         <RailGallery />
+      </Section>
+      <Section id="gallery-picker" title="DateRange · ComparePicker">
+        <PickerGallery />
       </Section>
     </div>
   )

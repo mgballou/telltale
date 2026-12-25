@@ -45,6 +45,7 @@ function countsOf(view: IndexView) {
     runs,
     visibleRuns,
     projects: view.projectGalaxies.length,
+    centers: view.projectGalaxies.map(({ project }) => ({ id: project.id, x: project.galaxyCenter.x, y: project.galaxyCenter.y })),
     days: view.dailyStrip.length,
     stripVisible: view.dailyStrip.reduce((n, d) => n + d.visibleRuns, 0),
     // Per day, for `app-check strip`: each day's start, all its runs and the shown ones.

@@ -24,7 +24,7 @@ import type { ReactNode } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { KeyHint } from '@/components/primitives/key-hint'
-import { FilterBar } from '@/components/filter-bar'
+import { FilterBar, NO_RUNS_TEXT } from '@/components/filter-bar'
 import type { FilterBarChip } from '@/components/filter-bar'
 import { LegendRail, railItemsOf, rangeLabelOf } from '@/components/legend-rail'
 
@@ -32,6 +32,7 @@ import { GalaxyField } from '../galaxy/galaxy-field'
 import type { SearchMatches, ViewMeta } from '../galaxy/galaxy-scene'
 import { useRunTooltip } from '../galaxy/run-tooltip'
 import type { ApiError, IndexFilter, IndexView, ReaderClient, SearchResult, TimeRangeKey } from '../reader/api'
+import type { SearchScope } from '../search/use-search'
 import { brushForRequest } from '../strip/strip-layout'
 import type { DayPick } from '../strip/strip-layout'
 import type { StripMeta, StripSearch } from '../strip/strip-scene'
@@ -40,46 +41,51 @@ import { TimeStrip } from '../strip/time-strip'
 export const INDEX_HINT = 'scroll to zoom · F snap · ⌘K search'
 export const SCANNING_TEXT = 'Scanning logs…'
 export const NO_SOURCES_TEXT = 'No sources configured — open Sources to add log folders'
-export const NO_RUNS_TEXT = 'No runs match active filters'
+export { NO_RUNS_TEXT }
 /** The rail's cost before the first reply; it shows the Loading `—`, never this. */
 const NO_COST: CostEstimate = { kind: 'unmeasured', priceTableVersion: '', why: 'loading' }
-/** F and double-click only move the camera until the Project screen is built and opens here. */
-const SNAP_STAYS_ON_INDEX = (): void => undefined
 
 interface Shown {
   readonly view: IndexView
   readonly meta: ViewMeta
   /** The request's `asOf`: the strip's check asks `getIndexView` again with it. */
   readonly asOf?: number
+  /** The range, filters and hidden sources it was asked with. */
+  readonly scope?: SearchScope
 }
 
 export interface IndexState {
   readonly shown: Shown | null
   readonly error: ApiError | null
-  /** A scan is running, from the newest of: a reply's meta, a scan event, `getScanStatus`. */
+  /** A scan is running, from scan events or the reader's initial status. */
   readonly scanning: boolean
+  /** A scan ended and the view requested after it is still pending. */
+  readonly refreshingAfterScan: boolean
 }
 
 /** Which prompt the field shows, if any (Loading, Empty). */
-export type FieldPrompt = 'scanning' | 'no-sources' | 'no-runs' | null
+export type FieldPrompt = 'scanning' | 'no-sources' | 'all-hidden' | 'no-runs' | null
 
 export function promptOf(state: IndexState): FieldPrompt {
   const view = state.shown?.view
-  if (view === undefined) return state.scanning ? 'scanning' : null
+  const pending = state.scanning || state.refreshingAfterScan
+  if (view === undefined) return pending ? 'scanning' : null
   let total = 0
   let visible = 0
   for (const g of view.projectGalaxies) {
     total += g.totalRuns
     visible += g.visibleRuns
   }
-  if (total === 0 && state.scanning) return 'scanning'
+  if (total === 0 && pending) return 'scanning'
   if (view.sourceGroups.length === 0) return 'no-sources'
+  if (view.sourceGroups.every((group) => !group.enabled)) return 'all-hidden'
   if (visible === 0) return 'no-runs'
   return null
 }
 
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
+const NO_HIDDEN: readonly string[] = []
 const NO_FILTERS: readonly IndexFilter[] = []
 
 /**
@@ -93,8 +99,9 @@ export function useIndexView(
   pick: DayPick | null = null,
   onBadPick?: () => void,
   filters: readonly IndexFilter[] = NO_FILTERS,
+  hiddenSourceLabels: readonly string[] = NO_HIDDEN,
 ): IndexState {
-  const [state, setState] = useState<IndexState>({ shown: null, error: null, scanning: false })
+  const [state, setState] = useState<IndexState>({ shown: null, error: null, scanning: false, refreshingAfterScan: false })
   const badPickRef = useRef(onBadPick)
   useEffect(() => {
     badPickRef.current = onBadPick
@@ -117,8 +124,9 @@ export function useIndexView(
     let live = true
     let asked = 0
     let inFlight: AbortController | null = null
-    // A scan event is newer news than a `getScanStatus` reply still on its way.
-    let heard = false
+    // Events take precedence over replies in flight at a scan boundary.
+    let scanningFromEvent: boolean | undefined
+    let receivedView = false
     const fallback =
       firstDay === null &&
       lastDay === null &&
@@ -138,7 +146,7 @@ export function useIndexView(
       const asOf = Date.now()
       const zone = timeZone()
       const days = firstDay === null || lastDay === null ? null : { firstDay, lastDay }
-      const request = { range, brush: brushForRequest(days, range, asOf, zone), asOf: instant(asOf), timeZone: zone, hiddenSourceLabels: [], filters: filtersRef.current }
+      const request = { range, brush: brushForRequest(days, range, asOf, zone), asOf: instant(asOf), timeZone: zone, hiddenSourceLabels, filters: filtersRef.current }
       void client.getIndexView(request, { signal: controller.signal }).then((reply) => {
         if (!live || mine !== asked) return
         inFlight = null
@@ -149,13 +157,20 @@ export function useIndexView(
             return
           }
           if (request.brush !== null) droppedPickRef.current = { range, filtersKey }
-          setState((s) => ({ ...s, error: reply.error }))
+          setState((s) => ({ ...s, error: reply.error, refreshingAfterScan: false }))
           // The brush it carried was never applied: drop the pick, so the same days can be picked again.
           if (request.brush !== null) badPickRef.current?.()
           return
         }
-        const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning: reply.meta.scanning }
-        setState((s) => ({ shown: { view: reply.value, meta, asOf }, error: keepError ? s.error : null, scanning: reply.meta.scanning }))
+        receivedView = true
+        const scanning = scanningFromEvent ?? reply.meta.scanning
+        const meta: ViewMeta = { range, indexVersion: reply.meta.indexVersion, scanning }
+        setState((s) => ({
+          shown: { view: reply.value, meta, asOf, scope: { range, filters: request.filters, hiddenSourceLabels } },
+          error: keepError ? s.error : null,
+          scanning,
+          refreshingAfterScan: false,
+        }))
       })
     }
 
@@ -165,12 +180,12 @@ export function useIndexView(
           ask()
           return
         case 'scan-started':
-          heard = true
+          scanningFromEvent = true
           setState((s) => ({ ...s, scanning: true }))
           return
         case 'scan-finished':
-          heard = true
-          setState((s) => ({ ...s, scanning: false }))
+          scanningFromEvent = false
+          setState((s) => ({ ...s, scanning: false, refreshingAfterScan: true }))
           ask()
           return
         default:
@@ -178,7 +193,7 @@ export function useIndexView(
       }
     })
     void client.getScanStatus({}).then((reply) => {
-      if (live && !heard && reply.ok) setState((s) => ({ ...s, scanning: reply.value !== null }))
+      if (live && !receivedView && scanningFromEvent === undefined && reply.ok) setState((s) => ({ ...s, scanning: reply.value !== null }))
     })
     ask()
     return () => {
@@ -186,7 +201,7 @@ export function useIndexView(
       inFlight?.abort()
       stop()
     }
-  }, [client, range, firstDay, lastDay, filtersKey])
+  }, [client, range, firstDay, lastDay, filtersKey, hiddenSourceLabels])
 
   return state
 }
@@ -215,9 +230,13 @@ export interface IndexScreenProps {
   readonly chips?: readonly FilterBarChip[]
   readonly onRemoveChip?: (id: string) => void
   readonly onResetFilters?: () => void
+  /** The unchecked source labels. The App owns them, since Project and Compare read them; left out, the screen keeps its own. */
+  readonly hiddenSources?: readonly string[]
+  readonly onHiddenSources?: (labels: readonly string[]) => void
   readonly search?: IndexSearch | null
-  /** Each reply the screen shows, so the palette can list the newest runs without asking. */
-  readonly onView?: (view: IndexView) => void
+  readonly onOpenProject?: (id: string) => void
+  /** Each reply the screen shows and what it was asked with, so the palette can list the newest runs without asking. */
+  readonly onView?: (view: IndexView, scope: SearchScope) => void
 }
 
 const NO_CHIPS: readonly FilterBarChip[] = []
@@ -231,7 +250,10 @@ export function IndexScreen({
   chips = NO_CHIPS,
   onRemoveChip = NOTHING,
   onResetFilters = NOTHING,
+  hiddenSources,
+  onHiddenSources,
   search = null,
+  onOpenProject,
   onView,
 }: IndexScreenProps) {
   // The strip's picked days belong to the range they were picked in; a new range shows all of it.
@@ -240,7 +262,11 @@ export function IndexScreen({
   const dropPick = useCallback(() => {
     setPicked(null)
   }, [])
-  const state = useIndexView(client, range, pick, dropPick, filters)
+  const [ownHidden, setOwnHidden] = useState(NO_HIDDEN)
+  const hidden = hiddenSources ?? ownHidden
+  const setHidden = onHiddenSources ?? setOwnHidden
+  const unchecked = useMemo(() => new Set(hidden), [hidden])
+  const state = useIndexView(client, range, pick, dropPick, filters, hidden)
   const onPick = useCallback(
     (next: DayPick | null) => {
       setPicked(next === null ? null : { range, pick: next })
@@ -249,9 +275,6 @@ export function IndexScreen({
   )
   const prompt = promptOf(state)
   const { onHoverRun, tooltip } = useRunTooltip()
-  // The rail draws the SOURCE boxes and keeps what is unchecked here; nothing sends it to getIndexView yet.
-  const [unchecked, setUnchecked] = useState<ReadonlySet<string>>(() => new Set())
-
   // Each prompt change is a mark, so a check sees "Scanning logs…" even when it came and went
   // before the check looked.
   useEffect(() => {
@@ -262,9 +285,10 @@ export function IndexScreen({
   useEffect(() => {
     onViewRef.current = onView
   }, [onView])
+  const shown = state.shown
   useEffect(() => {
-    if (view !== null) onViewRef.current?.(view)
-  }, [view])
+    if (shown?.scope !== undefined) onViewRef.current?.(shown.view, shown.scope)
+  }, [shown])
   const fieldSearch = useMemo<SearchMatches | null>(() => (search === null ? null : { seq: search.seq, runIds: new Set(search.result.matchedRunIds) }), [search])
   const stripSearch = useMemo<StripSearch | null>(
     () => (search === null ? null : { seq: search.seq, byDay: new Map(search.result.matchedByDay.map((d) => [Number(d.date), d.count])) }),
@@ -296,14 +320,10 @@ export function IndexScreen({
           visibleTokens={view?.visibleTokens ?? 0}
           modelBuckets={rail?.models ?? []}
           sourceGroups={rail?.sources ?? []}
-          loading={view === null}
+          loading={view === null || prompt === 'scanning'}
           onToggleSource={(label, enabled) => {
-            setUnchecked((was) => {
-              const next = new Set(was)
-              if (enabled) next.delete(label)
-              else next.add(label)
-              return next
-            })
+            const others = hidden.filter((l) => l !== label)
+            setHidden(enabled ? others : [...others, label])
           }}
         />
       </aside>
@@ -318,7 +338,7 @@ export function IndexScreen({
           ariaLabel={ariaLabel}
           search={fieldSearch}
           onHoverRun={onHoverRun}
-          onSnapProject={SNAP_STAYS_ON_INDEX}
+          onSnapProject={(project) => onOpenProject?.(project.id)}
         >
           {state.error !== null ? (
             <div
@@ -347,6 +367,12 @@ export function IndexScreen({
               </span>
             </Prompt>
           ) : null}
+          {prompt === 'all-hidden' ? (
+            <Prompt>
+              <span className="bg-rx-field px-2">showing 0 of {view?.sourceGroups.length} sources · all hidden</span>
+              <Button onClick={() => { setHidden(NO_HIDDEN) }}>Reset</Button>
+            </Prompt>
+          ) : null}
           {prompt === 'no-runs' ? (
             <Prompt>
               <span>{NO_RUNS_TEXT}</span>
@@ -361,7 +387,7 @@ export function IndexScreen({
         </div>
       </div>
       <div className="col-span-2 min-h-0 border-t border-rx-border bg-rx-bar" data-testid="index-strip" aria-label="Runs per day">
-        <TimeStrip view={view} meta={stripMeta} timeZone={timeZone()} search={stripSearch} onPick={onPick} failure={state.error} />
+        <TimeStrip view={prompt === 'scanning' ? null : view} meta={stripMeta} timeZone={timeZone()} search={stripSearch} onPick={onPick} failure={state.error} />
       </div>
       {tooltip}
     </div>

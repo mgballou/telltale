@@ -2,8 +2,8 @@
 // walk is the order on screen and a test can read it without rendering.
 //
 // With a query: RUNS (the best few, headed by how many runs match in all), FILES, TOOLS and
-// FILTER, each left out when empty. With no query: the newest runs of the Index reply already
-// held, so opening the palette asks the reader for nothing.
+// FILTER, each left out when empty. With no query: the newest runs under the filters in force,
+// which `use-recent-runs.ts` finds.
 
 import type { IndexView, SearchFileHit, SearchFilterSuggestion, SearchResult, SearchRow, SearchToolHit } from '../reader/api'
 

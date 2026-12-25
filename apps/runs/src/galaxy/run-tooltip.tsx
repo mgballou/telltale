@@ -1,7 +1,7 @@
 // The run tooltip over the galaxy field.
 //
-// React hears only when the hovered run changes: the scene calls
-// `onHoverRun` once per change, and the pointer's place lives in a ref. The card shows at the
+// The scene calls `onHoverRun` when the hovered dot changes, including after a view refresh.
+// The pointer's place lives in a ref. The card shows at the
 // pointer, +14 px, and stays put while the pointer stays on the same dot. It hides while the
 // field pans (the scene drops the hover), on a wheel zoom, and on Esc, F and a double-click (the
 // camera's eases), and shows again at the pointer on its next move if a run is still under it.
@@ -17,12 +17,13 @@ import { flushSync } from 'react-dom'
 import { Tooltip } from '@/components/primitives/tooltip'
 import type { RunTooltipData } from '@/components/primitives/tooltip'
 
-import type { IndexRow } from '../reader/api'
+import type { GalaxyRow } from './layout'
 
-export const runTooltipOf = (row: IndexRow): RunTooltipData => ({
+export const runTooltipOf = (row: GalaxyRow): RunTooltipData => ({
   kind: 'run',
   costEstimate: row.costEstimate,
   tokensTotal: row.tokensTotal,
+  tokensUnmeasured: row.unmeasuredTokens?.kind === 'unmeasured',
   title: row.title,
   projectName: row.projectName,
   primaryModel: row.primaryModel,
@@ -33,7 +34,7 @@ export const runTooltipOf = (row: IndexRow): RunTooltipData => ({
 })
 
 interface Shown {
-  readonly row: IndexRow
+  readonly row: GalaxyRow
   readonly anchor: { readonly x: number; readonly y: number }
   /** Hidden by a wheel zoom, Esc, F or a double-click until the pointer moves again. */
   readonly hidden: boolean
@@ -43,7 +44,7 @@ type Anchor = { readonly x: number; readonly y: number } | null
 
 export interface RunTooltip {
   /** For `GalaxyField`'s `onHoverRun`. */
-  readonly onHoverRun: (run: IndexRow | null, dotAnchor: Anchor) => void
+  readonly onHoverRun: (run: GalaxyRow | null, dotAnchor: Anchor) => void
   readonly tooltip: ReactElement
 }
 
@@ -64,14 +65,17 @@ export function useRunTooltip(): RunTooltip {
   }, [])
 
   const onHoverRun = useCallback(
-    (run: IndexRow | null, dotAnchor: Anchor) => {
+    (run: GalaxyRow | null, dotAnchor: Anchor) => {
       if (run === null || dotAnchor === null) {
         commit(null)
         return
       }
       const hidden = suppressedRef.current
       const s = shownRef.current
-      if (s?.row.runId === run.runId && s.hidden === hidden) return
+      if (s?.row.runId === run.runId && s.hidden === hidden) {
+        if (s.row !== run) commit({ ...s, row: run })
+        return
+      }
       commit({ row: run, anchor: pointerRef.current ?? dotAnchor, hidden })
     },
     [commit],

@@ -100,7 +100,7 @@ function pickInNativeDialog(appPid: number, folder: string): string {
   return said.split(/\r?\n/)[0] ?? ''
 }
 
-async function pickAndAdd(ctx: CheckContext, folder: string): Promise<RowSeen> {
+export async function pickAndAdd(ctx: CheckContext, folder: string): Promise<RowSeen> {
   const before = (await readScreen(ctx)).rows.length
   const t0 = Date.now()
   await ctx.page.getByRole('button', { name: 'Add folder' }).click()

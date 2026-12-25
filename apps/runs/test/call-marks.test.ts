@@ -41,10 +41,14 @@ describe('markedTransport', () => {
     wrapped.send(call(2, 'getIndexView', {}))
     expect(f.sent).toHaveLength(2)
     expect(marks(CALL_MARK)).toHaveLength(0)
+    const pending = () => performance.getEntriesByType('mark').filter((m) => m.name.startsWith('runs:record-pending:'))
+    const requests = pending()
+    expect(requests).toHaveLength(1)
     f.answer(ok(1, { rows: [{}, {}] }))
     f.answer(ok(2, {}))
     expect(heard).toHaveLength(2)
-    expect(marks(CALL_MARK)).toEqual([{ n: 1, call: 'getRecordSteps', runId: 'r-1', sessionIds: ['s-1'], ok: true, ms: expect.any(Number) as number, readerMs: 7, rows: 2 }])
+    expect(pending()).toHaveLength(0)
+    expect(marks(CALL_MARK)).toEqual([{ n: 1, call: 'getRecordSteps', runId: 'r-1', sessionIds: ['s-1'], ok: true, startedAt: requests[0]?.startTime, ms: expect.any(Number) as number, readerMs: 7, rows: 2 }])
   })
 
   it('marks a refusal, and each progress report of a run being opened', () => {

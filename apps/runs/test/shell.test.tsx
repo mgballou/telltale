@@ -45,7 +45,7 @@ describe('routes', () => {
 
   it('open the Index on an empty or unknown hash', () => {
     expect(START_ROUTE).toEqual({ screen: 'index' })
-    for (const hash of ['', '#', '#/nope', '#/project/', '#/run', '#/compare/x', '#/project/a/b', 'sources']) {
+    for (const hash of ['', '#', '#/nope', '#/project/', '#/run', '#/compare/x/y', '#/project/a/b', 'sources']) {
       expect(parseHash(hash)).toEqual(START_ROUTE)
     }
     expect(parseHash('#/gallery')).toEqual({ screen: 'gallery' })
@@ -96,6 +96,7 @@ function sourcesViewOf(labels: readonly string[], status: 'ok' | 'warning' | 'er
   return {
     sourceLabelCount: new Set(labels).size,
     sources: folders,
+    storedCopyBytesBySource: {},
     storagePolicy: { keepCopy: false, excludePatterns: [], estimatedCopyBytes: 0, storedCopyBytes: 0 },
   }
 }
@@ -133,6 +134,7 @@ function scriptedClient(): Scripted {
       search: unbuilt,
       getProjectView: unbuilt,
       getProjectTrends: unbuilt,
+      getDeliveryView: unbuilt,
       getRecordView: unbuilt,
       getRecordSteps: unbuilt,
       getStepDetail: unbuilt,
@@ -142,6 +144,7 @@ function scriptedClient(): Scripted {
       removeSource: unbuilt,
       rescanSources: unbuilt,
       cancelScan: unbuilt,
+      previewStoragePolicy: unbuilt,
       setStoragePolicy: unbuilt,
     },
   }

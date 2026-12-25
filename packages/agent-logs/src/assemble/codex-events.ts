@@ -349,6 +349,7 @@ export class CodexFeed {
         const callId = event.callId ?? `${session.id}:call:${String(event.ordinal ?? st.lines)}`
         const category = toolCategoryOf('codex', event.name)
         const args = argsOf(event.arguments)
+        const folder = category === 'Command' ? (textAt(args, 'workdir') ?? session.cwd) : null
         const spawnKey = category === 'Agent' ? textAt(args, 'task_name') : null
         sink.toolCall(session, {
           callId,
@@ -358,6 +359,7 @@ export class CodexFeed {
           at,
           main,
           facts: codexStepFacts(event.name, category, args, session.cwd),
+          ...(folder === null ? {} : { folder }),
           ...(spawnKey === null ? {} : { spawnKey }),
           ...(sink.wantsDiff === true && category === 'Edit' ? { diffText: codexDiffText(args) } : {}),
         })
@@ -374,7 +376,7 @@ export class CodexFeed {
           callId: event.callId,
           at,
           isError: event.isError,
-          output: sink.keep === 'full' ? outputText(event.output) : null,
+          output: sink.keep === 'full' || sink.wantsOutput?.(event.callId) === true ? outputText(event.output) : null,
           agentId: null,
         })
         if (main) sink.mainActivity(at)

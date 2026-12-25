@@ -61,6 +61,7 @@ export function readerClient(transport: Transport): ReaderClient {
     search: (params, options) => request('search', params, options),
     getProjectView: (params, options) => request('getProjectView', params, options),
     getProjectTrends: (params, options) => request('getProjectTrends', params, options),
+    getDeliveryView: (params, options) => request('getDeliveryView', params, options),
     getRecordView: (params, options) => request('getRecordView', params, options),
     getRecordSteps: (params, options) => request('getRecordSteps', params, options),
     getStepDetail: (params, options) => request('getStepDetail', params, options),
@@ -72,6 +73,7 @@ export function readerClient(transport: Transport): ReaderClient {
     rescanSources: (params, options) => request('rescanSources', params, options),
     cancelScan: (params, options) => request('cancelScan', params, options),
     getScanStatus: (params, options) => request('getScanStatus', params, options),
+    previewStoragePolicy: (params, options) => request('previewStoragePolicy', params, options),
     setStoragePolicy: (params, options) => request('setStoragePolicy', params, options),
     subscribe(handler) {
       subscribers.add(handler)
