@@ -210,7 +210,7 @@ export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordN
         const toDelivery = (): void => { navigate({ screen: 'delivery', runId, ...(returnProjectId !== undefined && { returnProjectId }) }) }
         return [allProjects, { label: 'Did it ship?', onClick: toDelivery }, { label: record?.runId === route.runId ? record.title : 'Run' }]
       }
-      if (record === null || record.runId !== route.runId) return [allProjects, { label: 'Project' }, { label: 'Run' }]
+      if (record?.runId !== route.runId) return [allProjects, { label: 'Project' }, { label: 'Run' }]
       return [allProjects, { label: record.project, onClick: () => { navigate({ screen: 'project', projectId: record.projectId }) } }, { label: record.title }]
     case 'compare':
       if (route.projectId && compareProject) {
