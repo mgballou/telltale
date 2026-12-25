@@ -96,6 +96,7 @@ function sourcesViewOf(labels: readonly string[], status: 'ok' | 'warning' | 'er
   return {
     sourceLabelCount: new Set(labels).size,
     sources: folders,
+    storedCopyBytesBySource: {},
     storagePolicy: { keepCopy: false, excludePatterns: [], estimatedCopyBytes: 0, storedCopyBytes: 0 },
   }
 }

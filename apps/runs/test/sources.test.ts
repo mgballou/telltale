@@ -576,6 +576,40 @@ describe('the source calls', () => {
     expect(opened.storedCopyBytes).toBeGreaterThan(0)
   })
 
+  it('tells the UI when a background copy fails, so progress can end', async () => {
+    const { defaults, root } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const storageRoot = absPath(join(root, 'app-data', 'storage'))
+    const baseDisk = nodeStorageDisk()
+    let failWrites = false
+    const storageDisk: StorageDisk = {
+      ...baseDisk,
+      create: async (path, bytes) => {
+        if (failWrites && path.startsWith(`${storageRoot}/sources/`)) throw new Error('the storage disk is full')
+        await baseDisk.create(path, bytes)
+      },
+      append: async (path, bytes) => {
+        if (failWrites && path.startsWith(`${storageRoot}/sources/`)) throw new Error('the storage disk is full')
+        await baseDisk.append(path, bytes)
+      },
+    }
+    let opened: CopyStore | undefined
+    const copies = async (): Promise<CopyStore> => {
+      opened ??= await CopyStore.open(storageDisk, storageRoot)
+      return opened
+    }
+    const h = launch(services(defaults, disk), copies)
+    await h.service.idle()
+    failWrites = true
+    const from = h.seen.length
+    expect(await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).toMatchObject({ ok: true })
+    await h.service.idle()
+    // Events cross a message port, so the UI side hears them a turn later.
+    const failed = await h.next('copy-failed', from)
+    expect(failed).toMatchObject({ kind: 'copy-failed', why: expect.stringContaining('the storage disk is full') as unknown })
+    expect(h.seen.slice(from).filter((event) => event.kind === 'copy-failed')).toHaveLength(1)
+  })
+
   it.each([false, true])('keeps a removed local source out of native adoption (deleteStoredCopy=%s)', async (deleteStoredCopy) => {
     const { defaults, root } = home()
     const fixture = defaults[1]
@@ -645,6 +679,52 @@ describe('the source calls', () => {
     await restarted.service.idle()
     expect((await view(restarted)).sources.map((source) => source.id)).toEqual([id])
     expect((await rows()).filter((row) => row.complete)).toHaveLength(saved.length)
+  })
+
+  it('refuses a never-copy save whose preview is out of date, and one made while a copy runs', async () => {
+    const { defaults, root } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const base = nodeStorageDisk()
+    let started = (): void => undefined
+    let release = (): void => undefined
+    const copying = new Promise<void>((resolve) => { started = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const storageDisk: StorageDisk = {
+      ...base,
+      append: async (path, bytes) => {
+        started()
+        await gate
+        await base.append(path, bytes)
+      },
+    }
+    const store = await CopyStore.open(storageDisk, absPath(join(root, 'storage')))
+    const h = launch(services(defaults, disk), () => Promise.resolve(store))
+    await h.service.idle()
+    const excludePatterns = ['*.jsonl']
+    const before = await h.client.previewStoragePolicy({ excludePatterns })
+    if (!before.ok) throw new Error(JSON.stringify(before.error))
+    expect(before.value).toEqual({ matchCount: 0, matchBytes: 0 })
+
+    expect(await h.client.setStoragePolicy({ keepCopy: true, excludePatterns: [], purgeStoredCopy: false })).toMatchObject({ ok: true })
+    await copying
+    const save = { keepCopy: true, excludePatterns, purgeStoredCopy: false }
+    expect(await h.client.setStoragePolicy({ ...save, previewed: before.value })).toEqual({ ok: false, error: { kind: 'copy-running' } })
+    release()
+    await h.service.idle()
+    const stored = store.copies()
+    expect(stored.length).toBeGreaterThan(0)
+
+    const current = await h.client.previewStoragePolicy({ excludePatterns })
+    if (!current.ok) throw new Error(JSON.stringify(current.error))
+    expect(current.value.matchCount).toBeGreaterThan(0)
+    expect(await h.client.setStoragePolicy({ ...save, previewed: before.value })).toEqual({ ok: false, error: { kind: 'preview-stale', current: current.value } })
+    await h.service.idle()
+    expect(store.copies()).toEqual(stored)
+    expect(readSourcesConfig(disk.config)).toMatchObject({ state: 'loaded', config: { storagePolicy: { excludePatterns: [] } } })
+
+    expect(await h.client.setStoragePolicy({ ...save, previewed: current.value })).toMatchObject({ ok: true, value: { excludePatterns } })
+    await h.service.idle()
+    expect(store.matching(excludePatterns).stored).toEqual([])
   })
 
   it('retries an acknowledged purge after the storage disk recovers and the profile reopens', async () => {
@@ -1489,7 +1569,11 @@ describe('the source calls', () => {
     const stored = opened.copies().filter((row) => row.complete)
     expect(stored.length).toBeGreaterThan(0)
     expect(stored.every((row) => row.stored.startsWith('sources/'))).toBe(true)
-    expect((await view(h)).storagePolicy.storedCopyBytes).toBe(stored.reduce((n, row) => n + row.sizeBytes, 0))
+    const storedView = await view(h)
+    expect(storedView.storagePolicy.storedCopyBytes).toBe(stored.reduce((n, row) => n + row.sizeBytes, 0))
+    expect(storedView.storedCopyBytesBySource).toEqual(Object.fromEntries(
+      [...new Set(stored.map((row) => row.sourceId))].map((id) => [id, stored.filter((row) => row.sourceId === id).reduce((n, row) => n + row.sizeBytes, 0)]),
+    ))
 
     const pattern = stored[0]?.original
     if (pattern === undefined) throw new Error('no copied file to preview')

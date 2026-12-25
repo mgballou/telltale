@@ -89,6 +89,7 @@ describe('three made-up goals through the reader', () => {
   it.each([
     ['an unrelated branch', 'git push origin docs', 'docs', 'aaaaaaa'],
     ['a dry run', 'git push --dry-run', 'retry', '1a2b3c4'],
+    ['a dry run with an attached redirection', 'git push --dry-run>/dev/null', 'retry', '1a2b3c4'],
   ])('keeps the refusal after a push for %s', async (_, push, branch, from) => {
     const a = await app([...REFUSED.logs, proposedFix(push, `   ${from}..5d6e7f8  ${branch} -> ${branch}`), CORRECTED.logs[1]])
     const view = await a.ask(CORRECTED.goal)
