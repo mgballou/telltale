@@ -38,10 +38,10 @@ function Segment({ segment }: { readonly segment: StackedBarSegment }) {
 
 export function StackedBar({ title, rowLabel, segments, heightPx = 24, loading = false, emptyMessage = 'No data' }: StackedBarProps) {
   return (
-    <section aria-label={title} className="font-mono text-data text-rx-dim">
+    <section aria-label={title ?? rowLabel} className="font-mono text-data text-rx-dim">
       {title && <h2 className="mb-2 text-micro">{title}</h2>}
       <div className="flex items-center" style={{ height: heightPx }}>
-        {rowLabel && <span className="w-[92px]">{rowLabel}</span>}
+        {rowLabel && <span className="w-[92px] shrink-0 pr-1 text-micro leading-tight">{rowLabel}</span>}
         {loading ? (
           <div aria-busy="true" className="h-full flex-1 rounded-[4px] bg-[#1F2530]" />
         ) : segments.length === 0 ? (

@@ -80,8 +80,12 @@ export function CompareScreen({ client, route, navigate, onProject }: ComparePro
       </div>
       <PeriodGalaxiesRow />
       <CompareTable labels={[a, b]} view={view} error={problem} />
-      <MixPanel />
-      <MixPanel />
+      {problem === null && (
+        <>
+          <MixPanel kind="model" labels={[a, b]} view={view} />
+          <MixPanel kind="tool" labels={[a, b]} view={view} />
+        </>
+      )}
     </section>
   )
 }
