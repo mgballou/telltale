@@ -37,6 +37,7 @@ export const RIVER_LEGEND: readonly ColorLegendItem[] = [
   { id: 'Edit', label: 'Edit', color: 'var(--rx-tool-edit)' },
   { id: 'Web', label: 'Web', color: 'var(--rx-tool-web)' },
   { id: 'Agent', label: 'Sub-agent start', color: 'var(--rx-tool-agent)' },
+  { id: 'Other', label: 'Other', color: 'var(--rx-tool-other)' },
   { id: 'Wait', label: 'Wait', color: 'var(--rx-wait)', swatch: 'dash' },
 ]
 
