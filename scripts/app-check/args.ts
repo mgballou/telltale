@@ -33,7 +33,8 @@ Options:
   --release            Use the release build
   --exe <path>         Use another runs.exe (Windows or WSL path)
   --profile <path>     Scratch profile directory (Windows or WSL path; default: Windows temp)
-  --timeout <seconds>  Longest any one wait may take (default 30)
+  --timeout <seconds>  Longest a wait in the check may take, unless the check sets its own
+                       (default 30). The app's webview always gets 30 s to appear.
   --keep-profile       Leave the scratch profile folder in place
   --lock-timeout <s>   Longest to wait for the shared browser lock (default 120)
   --no-lock            Do not take the shared browser lock

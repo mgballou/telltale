@@ -4,9 +4,22 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { USAGE } from '../args.ts'
 import { main } from '../host.ts'
 import { enterDesktopSession, interopSockets, retryInterop } from '../session.ts'
 import type { Attempt, DesktopDeps, SessionAnswer } from '../session.ts'
+
+/** `99_interop` goes away after the folder is read and before it is looked at. */
+vi.mock('node:fs', async (original) => {
+  const fs = await original<typeof import('node:fs')>()
+  return {
+    ...fs,
+    lstatSync: (path: string) => {
+      if (path.endsWith('99_interop')) fs.rmSync(path)
+      return fs.lstatSync(path)
+    },
+  }
+})
 
 /** A Windows that answers by socket; `''` is the shell's own `WSL_INTEROP`. */
 function fakeWindows(answers: Record<string, SessionAnswer>, freeKb: number | null = 1_048_576) {
@@ -74,6 +87,48 @@ describe('the desktop session', () => {
     expect(stopped).toBe(true)
   })
 
+  it('does not wait for its own probe to hang once another socket reaches the desktop, and stops it', async () => {
+    let stopped = false
+    const deps: DesktopDeps = {
+      ...fakeWindows({}).deps,
+      sockets: () => ['/w/9_interop'],
+      ask: (socket, signal) => {
+        if (socket !== null) return Promise.resolve({ session: 1 })
+        return new Promise((resolve) => {
+          signal.addEventListener('abort', () => {
+            stopped = true
+            resolve({ session: null, why: 'stopped' })
+          })
+        })
+      },
+    }
+    const env: NodeJS.ProcessEnv = {}
+    const desktop = await enterDesktopSession(deps, env)
+    expect(desktop).toMatchObject({ ok: true, session: 1, note: expect.stringContaining('no answer yet') as string })
+    expect(env['WSL_INTEROP']).toBe('/w/9_interop')
+    expect(stopped).toBe(true)
+  })
+
+  it('keeps its own desktop when another socket only answers sooner', async () => {
+    const deps: DesktopDeps = {
+      ...fakeWindows({}).deps,
+      sockets: () => ['/w/9_interop'],
+      ask: (socket) => new Promise((resolve) => setTimeout(() => { resolve({ session: 1 }) }, socket === null ? 200 : 0)),
+    }
+    const env: NodeJS.ProcessEnv = {}
+    expect(await enterDesktopSession(deps, env)).toEqual({ ok: true, session: 1, note: null })
+    expect(env['WSL_INTEROP']).toBeUndefined()
+  })
+
+  it('waits for its own answer when no other socket reaches the desktop', async () => {
+    const deps: DesktopDeps = {
+      ...fakeWindows({}).deps,
+      sockets: () => ['/w/9_interop'],
+      ask: (socket) => new Promise((resolve) => setTimeout(() => { resolve({ session: socket === null ? 1 : 0 }) }, socket === null ? 200 : 0)),
+    }
+    expect(await enterDesktopSession(deps, {})).toEqual({ ok: true, session: 1, note: null })
+  })
+
   it('tells the user to sign in only when every socket answered that it has no desktop', async () => {
     const all = await enterDesktopSession(fakeWindows({ '': { session: 0 }, '/w/2_interop': { session: 0 } }).deps, {})
     const some = await enterDesktopSession(fakeWindows({ '': { session: 0 }, '/w/2_interop': { session: null, why: 'UtilAcceptVsock' } }).deps, {})
@@ -118,6 +173,25 @@ describe('the desktop session', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('a socket that goes away while the folder is read', () => {
+  it('is left out, and the others are kept', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runs-interop-'))
+    try {
+      writeFileSync(join(dir, '9_interop'), '')
+      writeFileSync(join(dir, '99_interop'), '')
+      expect(interopSockets(dir)).toEqual([join(dir, '9_interop')])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('--help', () => {
+  it('says that --timeout does not change the wait for the webview', () => {
+    expect(USAGE).toMatch(/--timeout <seconds>[^-]*webview always gets 30 s/)
   })
 })
 

@@ -22,6 +22,8 @@ import { prepareProfile } from './profile.ts'
 
 /** Longest to wait for a webview, whatever `--timeout` says. A good start takes about 2 s. */
 const CONNECT_LIMIT_MS = 30_000
+/** How long to wait for the app's exit code once its window has stopped answering. */
+const EXIT_GRACE_MS = 3_000
 
 function emit(event: DriverEvent): void {
   process.stdout.write(`${JSON.stringify(event)}\n`)
@@ -310,19 +312,23 @@ async function main(): Promise<number> {
     if (failedStep === null) {
       emit({ kind: 'step', name: currentStep ?? 'driver', ok: false, ms: 0, error: message(err) })
     }
-    // A step can fail on the closed window before the exit is heard of, so say it here too.
-    const gone = app as App | null
-    if (gone !== null && !gone.running()) emit({ kind: 'info', name: 'app', value: 'runs.exe is no longer running' })
-    for (const line of lastLines(stderrPath, 20)) emit({ kind: 'info', name: 'app stderr', value: line })
-    if (page !== null && (app as App | null)?.running() === true) {
-      await (page as Page).screenshot({ type: 'png' }).then(
-        (data) => {
-          writeFileSync(join(job.outDir, 'failure.png'), data)
-          emit({ kind: 'screenshot', file: 'failure.png', bytes: data.length })
-        },
-        () => undefined,
-      )
+    const failed = app as App | null
+    if (page !== null && failed?.running() === true) {
+      try {
+        const data = await Promise.race([(page as Page).screenshot({ type: 'png' }), failed.exited])
+        writeFileSync(join(job.outDir, 'failure.png'), data)
+        emit({ kind: 'screenshot', file: 'failure.png', bytes: data.length })
+      } catch {
+        // The window has gone, which a step can meet before the app's exit is heard of.
+        await Promise.race([failed.exited, sleep(EXIT_GRACE_MS)]).catch(() => undefined)
+      }
     }
+    if (failed !== null && !failed.running()) {
+      await failed.exited.catch((exit: unknown) => {
+        emit({ kind: 'info', name: 'app', value: message(exit) })
+      })
+    }
+    for (const line of lastLines(stderrPath, 20)) emit({ kind: 'info', name: 'app stderr', value: line })
     emit({ kind: 'done', ok: false })
     return 1
   } finally {
