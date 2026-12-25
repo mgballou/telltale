@@ -3,12 +3,12 @@
 // the upper holds the crosshair, so moving it across three charts costs three lines.
 //
 // The caller owns the hovered bucket and hands it to every chart, which keeps them in step. The
-// chart reports a bucket only when the pointer or an arrow key reaches another one. What it drew
-// goes to `data-state` on its box, as JSON figures, not through React state.
+// chart reports a hover only when the pointer reaches another bucket, and a pick on every click or
+// arrow key. What it drew goes to `data-state` on its box, as JSON figures, not through React state.
 
 import type { Instant } from 'agent-logs'
 import { useEffect, useId, useRef } from 'react'
-import type { KeyboardEvent, PointerEvent } from 'react'
+import type { KeyboardEvent, MouseEvent, PointerEvent } from 'react'
 
 import { durationText } from '@/lib/time-format'
 import { tokensShort } from '@/lib/usage-format'
@@ -35,7 +35,10 @@ export interface DotChartProps {
   /** The crosshair's bucket, the same for every chart on show. */
   readonly hoveredBucketStart: Instant | null
   readonly loading?: boolean
+  /** The pointer reached another bucket, or left the chart. */
   readonly onHoverBucket: (bucket: TrendBucketPoint | null) => void
+  /** A click or a key chose this bucket. The chart has the focus by then. */
+  readonly onPickBucket: (bucket: TrendBucketPoint) => void
 }
 
 /** Runs whose logs hold no token usage: the reader's 0 is then no figure, and is never shown as one. */
@@ -264,7 +267,7 @@ export function spansYears(buckets: readonly Pick<TrendBucket, 'bucketStart'>[],
 
 /* --------------------------------------------------------------- chart -- */
 
-export function DotChart({ title, metric, granularity, buckets, timeZone, hoveredBucketStart, loading = false, onHoverBucket }: DotChartProps) {
+export function DotChart({ title, metric, granularity, buckets, timeZone, hoveredBucketStart, loading = false, onHoverBucket, onPickBucket }: DotChartProps) {
   const boxRef = useRef<HTMLDivElement>(null)
   const baseRef = useRef<HTMLCanvasElement>(null)
   const overlayRef = useRef<HTMLCanvasElement>(null)
@@ -289,15 +292,20 @@ export function DotChart({ title, metric, granularity, buckets, timeZone, hovere
     sceneRef.current?.setHover(hovered)
   }, [hovered])
 
-  const show = (index: number): void => {
+  const pick = (index: number): void => {
     const bucket = buckets[index]
-    if (bucket !== undefined && index !== hovered) onHoverBucket(bucket)
+    if (bucket !== undefined) onPickBucket(bucket)
   }
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
+  const indexAt = (event: MouseEvent<HTMLDivElement>): number => {
     const box = event.currentTarget.getBoundingClientRect()
     const span = box.width - PLOT_LEFT_PX - PLOT_RIGHT_PX
     const at = Math.floor(((event.clientX - box.left - PLOT_LEFT_PX) / span) * buckets.length)
-    show(Math.min(buckets.length - 1, Math.max(0, at)))
+    return Math.min(buckets.length - 1, Math.max(0, at))
+  }
+  const onPointerMove = (event: PointerEvent<HTMLDivElement>): void => {
+    const index = indexAt(event)
+    const bucket = buckets[index]
+    if (bucket !== undefined && index !== hovered) onHoverBucket(bucket)
   }
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
     const last = buckets.length - 1
@@ -305,7 +313,7 @@ export function DotChart({ title, metric, granularity, buckets, timeZone, hovere
     const next = { ArrowLeft: hovered < 0 ? last : Math.max(0, hovered - 1), ArrowRight: hovered < 0 ? last : Math.min(last, hovered + 1), Home: 0, End: last }[event.key]
     if (next === undefined) return
     event.preventDefault()
-    show(next)
+    pick(next)
   }
 
   const empty = buckets.every((b) => b.runCount === 0)
@@ -326,6 +334,9 @@ export function DotChart({ title, metric, granularity, buckets, timeZone, hovere
         onPointerMove={onPointerMove}
         onPointerLeave={() => {
           onHoverBucket(null)
+        }}
+        onClick={(event) => {
+          pick(indexAt(event))
         }}
         onKeyDown={onKeyDown}
       >

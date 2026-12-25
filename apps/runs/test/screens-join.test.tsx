@@ -56,6 +56,7 @@ interface Asked {
   readonly hiddenSourceLabels?: readonly string[]
   readonly filters?: readonly IndexFilter[]
   readonly scope?: string
+  readonly brush?: IndexView['brushRange']
 }
 
 /** The app on the Index, range All, with every fixture log scanned. */
@@ -331,6 +332,23 @@ it('follows a range picked on Project', async () => {
   await waitFor(() => { expect(last('getIndexView')).toMatchObject({ range: '24h', brush: null }) })
   await waitFor(() => { expect(screen.getByTestId('search-palette').dataset['loading']).toBe('false') })
   expect(recentIds().length).toBeLessThan(runs.all)
+})
+
+it.each([...SCREENS, ['Sources', () => '#/sources']] as const)('lists runs from outside the days picked on the Index once on %s', async (name, hashOf) => {
+  const { user, projectId, runs, last } = await launch()
+  // Every fixture run is on the strip's first day. Moving the start handle a day on leaves it out.
+  screen.getByRole('slider', { name: 'Start date' }).focus()
+  await user.keyboard('{ArrowRight}')
+  await waitFor(() => { expect(last('getIndexView')?.brush).toMatchObject({ start: Date.parse('2026-11-21T00:00:00Z') }) })
+  await recentCount(user, 0)
+  go(hashOf(projectId))
+  await screen.findByTestId(`screen-${name.toLowerCase()}`)
+  await recentCount(user, runs.all)
+  expect(last('getIndexView')).toMatchObject({ range: 'all', brush: null })
+  // The Index starts again with no days picked.
+  go('#/')
+  await screen.findByTestId('screen-index')
+  await recentCount(user, runs.all)
 })
 
 it('asks the reader for the recent runs only off the Index', async () => {

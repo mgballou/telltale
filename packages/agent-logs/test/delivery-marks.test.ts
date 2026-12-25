@@ -196,10 +196,29 @@ describe('delivery marks', () => {
   it.each([
     '--squash 2>&1', '--squash >/dev/null', '--squash > /dev/null', '--squash 2>> merge.log', '--squash &> merge.log', '--squash >& merge.log',
     '--squash < /dev/null', '--squash >/dev/null 2>&1', '--squash>/dev/null', '--squash> merge.log', '--squash&>merge.log',
+    '--squash</dev/null', '--squash 0</dev/null', '--squash <&-', '--squash<<<y', '--squash <<< y', '--squash<<END\ny\nEND\n', '-m > merge.log', '-m >merge.log', '-m </dev/null', '-d -m',
   ])('does not read a redirection as the name of the pull request: %s', (args) => {
     const merged = { kind: 'merged', pullRequest: PR, confirmed: true }
     expect(marks([OPEN, [`gh pr merge ${args}`, '']]).at(-1)).toEqual(merged)
-    expect(marks([[`gh pr merge ${args} ${PR}`, '']])).toEqual([merged])
+    // A heredoc's body ends the line, so there the name can only stand first.
+    if (!args.includes('\n')) expect(marks([[`gh pr merge ${args} ${PR}`, '']])).toEqual([merged])
+    expect(marks([[`gh pr merge ${PR} ${args}`, '']])).toEqual([merged])
+  })
+
+  it.each(['</dev/null', '<&-', '<<<y', '<<END\ny\nEND', '>merge.log', '&>merge.log'])('ends the address at a redirection with no space before it: %s', (redirection) => {
+    expect(marks([[`gh pr merge ${PR}${redirection}`, '']])).toEqual([{ kind: 'merged', pullRequest: PR, confirmed: true }])
+    expect(marks([[`gh pr review --approve ${PR}${redirection}`, '']])).toEqual([{ kind: 'reviewed', pullRequest: PR, answer: 'approved', confirmed: true }])
+  })
+
+  it('keeps the lines after a here-string', () => {
+    expect(marks([[`cat <<<y\ngh pr merge ${PR}`, '']])).toEqual([{ kind: 'merged', pullRequest: PR, confirmed: true }])
+    expect(marks([[`echo $(cat <<< y\n) && gh pr merge ${PR}`, '']])).toEqual([{ kind: 'merged', pullRequest: PR, confirmed: true }])
+  })
+
+  it('reads -m as the merge method of a merge, and as a milestone elsewhere', () => {
+    expect(marks([OPEN, ['gh pr merge -m 8', '']])).toHaveLength(1)
+    expect(marks([[`gh pr merge -m ${PR}`, '']])).toEqual([{ kind: 'merged', pullRequest: PR, confirmed: true }])
+    expect(marks([[`gh pr edit -m v2 ${PR}`, '']])).toEqual([{ kind: 'looked', pullRequest: PR, commit: null }])
   })
 
   it('keeps a body that starts like a redirection as the value of its flag', () => {

@@ -791,7 +791,7 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(10)
+    expect(SCAN_INDEX_FORMAT).toBe(11)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())
@@ -799,6 +799,43 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     await update(loaded, files, host())
     expect(readSince(files, mark)).toEqual([])
     expect(loaded.entries()).toEqual(index.entries())
+  })
+
+  it('a rescan of a format-10 snapshot finds the merge that format missed', async () => {
+    const address = 'https://github.com/acme/tools/pull/7'
+    const line = (type: string, second: number, content: object): string =>
+      `${JSON.stringify({
+        parentUuid: null,
+        isSidechain: false,
+        cwd: REPO,
+        sessionId: '00000000-0000-4000-8000-000000000901',
+        version: '2.9.0',
+        uuid: `00000000-0000-4000-8000-00000000091${String(second)}`,
+        timestamp: `2026-11-20T10:00:0${String(second)}.000Z`,
+        type,
+        message: { role: type, content: [content] },
+      })}\n`
+    const files = memoryFileAccess(T0)
+    files.put(
+      absPath(`${CLAUDE_ROOT}/${SLUG}/00000000-0000-4000-8000-000000000901.jsonl`),
+      line('assistant', 1, { type: 'tool_use', id: 'toolu_901', name: 'Bash', input: { command: `gh pr merge ${address}</dev/null` } }) +
+        line('user', 2, { type: 'tool_result', tool_use_id: 'toolu_901', content: '' }),
+    )
+    const id = runId('claude_code:00000000-0000-4000-8000-000000000901')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const saved = roundTrip(index.snapshot())
+    expect(saved.entries.map((e) => e.runId)).toEqual([id])
+    // As format 10 saved it: the redirection was read as part of the address, so there is no mark.
+    const old = {
+      ...saved,
+      format: 10,
+      entries: saved.entries.map((e) => ({ ...e, delivery: { ...e.delivery, marks: [] } })),
+    }
+
+    const loaded = ScanIndex.fromSnapshot(scanIndexSnapshotOf(JSON.parse(JSON.stringify(old))))
+    await update(loaded, files, host(), { mode: 'incremental' })
+    expect(loaded.entry(id)?.delivery?.marks).toMatchObject([{ kind: 'merged', pullRequest: address, confirmed: true }])
   })
 })
 

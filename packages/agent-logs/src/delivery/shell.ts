@@ -40,9 +40,9 @@ class Scanner {
     this.text = text
   }
 
-  /** At `<<END`: notes the heredoc and steps past the marker. */
+  /** At `<<END`: notes the heredoc and steps past the marker. A here-string (`<<<`) is not one, from any of its signs. */
   heredoc(): boolean {
-    if (this.text.startsWith('<<<', this.i)) return false
+    if (this.text.startsWith('<<<', this.i) || this.text.charAt(this.i - 1) === '<') return false
     const found = HEREDOC.exec(this.text.slice(this.i, this.i + 200))
     const end = found?.[2] ?? found?.[3] ?? found?.[4]
     if (found === null || end === undefined) return false
@@ -181,9 +181,9 @@ function piecesOf(text: string): readonly Piece[] {
     } else if (text.startsWith('&&', s.i) || text.startsWith('||', s.i)) {
       endPiece(c === '&' ? '&&' : '||')
       s.i += 2
-    } else if (c === '&' && (text.charAt(s.i - 1) === '>' || text.charAt(s.i + 1) === '>')) {
-      // `&>file` starts a redirection; the `&` in `2>&1` goes on with one.
-      if (text.charAt(s.i - 1) !== '>') endWord()
+    } else if (c === '&' && (/[<>]/.test(text.charAt(s.i - 1)) || text.charAt(s.i + 1) === '>')) {
+      // `&>file` starts a redirection; the `&` in `2>&1` or `<&-` goes on with one.
+      if (!/[<>]/.test(text.charAt(s.i - 1))) endWord()
       word = (word ?? '') + c
       s.i += 1
     } else if (c === '&' || c === '|') {
@@ -194,7 +194,7 @@ function piecesOf(text: string): readonly Piece[] {
       s.i += 1
     } else {
       // A redirection ends the word before it, unless that is its file descriptor.
-      if (c === '>' && !/[>&]/.test(text.charAt(s.i - 1)) && !/^\d+$/.test(word ?? '')) endWord()
+      if ((c === '<' || c === '>') && !/[<>&]/.test(text.charAt(s.i - 1)) && !/^\d+$/.test(word ?? '')) endWord()
       word = (word ?? '') + c
       s.i += 1
     }

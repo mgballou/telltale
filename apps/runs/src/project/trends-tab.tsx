@@ -2,9 +2,10 @@
 // or source, under one crosshair. It asks `getProjectTrends` when it opens, its controls change,
 // or a refreshed project view supplies a new scope.
 //
-// The pointer or an arrow key picks a bucket. The line above the charts reads its figures, and
-// its runs go to the galaxy to be ringed. While a chart has the focus (a click or Tab), its bucket
-// stays picked as the pointer leaves, so the person can go and look at the ringed dots.
+// The line above the charts reads the crosshair's bucket, and its runs go to the galaxy to be
+// ringed. The pointer previews a bucket. A click or an arrow key picks one, and it stays picked
+// while a chart has the focus, whatever the pointer crosses, so the person can go and look at the
+// ringed dots. Another click or arrow key moves it; leaving the charts lets it go.
 
 import type { Instant } from 'agent-logs'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -80,7 +81,8 @@ export function TrendsTab({ client, scope, onBucketRuns }: TrendsTabProps) {
   const asked = useMemo(() => ({ scope, granularity, splitBy }), [scope, granularity, splitBy])
   const [shown, setShown] = useState<{ readonly asked: typeof asked; readonly trends: ProjectTrends } | null>(null)
   const [failed, setFailed] = useState<{ readonly asked: typeof asked; readonly why: string } | null>(null)
-  const [picked, setPicked] = useState<Instant | null>(null)
+  /** The crosshair's bucket. `held` when a click or a key chose it, not a passing pointer. */
+  const [picked, setPicked] = useState<{ readonly start: Instant; readonly held: boolean } | null>(null)
   const stackRef = useRef<HTMLDivElement>(null)
   const timeZone = scope?.timeZone ?? 'UTC'
 
@@ -125,7 +127,7 @@ export function TrendsTab({ client, scope, onBucketRuns }: TrendsTabProps) {
     performance.mark('runs:trends-page', { detail: { range: scope?.range, granularity: trends.granularity, splitBy: trends.splitBy, buckets } })
   }, [trends, scope])
 
-  const bucket = error === null ? trends?.buckets.find((b) => b.bucketStart === picked) : undefined
+  const bucket = error === null ? trends?.buckets.find((b) => b.bucketStart === picked?.start) : undefined
   useEffect(() => {
     if (bucket === undefined) return
     onBucketRuns(new Set<string>(bucket.runIds))
@@ -133,6 +135,13 @@ export function TrendsTab({ client, scope, onBucketRuns }: TrendsTabProps) {
       onBucketRuns(null)
     }
   }, [bucket, onBucketRuns])
+
+  const hover = (next: TrendBucketPoint | null): void => {
+    const held = picked?.held === true && stackRef.current?.contains(document.activeElement) === true
+    // A held bucket that a refresh took off the charts gives way to the pointer, but not to its leaving.
+    if (held && (next === null || bucket !== undefined)) return
+    setPicked(next === null ? null : { start: next.bucketStart, held: false })
+  }
 
   return (
     <section aria-label="Trends" className="flex flex-col gap-4 py-4">
@@ -168,9 +177,9 @@ export function TrendsTab({ client, scope, onBucketRuns }: TrendsTabProps) {
               timeZone={timeZone}
               hoveredBucketStart={bucket?.bucketStart ?? null}
               loading={trends === null}
-              onHoverBucket={(next) => {
-                if (next === null && stackRef.current?.contains(document.activeElement) === true) return
-                setPicked(next?.bucketStart ?? null)
+              onHoverBucket={hover}
+              onPickBucket={(next) => {
+                setPicked({ start: next.bucketStart, held: true })
               }}
             />
           ))}
