@@ -47,8 +47,8 @@ export interface ScanHost {
 export type GitAnswer = AbsPath | null | false
 
 export interface GitBatch {
-  /** git's answer for each `cwd`, in the order asked; null where git said no. */
-  readonly dirs: readonly (AbsPath | null)[]
+  /** git's answer for each `cwd`, in the order asked. */
+  readonly dirs: readonly GitAnswer[]
   /** Time inside the host command, without the IPC. */
   readonly elapsedMs: number
 }
@@ -137,10 +137,10 @@ export function decodeGitBatch(value: unknown, expected: number): GitBatch {
   if (dirs.length !== expected) {
     throw new HostReplyError(command, `${String(dirs.length)} answers for ${String(expected)} folders`)
   }
-  const answers = Array.from(dirs, (value) => {
-    if (value === null) return null
+  const answers = Array.from(dirs, (value): GitAnswer => {
+    if (value === null || value === false) return value
     const path = pathOrNull(value)
-    if (path === null) throw new HostReplyError(command, 'expected an absolute Git directory or null')
+    if (path === null) throw new HostReplyError(command, 'expected an absolute Git directory, null or false')
     return path
   })
   return { dirs: answers, elapsedMs: numberField(command, fields, 'elapsedMs') }
@@ -290,7 +290,8 @@ export class AppScanHost implements ScanHost {
     try {
       const reply = decodeGitBatch(await this.invoke('git_common_dirs', { source: this.source, cwds }), cwds.length)
       cwds.forEach((cwd, i) => {
-        this.known.set(cwd, reply.dirs[i] ?? null)
+        const answer = reply.dirs[i]
+        if (answer !== undefined && answer !== false) this.known.set(cwd, answer)
       })
     } catch (thrown) {
       // Nothing is remembered, so a later call retries.
@@ -298,7 +299,11 @@ export class AppScanHost implements ScanHost {
       for (const w of batch) w.reject(why)
       return
     }
-    for (const w of batch) w.resolve(this.known.get(w.cwd) ?? null)
+    for (const w of batch) {
+      const answer = this.known.get(w.cwd)
+      if (answer === undefined) w.reject(new Error(`git could not be asked about ${w.cwd}`))
+      else w.resolve(answer)
+    }
   }
 
   async agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {

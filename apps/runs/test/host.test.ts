@@ -67,6 +67,21 @@ describe('AppScanHost.gitCommonDir', () => {
     expect(calls).toHaveLength(1)
   })
 
+  it('keeps the answers beside a folder git could not be asked about, and asks that one again', async () => {
+    const asked: unknown[] = []
+    const host = new AppScanHost(WSL, (_command, args) => {
+      asked.push(args?.['cwds'])
+      const cwds = args?.['cwds'] as readonly string[]
+      return Promise.resolve({ dirs: cwds.map((cwd) => (cwd === NOTES ? false : ORCHARD_GIT)), elapsedMs: 1 })
+    })
+    const [repo, unasked] = await Promise.allSettled([host.gitCommonDir(ORCHARD), host.gitCommonDir(NOTES)])
+    expect(repo).toEqual({ status: 'fulfilled', value: ORCHARD_GIT })
+    expect(unasked.status).toBe('rejected')
+    expect(await host.gitCommonDir(ORCHARD)).toBe(ORCHARD_GIT)
+    await expect(host.gitCommonDir(NOTES)).rejects.toThrow('git could not be asked')
+    expect(asked).toEqual([[ORCHARD, NOTES], [NOTES]])
+  })
+
   it('rejects when the host fails, and asks again next time', async () => {
     const failing = fakeInvoke({}, true)
     const host = new AppScanHost(WSL, failing.invoke)
