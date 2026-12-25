@@ -172,6 +172,11 @@ const hover = (metric: (typeof METRICS)[number], i: number): void => {
   fireEvent.pointerMove(box(metric), { clientX: drawn(metric).columns[i]?.x ?? 0, clientY: 60 })
 }
 
+/** A real click on column `i`: the pointer gets there, then the press takes the focus. */
+const clickDay = async (opened: Opened, metric: (typeof METRICS)[number], i: number): Promise<void> => {
+  hover(metric, i)
+  await opened.user.pointer({ keys: '[MouseLeft]', target: box(metric), coords: { clientX: drawn(metric).columns[i]?.x ?? 0, clientY: 60 } })
+}
 /** The lines on a chart's upper canvas. */
 const crosshairs = (metric: (typeof METRICS)[number]): Stroke[] => {
   const upper = box(metric).querySelectorAll('canvas')[1]
@@ -321,9 +326,7 @@ it('steps day by day with the arrow keys, says each day in a live region, and le
   expect(live.textContent).toBe('Oct 23 · 0 runs')
   await opened.user.keyboard('{End}')
   expect(live.textContent).toMatch(/^Nov 21 · 1 run · /)
-  // A focused chart keeps its day while the pointer goes to look at the galaxy.
-  hover('runs', 28)
-  fireEvent.pointerLeave(box('runs'))
+  await opened.user.keyboard('{ArrowLeft}')
   expect(live.textContent).toMatch(/^Nov 20 · /)
   await opened.user.tab()
   expect(live.textContent).toMatch(/^Nov 20 · /)
@@ -331,6 +334,71 @@ it('steps day by day with the arrow keys, says each day in a live region, and le
     box('tokens').blur()
   })
   expect(live.textContent).toBe('Hover a day or use ←/→')
+})
+
+it('keeps a clicked day while the pointer crosses the charts to the galaxy, until another pick or blur', async () => {
+  const opened = open([entry(at(0)), entry(at(1)), entry(at(1)), entry(at(8))])
+  await openTrends(opened)
+  await clickDay(opened, 'runs', 28)
+  for (let i = 27; i >= 0; i -= 1) {
+    hover('runs', i)
+    expect(readout()).toMatch(/^Nov 20 · 2 runs · /)
+  }
+  // Out through another chart, and off the charts.
+  hover('tokens', 5)
+  fireEvent.pointerLeave(box('tokens'))
+  expect(readout()).toMatch(/^Nov 20 · 2 runs · /)
+  await waitFor(() => {
+    expect(field().matchedRings).toBe(2)
+  })
+  await clickDay(opened, 'activeHours', 21)
+  expect(readout()).toMatch(/^Nov 13 · 1 run · /)
+  // The arrow keys go on from the clicked day, and the day they reach is kept too.
+  await opened.user.keyboard('{ArrowRight}')
+  expect(readout()).toBe('Nov 14 · 0 runs')
+  hover('activeHours', 3)
+  fireEvent.pointerLeave(box('activeHours'))
+  expect(readout()).toBe('Nov 14 · 0 runs')
+  act(() => {
+    box('activeHours').blur()
+  })
+  expect(readout()).toBe('Hover a day or use ←/→')
+  hover('runs', 28)
+  expect(readout()).toMatch(/^Nov 20 · /)
+})
+
+it('follows the pointer over a focused chart until a day is picked', async () => {
+  const opened = open([entry(at(1))])
+  await openTrends(opened)
+  act(() => {
+    box('runs').focus()
+  })
+  hover('runs', 28)
+  expect(readout()).toMatch(/^Nov 20 · 1 run · /)
+  hover('runs', 27)
+  expect(readout()).toBe('Nov 19 · 0 runs')
+  fireEvent.pointerLeave(box('runs'))
+  expect(readout()).toBe('Hover a day or use ←/→')
+})
+
+it('keeps a clicked day over a refresh, and follows the pointer again once the day is off the charts', async () => {
+  const opened = open([entry(at(29)), entry(at(1))])
+  await openTrends(opened)
+  await clickDay(opened, 'runs', 0)
+  expect(readout()).toMatch(/^Oct 23 · 1 run · /)
+  act(opened.indexChanged)
+  await waitFor(() => {
+    expect(opened.asks).toHaveLength(2)
+    expect(readout()).toMatch(/^Oct 23 · 1 run · /)
+  })
+  vi.setSystemTime(NOW + DAY)
+  act(opened.indexChanged)
+  await waitFor(() => {
+    expect(drawn('runs').columns.at(-1)?.start).toBe(Date.parse('2026-11-22T00:00:00Z'))
+  })
+  expect(readout()).toBe('Hover a day or use ←/→')
+  hover('runs', 27)
+  expect(readout()).toMatch(/^Nov 20 · 1 run · /)
 })
 
 it('names weeks in the headings and the readout', async () => {
