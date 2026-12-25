@@ -7,6 +7,7 @@
 
 import type { ReactNode } from 'react'
 
+import { APP_NAME } from '../app-name'
 import { hexToOklch, hueGap, isAchromatic } from '../tokens/color'
 import {
   FONTS,
@@ -101,8 +102,8 @@ const SAMPLES: Readonly<Record<string, string>> = {
   'text-hero-kpi': 'est. $1,284.60',
   'text-h1': 'Sources',
   'text-kpi': '4.1M tok',
-  'text-brand': 'Runs',
-  'text-body': 'Runs reads session logs where they live.',
+  'text-brand': APP_NAME,
+  'text-body': `${APP_NAME} reads session logs where they live.`,
   'text-data': 'Oct 23 – Nov 21 · 1,140 files · 2.4 GB',
   'text-micro': 'Model · Source · By tool',
 }
