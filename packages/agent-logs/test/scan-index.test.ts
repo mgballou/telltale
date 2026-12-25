@@ -2468,3 +2468,83 @@ describe('openRun', () => {
     expect(opened.files.map((f) => f.path)).not.toContain(claudeSubFile)
   })
 })
+
+describe('ScanIndex: a rescan of more runs than stay warm', () => {
+  const COUNT = WARM_RUNS + 16
+  const sessionOf = (i: number): string => `00000000-0000-4000-8000-${(0x2000 + i).toString(16).padStart(12, '0')}`
+  const fixtureSession = '00000000-0000-4000-8000-000000000101'
+  const subText = readFileSync(join(FIXTURES, 'claude', SLUG, fixtureSession, 'subagents', 'agent-a0000000000000101.jsonl'), 'utf8')
+  const codexText = readFileSync(fixtureCodexRootFile, 'utf8')
+
+  const claudeFile = (i: number): AbsPath => absPath(`${CLAUDE_ROOT}/${SLUG}/${sessionOf(i)}.jsonl`)
+  const subFile = (i: number): AbsPath =>
+    absPath(`${CLAUDE_ROOT}/${SLUG}/${sessionOf(i)}/subagents/agent-a0000000000000101.jsonl`)
+  const codexFile = (i: number): AbsPath => absPath(`${codexDir}/rollout-2026-11-20T10-00-00-${sessionOf(i)}.jsonl`)
+
+  const putClaude = (files: MemoryFileAccess, i: number): void => {
+    files.put(claudeFile(i), claudeLine(sessionOf(i), '00000000-0000-4000-8000-000000000a01', '2026-11-20T09:00:00.000Z'), later(i))
+  }
+  const putSub = (files: MemoryFileAccess, i: number, at: number): void => {
+    files.put(subFile(i), subText.replaceAll(fixtureSession, sessionOf(i)), later(at))
+  }
+
+  const CHANGES: readonly {
+    readonly name: string
+    readonly before: (files: MemoryFileAccess, i: number) => void
+    readonly change: (files: MemoryFileAccess, i: number) => void
+  }[] = [
+    {
+      name: 'every Claude Code log grows',
+      before: putClaude,
+      change: (files, i) => {
+        files.append(claudeFile(i), claudeLine(sessionOf(i), '00000000-0000-4000-8000-000000000a02', '2026-11-20T09:05:00.000Z'), later(1000 + i))
+      },
+    },
+    {
+      name: 'every Codex log grows',
+      before: (files, i) => {
+        files.put(codexFile(i), codexText.replaceAll('00000000-0000-4000-8000-0000000000d1', sessionOf(i)), later(i))
+      },
+      change: (files, i) => {
+        const last = codexText.trimEnd().split('\n').at(-1) ?? ''
+        files.append(codexFile(i), `${last.replaceAll('00000000-0000-4000-8000-0000000000d1', sessionOf(i))}\n`, later(1000 + i))
+      },
+    },
+    {
+      name: 'every sub-agent log grows',
+      before: (files, i) => {
+        putClaude(files, i)
+        putSub(files, i, i)
+      },
+      change: (files, i) => {
+        const last = subText.trimEnd().split('\n').at(-1) ?? ''
+        files.append(subFile(i), `${last.replaceAll(fixtureSession, sessionOf(i))}\n`, later(1000 + i))
+      },
+    },
+    {
+      name: 'a sub-agent log appears in every run',
+      before: putClaude,
+      change: (files, i) => {
+        putSub(files, i, 1000 + i)
+      },
+    },
+  ]
+
+  const byRun = (index: ScanIndex): unknown => [...index.entries()].sort((a, b) => (a.runId < b.runId ? -1 : 1))
+
+  it.each(CHANGES)('reads every run again when $name', async ({ before, change }) => {
+    const files = memoryFileAccess(T0)
+    for (let i = 0; i < COUNT; i += 1) before(files, i)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    for (let i = 0; i < COUNT; i += 1) change(files, i)
+
+    const result = await index.update(files, host(), SOURCES, { now: T0, mode: 'incremental', verifyCopyContents: false })
+
+    expect(result.changedRunIds).toHaveLength(COUNT)
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host())
+    expect(byRun(index)).toEqual(byRun(fresh))
+    expect(index._warm.size).toBeLessThanOrEqual(WARM_RUNS)
+  })
+})

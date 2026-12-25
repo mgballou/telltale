@@ -1538,6 +1538,8 @@ interface Tallies {
 class SourceScan {
   readonly #stats = new Map<AbsPath, FileStat>()
   readonly #heads = new Map<AbsPath, SessionFile>()
+  /** Warm runs this scan has planned to resume and not yet resumed: their assemblers stay. */
+  readonly #resuming = new Set<RunId>()
   readonly #completeHeadReads = new Map<AbsPath, Uint8Array>()
   readonly #headFiles: FileAccess
   /** Logs that could not be read in this update, and folders that could not be listed. */
@@ -1762,6 +1764,7 @@ class SourceScan {
     this.#bytesTotal = plans.reduce((n, p) => n + this.#bytesToRead(p), 0)
     this.#emit(true)
 
+    for (const plan of plans) if (!plan.cold) this.#resuming.add(plan.run)
     await mapInBatches(plans, SCAN_RUN_IO_CONCURRENCY, async (plan) => {
       this.#signal?.throwIfAborted()
       try {
@@ -2170,6 +2173,7 @@ class SourceScan {
       warm.sessions.set(path, { session: head.head.sessionId, lines: fed.lines, hash: fed.hash })
       logs.set(path, this.#logAfter(head.file, path, fed, null))
     }
+    this.#resuming.delete(plan.run)
     // A run filed on a guess has a root that is not indexed, so it is never resumed.
     this.#commit(plan, warm.assembler, warm.project, warm.sessions, logs, false)
   }
@@ -2262,6 +2266,8 @@ class SourceScan {
     let oldest: RunId | null = null
     let oldestAt = Number.POSITIVE_INFINITY
     for (const id of warm.keys()) {
+      // Skipping these still leaves one to drop: at most `WARM_RUNS` were warm when they were planned.
+      if (this.#resuming.has(id)) continue
       const at = this.tallies.newest.get(id) ?? entries.get(id)?.endedAt ?? 0
       // On ties, discard the later insertion, as the end-of-update stable sort does.
       if (at <= oldestAt) {
