@@ -16,7 +16,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import type { ApiError, ReaderClient, ReaderEvent, ReplyMessage, ScanId, Transport } from '../src/reader/api'
 import type { ListedEntry, Port, ReaderHostServices, SourceFolder } from '../src/reader/bridge'
-import { serveBridge } from '../src/reader/bridge'
+import { serveBridge, workerBridge } from '../src/reader/bridge'
 import { readerClient } from '../src/reader/client'
 import { scanFiles } from '../src/reader/scan-files'
 import type { ListingFiles } from '../src/reader/scan-files'
@@ -235,6 +235,15 @@ function start(services: ReaderHostServices): Harness {
   }
 }
 
+/** How many reads each `read-batch` message carried, in the order sent. */
+const readBatchSizes = (messages: readonly unknown[]): number[] =>
+  messages.flatMap((message) => {
+    if (typeof message !== 'object' || message === null || !('request' in message)) return []
+    const request: unknown = message.request
+    if (typeof request !== 'object' || request === null || !('op' in request) || request.op !== 'read-batch') return []
+    return 'requests' in request && Array.isArray(request.requests) ? [request.requests.length] : []
+  })
+
 const kinds = (h: Harness): string[] => h.seen.map((s) => s.event.kind)
 const finished = (h: Harness): Extract<ReaderEvent, { kind: 'scan-finished' }>[] =>
   h.seen.flatMap((s) => (s.event.kind === 'scan-finished' ? [s.event] : []))
@@ -278,11 +287,26 @@ describe('the reader', () => {
     // The view's counts ride along: every file read, and stats served from listings.
     expect(settled?.kind === 'scan-settled' ? settled.io : {}).toMatchObject({ statsFromListings: expect.any(Number) as number })
     expect(settled?.kind === 'scan-settled' ? (settled.io['reads'] ?? 0) : 0).toBeGreaterThan(3 + EXTRA_RUNS)
-    expect(h.wire.some((message) => {
-      if (typeof message !== 'object' || message === null || !('request' in message)) return false
-      const request: unknown = message.request
-      return typeof request === 'object' && request !== null && 'op' in request && request.op === 'read-batch'
-    })).toBe(true)
+    // Reads travel together, not one to a message.
+    const batches = readBatchSizes(h.wire)
+    expect(Math.max(0, ...batches)).toBeGreaterThan(1)
+    expect(Math.max(0, ...batches)).toBeLessThanOrEqual(32)
+  })
+
+  it('sends at most 32 reads in one message', async () => {
+    const sent: unknown[] = []
+    const bridge = workerBridge({
+      postMessage: (message) => {
+        sent.push(message)
+      },
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    })
+    // No window answers, so none of these reads settles.
+    for (let i = 0; i < 100; i += 1) void bridge.read(absPath(`/home/dev/logs/${String(i)}.jsonl`), 0, 16)
+    await sleep(10)
+
+    expect(readBatchSizes(sent)).toEqual([32, 32, 32, 4])
   })
 
   it('paces progress to ten a second and index-changed to one a second during a first scan', async () => {
