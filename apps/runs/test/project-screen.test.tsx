@@ -109,6 +109,16 @@ it('opens this project\u2019s period comparison from the drawer', async () => {
   expect(window.location.hash).toBe(`#/compare/${encodeURIComponent(WEB)}`)
 })
 
+it('returns from the comparison to the project on Escape', async () => {
+  const user = userEvent.setup()
+  openProject([entry(Date.now())])
+  await screen.findByText('$1.00')
+  await user.click(screen.getByRole('button', { name: 'Compare periods' }))
+  await screen.findByTestId('screen-compare')
+  await user.keyboard('{Escape}')
+  expect(window.location.hash).toBe(`#/project/${encodeURIComponent(WEB)}`)
+})
+
 it('shows the priced part and how many runs are unpriced', async () => {
   openProject([entry(Date.now()), entry(Date.now(), { costEstimate: NO_RATE })])
   await screen.findByText('$1.00+')
