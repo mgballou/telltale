@@ -161,9 +161,9 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
         />
       )
     case 'record':
-      return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} onDelivery={() => { navigate({ screen: 'delivery', runId: route.runId }) }} />
+      return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} onDelivery={() => { navigate({ screen: 'delivery', runId: route.runId, ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
     case 'delivery':
-      return <DeliveryScreen key={route.runId} client={reader?.client ?? null} runId={route.runId} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId }) }} />
+      return <DeliveryScreen key={route.runId} client={reader?.client ?? null} runId={route.runId} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId, ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
     case 'project':
       return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} navigate={navigate} onProject={onProject} runsPlace={runsPlace} />
     case 'compare':

@@ -55,6 +55,7 @@ export interface RecordFigures {
   readonly totalWaitDuration: number
   readonly playbackMode: 'short' | 'long'
   readonly projectName: string
+  readonly projectId: string
 }
 
 export function figuresOfView(view: RecordView): RecordFigures {
@@ -81,6 +82,7 @@ export function figuresOfView(view: RecordView): RecordFigures {
     totalWaitDuration: Number(s.totalWaitDuration),
     playbackMode: view.playbackMode,
     projectName: view.project.name,
+    projectId: view.project.id,
   }
 }
 
@@ -107,6 +109,7 @@ export function figuresOfRow(row: IndexRow): RecordFigures {
     totalWaitDuration: Number(row.totalWaitDuration),
     playbackMode: playbackModeFor(Number(row.wallDuration), row.stepCount),
     projectName: row.projectName,
+    projectId: row.projectId,
   }
 }
 
@@ -297,10 +300,11 @@ export function RecordScreen({ client, runId, onCrumbs, onDelivery }: RecordScre
   const figures = state.kind === 'view' ? figuresOfView(state.view) : state.kind === 'missing' ? figuresOfRow(state.row) : null
 
   const crumbProject = figures?.projectName ?? null
+  const crumbProjectId = figures?.projectId ?? null
   const crumbTitle = figures?.header.title ?? null
   useEffect(() => {
-    onCrumbs(crumbProject === null || crumbTitle === null ? null : { runId, project: crumbProject, title: crumbTitle.trim() === '' ? UNTITLED : crumbTitle })
-  }, [onCrumbs, runId, crumbProject, crumbTitle])
+    onCrumbs(crumbProject === null || crumbProjectId === null || crumbTitle === null ? null : { runId, project: crumbProject, projectId: crumbProjectId, title: crumbTitle.trim() === '' ? UNTITLED : crumbTitle })
+  }, [onCrumbs, runId, crumbProject, crumbProjectId, crumbTitle])
 
   // After the DOM shows the state, so a check that sees the mark can read the page.
   useEffect(() => {
