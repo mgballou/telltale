@@ -9,6 +9,10 @@ import { describe, expect, it, vi } from 'vitest'
 import { UsageError, parseArgs } from '../args.ts'
 import { isFrameManifest, parseEvent } from '../events.ts'
 import { listChecks } from '../host.ts'
+import installed from '../checks/installed.ts'
+import type { CheckContext } from '../check-api.ts'
+import { launchEnv } from '../launch-env.ts'
+import { outsideRequests } from '../netlog.ts'
 import { isInside, isWindowsPath, toWindowsPath, toWslPath } from '../paths.ts'
 import { concatList, evenSize, parseProbe } from '../record.ts'
 import { assertDisposableProfile, prepareProfile } from '../profile.ts'
@@ -42,6 +46,67 @@ describe('parseArgs', () => {
     expect(() => parseArgs(['smoke', '--record', 'abc'])).toThrow(UsageError)
     expect(() => parseArgs(['--bogus', 'smoke'])).toThrow(UsageError)
     expect(() => parseArgs(['smoke', 'files'])).toThrow(UsageError)
+  })
+})
+
+describe('an installed app', () => {
+  const base = { Path: 'C:\\Program Files\\nodejs;C:\\tools\\cargo', SystemRoot: 'C:\\Windows', OTHER: 'kept' }
+
+  it('takes --exe and --bare-path', () => {
+    expect(parseArgs(['installed', '--exe', 'C:\\x\\runs.exe', '--bare-path'])).toMatchObject({ exe: 'C:\\x\\runs.exe', barePath: true })
+    expect(parseArgs(['smoke']).barePath).toBe(false)
+  })
+
+  it('launches with Windows system folders as its whole PATH', () => {
+    const env = launchEnv(base, { profile: 'C:\\p', port: 9, barePath: true, browserArgs: [] })
+    const paths = Object.keys(env).filter((key) => key.toLowerCase() === 'path')
+    expect(paths).toEqual(['PATH'])
+    expect(env['PATH']).toBe('C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem')
+    expect(env['OTHER']).toBe('kept')
+  })
+
+  it("keeps the caller's PATH otherwise, and passes the profile and browser switches", () => {
+    const env = launchEnv(base, { profile: 'C:\\p', port: 9, barePath: false, browserArgs: ['--x=1'] })
+    expect(env['Path']).toBe(base.Path)
+    expect(env['RUNS_PROFILE']).toBe('C:\\p')
+    expect(env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']).toBe('--remote-debugging-port=9 --x=1')
+  })
+
+  it('quotes a switch value with a space in it, which would otherwise end at the space', () => {
+    const env = launchEnv(base, { profile: 'C:\\a b', port: 9, barePath: false, browserArgs: ['--log-net-log=C:\\a b\\netlog.json', '--x=1'] })
+    expect(env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS']).toBe('--remote-debugging-port=9 --log-net-log="C:\\a b\\netlog.json" --x=1')
+  })
+
+  it('names every address in a net log that is not the app itself, even in a log cut short', () => {
+    const log = [
+      '{"constants":{},"events": [',
+      '{"params":{"url":"http://tauri.localhost/index.html"},"type":1},',
+      '{"params":{"url":"http://ipc.localhost/profile_info"},"type":1},',
+      '{"params":{"url":"http://127.0.0.1:9/json"},"type":1},',
+      '{"params":{"url":"data:image/png;base64,AA"},"type":1},',
+      '{"params":{"url":"https://example.com/a?b=1"},"type":1},',
+      '{"params":{"original_url":"wss://example.org/s"},"type":1},',
+      '{"params":{"url":"https://exa',
+    ].join('\n')
+    expect(outsideRequests(log)).toEqual(['https://example.com/a?b=1', 'wss://example.org/s'])
+  })
+})
+
+describe('the installed check', () => {
+  it('names a host the webview looked up, not only addresses it asked for', () => {
+    const log = [
+      '{"constants":{},"events": [',
+      '{"params":{"host":"http://tauri.localhost"},"type":4},',
+      '{"params":{"host":"wpad:80"},"type":4},',
+      '{"params":{"host":"https://example.com:443"},"type":4},',
+      '{"params":{"host":"wpad:80"},"type":4},',
+    ].join('\n')
+    expect(outsideRequests(log)).toEqual(['lookup of wpad', 'lookup of example.com'])
+  })
+
+  it('refuses to pass an app launched with the PATH of a developer', async () => {
+    const context = { barePath: false, step: <T>(_name: string, fn: () => Promise<T>): Promise<T> => fn() }
+    await expect(installed.run(context as unknown as CheckContext)).rejects.toThrow('--bare-path')
   })
 })
 

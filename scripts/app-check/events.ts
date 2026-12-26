@@ -5,6 +5,8 @@ export interface Job {
   readonly check: string
   /** Windows path of runs.exe. */
   readonly exe: string
+  /** Launch with Windows system folders as the whole PATH. */
+  readonly barePath?: boolean
   /** Windows path of the scratch profile (RUNS_PROFILE). */
   readonly profile: string
   /** Windows (UNC) path of the folder that receives screenshots and frames. */

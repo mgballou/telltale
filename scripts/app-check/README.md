@@ -7,6 +7,7 @@ node scripts/app-check.mjs smoke                 # launch, read, screenshot, pri
 node scripts/app-check.mjs smoke --record 5      # also save a 5 s MP4 of the window
 node scripts/app-check.mjs gallery               # every primitive state, screenshots and keyboard checks
 node scripts/app-check.mjs canvas-bench          # RendererCore on generated dots: bench, idle frames, resizes, 0 x 0
+node scripts/app-check.mjs installed --exe <installed runs.exe> --bare-path --timeout 40  # an installed app, made-up logs, no network
 node scripts/app-check.mjs --list                # the checks
 node scripts/app-check.mjs scan --cold           # an option after the check name goes to the check (Check.flags)
 node scripts/app-check.mjs --help                # every option
@@ -28,6 +29,16 @@ A failed check exits 1 and prints `FAILED at step "<name>": <reason>`. A usage m
 Screenshots and recordings go to `~/.cache/run-explorer-lab/app-check/<UTC time>-<check>/` (`--out` or `APP_CHECK_OUT` changes the root). The script refuses an output folder inside the repo.
 
 Windows Node needs `playwright-core`. The first run installs the version pinned in `windows/package.json` into `C:\Users\<user>\AppData\Local\run-explorer-build\check`. It needs no browser download: it attaches to WebView2. Keep that pin equal to the `playwright-core` dev dependency here (a test checks it).
+
+## Check an installed app
+
+`--exe <path>` drives any `runs.exe`, an installed one included. `--bare-path` gives the app
+Windows system folders as its whole `PATH`, so it cannot lean on Node, Rust or anything else a
+developer installed. The `installed` check needs both. It copies the fixture logs into the
+scratch profile, and fails if the app lists any other folder, if one of its processes holds a
+TCP connection off the PC during a 90 s watch, if a query of that watch fails, or if the page or the webview's net log names an
+outside address or name lookup. The watch starts after the window is up; the net log runs from
+the start of the webview, into a folder with a space in its name. The check does not see a lookup or UDP packet from `runs.exe` itself.
 
 The app must exist. Use `--build` (runs `apps/runs/scripts/win.py build`), or `pnpm --filter runs build:win`. The default is the debug build.
 

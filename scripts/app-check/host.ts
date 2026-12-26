@@ -261,6 +261,7 @@ export async function main(argv: readonly string[], desktopDeps: DesktopDeps = w
   const job: Job = {
     check,
     exe,
+    barePath: options.barePath,
     profile,
     outDir: outWin,
     recordSeconds: options.recordSeconds,
