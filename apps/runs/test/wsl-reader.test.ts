@@ -92,7 +92,7 @@ function fakeGit(): ScanHost & { readonly asked: string[] } {
     asked,
     gitCommonDir: (cwd: AbsPath) => {
       asked.push(cwd)
-      return Promise.resolve(cwd.startsWith(REPO) ? absPath(`${REPO}/.git`) : null)
+      return Promise.resolve(absPath(`${cwd.startsWith(REPO) ? REPO : cwd}/.git`))
     },
     agySummaries: () => Promise.resolve(AGY_ROWS),
   }
@@ -197,7 +197,7 @@ describe('wslHost', () => {
     expect(await host.gitCommonDir(absPath(nested))).toBe(nestedGitDir)
   })
 
-  it('accepts a missing folder or missing git and rejects an unexplained exit or signal', async () => {
+  it('accepts a missing folder and rejects missing git, an unexplained exit or a signal', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runs-wsl-git-'))
     const path = process.env['PATH']
     cleanups.push(() => {
@@ -205,7 +205,7 @@ describe('wslHost', () => {
       rmSync(dir, { recursive: true, force: true })
     })
     process.env['PATH'] = dir
-    expect(await wslHost().gitCommonDir(absPath(REPO))).toBeNull()
+    await expect(wslHost().gitCommonDir(absPath(REPO))).rejects.toThrow('git did not answer')
     writeFileSync(join(dir, 'git'), '#!/bin/sh\nexit 128\n', { mode: 0o755 })
     expect(await wslHost().gitCommonDir(absPath(join(dir, 'missing')))).toBeNull()
     await expect(wslHost().gitCommonDir(absPath(dir))).rejects.toThrow('git did not answer')
@@ -263,6 +263,42 @@ describe('runJob', () => {
       expect(snapshot?.entries.map((entry) => entry.projectId), mode).toEqual([repo])
       expect(lines.at(-1), mode).toMatchObject({ type: 'done', problems: [] })
     }
+  })
+
+  it.skipIf(process.platform === 'win32')('asks again once git is installed, so sibling repositories are not left together', async () => {
+    const { root, roots } = home()
+    const sources = roots.filter((source) => source.runner !== 'agy')
+    const repos = [join(root, 'trees', 'alpha'), join(root, 'trees', 'beta')]
+    for (const [i, folder] of ['.claude', '.codex'].entries()) {
+      execFileSync('git', ['init', '-q', repos[i] ?? ''])
+      for (const path of filesUnder(join(root, folder))) {
+        writeFileSync(path, readFileSync(path, 'utf8').replaceAll(JSON.stringify(REPO), JSON.stringify(repos[i])))
+      }
+    }
+    const index = join(root, 'wsl-index.json')
+    const run = async (): Promise<readonly string[]> => {
+      expect(await runJob(jobOver(index, sources), {
+        files: nodeFileAccess(),
+        host: wslHost(),
+        store: fileStore(index),
+        print: () => undefined,
+        clock: () => performance.now(),
+        now: () => Date.now(),
+      })).toBe('done')
+      const snapshot = scanIndexSnapshotOf(JSON.parse(readFileSync(index, 'utf8')))
+      return (snapshot?.entries.map((entry) => String(entry.projectId)) ?? []).sort()
+    }
+    const path = process.env['PATH']
+    cleanups.push(() => {
+      process.env['PATH'] = path
+    })
+    process.env['PATH'] = join(root, 'no-git-here')
+    expect(await run()).toEqual(repos)
+    expect(scanIndexSnapshotOf(JSON.parse(readFileSync(index, 'utf8')))?.projects.flatMap((p) => p.worktreePaths)).toEqual([])
+
+    process.env['PATH'] = path
+    expect(await run()).toEqual(repos)
+    expect(scanIndexSnapshotOf(JSON.parse(readFileSync(index, 'utf8')))?.projects.flatMap((p) => p.worktreePaths).sort()).toEqual(repos)
   })
 
   it('indexes under the app’s paths, then a second run reads nothing and leaves the file as it was', async () => {
@@ -834,6 +870,7 @@ describe('the app with the WSL reader', () => {
     const local = nodeFileAccess()
     const windowOver = (wsl: WslReaderPort): ReaderHostServices => ({
       ...services(defaults, disk, wsl),
+      gitCommonDirs: (cwds) => Promise.resolve(cwds.map((cwd) => absPath(`${cwd}/.git`))),
       stat: (p) => local.stat(p),
       read: (p, offset, length) => local.readRange(p, offset, length),
       list: async (p) =>

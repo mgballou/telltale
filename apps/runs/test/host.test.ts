@@ -67,6 +67,21 @@ describe('AppScanHost.gitCommonDir', () => {
     expect(calls).toHaveLength(1)
   })
 
+  it('keeps the answers beside a folder git could not be asked about, and asks that one again', async () => {
+    const asked: unknown[] = []
+    const host = new AppScanHost(WSL, (_command, args) => {
+      asked.push(args?.['cwds'])
+      const cwds = args?.['cwds'] as readonly string[]
+      return Promise.resolve({ dirs: cwds.map((cwd) => (cwd === NOTES ? false : ORCHARD_GIT)), elapsedMs: 1 })
+    })
+    const [repo, unasked] = await Promise.allSettled([host.gitCommonDir(ORCHARD), host.gitCommonDir(NOTES)])
+    expect(repo).toEqual({ status: 'fulfilled', value: ORCHARD_GIT })
+    expect(unasked.status).toBe('rejected')
+    expect(await host.gitCommonDir(ORCHARD)).toBe(ORCHARD_GIT)
+    await expect(host.gitCommonDir(NOTES)).rejects.toThrow('git could not be asked')
+    expect(asked).toEqual([[ORCHARD, NOTES], [NOTES]])
+  })
+
   it('rejects when the host fails, and asks again next time', async () => {
     const failing = fakeInvoke({}, true)
     const host = new AppScanHost(WSL, failing.invoke)
@@ -75,9 +90,9 @@ describe('AppScanHost.gitCommonDir', () => {
     expect(failing.calls).toHaveLength(2)
   })
 
-  it('answers null when git is not installed: no later scan would learn more', async () => {
+  it('rejects when git cannot start', async () => {
     const invoke: Invoke = () => Promise.reject(new Error('git is not installed or not on PATH: could not start git'))
-    expect(await new AppScanHost({ kind: 'windows' }, invoke).gitCommonDir(ORCHARD)).toBeNull()
+    await expect(new AppScanHost({ kind: 'windows' }, invoke).gitCommonDir(ORCHARD)).rejects.toThrow('could not start git')
   })
 
   it('rejects a reply with the wrong number of answers', async () => {
@@ -110,8 +125,8 @@ describe('RoutedScanHost', () => {
 
     const broken = new RoutedScanHost(() => [SHARE], rust(() => { throw new Error('wsl.exe hung') }))
     expect(await broken.gitCommonDirs([ORCHARD])).toEqual([false])
-    // With no source in WSL there is nobody to ask, now or later.
-    expect(await new RoutedScanHost(() => ['C:\\logs'], rust(() => wslReply)).gitCommonDirs([ORCHARD])).toEqual([null])
+    // With no source in WSL there is nobody to ask yet, which is not "no repository".
+    expect(await new RoutedScanHost(() => ['C:\\logs'], rust(() => wslReply)).gitCommonDirs([ORCHARD])).toEqual([false])
   })
 
   it('takes a missing Antigravity database as no rows only when the file is not there', async () => {
@@ -123,11 +138,14 @@ describe('RoutedScanHost', () => {
 })
 
 describe('decodeGitBatch', () => {
-  it('keeps absolute paths and turns anything else into null', () => {
-    expect(decodeGitBatch({ dirs: [ORCHARD_GIT, null, 'relative/.git', 7], elapsedMs: 3 }, 4)).toEqual({
-      dirs: [ORCHARD_GIT, null, null, null],
+  it('accepts absolute paths and explicit nulls only', () => {
+    expect(decodeGitBatch({ dirs: [ORCHARD_GIT, null], elapsedMs: 3 }, 2)).toEqual({
+      dirs: [ORCHARD_GIT, null],
       elapsedMs: 3,
     })
+    for (const invalid of ['relative/.git', 7]) {
+      expect(() => decodeGitBatch({ dirs: [invalid], elapsedMs: 3 }, 1)).toThrow(HostReplyError)
+    }
     expect(() => decodeGitBatch({ dirs: 'no' }, 1)).toThrow(HostReplyError)
   })
 })

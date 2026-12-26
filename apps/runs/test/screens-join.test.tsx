@@ -8,6 +8,7 @@ import { resolve } from 'node:path'
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
 import type { UserEvent } from '@testing-library/user-event'
+import { absPath } from 'agent-logs'
 import { nodeFileAccess } from 'agent-logs/node'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
@@ -17,6 +18,7 @@ import type { EventMessage, IndexFilter, IndexView, ReplyMessage } from '../src/
 import { readerClient } from '../src/reader/client'
 import { ReaderService } from '../src/reader/service'
 
+const REPO = '/home/dev/projects/example-app'
 const homeZone = process.env['TZ']
 const NOW = Date.parse('2026-11-26T12:00:00Z')
 /** Two five-day periods with every fixture run in the second. */
@@ -70,7 +72,11 @@ async function launch() {
   const reads = { held: false, refused: false }
   const service = new ReaderService({
     files: () => nodeFileAccess(),
-    host: { gitCommonDir: () => Promise.resolve(null), agySummaries: () => Promise.resolve([]) },
+    // The fixtures' repository is not on this disk, so answer as git would there.
+    host: {
+      gitCommonDir: (cwd) => Promise.resolve(cwd.startsWith(REPO) ? absPath(`${REPO}/.git`) : null),
+      agySummaries: () => Promise.resolve([]),
+    },
     store,
     emit: (event) => { receive({ event }) },
     note: () => undefined,

@@ -41,7 +41,7 @@ import {
   watchFocus,
   withSource,
 } from '../src/reader/sources'
-import { defaultRootsOf, tauriServices } from '../src/reader/tauri-services'
+import { defaultRootsOf, RoutedScanHost, tauriServices } from '../src/reader/tauri-services'
 import { runReaderWorker } from '../src/reader/worker-main'
 import { workerTransport } from '../src/reader/worker-transport'
 import { NO_WSL_READER } from '../src/reader/wsl-job'
@@ -329,7 +329,7 @@ function services(defaults: readonly DefaultRoot[], disk: Disk, denied: Readonly
         await handle.close()
       }
     },
-    gitCommonDirs: (cwds: readonly AbsPath[]) => Promise.resolve(cwds.map((c) => (c.startsWith(REPO) ? absPath(`${REPO}/.git`) : null))),
+    gitCommonDirs: (cwds: readonly AbsPath[]) => Promise.resolve(cwds.map((c) => absPath(`${c}/.git`))),
     agySummaries: () => Promise.resolve(AGY_ROWS),
     // Copies, as Rust's are: the bridge hands each buffer over to the worker.
     readSnapshot: () => Promise.resolve(disk.snapshot.slice()),
@@ -1334,6 +1334,20 @@ describe('the source calls', () => {
     },
   )
 
+  it('gives no answer for a Linux folder until a WSL source gives somewhere to ask', async () => {
+    const roots = ['C:\\Users\\ada\\logs']
+    const host = new RoutedScanHost(() => roots, (command, args) => {
+      if (command === 'wsl_sources') return Promise.resolve([{ kind: 'wsl', distro: 'Test', home: '/home/ada', isDefault: true, running: true, roots: [] }])
+      const cwds = args?.['cwds']
+      if (command !== 'git_common_dirs' || !Array.isArray(cwds)) return Promise.reject(new Error('unexpected command'))
+      return Promise.resolve({ dirs: cwds.map((cwd: unknown) => `${String(cwd)}/.git`), elapsedMs: 1 })
+    })
+    const cwd = absPath('/home/ada/alpha')
+    expect(await host.gitCommonDirs([cwd])).toEqual([false])
+    roots.push('\\\\wsl.localhost\\Test\\home\\ada\\.claude\\projects')
+    expect(await host.gitCommonDirs([cwd])).toEqual(['/home/ada/alpha/.git'])
+  })
+
   it.each(['machine_name', 'wsl_sources'])('propagates a rejected %s request through the Tauri adapter', async (failed) => {
     const host = tauriServices((command) => command === failed
       ? Promise.reject(new Error('discovery unavailable'))
@@ -1534,6 +1548,48 @@ describe('the source calls', () => {
     await h.service.idle()
   })
 
+  it.each(['git timed out', 'git is not installed or not on PATH'])(
+    'retries both sibling repositories through the desktop bridge after a reload when %s',
+    async (failure) => {
+      const { root, defaults } = home()
+      const used = defaults.filter((d) => d.runner === 'claude_code' || d.runner === 'codex')
+      const repos = ['C:/projects/alpha', 'C:/projects/beta'] as const
+      const cwds = ['C:/trees/alpha', 'C:/trees/beta']
+      for (const [i, folder] of ['.claude', '.codex'].entries()) {
+        for (const file of filesUnder(join(root, folder))) {
+          writeFileSync(file, readFileSync(file, 'utf8').replaceAll(JSON.stringify(REPO), JSON.stringify(cwds[i])))
+        }
+      }
+      const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+      const snapshot = () => scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+      let down = true
+      const asked: string[] = []
+      const host = new RoutedScanHost(() => [], (command, args) => {
+        const batch = args?.['cwds']
+        if (command !== 'git_common_dirs' || !Array.isArray(batch)) return Promise.reject(new Error('unexpected command'))
+        asked.push(...batch.map(String))
+        if (down) return Promise.reject(new Error(failure))
+        return Promise.resolve({ dirs: batch.map((cwd: unknown) => `${String(cwd).replace('/trees/', '/projects/')}/.git`), elapsedMs: 1 })
+      })
+      const start = () => launch({ ...services(used, disk), gitCommonDirs: (cwds) => host.gitCommonDirs(cwds) }).service.idle()
+      await start()
+      expect(asked.sort()).toEqual(cwds)
+      const before = snapshot()
+      expect(before?.entries).toHaveLength(2)
+      expect(before?.projects.flatMap((p) => p.worktreePaths)).toEqual([])
+
+      down = false
+      asked.length = 0
+      await start()
+      expect(asked.sort()).toEqual(cwds)
+      const after = snapshot()
+      expect(after?.entries).toHaveLength(2)
+      expect(after?.entries.find((e) => e.runner === 'claude_code')?.projectId).toBe(repos[0])
+      expect(after?.entries.find((e) => e.runner === 'codex')?.projectId).toBe(repos[1])
+      expect(after?.projects.flatMap((p) => p.worktreePaths).sort()).toEqual(cwds)
+    },
+  )
+
   it('copies through the storage disk, previews matching bytes, deletes exclusions, and removes one source copy', async () => {
     const { defaults, fixture, root } = home()
     const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
@@ -1651,7 +1707,7 @@ describe('the source calls', () => {
         ...services(used, disk),
         gitCommonDirs: (cwds) => {
           if (down && failed === 'git') return Promise.reject(new Error('wsl.exe could not start'))
-          return Promise.resolve(cwds.map((c) => (c === `${live}-wt` ? (down && failed.startsWith('git') ? false : absPath(`${live}/.git`)) : null)))
+          return Promise.resolve(cwds.map((c) => (c === `${live}-wt` ? (down && failed.startsWith('git') ? false : absPath(`${live}/.git`)) : absPath(`${c}/.git`))))
         },
         agySummaries: () => {
           if (!down || !failed.startsWith('rows')) return Promise.resolve(AGY_ROWS.map((r) => ({ ...r, workspaceUris: [`file://${live}`] })))

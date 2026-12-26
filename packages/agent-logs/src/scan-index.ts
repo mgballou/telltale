@@ -30,7 +30,8 @@
  * loaded at the next launch holds entries, not assemblers, so a run that grew
  * between launches is assembled again from its files.
  *
- * **Projects** fold worktrees: `ScanHost.gitCommonDir` is called once
+ * **Projects** fold worktrees and group confirmed git-less folders by parent.
+ * `ScanHost.gitCommonDir` is called once
  * per distinct `cwd`, in one batch per update, and a `cwd` the snapshot
  * already placed is never asked again. A run's project comes from its root's
  * `cwd`; a run with none goes to `unassigned`.
@@ -100,7 +101,7 @@ import { readLines } from './file-access.js'
 import { readLineRanges } from './line-ranges.js'
 import { PRICES_VERSION } from './pricing.js'
 import type { AbsPath, Instant, ProjectId, RunId, SessionId, SourceId, StepId } from './primitives.js'
-import { joinPath, projectId, runId } from './primitives.js'
+import { absPath, joinPath, projectId, runId } from './primitives.js'
 import { costEstimateOf, refreshStoredCostReason, sumCostEstimates } from './rollups.js'
 import type { RunnerKind } from './runner.js'
 import { projectRootOf } from './step-rules.js'
@@ -126,6 +127,7 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 9: delivery marks are rebuilt with stricter shell and push evidence.
  * - 10: delivery marks are rebuilt to discard push ranges from shared shell output.
  * - 11: delivery marks are rebuilt to keep merges that redirect input or name their method with `-m`.
+ * - 12: git-less folders group under their parent, so previous project mappings must be rebuilt.
  */
 export const SCAN_INDEX_FORMAT = 12
 
@@ -439,6 +441,31 @@ const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runn
 
 const lastSegment = (path: string): string =>
   path.split(/[\\/]/).filter((part) => part.length > 0).at(-1) ?? path
+
+/** Parent directory as the grouping key for a git-less folder. */
+function parentFolderOf(path: AbsPath): AbsPath {
+  if (/^\\\\[^\\/]+[\\/][^\\/]+[\\/]?$/.test(path)) return path
+  const isRoot = path === '/' || /^[A-Za-z]:[\\/]$/.test(path)
+  const isPosix = path.startsWith('/')
+  const trimmed = isRoot ? path : path.replace(isPosix ? /\/+$/ : /[\\/]+$/, '')
+  const parentOf = (value: string): string | null => {
+    const separator = isPosix ? value.lastIndexOf('/') : Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'))
+    if (separator < 0) return null
+    if (separator === 0) return value.slice(0, 1)
+    const parent = value.slice(0, separator)
+    if (/^[A-Za-z]:$/.test(parent)) return `${parent}${value[separator] ?? '\\'}`
+    return parent
+  }
+  let candidate = parentOf(trimmed)
+  while (candidate !== null) {
+    try {
+      return absPath(candidate)
+    } catch {
+      candidate = parentOf(candidate)
+    }
+  }
+  return path
+}
 
 const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.message : String(thrown))
 
@@ -1237,7 +1264,7 @@ export class ScanIndex {
    * Rows of other sources in `snapshot` are ignored. A snapshot of another `format`
    * holds nothing usable and changes nothing. One of older prices migrates as on load:
    * its Codex runs are unmeasured until a scan rereads them. Projects merge: a cwd takes the
-   * snapshot's answer, and a project keeps the cwds it already knew.
+   * snapshot's answer and leaves the project that held it; a project keeps its other cwds.
    *
    * Pass `current: false` for a snapshot that may be older than the sources: a project it
    * lacks then keeps its galaxy center until a scan of them finishes.
@@ -1274,6 +1301,8 @@ export class ScanIndex {
         for (const cwd of p.worktreePaths) known.cwds.add(cwd)
       }
       for (const cwd of p.worktreePaths) {
+        const old = this.#cwdProject.get(cwd)
+        if (old !== undefined && old !== p.id) this.#projects.get(old)?.cwds.delete(cwd)
         this.#cwdProject.set(cwd, p.id)
         this.#guessedProject.delete(cwd)
       }
@@ -1394,7 +1423,8 @@ export class ScanIndex {
     )
     unknown.forEach((cwd, i) => {
       const { asked, common } = answers[i] ?? { asked: false, common: null }
-      const repoRoot = projectRootOf(cwd, common)
+      const inferredRoot = projectRootOf(cwd, common)
+      const repoRoot = asked && common === null && inferredRoot === cwd ? parentFolderOf(cwd) : inferredRoot
       let id: ProjectId
       try {
         id = projectId(repoRoot)

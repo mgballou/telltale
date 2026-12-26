@@ -6,32 +6,61 @@
 //! milliseconds and Windows `git` over `\\wsl.localhost` fails on "dubious ownership".
 //! For a source on the Windows disk, `git.exe` runs directly, once per `cwd`.
 
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 
-use super::wsl::{run_in_distro, run_program, split_wsl_unc};
+use super::wsl::{run_in_distro, run_program_with_env, split_wsl_unc, Finished};
 use super::SourceHost;
+
+/// How git, in English, starts the message that says a folder is in no repository.
+const NOT_A_REPOSITORY: &str = "fatal: not a git repository (or any";
 
 /// The question asked of git for each `cwd`.
 pub const GIT_ARGS: [&str; 3] = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
 
 /// Reads one `cwd` per line and asks git about 16 of them at a time. Each answer line
-/// starts with the `cwd`'s line number: `<n>\t+<common dir>` or `<n>\t-`. git's stdin is
-/// closed so it can never read the list. Sequential, 638 `cwd`s took 7.0 s inside WSL at a
-/// load average of 19; this took 4.4 s.
-pub const WSL_LOOP: &str = r#"i=0; while IFS= read -r d; do printf '%s\0%s\0' "$i" "$d"; i=$((i+1)); done | xargs -0 -n 2 -P 16 sh -c 'if r=$(git -C "$2" rev-parse --path-format=absolute --git-common-dir </dev/null 2>/dev/null); then printf "%s\t+%s\n" "$1" "$r"; else printf "%s\t-\n" "$1"; fi' sh"#;
+/// starts with the `cwd`'s line number: `<n>\t+<common dir>`, `<n>\t-` for no repository,
+/// or `<n>\t?` when git could not be asked. `-` needs git to say so in English with no
+/// `.git` in any folder above, or the folder to be gone; anything else is `?`. git's stdin
+/// is closed so it can never read the list. Sequential, 638 `cwd`s took 7.0 s inside WSL at
+/// a load average of 19; this took 4.4 s, before a folder with no repository was asked
+/// twice.
+pub const WSL_LOOP: &str = r#"i=0; while IFS= read -r d; do printf '%s\0%s\0' "$i" "$d"; i=$((i+1)); done | xargs -0 -n 2 -P 16 sh -c 'q() { LC_ALL=C git -C "$1" rev-parse --path-format=absolute --git-common-dir </dev/null; }; if r=$(q "$2" 2>/dev/null); then printf "%s\t+%s\n" "$1" "$r"; exit 0; fi; a="?"; e=$(q "$2" 2>&1 >/dev/null); if [ $? = 128 ]; then case $e in "fatal: cannot change to "*": No such file or directory"|"fatal: cannot change to "*": Not a directory") a=-;; "fatal: not a git repository (or any"*) if p=$(cd "$2" && pwd -P); then a=-; v=$(stat -c %d "$p"); while :; do if [ -e "$p/.git" ] || [ -L "$p/.git" ]; then a="?"; break; fi; u=$(dirname "$p"); [ "$u" = "$p" ] && break; case $e in *"up to mount point"*) [ "$(stat -c %d "$u")" != "$v" ] && break;; esac; p=$u; done; fi;; esac; fi; printf "%s\t%s\n" "$1" "$a"' sh"#;
 
 /// Longest one batch may take inside WSL.
 const WSL_BATCH_TIMEOUT: Duration = Duration::from_secs(300);
 /// Longest one `git.exe` may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// git's answers, in the order the `cwd`s were asked. `None` where git said no.
+/// What git said about one `cwd`. A lookup that failed is `NotAsked`, never
+/// `NoRepository`: the app saves the one and asks again after the other.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GitAnswer {
+    Dir(String),
+    NoRepository,
+    NotAsked,
+}
+
+/// A string, `null` or `false`, as `GitAnswer` in the app's `host.ts` reads it.
+impl Serialize for GitAnswer {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Dir(dir) => serializer.serialize_str(dir),
+            Self::NoRepository => serializer.serialize_none(),
+            Self::NotAsked => serializer.serialize_bool(false),
+        }
+    }
+}
+
+/// git's answers, in the order the `cwd`s were asked.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitCommonDirs {
-    pub dirs: Vec<Option<String>>,
+    pub dirs: Vec<GitAnswer>,
     /// Time spent in the host command, without the IPC to and from the webview.
     pub elapsed_ms: f64,
 }
@@ -43,8 +72,8 @@ fn sendable(cwd: &str) -> bool {
 
 /// Reads the loop's output, which arrives in any order: exactly one numbered answer for
 /// each of the `expected` lines sent.
-pub fn parse_answers(stdout: &str, expected: usize) -> Result<Vec<Option<String>>, String> {
-    let mut answers: Vec<Option<Option<String>>> = vec![None; expected];
+pub fn parse_answers(stdout: &str, expected: usize) -> Result<Vec<GitAnswer>, String> {
+    let mut answers: Vec<Option<GitAnswer>> = vec![None; expected];
     for line in stdout.lines().filter(|l| !l.is_empty()) {
         let (index, answer) = line
             .split_once('\t')
@@ -57,26 +86,29 @@ pub fn parse_answers(stdout: &str, expected: usize) -> Result<Vec<Option<String>
         if slot.is_some() {
             return Err(format!("git's loop answered line {index} twice"));
         }
-        let dir = answer
-            .strip_prefix('+')
-            .map(str::trim_end)
-            .filter(|dir| !dir.is_empty())
-            .map(str::to_owned);
-        *slot = Some(dir);
+        *slot = Some(match answer.strip_prefix('+').map(str::trim_end) {
+            Some(dir) if !dir.is_empty() => GitAnswer::Dir(dir.to_owned()),
+            _ if answer == "-" => GitAnswer::NoRepository,
+            _ => GitAnswer::NotAsked,
+        });
     }
     let answered = answers.iter().filter(|a| a.is_some()).count();
     if answered != expected {
         return Err(format!("git answered {answered} of {expected} folders"));
     }
-    Ok(answers.into_iter().map(Option::flatten).collect())
+    Ok(answers.into_iter().flatten().collect())
 }
 
-/// Puts each answer back in the slot of the path it belongs to; unsent slots stay `None`.
-fn place(asked: &[Option<String>], answers: Vec<Option<String>>) -> Vec<Option<String>> {
+/// Puts each answer back in the slot of the path it belongs to. A path that was never
+/// sent has no way to be asked about, so its slot is `NoRepository`.
+fn place(asked: &[Option<String>], answers: Vec<GitAnswer>) -> Vec<GitAnswer> {
     let mut answers = answers.into_iter();
     asked
         .iter()
-        .map(|path| path.as_ref().and_then(|_| answers.next().flatten()))
+        .map(|path| match path {
+            Some(_) => answers.next().unwrap_or(GitAnswer::NotAsked),
+            None => GitAnswer::NoRepository,
+        })
         .collect()
 }
 
@@ -96,11 +128,11 @@ pub fn path_in_distro(distro: &str, cwd: &str) -> Option<String> {
     sendable(&posix).then_some(posix)
 }
 
-fn wsl_common_dirs(distro: &str, cwds: &[String]) -> Result<Vec<Option<String>>, String> {
+fn wsl_common_dirs(distro: &str, cwds: &[String]) -> Result<Vec<GitAnswer>, String> {
     let asked: Vec<Option<String>> = cwds.iter().map(|c| path_in_distro(distro, c)).collect();
     let sent: Vec<&str> = asked.iter().flatten().map(String::as_str).collect();
     if sent.is_empty() {
-        return Ok(vec![None; cwds.len()]);
+        return Ok(vec![GitAnswer::NoRepository; cwds.len()]);
     }
     let mut input = sent.join("\n");
     input.push('\n');
@@ -131,24 +163,58 @@ pub fn windows_slashes(dir: &str) -> String {
     }
 }
 
-fn windows_common_dir(cwd: &str) -> Result<Option<String>, String> {
-    if !sendable(cwd) {
-        return Ok(None);
+/// Whether git's refusal means there is no repository: the folder is gone, or git says
+/// so and no folder above it holds a `.git` that git passed over.
+fn no_repository(cwd: &Path, code: Option<i32>, diagnostic: &str) -> bool {
+    match fs::metadata(cwd) {
+        Ok(_) => {}
+        Err(e) => return matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
     }
-    let mut args = vec!["-C", cwd];
-    args.extend_from_slice(&GIT_ARGS);
-    let finished = match run_program("git", &args, &[], GIT_TIMEOUT) {
-        Ok(f) => f,
+    code == Some(128)
+        && diagnostic.starts_with(NOT_A_REPOSITORY)
+        && cwd.ancestors().all(|dir| {
+            matches!(fs::symlink_metadata(dir.join(".git")), Err(e) if e.kind() == ErrorKind::NotFound)
+        })
+}
+
+/// Reads one run of `git.exe`. Only git being absent fails the whole batch.
+fn windows_answer(cwd: &str, run: Result<Finished, String>) -> Result<GitAnswer, String> {
+    let finished = match run {
+        Ok(finished) => finished,
         Err(e) if e.starts_with("could not start") => {
             return Err(format!("git is not installed or not on PATH: {e}"))
         }
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(GitAnswer::NotAsked),
     };
     if finished.code != Some(0) {
-        return Ok(None);
+        let diagnostic = String::from_utf8_lossy(&finished.stderr);
+        return Ok(
+            if no_repository(Path::new(cwd), finished.code, diagnostic.trim()) {
+                GitAnswer::NoRepository
+            } else {
+                GitAnswer::NotAsked
+            },
+        );
     }
     let dir = String::from_utf8_lossy(&finished.stdout).trim().to_owned();
-    Ok((!dir.is_empty()).then(|| windows_slashes(&dir)))
+    Ok(if dir.is_empty() {
+        GitAnswer::NotAsked
+    } else {
+        GitAnswer::Dir(windows_slashes(&dir))
+    })
+}
+
+fn windows_common_dir(cwd: &str) -> Result<GitAnswer, String> {
+    if !sendable(cwd) {
+        return Ok(GitAnswer::NoRepository);
+    }
+    let mut args = vec!["-C", cwd];
+    args.extend_from_slice(&GIT_ARGS);
+    // English, so `no_repository` can read the message.
+    windows_answer(
+        cwd,
+        run_program_with_env("git", &args, &[("LC_ALL", "C")], &[], GIT_TIMEOUT),
+    )
 }
 
 /// git's common dir for each `cwd`, answered in the source's own system.
@@ -201,9 +267,9 @@ mod tests {
         assert_eq!(
             parse_answers(out, 3),
             Ok(vec![
-                Some("/home/ada/orchard/.git".into()),
-                None,
-                Some("/home/ada/lab/.git".into())
+                GitAnswer::Dir("/home/ada/orchard/.git".into()),
+                GitAnswer::NoRepository,
+                GitAnswer::Dir("/home/ada/lab/.git".into())
             ])
         );
         assert!(parse_answers(out, 4).is_err(), "one line unanswered");
@@ -213,7 +279,10 @@ mod tests {
             "a line answered twice"
         );
         assert!(parse_answers("+/x/.git\n", 1).is_err(), "no number");
-        assert_eq!(parse_answers("0\t+\n", 1), Ok(vec![None]));
+        assert_eq!(
+            parse_answers("0\t+\n1\t?\n2\t\n", 3),
+            Ok(vec![GitAnswer::NotAsked; 3])
+        );
     }
 
     #[test]
@@ -241,19 +310,19 @@ mod tests {
         let placed = place(
             &asked,
             vec![
-                Some("/home/ada/orchard/.git".into()),
-                Some("/x/.git".into()),
+                GitAnswer::Dir("/home/ada/orchard/.git".into()),
+                GitAnswer::Dir("/x/.git".into()),
             ],
         );
         assert_eq!(
             placed,
             vec![
-                Some("/home/ada/orchard/.git".into()),
-                None,
-                None,
-                Some("/x/.git".into()),
-                None,
-                None
+                GitAnswer::Dir("/home/ada/orchard/.git".into()),
+                GitAnswer::NoRepository,
+                GitAnswer::NoRepository,
+                GitAnswer::Dir("/x/.git".into()),
+                GitAnswer::NoRepository,
+                GitAnswer::NoRepository
             ]
         );
     }
@@ -276,8 +345,64 @@ mod tests {
             missing.to_string_lossy().into_owned(),
         ];
         let answer = common_dirs(&SourceHost::Windows, &cwds).expect("git runs");
-        assert_eq!(answer.dirs, vec![None, None]);
+        assert_eq!(answer.dirs, vec![GitAnswer::NoRepository; 2]);
         let _ = fs::remove_dir_all(&plain);
+    }
+
+    #[test]
+    fn a_folder_git_cannot_read_is_not_answered_none() {
+        let broken = temp_dir("broken");
+        fs::write(broken.join(".git"), "not a gitdir line\n").expect("a .git file");
+        // git passes over an empty .git folder and says there is no repository.
+        let skipped = temp_dir("skipped");
+        fs::create_dir_all(skipped.join(".git")).expect(".git folder");
+        let cwds = vec![
+            broken.to_string_lossy().into_owned(),
+            skipped.to_string_lossy().into_owned(),
+        ];
+        let answer = common_dirs(&SourceHost::Windows, &cwds).expect("git runs");
+        assert_eq!(answer.dirs, vec![GitAnswer::NotAsked; 2]);
+        let _ = fs::remove_dir_all(&broken);
+        let _ = fs::remove_dir_all(&skipped);
+    }
+
+    #[test]
+    fn a_timeout_or_an_unexplained_exit_is_not_answered_none() {
+        let plain = temp_dir("exits");
+        let cwd = plain.to_string_lossy().into_owned();
+        let exit = |code: i32, stderr: &str| {
+            Ok(Finished {
+                code: Some(code),
+                stdout: Vec::new(),
+                stderr: stderr.as_bytes().to_vec(),
+            })
+        };
+        let not_asked = Ok(GitAnswer::NotAsked);
+        let timed_out = Err("git took longer than 30 s".to_owned());
+        assert_eq!(windows_answer(&cwd, timed_out), not_asked);
+        assert_eq!(windows_answer(&cwd, exit(1, "")), not_asked);
+        let refused = "fatal: detected dubious ownership in repository";
+        assert_eq!(windows_answer(&cwd, exit(128, refused)), not_asked);
+        let none = "fatal: not a git repository (or any of the parent directories): .git";
+        assert_eq!(
+            windows_answer(&cwd, exit(128, none)),
+            Ok(GitAnswer::NoRepository)
+        );
+        assert!(windows_answer(&cwd, Err("could not start git: gone".into())).is_err());
+        let _ = fs::remove_dir_all(&plain);
+    }
+
+    #[test]
+    fn sends_each_answer_as_a_string_null_or_false() {
+        let dirs = vec![
+            GitAnswer::Dir("/x/.git".into()),
+            GitAnswer::NoRepository,
+            GitAnswer::NotAsked,
+        ];
+        assert_eq!(
+            serde_json::to_string(&dirs).expect("json"),
+            r#"["/x/.git",null,false]"#
+        );
     }
 
     #[test]
@@ -291,9 +416,11 @@ mod tests {
             sub.to_string_lossy().into_owned(),
         ];
         let answer = common_dirs(&SourceHost::Windows, &cwds).expect("git runs");
-        let first = answer.dirs[0].clone().expect("a common dir");
+        let GitAnswer::Dir(first) = &answer.dirs[0] else {
+            panic!("no common dir: {:?}", answer.dirs[0]);
+        };
         assert!(first.ends_with(".git"), "{first}");
-        assert_eq!(answer.dirs[1].as_deref(), Some(first.as_str()));
+        assert_eq!(answer.dirs[1], answer.dirs[0]);
         let _ = fs::remove_dir_all(&repo);
     }
 }

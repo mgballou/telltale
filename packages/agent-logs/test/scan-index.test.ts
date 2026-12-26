@@ -136,7 +136,9 @@ function host(): CountingHost {
     agyCalls,
     gitCommonDir(cwd: AbsPath): Promise<AbsPath | null> {
       gitCalls.push(cwd)
-      return Promise.resolve(cwd === REPO || cwd === WORKTREE ? absPath(`${REPO}/.git`) : null)
+      // Layout fixtures beside REPO are distinct repositories.
+      if (cwd === WORKTREE) return Promise.resolve(absPath(`${REPO}/.git`))
+      return Promise.resolve(cwd.startsWith(REPO.slice(0, REPO.lastIndexOf('/') + 1)) ? absPath(`${cwd}/.git`) : null)
     },
     agySummaries(): Promise<readonly AgySummaryRow[]> {
       agyCalls.push('rows')
@@ -156,6 +158,11 @@ const update = (
 /** Paths read since `mark`, each once. */
 const readSince = (files: MemoryFileAccess, mark: number): readonly string[] =>
   [...new Set(files.reads.slice(mark).map((r) => r.path))].sort()
+
+const projectRootOfRun = (index: ScanIndex, id: RunId): string | null | undefined => {
+  const projectId = index.entry(id)?.projectId
+  return index.projects().find((project) => project.id === projectId)?.repoRoot
+}
 
 function roundTrip(snapshot: ScanIndexSnapshot): ScanIndexSnapshot {
   const back = scanIndexSnapshotOf(JSON.parse(JSON.stringify(snapshot)))
@@ -190,6 +197,15 @@ const claudeLine = (session: string, uuid: string, at: string): string =>
       usage: { input_tokens: 5, output_tokens: 7, cache_read_input_tokens: 100, cache_creation_input_tokens: 0 },
     },
   })}\n`
+
+/** A fictional Claude run at an arbitrary path, used to exercise project grouping. */
+function putClaudeRun(files: MemoryFileAccess, cwd: string, suffix: string, folder = cwd.replaceAll('/', '-')): RunId {
+  const session = `00000000-0000-4000-8000-000000000${suffix}`
+  const uuid = `00000000-0000-4000-8000-000000001${suffix}`
+  const line = claudeLine(session, uuid, '2026-11-21T09:00:00.000Z').replace(JSON.stringify(REPO), JSON.stringify(cwd))
+  files.put(absPath(`${CLAUDE_ROOT}/${folder}/${session}.jsonl`), line, later(Number.parseInt(suffix, 16)))
+  return runId(`claude_code:${session}`)
+}
 
 /** A fresh index's entry for `id` over the same files: what an incremental result must equal. */
 async function freshEntry(files: MemoryFileAccess, id: RunId): Promise<unknown> {
@@ -234,6 +250,178 @@ describe('ScanIndex: the first scan', () => {
     expect(projects.map((p) => p.name)).toEqual(['example-app'])
     expect(projects[0]?.worktreePaths).toEqual([REPO, WORKTREE].sort())
     expect(index.entry(CLAUDE_WT)?.projectId).toBe(index.entry(CLAUDE_MAIN)?.projectId)
+  })
+
+  it('groups git-less one-off folders by their parent and keeps each run in the project', async () => {
+    const files = tree()
+    const firstRun = putClaudeRun(files, '/tmp/one-off-a', 'a01')
+    const secondRun = putClaudeRun(files, '/tmp/one-off-b', 'a02')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    const project = index.projects().find((candidate) => candidate.repoRoot === '/tmp')
+    expect(project).toMatchObject({ name: 'tmp', worktreePaths: ['/tmp/one-off-a', '/tmp/one-off-b'] })
+    expect(index.entry(firstRun)?.projectId).toBe(project?.id)
+    expect(index.entry(secondRun)?.projectId).toBe(project?.id)
+    expect(index.projects().find((candidate) => candidate.name === 'example-app')).toBeDefined()
+  })
+
+  it('treats backslashes as ordinary characters in POSIX paths', async () => {
+    const files = tree()
+    const firstRun = putClaudeRun(files, '/tmp/one\\off', 'a06', '-tmp-posix-backslash-a06')
+    const secondRun = putClaudeRun(files, '/tmp/two', 'a07')
+    const thirdRun = putClaudeRun(files, '/tmp/\\', 'a13', '-tmp-posix-backslash-a13')
+    const h = host()
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, h)
+
+    const projects = index.projects().filter((candidate) => candidate.repoRoot === '/tmp')
+    expect(projects).toHaveLength(1)
+    expect(projects[0]?.worktreePaths).toEqual(['/tmp/\\', '/tmp/one\\off', '/tmp/two'])
+    expect(index.entry(thirdRun)?.projectId).toBe(projects[0]?.id)
+    expect(index.entry(firstRun)?.projectId).toBe(projects[0]?.id)
+    expect(index.entry(secondRun)?.projectId).toBe(projects[0]?.id)
+  })
+
+  it('keeps a run when the parent folder has trailing whitespace', async () => {
+    const files = tree()
+    const run = putClaudeRun(files, '/tmp/team /leaf', 'a08')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    expect(index.projects().flatMap((project) => project.worktreePaths)).toContain('/tmp/team /leaf')
+    expect(index.entry(run)?.projectId).toBe(index.projects().find((candidate) => candidate.repoRoot === '/tmp')?.id)
+  })
+
+  it('keeps UNC share roots as separate projects', async () => {
+    const files = tree()
+    const alphaRun = putClaudeRun(files, '\\\\server\\alpha', 'a09', '-unc-alpha-a09')
+    const betaRun = putClaudeRun(files, '\\\\server\\beta', 'a10', '-unc-beta-a10')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+
+    const alpha = index.projects().find((candidate) => candidate.repoRoot === '\\\\server\\alpha')
+    const beta = index.projects().find((candidate) => candidate.repoRoot === '\\\\server\\beta')
+    expect(alpha).toBeDefined()
+    expect(beta).toBeDefined()
+    expect(alpha?.id).not.toBe(beta?.id)
+    expect(index.entry(alphaRun)?.projectId).toBe(alpha?.id)
+    expect(index.entry(betaRun)?.projectId).toBe(beta?.id)
+  })
+
+  it('retries failed Git lookups after restoring a saved snapshot', async () => {
+    const files = tree()
+    const firstRun = putClaudeRun(files, '/tmp/repo-one', 'a11')
+    const secondRun = putClaudeRun(files, '/tmp/repo-two', 'a12')
+    const unavailable: ScanHost = {
+      ...host(),
+      gitCommonDir: () => Promise.reject(new Error('git batch unavailable')),
+    }
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, unavailable)
+    expect(projectRootOfRun(first, firstRun)).toBe('/tmp/repo-one')
+    expect(projectRootOfRun(first, secondRun)).toBe('/tmp/repo-two')
+
+    const restored = ScanIndex.fromSnapshot(roundTrip(first.snapshot()))
+    const recovered: ScanHost = {
+      ...host(),
+      // Not where the failed scan guessed, so a saved guess cannot pass.
+      gitCommonDir: (cwd) => Promise.resolve(absPath(`/mnt${cwd}/.git`)),
+    }
+    await update(restored, files, recovered)
+
+    expect(projectRootOfRun(restored, firstRun)).toBe('/mnt/tmp/repo-one')
+    expect(projectRootOfRun(restored, secondRun)).toBe('/mnt/tmp/repo-two')
+  })
+
+  it('keeps a recovered cwd only in its repository across a second reload', async () => {
+    const files = tree()
+    const oneOff = putClaudeRun(files, '/tmp/one-off', 'a14')
+    const repo = putClaudeRun(files, '/tmp/subrepo', 'a15')
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, { ...host(), gitCommonDir: () => Promise.reject(new Error('git timed out')) })
+
+    const restored = ScanIndex.fromSnapshot(roundTrip(first.snapshot()))
+    const recovered = host()
+    await update(restored, files, {
+      ...recovered,
+      gitCommonDir: (cwd) => cwd === '/tmp/subrepo' ? Promise.resolve(absPath('/mnt/canonical/.git')) : recovered.gitCommonDir(cwd),
+    })
+    expect(projectRootOfRun(restored, oneOff)).toBe('/tmp')
+    expect(projectRootOfRun(restored, repo)).toBe('/mnt/canonical')
+    expect(restored.projects().find((p) => p.repoRoot === '/tmp')?.worktreePaths).toEqual(['/tmp/one-off'])
+    expect(restored.projects().find((p) => p.repoRoot === '/mnt/canonical')?.worktreePaths).toEqual(['/tmp/subrepo'])
+
+    const again = ScanIndex.fromSnapshot(roundTrip(restored.snapshot()))
+    const added = putClaudeRun(files, '/tmp/subrepo', 'a16')
+    const cached = host()
+    await update(again, files, cached)
+    expect(cached.gitCalls).not.toContain('/tmp/subrepo')
+    expect(projectRootOfRun(again, added)).toBe('/mnt/canonical')
+  })
+
+  it('takes a folder out of its old project when it adopts a corrected snapshot', async () => {
+    const files = tree()
+    putClaudeRun(files, '/tmp/one', 'a17')
+    putClaudeRun(files, '/tmp/two', 'a18')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const cwdsOf = (of: ScanIndex, root: string): readonly string[] | undefined => of.projects().find((p) => p.repoRoot === root)?.worktreePaths
+    expect(cwdsOf(index, '/tmp')).toEqual(['/tmp/one', '/tmp/two'])
+
+    const base = host()
+    const other = ScanIndex.fromSnapshot(null)
+    await update(other, files, {
+      ...base,
+      gitCommonDir: (cwd) => cwd === '/tmp/two' ? Promise.resolve(absPath('/mnt/canonical/.git')) : base.gitCommonDir(cwd),
+    })
+    index.adoptSources(roundTrip(other.snapshot()), SOURCES.map((s) => s.id))
+    expect(cwdsOf(index, '/tmp')).toEqual(['/tmp/one'])
+    expect(cwdsOf(index, '/mnt/canonical')).toEqual(['/tmp/two'])
+
+    const again = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    const added = putClaudeRun(files, '/tmp/two', 'a19', 'later')
+    const cached = host()
+    await update(again, files, cached)
+    expect(cached.gitCalls).not.toContain('/tmp/two')
+    expect(projectRootOfRun(again, added)).toBe('/mnt/canonical')
+  })
+
+  it('files .worktrees folders by name while Git cannot be asked, and saves nothing', async () => {
+    const files = tree()
+    const alpha = putClaudeRun(files, '/tmp/.worktrees/app-alpha', 'a1a')
+    const beta = putClaudeRun(files, '/tmp/.worktrees/app-beta', 'a1b')
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, { ...host(), gitCommonDir: () => Promise.reject(new Error('git timed out')) })
+    expect(projectRootOfRun(first, alpha)).toBe('/tmp/app')
+    expect(projectRootOfRun(first, beta)).toBe('/tmp/app')
+    expect(first.projects().find((p) => p.repoRoot === '/tmp/app')?.worktreePaths).toEqual([])
+
+    const restored = ScanIndex.fromSnapshot(roundTrip(first.snapshot()))
+    await update(restored, files, { ...host(), gitCommonDir: (cwd) => Promise.resolve(absPath(`${cwd}/.git`)) })
+    expect(projectRootOfRun(restored, alpha)).toBe('/tmp/.worktrees/app-alpha')
+    expect(projectRootOfRun(restored, beta)).toBe('/tmp/.worktrees/app-beta')
+  })
+
+  it('keeps a run grouped when its log moves between folders', async () => {
+    const files = tree()
+    const run = putClaudeRun(files, '/tmp/one-off-a', 'a03')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const before = index.entry(run)
+    expect(before).toBeDefined()
+
+    const path = before?.rootFilePath
+    if (path === undefined) throw new Error('the fictional run had no root file')
+    const sourceText = new TextDecoder().decode(await files.readRange(path, 0, 1 << 20))
+    const movedPath = absPath(path.replace('/-tmp-one-off-a/', '/-tmp-one-off-b/'))
+    files.remove(path)
+    files.put(movedPath, sourceText.replaceAll('/tmp/one-off-a', '/tmp/one-off-b'), later(9000))
+    await update(index, files, host())
+
+    const project = index.projects().find((candidate) => candidate.repoRoot === '/tmp')
+    expect(index.entry(run)?.projectId).toBe(project?.id)
+    expect(project?.worktreePaths).toEqual(['/tmp/one-off-a', '/tmp/one-off-b'])
   })
 })
 
@@ -481,6 +669,25 @@ describe('ScanIndex: a second scan', () => {
     await update(second, files, host())
     expect(readSince(files, mark)).toContain(codexRootFile)
     expect(second.entries()).toHaveLength(4)
+  })
+
+  it('rescans an older project mapping after the scan index format changes', async () => {
+    const files = tree()
+    putClaudeRun(files, '/tmp/one-off-a', 'a04')
+    putClaudeRun(files, '/tmp/one-off-b', 'a05')
+    const first = ScanIndex.fromSnapshot(null)
+    await update(first, files, host())
+    const oldFormat = { ...roundTrip(first.snapshot()), format: 7 }
+
+    const second = ScanIndex.fromSnapshot(oldFormat)
+    expect(second.entries()).toEqual([])
+    const mark = files.reads.length
+    await update(second, files, host())
+    expect(readSince(files, mark)).toContain(claudeRootFile)
+    expect(second.projects().find((candidate) => candidate.repoRoot === '/tmp')?.worktreePaths).toEqual([
+      '/tmp/one-off-a',
+      '/tmp/one-off-b',
+    ])
   })
 
   it('full mode reads every file again', async () => {

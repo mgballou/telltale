@@ -168,8 +168,6 @@ export function wslHost(): ScanHost & { readonly calls: () => number } {
             { timeout: 10_000, env: { ...process.env, LC_ALL: 'C' } },
             (error, stdout, stderr) => {
               if (error === null) reportedCommonDir(dir, stdout).then(resolve, reject)
-              // With no git installed there is no answer to wait for.
-              else if (error.code === 'ENOENT') resolve(null)
               else if (typeof error.code === 'number') {
                 const diagnostic = stderr.trim()
                 noRepository(dir, error.code, diagnostic).then((absent) => {

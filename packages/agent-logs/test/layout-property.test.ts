@@ -141,7 +141,7 @@ async function broken(steps: readonly Step[]): Promise<string | null> {
   const host = (fault: Step['fault']): ScanHost => ({
     gitCommonDir: (cwd) => {
       if (fault === 'git') return Promise.reject(new Error('git timed out'))
-      return Promise.resolve(cwd.endsWith('-wt') ? absPath(`${cwd.slice(0, -3)}/.git`) : null)
+      return Promise.resolve(absPath(`${cwd.replace(/-wt$/, '')}/.git`))
     },
     agySummaries: () => (fault === 'rows' ? Promise.reject(new Error('the database is locked')) : Promise.resolve([AGY_ROW])),
   })
