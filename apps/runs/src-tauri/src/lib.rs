@@ -129,6 +129,7 @@ pub fn run() {
             reader::reader_stat,
             reader::reader_list,
             reader::reader_read,
+            reader::reader_read_batch,
             reader::reader_snapshot_read,
             reader::reader_snapshot_write,
             storage::storage_root,

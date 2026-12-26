@@ -3,7 +3,7 @@
 // Node `MessageChannel`, over the package's fictional fixture runs copied to a temp folder.
 // Only the window's services are stand-ins: Node's fs for Rust, a table for git.
 
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { open, readdir, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -16,7 +16,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import type { ApiError, ReaderClient, ReaderEvent, ReplyMessage, ScanId, Transport } from '../src/reader/api'
 import type { ListedEntry, Port, ReaderHostServices, SourceFolder } from '../src/reader/bridge'
-import { serveBridge } from '../src/reader/bridge'
+import { serveBridge, workerBridge } from '../src/reader/bridge'
 import { readerClient } from '../src/reader/client'
 import { scanFiles } from '../src/reader/scan-files'
 import type { ListingFiles } from '../src/reader/scan-files'
@@ -235,6 +235,15 @@ function start(services: ReaderHostServices): Harness {
   }
 }
 
+/** How many reads each `read-batch` message carried, in the order sent. */
+const readBatchSizes = (messages: readonly unknown[]): number[] =>
+  messages.flatMap((message) => {
+    if (typeof message !== 'object' || message === null || !('request' in message)) return []
+    const request: unknown = message.request
+    if (typeof request !== 'object' || request === null || !('op' in request) || request.op !== 'read-batch') return []
+    return 'requests' in request && Array.isArray(request.requests) ? [request.requests.length] : []
+  })
+
 const kinds = (h: Harness): string[] => h.seen.map((s) => s.event.kind)
 const finished = (h: Harness): Extract<ReaderEvent, { kind: 'scan-finished' }>[] =>
   h.seen.flatMap((s) => (s.event.kind === 'scan-finished' ? [s.event] : []))
@@ -278,13 +287,32 @@ describe('the reader', () => {
     // The view's counts ride along: every file read, and stats served from listings.
     expect(settled?.kind === 'scan-settled' ? settled.io : {}).toMatchObject({ statsFromListings: expect.any(Number) as number })
     expect(settled?.kind === 'scan-settled' ? (settled.io['reads'] ?? 0) : 0).toBeGreaterThan(3 + EXTRA_RUNS)
+    // Reads travel together, not one to a message.
+    const batches = readBatchSizes(h.wire)
+    expect(Math.max(0, ...batches)).toBeGreaterThan(1)
+    expect(Math.max(0, ...batches)).toBeLessThanOrEqual(32)
+  })
+
+  it('sends at most 32 reads in one message', async () => {
+    const sent: unknown[] = []
+    const bridge = workerBridge({
+      postMessage: (message) => {
+        sent.push(message)
+      },
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+    })
+    // No window answers, so none of these reads settles.
+    for (let i = 0; i < 100; i += 1) void bridge.read(absPath(`/home/dev/logs/${String(i)}.jsonl`), 0, 16)
+    await sleep(10)
+
+    expect(readBatchSizes(sent)).toEqual([32, 32, 32, 4])
   })
 
   it('paces progress to ten a second and index-changed to one a second during a first scan', async () => {
     const { folders } = corpus()
-    // The waits alone take about 2.7 s, so the scan outlasts the first one-second tick however
-    // fast the disk is. At 15 ms a read, a fast runner finished in under a second and sent one.
-    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 50 }))
+    // Keep the scan active across a tick even when run plans are assembled concurrently.
+    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 400 }))
     await h.next('scan-finished')
 
     const progress = h.seen.filter((s) => s.event.kind === 'scan-progress')
@@ -370,7 +398,7 @@ describe('the reader', () => {
   it('cancelScan stops reading within 200 ms, and the index keeps what it finished', async () => {
     const { folders } = corpus()
     const snapshot = { bytes: new Uint8Array(0) }
-    const services = nodeServices(folders, snapshot, { readDelayMs: 20 })
+    const services = nodeServices(folders, snapshot, { readDelayMs: 100 })
     const h = start(services)
     const started = await h.next('scan-started')
     const id = started.event.kind === 'scan-started' ? started.event.scanId : ('' as ScanId)
@@ -408,7 +436,9 @@ describe('the reader', () => {
   }, 20_000)
 
   it('sends index-changed when a price reread is cancelled partway', async () => {
-    const { folders } = corpus()
+    const { root, folders } = corpus()
+    // Logs over one head chunk, so the reread goes back to disk and takes long enough to cancel.
+    for (const path of filesUnder(join(root, 'codex'))) appendFileSync(path, '\n'.repeat(70_000))
     const snapshot = { bytes: new Uint8Array(0) }
     const first = start(nodeServices(folders, snapshot))
     await first.next('scan-finished')
@@ -416,7 +446,7 @@ describe('the reader', () => {
     const saved = JSON.parse(new TextDecoder().decode(snapshot.bytes)) as object
     snapshot.bytes = new TextEncoder().encode(JSON.stringify({ ...saved, pricesVersion: '2026-01-01' }))
 
-    const h = start(nodeServices(folders, snapshot, { readDelayMs: 20 }))
+    const h = start(nodeServices(folders, snapshot, { readDelayMs: 150 }))
     const started = await h.next('scan-started')
     const id = started.event.kind === 'scan-started' ? started.event.scanId : ('' as ScanId)
     // Let some rereads land first. Only Codex has files to read again.
@@ -459,7 +489,7 @@ describe('the reader', () => {
   it('a rescan sent after a cancel starts a new scan, not the cancelled one', async () => {
     const { folders } = corpus()
     // A slow save keeps the cancelled scan ending while the rescan arrives, as a large snapshot does.
-    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 20, writeDelayMs: 500 }))
+    const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 200, writeDelayMs: 500 }))
     const started = await h.next('scan-started')
     const first = started.event.kind === 'scan-started' ? started.event.scanId : ('' as ScanId)
     await h.next('index-changed')

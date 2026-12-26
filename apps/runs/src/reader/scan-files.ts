@@ -29,11 +29,11 @@ export interface ListingFiles {
 }
 
 /** How many listings may be in flight at once. */
-export const PARALLEL = 16
+export const PARALLEL = 32
 /** How many reads ahead may be in flight at once. */
-export const READS_AHEAD = 8
+export const READS_AHEAD = 16
 /** How many of the next log files get their first chunk read ahead. */
-export const READ_AHEAD_FILES = 8
+export const READ_AHEAD_FILES = 16
 /** The most bytes read ahead and not yet used. */
 export const READ_AHEAD_BYTES = 64 * 1024 * 1024
 /** Reads this long are a file read through in order, so the next chunks are read ahead. */
