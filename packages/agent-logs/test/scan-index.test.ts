@@ -440,7 +440,7 @@ describe('ScanIndex: the first scan', () => {
     const readCopy = vi.fn((_copy: StoredCopy, offset: number, length: number) => Promise.resolve(copyBytes.slice(offset, offset + length)))
     const copies: StoredCopies = {
       copyOf: (path) => path === file.path ? copy : null,
-      statCopyOf: (path) => path === file.path ? { ...copy, isDirectory: false } : null,
+      statCopyOf: (path) => path === file.path ? { sizeBytes: copy.sizeBytes, mtimeMs: copy.mtimeMs, isDirectory: false } : null,
       readCopy,
       entriesIn: () => null,
     }
