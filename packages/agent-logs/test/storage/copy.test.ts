@@ -270,7 +270,9 @@ describe('the copy', () => {
       : text.replace('fixture', 'sampled'))
 
     const store = await openStore(w)
-    expect((await store.copy(files, plan, { chunkBytes: 17 })).skipped).toContainEqual({ original: path, why: 'changed' })
+    // Several chunks to a transcript. Each chunk is a read and an append on disk, so a chunk
+    // of a few bytes means tens of thousands of them and a time limit passed on a busy machine.
+    expect((await store.copy(files, plan, { chunkBytes: 512 })).skipped).toContainEqual({ original: path, why: 'changed' })
     expect(store.copyOf(absPath(path))).toBeNull()
     expect(existsSync(join(w.storage, 'home', relative(w.home, path)))).toBe(false)
   })
