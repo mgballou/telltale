@@ -30,6 +30,15 @@ check. An install that is already up to date skips `prepare`, so in an older clo
 `pnpm run prepare` once. The setting is shared by every worktree of a clone, so a worktree
 on a branch cut before the hook existed runs no hooks until it merges `main`.
 
+A failed push ends by naming each failed test on stderr, the only part of a hook's output that
+`positronic push` shows. A new Vitest config adds `namesFailedTests()` from
+`scripts/pre-push/failed-tests.mjs` for this.
+
+The time limits in the Vitest configs catch a test that hangs; many agents share this kind of
+machine, so a test must not depend on finishing fast. A test of speed counts processor time
+(`process.cpuUsage()`) or a ratio to a calibration pass, since a busy machine stretches the
+wall clock.
+
 `pnpm --filter runs run:win` builds and opens the Windows app from WSL2. It needs Rust and
 the MSVC build tools on Windows. `pnpm --filter runs check:rust` runs rustfmt, Clippy and
 Rust tests through `apps/runs/scripts/win.py`.
