@@ -12,7 +12,7 @@ import { execFile } from 'node:child_process'
 import { lstat, realpath, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
-import type { AbsPath, AgySummaryRow, FileAccess, FileProblemReport, ScanHost, ScanIndexSnapshot, ScanProgress } from 'agent-logs'
+import type { AbsPath, AgySummaryRow, FileAccess, FileProblemReport, GitLookup, ScanHost, ScanIndexSnapshot, ScanProgress } from 'agent-logs'
 import { absPath, FileAccessError, instant, ScanIndex, scanIndexSnapshotOf, sourceId } from 'agent-logs'
 import { AGY_SUMMARIES_FILE, readAgySummaries } from 'agent-logs/node'
 
@@ -155,9 +155,9 @@ export function wslHost(): ScanHost & { readonly calls: () => number } {
   }
   return {
     calls: () => calls,
-    async gitCommonDir(cwd: AbsPath): Promise<AbsPath | null> {
+    async gitCommonDir(cwd: AbsPath): Promise<GitLookup> {
       const dir = linuxPathOf(cwd)
-      if (dir === null) return null
+      if (dir === null) return 'unsupported'
       await slot()
       calls += 1
       try {

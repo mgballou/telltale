@@ -366,7 +366,7 @@ export class ReaderService {
   /** Runs open for the record page, oldest first. */
   readonly #records = new Map<RunId, OpenRecord>()
   /** Opens under way, so two calls for one run read it once. */
-  readonly #recordsOpening = new Map<RunId, Promise<OpenRecord | { readonly missing: AbsPath } | null>>()
+  readonly #recordsOpening = new Map<RunId, { readonly stamp: string; readonly promise: Promise<OpenRecord | { readonly missing: AbsPath } | null> }>()
   /** Each open run's rows for the window and sessions last paged. */
   readonly #filtered = new WeakMap<OpenRecord, { readonly key: string; readonly rows: readonly RecordRow[] }>()
   /** Steps and their lines of the runs opened last, oldest first. */
@@ -648,10 +648,12 @@ export class ReaderService {
     return new Set(scan === null || scan.readDone ? [] : scan.sources.map((x) => x.id))
   }
 
-  /** The saved sources with what the index holds for each. Reads no disk. */
-  /** The files of a run as the index knows them now: path, size and time of each. */
+  /** The indexed project and file fingerprints used to cache a record. */
   #stampOf(runId: RunId): string {
-    return (this.#index.entry(runId)?.fileFingerprints ?? []).map((f) => `${f.path}|${String(f.sizeBytes)}|${String(f.mtimeMs)}`).join('\n')
+    const entry = this.#index.entry(runId)
+    return [entry?.projectId, ...(entry?.fileFingerprints ?? []).map((f) =>
+      f.path + '|' + String(f.sizeBytes) + '|' + String(f.mtimeMs),
+    )].join('\n')
   }
 
   /**
@@ -668,10 +670,14 @@ export class ReaderService {
       return kept
     }
     const pending = this.#recordsOpening.get(runId)
-    if (pending !== undefined) return pending
+    if (pending !== undefined) {
+      const result = await pending.promise
+      return pending.stamp === stamp && this.#stampOf(runId) === stamp ? result : this.#openRecord(runId)
+    }
     const opening = this.#readRecord(runId, stamp).finally(() => this.#recordsOpening.delete(runId))
-    this.#recordsOpening.set(runId, opening)
-    return opening
+    this.#recordsOpening.set(runId, { stamp, promise: opening })
+    const result = await opening
+    return this.#stampOf(runId) === stamp ? result : this.#openRecord(runId)
   }
 
   async #openWslSource(id: SourceId): Promise<void> {
@@ -1355,8 +1361,11 @@ export class ReaderService {
       this.#lastProgress,
     )
     const before = stampOf(this.#index)
-    const slotsOf = (): string => JSON.stringify(this.#index.snapshot().layout)
-    const slots = slotsOf()
+    const scanMetadata = (): string => {
+      const { layout, pendingGitCwds } = this.#index.snapshot()
+      return JSON.stringify({ layout, pendingGitCwds })
+    }
+    const metadataBefore = scanMetadata()
     let seen = before
     const cancelWatch = watchIndexChanges(
       clock,
@@ -1447,8 +1456,10 @@ export class ReaderService {
       this.#changed('all', 'all')
     }
 
-    // A scan can free a slot and change no run.
-    if (this.#dirty || after !== before || slotsOf() !== slots || (update !== null && hasChanges(update))) await this.#serial(() => this.#save())
+    // A scan can free a slot or finish a Git lookup without changing a run.
+    if (this.#dirty || after !== before || scanMetadata() !== metadataBefore || (update !== null && hasChanges(update))) {
+      await this.#serial(() => this.#save())
+    }
     if (outcome === 'done' && update !== null) await this.#scanned(scan, update)
 
     const elapsed = duration(ms(clock() - scan.startClock))
@@ -1570,7 +1581,9 @@ export class ReaderService {
     if (snapshot === null) return unreachable('its index is not a snapshot')
     // Cancellation can arrive while the window is reading a completed reader's snapshot.
     const current = last.type === 'done' && !scan.controller.signal.aborted
-    const adopted = this.#index.adoptSources(snapshot, ids, { current, retain, round: scan.id })
+    const adopted = await this.#index.adoptSourcesWithCopies(snapshot, group, copies.stored, {
+      current, retain, round: scan.id, signal: scan.controller.signal,
+    })
     if (last.type === 'busy') {
       // Another reader holds the distro's index (an app opened twice): take what it last saved.
       note('busy', `pid ${String(last.pid)}`)

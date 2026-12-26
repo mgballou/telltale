@@ -224,6 +224,9 @@ describe('delivery marks', () => {
     'n=$((1<<bits))',
     'n=$((1 <<\nbits))',
     '((n=1<<2))',
+    'a[1<<2]=3',
+    'a[b[1<<2]]+=3',
+    'a[1<<2]=3 b[1<<2]=4',
     '((n<<=2))',
     'for ((i=1;i<1<<4;i<<=1)); do echo $i; done',
     'echo $[1<<2]',
@@ -242,6 +245,11 @@ describe('delivery marks', () => {
     `echo $((1 + ")); gh pr merge ${PR}"))`,
   ])('still keeps a heredoc body and quoted text beside a shift out of the commands: %s', (command) => {
     expect(marks([[command, '']])).toEqual([])
+  })
+
+  it('does not treat a quoted command name before a heredoc as an array assignment', () => {
+    const script = '"a"[1<<EOF\n]=3\ngh pr merge ' + PR + '\nEOF'
+    expect(marks([[script, '']])).toEqual([])
   })
 
   it('reads two groups that open together as commands, and an arithmetic command as one', () => {

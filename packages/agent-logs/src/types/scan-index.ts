@@ -32,6 +32,8 @@ export interface ScanIndexEntry {
   readonly projectName: string
   readonly runner: RunnerKind
   readonly rootFilePath: AbsPath
+  /** The root session’s folder. Absent in entries saved before project lookups were cached. */
+  readonly rootCwd?: AbsPath | null
   readonly fileFingerprints: readonly FileFingerprint[]
   readonly title: string
   readonly primaryModel: string

@@ -5,7 +5,8 @@
  * It keeps text apart from commands. A quoted argument, a `$(...)`, a heredoc body and a
  * comment never become a command, so a pull request body that quotes `gh pr merge` merges
  * nothing. Arithmetic and `${...}` are stepped past whole, since a `<<` in them is a shift or
- * plain text and opens no heredoc. What it does not follow (`if`, loops, variables) it leaves
+ * plain text and opens no heredoc. The same holds inside an array assignment’s subscript.
+ * What it does not follow (`if`, loops, variables) it leaves
  * as words nobody recognizes: a link is lost, never made up.
  *
  * Pure: no Node built-ins, no clock reads.
@@ -35,15 +36,30 @@ const HEREDOC = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/
 /** What `Scanner.enclosed` can step past. */
 const OPENER = /^(?:\(\(|\$[[{])/
 
+/** A deeply nested command is left without delivery marks. */
+class ShellNestingLimit extends Error {}
+const MAX_NESTING = 128
+
 class Scanner {
   i = 0
   readonly #heredocs: Heredoc[] = []
+  #nesting = 0
   /** Where an opener was found not to close as `enclosed` needs, so nested ones are not read over and over. */
   readonly #notEnclosed = new Set<number>()
   readonly text: string
 
   constructor(text: string) {
     this.text = text
+  }
+
+  #nested<T>(read: () => T): T {
+    if (this.#nesting >= MAX_NESTING) throw new ShellNestingLimit()
+    this.#nesting += 1
+    try {
+      return read()
+    } finally {
+      this.#nesting -= 1
+    }
   }
 
   /** At `<<END`: notes the heredoc and steps past the marker. A here-string (`<<<`) is not one, from any of its signs. */
@@ -118,18 +134,21 @@ class Scanner {
     return out
   }
 
-  /**
-   * At `((`, `$[` or `${`: steps past it, up to its own close. False, and no step, where it does
-   * not close that way: `((a); b)` is two groups of commands.
-   */
+  /** Steps over arithmetic, a parameter expansion, or an array subscript with a matching close. */
   enclosed(): boolean {
+    return this.#nested(() => this.#readEnclosed())
+  }
+
+  #readEnclosed(): boolean {
     const start = this.i
     if (this.#notEnclosed.has(start)) return false
     const held = [...this.#heredocs]
     const arithmetic = this.text.startsWith('((', start)
-    const [open, close] = arithmetic ? ['(', ')'] : this.text.charAt(start + 1) === '[' ? ['[', ']'] : [null, '}']
+    const subscript = this.text.charAt(start) === '['
+    const brackets = subscript || this.text.charAt(start + 1) === '['
+    const [open, close] = arithmetic ? ['(', ')'] : brackets ? ['[', ']'] : [null, '}']
     let depth = arithmetic ? 2 : 1
-    this.i += 2
+    this.i += subscript ? 1 : 2
     while (this.i < this.text.length) {
       const c = this.text.charAt(this.i)
       if (this.text.startsWith("$'", this.i)) this.ansi()
@@ -158,8 +177,23 @@ class Scanner {
     return false
   }
 
+  /** At a possible array subscript. The closing bracket must be followed by an assignment. */
+  assignmentSubscript(): boolean {
+    const start = this.i
+    const held = [...this.#heredocs]
+    if (!this.enclosed()) return false
+    if (this.text.startsWith('=', this.i) || this.text.startsWith('+=', this.i)) return true
+    this.i = start
+    this.#heredocs.splice(0, this.#heredocs.length, ...held)
+    return false
+  }
+
   /** At a backtick or `$(`: steps past the whole substitution. Its text is not known, so it reads as `$`. */
   substitution(): string {
+    return this.#nested(() => this.#readSubstitution())
+  }
+
+  #readSubstitution(): string {
     if (this.text.charAt(this.i) === '`') {
       this.i += 1
       while (this.i < this.text.length && this.text.charAt(this.i) !== '`') this.i += this.text.charAt(this.i) === '\\' ? 2 : 1
@@ -199,17 +233,25 @@ function piecesOf(text: string): readonly Piece[] {
   const pieces: Piece[] = []
   let words: string[] = []
   let word: string | null = null
+  let wordStart = 0
+  const command = { assignmentsOnly: true, arrayAssignment: false }
   const endWord = (): void => {
-    if (word !== null) words.push(word)
+    if (word !== null) {
+      command.assignmentsOnly &&= command.arrayAssignment || ASSIGNMENT.test(text.slice(wordStart, s.i))
+      words.push(word)
+    }
     word = null
+    command.arrayAssignment = false
   }
   const endPiece = (after: Joint): void => {
     endWord()
     if (words.length > 0) pieces.push({ words, after })
     words = []
+    command.assignmentsOnly = true
   }
   while (s.i < text.length) {
     const at = s.i
+    if (word === null) wordStart = at
     const c = text.charAt(at)
     if (text.startsWith("$'", s.i)) word = (word ?? '') + s.ansi()
     else if (c === "'") word = (word ?? '') + s.single()
@@ -226,6 +268,11 @@ function piecesOf(text: string): readonly Piece[] {
       s.i += 1
     } else if (c === '#' && word === null) {
       while (s.i < text.length && text.charAt(s.i) !== '\n') s.i += 1
+    } else if (c === '[' && command.assignmentsOnly && word !== null &&
+      IDENTIFIER.test(word) && text.slice(wordStart, at) === word && s.assignmentSubscript()) {
+      command.arrayAssignment = true
+      word += '='
+      s.i += text.charAt(s.i) === '+' ? 2 : 1
     } else if (c === '<' && s.heredoc()) {
       endWord()
     } else if (OPENER.test(text.slice(s.i, s.i + 2)) && (c === '$' || word === null) && s.enclosed()) {
@@ -259,6 +306,7 @@ function piecesOf(text: string): readonly Piece[] {
 }
 
 const SHELL = /^(?:.*\/)?(?:ba|z|da)?sh$/
+const IDENTIFIER = /^[A-Za-z_]\w*$/
 const ASSIGNMENT = /^[A-Za-z_]\w*=/
 
 /** The words without a leading `NAME=value` or `timeout 60`. */
@@ -273,7 +321,13 @@ function programOf(words: readonly string[]): readonly string[] {
 export function shellCommandsOf(text: string): readonly ShellCommand[] {
   // Codex logs an argument list, which reads as one line with its quotes gone.
   const line = text.replace(/^\s*(?:\S*\/)?(?:ba|z|da)?sh\s+-\w*c\s+(?!['"])/, '')
-  const pieces = piecesOf(line)
+  let pieces: readonly Piece[]
+  try {
+    pieces = piecesOf(line)
+  } catch (error) {
+    if (error instanceof ShellNestingLimit) return []
+    throw error
+  }
   const only = pieces[0]
   // The tokenizer discards heredocs and substitutions and does not evaluate expansions.
   // Those can supply their own output or turn an argument into a dry-run flag.
