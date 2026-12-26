@@ -263,8 +263,15 @@ it('never marks an old reply as one for the filters now in force', async () => {
   const marked = vi.spyOn(performance, 'mark')
   await user.click(screen.getByRole('button', { name: 'Reset' }))
   await waitFor(() => { expect(compareRuns()).toEqual(['0', String(runs.all)]) })
-  const replies = marked.mock.calls.filter(([name]) => name === 'runs:compare-page').map(([, options]) => options?.detail as { runsB: number })
-  expect(replies.map((r) => r.runsB)).toEqual([runs.all])
+  // The mark follows the paint, so on a busy machine the old reply's can still be due when the
+  // spy starts, and the new one's after the table shows it. Only marks made with no source
+  // hidden are the filters now in force: wait for them, and each must carry the new reply.
+  const marksInForce = (): number[] => marked.mock.calls
+    .filter(([name]) => name === 'runs:compare-page')
+    .map(([, options]) => options?.detail as { runsB: number; hiddenSources: number })
+    .filter((mark) => mark.hiddenSources === 0)
+    .map((mark) => mark.runsB)
+  await waitFor(() => { expect(marksInForce()).toEqual([runs.all]) })
 })
 
 /* ------------------------------------------- the empty palette's recent runs -- */
