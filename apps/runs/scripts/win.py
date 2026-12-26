@@ -12,6 +12,7 @@ import argparse
 import contextlib
 import fcntl
 import getpass
+import json
 import os
 import shutil
 import subprocess
@@ -246,6 +247,61 @@ def cmd_build(args: argparse.Namespace) -> int:
     if not exe_wsl.is_file():
         print(f"Error: expected executable not found at {exe_wsl}", file=sys.stderr)
         return 1
+    return 0
+
+
+def tauri_cli_version() -> str:
+    """The pin in apps/runs/package.json, so the PC and CI build with one CLI."""
+    package = json.loads((APP_ROOT / "package.json").read_text(encoding="utf-8"))
+    return str(package["devDependencies"]["@tauri-apps/cli"])
+
+
+def ensure_tauri_cli() -> str:
+    """Install the Tauri CLI for Windows Node once, and return its script's Windows path.
+
+    pnpm in WSL installs only the Linux build of the CLI.
+    """
+    version = tauri_cli_version()
+    folder = rf"C:\Users\{windows_user()}\AppData\Local\run-explorer-build\tauri-cli"
+    package = to_wsl_path(folder) / "node_modules" / "@tauri-apps" / "cli"
+    try:
+        installed = json.loads((package / "package.json").read_text(encoding="utf-8"))["version"]
+    except (OSError, ValueError, KeyError):
+        installed = None
+    if installed != version:
+        to_wsl_path(folder).mkdir(parents=True, exist_ok=True)
+        npm = "C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js"
+        run_step(
+            [win_node_exe(), npm, "install", "--no-audit", "--no-fund", "--no-progress",
+             "--save-exact", f"@tauri-apps/cli@{version}"],
+            cwd=to_wsl_path(folder),
+        )
+    return rf"{folder}\node_modules\@tauri-apps\cli\tauri.js"
+
+
+def cmd_installer(_args: argparse.Namespace) -> int:
+    target_dir = default_target_dir()
+    env = cargo_env(target_dir)
+    t0 = time.monotonic()
+    fe_s = build_frontend()
+    with build_lock():
+        cli = ensure_tauri_cli()
+        # The frontend is built already, in WSL: cmd.exe cannot run a hook in a WSL folder.
+        hook = json.dumps({"build": {"beforeBuildCommand": ""}})
+        started = time.time()
+        bundle_t0 = time.monotonic()
+        # @tauri-apps/api is a minor version ahead of the tauri crate, which the CLI refuses.
+        run_step([win_node_exe(), cli, "build", "--ignore-version-mismatches", "--config", hook], cwd=APP_ROOT, env=env)
+        bundle_s = time.monotonic() - bundle_t0
+    out = to_wsl_path(rf"{target_dir}\release\bundle\nsis")
+    built = [f for f in out.glob("*-setup.exe") if f.stat().st_mtime >= started - 2]
+    if len(built) != 1:
+        print(f"Error: expected one new setup file in {out}, found {len(built)}", file=sys.stderr)
+        return 1
+    size = built[0].stat().st_size
+    print(f"Built the installer in {time.monotonic() - t0:.2f}s (frontend {fe_s:.2f}s, tauri build {bundle_s:.2f}s)")
+    print(f"Installer: {built[0]}")
+    print(f"Size:      {size} bytes ({size / 1024 / 1024:.1f} MiB), not signed")
     return 0
 
 
@@ -490,6 +546,9 @@ def main() -> int:
     p_run.add_argument("--cdp-port", type=int, help="WebView2 remote debugging port")
     p_run.add_argument("--detach", action="store_true", help="Return immediately after spawn")
     p_run.set_defaults(func=cmd_run)
+
+    p_installer = sub.add_parser("installer", help="Build the unsigned per-user Windows setup file")
+    p_installer.set_defaults(func=cmd_installer)
 
     p_check = sub.add_parser("check", help="Run cargo fmt, clippy, and test")
     p_check.set_defaults(func=cmd_check)

@@ -10,6 +10,8 @@ export interface CheckContext {
   readonly profile: string
   /** Windows path of the check's output folder, outside the repo: screenshots and anything the check writes. */
   readonly outDir: string
+  /** Whether the app got Windows system folders as its whole PATH (`--bare-path`). */
+  readonly barePath: boolean
   /** Process id of runs.exe. */
   readonly pid: number
   /** Seconds a wait may take before the step fails. */
@@ -36,6 +38,8 @@ export interface Check {
   readonly flags?: readonly string[]
   /** Fills the scratch profile before the app starts, as a profile from an earlier launch would be. */
   prepare?(profile: string, args: readonly string[]): void
+  /** Extra switches for the webview, read before the app starts. */
+  browserArgs?(profile: string): readonly string[]
   run(ctx: CheckContext): Promise<void>
 }
 

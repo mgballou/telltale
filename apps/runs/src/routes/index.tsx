@@ -17,6 +17,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 
+import { APP_NAME } from '../app-name'
 import { periodQuery, readPeriods } from '../compare/address'
 import type { Periods } from '../compare/address'
 import type { BreadcrumbSegment } from '../shell/top-bar'
@@ -33,7 +34,7 @@ export type Route =
   | { readonly screen: 'index' }
   | { readonly screen: 'project'; readonly projectId: string }
   | { readonly screen: 'record'; readonly runId: string; readonly returnProjectId?: string; readonly returnDeliveryId?: string }
-  | { readonly screen: 'delivery'; readonly runId: string }
+  | { readonly screen: 'delivery'; readonly runId: string; readonly returnProjectId?: string }
   | { readonly screen: 'compare'; readonly projectId?: string; readonly periods?: Periods }
   | { readonly screen: 'sources' }
   | { readonly screen: 'gallery' }
@@ -129,7 +130,7 @@ export type Navigate = (route: Route) => void
 function currentRoute(): Route {
   const route = parseHash(window.location.hash)
   const state: unknown = window.history.state
-  if (route.screen !== 'record' || state === null || typeof state !== 'object') return route
+  if ((route.screen !== 'record' && route.screen !== 'delivery') || state === null || typeof state !== 'object') return route
   return {
     ...route,
     ...('returnProjectId' in state && typeof state.returnProjectId === 'string' ? { returnProjectId: state.returnProjectId } : {}),
@@ -161,7 +162,8 @@ export function useRoute(): readonly [Route, Navigate] {
   const navigate = useCallback<Navigate>((route) => {
     const next = hashOf(route)
     if (window.location.hash === next) return
-    const { returnProjectId, returnDeliveryId } = route.screen === 'record' ? route : {}
+    const returnProjectId = route.screen === 'record' || route.screen === 'delivery' ? route.returnProjectId : undefined
+    const returnDeliveryId = route.screen === 'record' ? route.returnDeliveryId : undefined
     window.history.pushState(returnProjectId === undefined && returnDeliveryId === undefined ? null : { returnProjectId, returnDeliveryId }, '', next)
     setRoute(currentRoute())
   }, [])
@@ -178,6 +180,7 @@ export function rangeTabsActive(route: Route): boolean {
 export interface RecordNames {
   readonly runId: string
   readonly project: string
+  readonly projectId: string
   readonly title: string
 }
 
@@ -198,17 +201,18 @@ export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordN
     case 'project':
       return [allProjects, { label: projectName ?? 'Project' }]
     case 'delivery': {
-      const { runId } = route
-      return [allProjects, { label: 'Run', onClick: () => { navigate({ screen: 'record', runId }) } }, { label: 'Did it ship?' }]
+      const { runId, returnProjectId } = route
+      const toRun = (): void => { navigate({ screen: 'record', runId, ...(returnProjectId !== undefined && { returnProjectId }) }) }
+      return [allProjects, { label: 'Run', onClick: toRun }, { label: 'Did it ship?' }]
     }
     case 'record':
       if (route.returnDeliveryId !== undefined) {
-        const runId = route.returnDeliveryId
-        return [allProjects, { label: 'Did it ship?', onClick: () => { navigate({ screen: 'delivery', runId }) } }, { label: record?.runId === route.runId ? record.title : 'Run' }]
+        const { returnDeliveryId: runId, returnProjectId } = route
+        const toDelivery = (): void => { navigate({ screen: 'delivery', runId, ...(returnProjectId !== undefined && { returnProjectId }) }) }
+        return [allProjects, { label: 'Did it ship?', onClick: toDelivery }, { label: record?.runId === route.runId ? record.title : 'Run' }]
       }
-      return record !== null && record.runId === route.runId
-        ? [allProjects, { label: record.project, onClick: toIndex }, { label: record.title }]
-        : [allProjects, { label: 'Project' }, { label: 'Run' }]
+      if (record?.runId !== route.runId) return [allProjects, { label: 'Project' }, { label: 'Run' }]
+      return [allProjects, { label: record.project, onClick: () => { navigate({ screen: 'project', projectId: record.projectId }) } }, { label: record.title }]
     case 'compare':
       if (route.projectId && compareProject) {
         const projectId = route.projectId
@@ -249,7 +253,7 @@ const COMING: Readonly<Record<(typeof SCREENS)[number], { readonly title: string
   },
   sources: {
     title: 'Sources',
-    body: 'The folders Runs reads, each with its files, size, range, last scan and status, and the storage setting.',
+    body: `The folders ${APP_NAME} reads, each with its files, size, range, last scan and status, and the storage setting.`,
   },
 }
 

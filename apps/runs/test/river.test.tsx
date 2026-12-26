@@ -250,7 +250,7 @@ describe('River', () => {
     expect(screen.getByTestId('river').dataset['status']).toBe('ready')
     expect(screen.getByRole('application', { name: 'Run timeline' })).toBeTruthy()
     const legend = screen.getByRole('list', { name: 'River legend' })
-    expect(within(legend).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['Read', 'Command', 'Edit', 'Web', 'Sub-agent start', 'Wait'])
+    expect(within(legend).getAllByRole('listitem').map((li) => li.textContent)).toEqual(['Read', 'Command', 'Edit', 'Web', 'Sub-agent start', 'Other', 'Wait'])
     // The wait's dashes are [5, 4] in the wait color.
     expect(strokes.some((st) => st.dash.join(',') === '5,4' && st.color.toUpperCase() === '#F87171')).toBe(true)
     const [mark] = frameMarks()

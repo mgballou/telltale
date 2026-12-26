@@ -54,25 +54,31 @@ export function AppShell({ appName, route, navigate, client, sources: sourcesPro
   const backProject = route.screen === 'record' ? recordProjectId : null
   const backDelivery = route.screen === 'record' ? route.returnDeliveryId ?? null : null
   const backRun = route.screen === 'delivery' ? route.runId : null
+  // A comparison goes back to its project, or to the Index when it covers all of them.
+  const backCompare = route.screen === 'compare' ? route.projectId ?? '' : null
+  // The project a run was opened from, carried through "Did it ship?" and back.
+  const fromProject = route.screen === 'record' || route.screen === 'delivery' ? route.returnProjectId : undefined
 
-  // Esc returns from a dot to Project, then to Index; and from a run to the delivery that opened it, then to its run. A field or an open dialog keeps its own Esc.
+  // Esc returns from a dot or a comparison to Project, then to Index; and from a run to the delivery that opened it, then to its run. A field or an open dialog keeps its own Esc.
   useEffect(() => {
-    if (!onProject && backProject === null && backDelivery === null && backRun === null) return
+    if (!onProject && backProject === null && backDelivery === null && backRun === null && backCompare === null) return
     const onKey = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented || document.querySelector('[role="dialog"]') !== null) return
       const target = event.target
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select, [role="dialog"]') !== null)) {
         return
       }
-      if (backDelivery !== null) navigate({ screen: 'delivery', runId: backDelivery })
-      else if (backRun !== null) navigate({ screen: 'record', runId: backRun })
+      const carried = fromProject === undefined ? {} : { returnProjectId: fromProject }
+      if (backDelivery !== null) navigate({ screen: 'delivery', runId: backDelivery, ...carried })
+      else if (backRun !== null) navigate({ screen: 'record', runId: backRun, ...carried })
+      else if (backCompare !== null && backCompare !== '') navigate({ screen: 'project', projectId: backCompare })
       else navigate(backProject === null ? { screen: 'index' } : { screen: 'project', projectId: backProject })
     }
     window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('keydown', onKey)
     }
-  }, [onProject, backProject, backDelivery, backRun, navigate])
+  }, [onProject, backProject, backDelivery, backRun, backCompare, fromProject, navigate])
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-rx-bar text-rx-fg" data-testid="app-shell" data-screen={route.screen}>
