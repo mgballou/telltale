@@ -177,6 +177,8 @@ export interface ScanIndexSnapshot {
   readonly entries: readonly ScanIndexEntry[]
   /** Sub-agent files whose root is not indexed. */
   readonly waiting: readonly WaitingFile[]
+  /** Legacy parent groupings that still need a Git answer. */
+  readonly pendingGitCwds?: readonly AbsPath[]
   /**
    * The galaxy centers in use, by project. A project with no run here keeps its row while
    * a source that may still hold it is `unfinished`. Absent in older snapshots.
@@ -249,7 +251,7 @@ const unfinishedOf = (v: unknown): UnfinishedScan | null =>
  */
 export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
   if (!isObject(value)) return null
-  const { format, pricesVersion, files, projects, entries, waiting, layout } = value
+  const { format, pricesVersion, files, projects, entries, waiting, layout, pendingGitCwds } = value
   if (typeof format !== 'number' || typeof pricesVersion !== 'string') return null
   if (!Array.isArray(files) || !Array.isArray(projects) || !Array.isArray(entries) || !Array.isArray(waiting)) {
     return null
@@ -262,6 +264,9 @@ export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
     projects: projects.filter(isProject),
     entries: entries.filter(isEntry),
     waiting: waiting.filter(isWaiting),
+    ...(Array.isArray(pendingGitCwds)
+      ? { pendingGitCwds: pendingGitCwds.filter((cwd): cwd is AbsPath => typeof cwd === 'string' && isAbsolutePath(cwd)) }
+      : {}),
     ...(Array.isArray(layout) ? { layout: layout.filter(isLayoutRow) } : {}),
     ...(unfinished === null ? {} : { unfinished }),
   }
@@ -823,6 +828,8 @@ export class ScanIndex {
   readonly #warm = new Map<RunId, WarmRun>()
   readonly #projects = new Map<ProjectId, ProjectState>()
   readonly #cwdProject = new Map<AbsPath, ProjectId>()
+  /** Saved mappings kept while a legacy recheck waits for Git to answer. */
+  readonly #pendingGitCwds = new Set<AbsPath>()
   /** Where runs of a `cwd` go while git cannot be asked about it. Never saved, and asked again. */
   readonly #guessedProject = new Map<AbsPath, ProjectId>()
   /** Centers in use: one per project here, and those of absent projects not yet proved gone. */
@@ -993,13 +1000,21 @@ export class ScanIndex {
     for (const [path, state] of this.#files) {
       if (!state.indexed) waiting.push({ path, runId: state.run })
     }
+    const entries = this.entries()
+    const pendingGitCwds = new Set<AbsPath>()
+    if (this.#pendingGitCwds.size > 0) {
+      for (const { rootCwd } of entries) {
+        if (rootCwd != null && this.#pendingGitCwds.has(rootCwd)) pendingGitCwds.add(rootCwd)
+      }
+    }
     return {
       format: SCAN_INDEX_FORMAT,
       pricesVersion: PRICES_VERSION,
       files: [...this.#files.values()].map((s) => s.log),
       projects: this.projects(),
-      entries: this.entries(),
+      entries,
       waiting,
+      ...(pendingGitCwds.size === 0 ? {} : { pendingGitCwds: [...pendingGitCwds].sort() }),
       layout: [...this.#layout]
         .map(([projectId, slot]) => ({ projectId, x: slot.x, y: slot.y }))
         .sort(byId),
@@ -1126,6 +1141,7 @@ export class ScanIndex {
       this.#projects.set(p.id, { id: p.id, name: p.name, repoRoot: p.repoRoot, cwds: new Set(p.worktreePaths) })
       for (const cwd of p.worktreePaths) this.#cwdProject.set(cwd, p.id)
     }
+    for (const cwd of snapshot.pendingGitCwds ?? []) this.#pendingGitCwds.add(cwd)
   }
 
   /** Takes the snapshot's centers, and what is needed to tell an absent project from a removed one. */
@@ -1405,6 +1421,7 @@ export class ScanIndex {
     }
 
     const after = new Map(this.#takeRows(snapshot, wanted).map((entry) => [entry.runId, entry]))
+    const pendingGitCwds = new Set(snapshot.pendingGitCwds)
     for (const p of snapshot.projects) {
       const known = this.#projects.get(p.id)
       if (known === undefined) {
@@ -1417,6 +1434,8 @@ export class ScanIndex {
         if (old !== undefined && old !== p.id) this.#projects.get(old)?.cwds.delete(cwd)
         this.#cwdProject.set(cwd, p.id)
         this.#guessedProject.delete(cwd)
+        if (pendingGitCwds.has(cwd)) this.#pendingGitCwds.add(cwd)
+        else this.#pendingGitCwds.delete(cwd)
       }
     }
 
@@ -1475,6 +1494,7 @@ export class ScanIndex {
       this.#warm.clear()
       this.#projects.clear()
       this.#cwdProject.clear()
+      this.#pendingGitCwds.clear()
       this.#guessedProject.clear()
       return
     }
@@ -1529,15 +1549,26 @@ export class ScanIndex {
     return state.isRoot && state.run !== null && !this.#entries.has(state.run)
   }
 
-  /** @internal Asks the host about every `cwd` not yet placed, all at once. */
+  /** @internal Asks the host about new folders and legacy parent groupings in one batch. */
   async _resolveCwds(host: ScanHost, cwds: Iterable<AbsPath>, recheck: ReadonlySet<AbsPath>): Promise<void> {
-    const unknown = [...new Set(cwds)].filter((cwd) => !this.#cwdProject.has(cwd) || recheck.has(cwd))
+    const unknown = [...new Set(cwds)].filter((cwd) => {
+      const previous = this.#cwdProject.get(cwd)
+      return previous === undefined || this.#pendingGitCwds.has(cwd) ||
+        (recheck.has(cwd) && this.#projects.get(previous)?.repoRoot === parentFolderOf(cwd))
+    })
     const answers = await Promise.all(
       unknown.map((cwd) => host.gitCommonDir(cwd).then((common) => ({ asked: true, common }), () => ({ asked: false, common: null }))),
     )
     unknown.forEach((cwd, i) => {
       const { asked, common } = answers[i] ?? { asked: false, common: null }
-      const inferredRoot = common === 'unsupported' ? cwd : projectRootOf(cwd, common)
+      const previous = this.#cwdProject.get(cwd)
+      if (previous !== undefined && common === null) {
+        if (asked) this.#pendingGitCwds.delete(cwd)
+        else this.#pendingGitCwds.add(cwd)
+        return
+      }
+
+      const inferredRoot = projectRootOf(cwd, common === 'unsupported' ? null : common)
       const repoRoot = asked && common === null && inferredRoot === cwd ? parentFolderOf(cwd) : inferredRoot
       let id: ProjectId
       try {
@@ -1550,13 +1581,12 @@ export class ScanIndex {
         project = { id, name: lastSegment(repoRoot), repoRoot, cwds: new Set() }
         this.#projects.set(id, project)
       }
-      const previous = this.#cwdProject.get(cwd)
-      if (previous !== undefined) this.#projects.get(previous)?.cwds.delete(cwd)
       if (!asked) {
-        this.#cwdProject.delete(cwd)
         this.#guessedProject.set(cwd, id)
         return
       }
+      if (previous !== undefined) this.#projects.get(previous)?.cwds.delete(cwd)
+      this.#pendingGitCwds.delete(cwd)
       this.#guessedProject.delete(cwd)
       project.cwds.add(cwd)
       this.#cwdProject.set(cwd, id)
@@ -1575,7 +1605,8 @@ export class ScanIndex {
 
   /** @internal True while Git still needs to answer for this run’s folder. */
   _needsGit(entry: ScanIndexEntry): boolean {
-    return entry.rootCwd != null && !this.#cwdProject.has(entry.rootCwd)
+    return entry.rootCwd != null &&
+      (!this.#cwdProject.has(entry.rootCwd) || this.#pendingGitCwds.has(entry.rootCwd))
   }
 
   /** @internal The project of a run whose root ran in `cwd`. Call `_resolveCwds` first. */

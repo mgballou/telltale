@@ -357,6 +357,38 @@ describe('the reader', () => {
     expect(h.notes.some((n) => n.kind === 'snapshot-saved')).toBe(false)
   })
 
+  it('saves a completed Git recheck when the project stays the same', async () => {
+    const { folders } = corpus()
+    const snapshot = { bytes: new Uint8Array(0) }
+    await start({
+      ...nodeServices(folders, snapshot),
+      gitCommonDirs: (cwds) => Promise.resolve(cwds.map(() => null)),
+    }).next('scan-finished')
+    const before = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(snapshot.bytes)))
+    if (before === null) throw new Error('the scan did not save a snapshot')
+    const cwd = absPath(REPO)
+    snapshot.bytes = new TextEncoder().encode(JSON.stringify({ ...before, pendingGitCwds: [cwd] }))
+
+    const services = nodeServices(folders, snapshot)
+    const asked: AbsPath[] = []
+    const h = start({
+      ...services,
+      gitCommonDirs: (cwds) => {
+        asked.push(...cwds)
+        return Promise.resolve(cwds.map(() => null))
+      },
+    })
+    const done = await h.next('scan-finished')
+    expect(done.event).toMatchObject({ outcome: 'done' })
+    expect(asked).toContain(cwd)
+    expect(kinds(h)).not.toContain('index-changed')
+    expect(services.counted.reads).toBe(0)
+    expect(snapshot.bytes.byteLength).toBeGreaterThan(0)
+    const after = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(snapshot.bytes)))
+    expect(after).toMatchObject({ projects: before.projects, entries: before.entries })
+    expect(after?.pendingGitCwds).toBeUndefined()
+  })
+
   it('reads only a run that grew, and reports just that run', async () => {
     const { root, folders } = corpus()
     const snapshot = { bytes: new Uint8Array(0) }

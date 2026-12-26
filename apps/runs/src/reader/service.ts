@@ -1361,8 +1361,11 @@ export class ReaderService {
       this.#lastProgress,
     )
     const before = stampOf(this.#index)
-    const slotsOf = (): string => JSON.stringify(this.#index.snapshot().layout)
-    const slots = slotsOf()
+    const scanMetadata = (): string => {
+      const { layout, pendingGitCwds } = this.#index.snapshot()
+      return JSON.stringify({ layout, pendingGitCwds })
+    }
+    const metadataBefore = scanMetadata()
     let seen = before
     const cancelWatch = watchIndexChanges(
       clock,
@@ -1453,8 +1456,10 @@ export class ReaderService {
       this.#changed('all', 'all')
     }
 
-    // A scan can free a slot and change no run.
-    if (this.#dirty || after !== before || slotsOf() !== slots || (update !== null && hasChanges(update))) await this.#serial(() => this.#save())
+    // A scan can free a slot or finish a Git lookup without changing a run.
+    if (this.#dirty || after !== before || scanMetadata() !== metadataBefore || (update !== null && hasChanges(update))) {
+      await this.#serial(() => this.#save())
+    }
     if (outcome === 'done' && update !== null) await this.#scanned(scan, update)
 
     const elapsed = duration(ms(clock() - scan.startClock))

@@ -553,6 +553,67 @@ describe('ScanIndex: the first scan', () => {
     expect(adopted.removedRunIds).not.toContain(retained)
   })
 
+  it('keeps a removed worktree in its repository when upgrading an older snapshot', async () => {
+    const files = tree()
+    const cwd = '/worktrees/feature-one'
+    const root = '/repositories/example-app'
+    const run = putClaudeRun(files, cwd, 'a23')
+    const base = host()
+    const initial = ScanIndex.fromSnapshot(null)
+    await update(initial, files, {
+      ...base,
+      gitCommonDir: (path) => path === cwd ? Promise.resolve(absPath(root + '/.git')) : base.gitCommonDir(path),
+    })
+    expect(projectRootOfRun(initial, run)).toBe(root)
+
+    const restored = ScanIndex.fromSnapshot(roundTrip(withoutRootCwds(initial.snapshot())))
+    const git = vi.fn((path: AbsPath) => path === cwd ? Promise.resolve(null) : base.gitCommonDir(path))
+    await update(restored, files, { ...base, gitCommonDir: git })
+    expect(projectRootOfRun(restored, run)).toBe(root)
+    expect(git).not.toHaveBeenCalledWith(cwd)
+
+    const again = ScanIndex.fromSnapshot(roundTrip(restored.snapshot()))
+    expect(projectRootOfRun(again, run)).toBe(root)
+    expect(again.projects().find((project) => project.repoRoot === root)?.worktreePaths).toEqual([cwd])
+  })
+
+  it('keeps a Git-confirmed parent from an older snapshot when the recheck fails', async () => {
+    const files = tree()
+    const cwd = '/repositories/example-app/ui'
+    const root = '/repositories/example-app'
+    const run = putClaudeRun(files, cwd, 'a24')
+    const base = host()
+    const initial = ScanIndex.fromSnapshot(null)
+    await update(initial, files, {
+      ...base,
+      gitCommonDir: (path) => path === cwd ? Promise.resolve(absPath(root + '/.git')) : base.gitCommonDir(path),
+    })
+    expect(projectRootOfRun(initial, run)).toBe(root)
+
+    const restored = ScanIndex.fromSnapshot(roundTrip(withoutRootCwds(initial.snapshot())))
+    const git = vi.fn((path: AbsPath) => path === cwd ? Promise.reject(new Error('Git unavailable')) : base.gitCommonDir(path))
+    await update(restored, files, { ...base, gitCommonDir: git })
+    expect(git).toHaveBeenCalledWith(cwd)
+    expect(projectRootOfRun(restored, run)).toBe(root)
+
+    const again = ScanIndex.fromSnapshot(roundTrip(restored.snapshot()))
+    expect(projectRootOfRun(again, run)).toBe(root)
+    expect(again.projects().find((project) => project.repoRoot === root)?.worktreePaths).toEqual([cwd])
+  })
+
+  it('groups an unsupported Windows worktree by name', async () => {
+    const files = tree()
+    const cwd = 'C:\\src\\.worktrees\\app-one'
+    const run = putClaudeRun(files, cwd, 'a25', 'fictional-windows-worktree')
+    const base = host()
+    const initial = ScanIndex.fromSnapshot(null)
+    await update(initial, files, {
+      ...base,
+      gitCommonDir: (path) => path === cwd ? Promise.resolve('unsupported') : base.gitCommonDir(path),
+    })
+    expect(projectRootOfRun(initial, run)).toBe('C:\\src\\app')
+  })
+
   it('rechecks an older snapshot’s unsupported folder instead of keeping parent grouping', async () => {
     const files = tree()
     const cwd = 'C:\\sandbox\\notes'
@@ -576,6 +637,34 @@ describe('ScanIndex: the first scan', () => {
     expect(git).not.toHaveBeenCalledWith(cwd)
     expect(readSince(files, mark)).toEqual([])
     expect(projectRootOfRun(again, run)).toBe(cwd)
+  })
+
+  it('retries a failed legacy parent recheck after reopening the snapshot without reading the log', async () => {
+    const files = tree()
+    const cwd = 'C:\\sandbox\\notes'
+    const parent = 'C:\\sandbox'
+    const run = putClaudeRun(files, cwd, 'a26', 'fictional-windows-retry')
+    const base = host()
+    const initial = ScanIndex.fromSnapshot(null)
+    await update(initial, files, base)
+    expect(projectRootOfRun(initial, run)).toBe(parent)
+
+    const restored = ScanIndex.fromSnapshot(roundTrip(withoutRootCwds(initial.snapshot())))
+    const fail = vi.fn((path: AbsPath) => path === cwd ? Promise.reject(new Error('Git unavailable')) : base.gitCommonDir(path))
+    await update(restored, files, { ...base, gitCommonDir: fail })
+    expect(fail).toHaveBeenCalledWith(cwd)
+    expect(projectRootOfRun(restored, run)).toBe(parent)
+
+    const again = ScanIndex.fromSnapshot(roundTrip(restored.snapshot()))
+    expect(projectRootOfRun(again, run)).toBe(parent)
+    const mark = files.reads.length
+    const git = vi.fn((path: AbsPath) => path === cwd ? Promise.resolve('unsupported' as const) : base.gitCommonDir(path))
+    const updateResult = await update(again, files, { ...base, gitCommonDir: git })
+    expect(git).toHaveBeenCalledWith(cwd)
+    expect(readSince(files, mark)).toEqual([])
+    expect(projectRootOfRun(again, run)).toBe(cwd)
+    expect(updateResult.changedRunIds).toContain(run)
+    expect(again.snapshot().pendingGitCwds).toBeUndefined()
   })
 
   it('files .worktrees folders by name while Git cannot be asked, and saves nothing', async () => {
