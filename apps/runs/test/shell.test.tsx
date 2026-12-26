@@ -18,7 +18,8 @@ import { ReaderService } from '../src/reader/service'
 import type { SourceFolder } from '../src/reader/bridge'
 import { sourceOfFolder } from '../src/reader/sources'
 import type { SourcesPort } from '../src/reader/service'
-import { breadcrumbsFor, hashOf, parseHash, rangeTabsActive, SCREENS, START_ROUTE } from '../src/routes'
+import { APP_NAME } from '../src/app-name'
+import { breadcrumbsFor, ComingScreen, hashOf, parseHash, rangeTabsActive, SCREENS, START_ROUTE } from '../src/routes'
 import type { Route } from '../src/routes'
 import { AppShell } from '../src/shell/app-shell'
 import { sourceDot } from '../src/shell/source-status'
@@ -38,6 +39,11 @@ const ROUTES: Readonly<Record<(typeof SCREENS)[number], Route>> = {
 }
 
 describe('routes', () => {
+  it('name the app by its current name on the Sources placeholder', () => {
+    render(<ComingScreen screen="sources" />)
+    expect(screen.getByText(/^The folders /).textContent).toContain(`The folders ${APP_NAME} reads,`)
+  })
+
   it('give each of the five screens a hash that reads back to it', () => {
     expect(SCREENS.map((s) => hashOf(ROUTES[s]))).toEqual(['#/', '#/project/p%2F1%20x', '#/run/r-1', '#/compare', '#/sources'])
     for (const s of SCREENS) expect(parseHash(hashOf(ROUTES[s]))).toEqual(ROUTES[s])

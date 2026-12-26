@@ -40,7 +40,7 @@ TCP connection off the PC during a 90 s watch, if a query of that watch fails, o
 outside address or name lookup. The watch starts after the window is up; the net log runs from
 the start of the webview, into a folder with a space in its name. The check does not see a lookup or UDP packet from `runs.exe` itself.
 
-The app must exist. Use `--build` (runs `apps/runs/scripts/win.py build`), or `pnpm --filter runs build:win`. The default is the debug build.
+The app must exist. Use `--build` (runs `apps/runs/scripts/win.py build`), or `pnpm --filter runs build:win`. The default is the debug build. If `RUNS_CARGO_TARGET_DIR` names a build folder (a Windows path), the check builds into it and launches from it.
 
 ## Lock
 

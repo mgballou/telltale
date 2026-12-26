@@ -50,9 +50,11 @@ export function windowsUser(): string {
   return wslUser
 }
 
+/** The exe `win.py build` writes: `RUNS_CARGO_TARGET_DIR` moves its build folder, so this follows. */
 export function defaultExe(release: boolean): string {
   const profile = release ? 'release' : 'debug'
-  return `C:\\Users\\${windowsUser()}\\AppData\\Local\\run-explorer-build\\target\\${profile}\\runs.exe`
+  const target = process.env['RUNS_CARGO_TARGET_DIR'] || `C:\\Users\\${windowsUser()}\\AppData\\Local\\run-explorer-build\\target`
+  return `${target}\\${profile}\\runs.exe`
 }
 
 export function defaultPlaywrightDir(): string {

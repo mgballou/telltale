@@ -13,7 +13,7 @@ import installed from '../checks/installed.ts'
 import type { CheckContext } from '../check-api.ts'
 import { launchEnv } from '../launch-env.ts'
 import { outsideRequests } from '../netlog.ts'
-import { isInside, isWindowsPath, toWindowsPath, toWslPath } from '../paths.ts'
+import { defaultExe, isInside, isWindowsPath, toWindowsPath, toWslPath } from '../paths.ts'
 import { concatList, evenSize, parseProbe } from '../record.ts'
 import { assertDisposableProfile, prepareProfile } from '../profile.ts'
 
@@ -170,6 +170,24 @@ describe('disposable app-check profiles', () => {
 })
 
 describe('paths', () => {
+  it.each([[false, 'debug'], [true, 'release']])('launches the exe from the folder RUNS_CARGO_TARGET_DIR names (release: %s)', (release, profile) => {
+    vi.stubEnv('RUNS_CARGO_TARGET_DIR', 'D:\\build\\mine')
+    try {
+      expect(defaultExe(release)).toBe(`D:\\build\\mine\\${profile}\\runs.exe`)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it.each([undefined, ''])('launches the exe from the usual build folder when the variable is %j', (value) => {
+    vi.stubEnv('RUNS_CARGO_TARGET_DIR', value)
+    try {
+      expect(defaultExe(false)).toMatch(/\\AppData\\Local\\run-explorer-build\\target\\debug\\runs\.exe$/)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('maps WSL paths to Windows paths and back', () => {
     expect(toWindowsPath('/mnt/c/Users/a/b', 'Ubuntu')).toBe('C:\\Users\\a\\b')
     expect(toWindowsPath('/home/a/x y', 'Ubuntu')).toBe('\\\\wsl.localhost\\Ubuntu\\home\\a\\x y')

@@ -17,6 +17,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 
+import { APP_NAME } from '../app-name'
 import { periodQuery, readPeriods } from '../compare/address'
 import type { Periods } from '../compare/address'
 import type { BreadcrumbSegment } from '../shell/top-bar'
@@ -252,7 +253,7 @@ const COMING: Readonly<Record<(typeof SCREENS)[number], { readonly title: string
   },
   sources: {
     title: 'Sources',
-    body: 'The folders Runs reads, each with its files, size, range, last scan and status, and the storage setting.',
+    body: `The folders ${APP_NAME} reads, each with its files, size, range, last scan and status, and the storage setting.`,
   },
 }
 
