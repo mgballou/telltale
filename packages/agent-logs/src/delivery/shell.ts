@@ -36,15 +36,30 @@ const HEREDOC = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/
 /** What `Scanner.enclosed` can step past. */
 const OPENER = /^(?:\(\(|\$[[{])/
 
+/** A deeply nested command is left without delivery marks. */
+class ShellNestingLimit extends Error {}
+const MAX_NESTING = 128
+
 class Scanner {
   i = 0
   readonly #heredocs: Heredoc[] = []
+  #nesting = 0
   /** Where an opener was found not to close as `enclosed` needs, so nested ones are not read over and over. */
   readonly #notEnclosed = new Set<number>()
   readonly text: string
 
   constructor(text: string) {
     this.text = text
+  }
+
+  #nested<T>(read: () => T): T {
+    if (this.#nesting >= MAX_NESTING) throw new ShellNestingLimit()
+    this.#nesting += 1
+    try {
+      return read()
+    } finally {
+      this.#nesting -= 1
+    }
   }
 
   /** At `<<END`: notes the heredoc and steps past the marker. A here-string (`<<<`) is not one, from any of its signs. */
@@ -119,16 +134,17 @@ class Scanner {
     return out
   }
 
-  /**
-   * Steps over arithmetic, a parameter expansion, or the subscript of an array assignment.
-   * If its delimiter is missing, leave the input alone. For an array assignment the
-   * subscript must also end right before the assignment operator.
-   */
-  enclosed(subscript = false): boolean {
+  /** Steps over arithmetic, a parameter expansion, or an array subscript with a matching close. */
+  enclosed(): boolean {
+    return this.#nested(() => this.#readEnclosed())
+  }
+
+  #readEnclosed(): boolean {
     const start = this.i
     if (this.#notEnclosed.has(start)) return false
     const held = [...this.#heredocs]
     const arithmetic = this.text.startsWith('((', start)
+    const subscript = this.text.charAt(start) === '['
     const brackets = subscript || this.text.charAt(start + 1) === '['
     const [open, close] = arithmetic ? ['(', ')'] : brackets ? ['[', ']'] : [null, '}']
     let depth = arithmetic ? 2 : 1
@@ -146,10 +162,7 @@ class Scanner {
         if (c === open) depth += 1
         if (c !== close) continue
         depth -= 1
-        if (depth === 0) {
-          if (!subscript || this.text.startsWith('=', this.i) || this.text.startsWith('+=', this.i)) return true
-          break
-        }
+        if (depth === 0) return true
         // The two that opened it close it together.
         if (arithmetic && depth === 1) {
           if (this.text.charAt(this.i) !== ')') break
@@ -164,8 +177,23 @@ class Scanner {
     return false
   }
 
+  /** At a possible array subscript. The closing bracket must be followed by an assignment. */
+  assignmentSubscript(): boolean {
+    const start = this.i
+    const held = [...this.#heredocs]
+    if (!this.enclosed()) return false
+    if (this.text.startsWith('=', this.i) || this.text.startsWith('+=', this.i)) return true
+    this.i = start
+    this.#heredocs.splice(0, this.#heredocs.length, ...held)
+    return false
+  }
+
   /** At a backtick or `$(`: steps past the whole substitution. Its text is not known, so it reads as `$`. */
   substitution(): string {
+    return this.#nested(() => this.#readSubstitution())
+  }
+
+  #readSubstitution(): string {
     if (this.text.charAt(this.i) === '`') {
       this.i += 1
       while (this.i < this.text.length && this.text.charAt(this.i) !== '`') this.i += this.text.charAt(this.i) === '\\' ? 2 : 1
@@ -241,7 +269,7 @@ function piecesOf(text: string): readonly Piece[] {
     } else if (c === '#' && word === null) {
       while (s.i < text.length && text.charAt(s.i) !== '\n') s.i += 1
     } else if (c === '[' && command.assignmentsOnly && word !== null &&
-      IDENTIFIER.test(word) && text.slice(wordStart, at) === word && s.enclosed(true)) {
+      IDENTIFIER.test(word) && text.slice(wordStart, at) === word && s.assignmentSubscript()) {
       command.arrayAssignment = true
       word += '='
       s.i += text.charAt(s.i) === '+' ? 2 : 1
@@ -293,7 +321,13 @@ function programOf(words: readonly string[]): readonly string[] {
 export function shellCommandsOf(text: string): readonly ShellCommand[] {
   // Codex logs an argument list, which reads as one line with its quotes gone.
   const line = text.replace(/^\s*(?:\S*\/)?(?:ba|z|da)?sh\s+-\w*c\s+(?!['"])/, '')
-  const pieces = piecesOf(line)
+  let pieces: readonly Piece[]
+  try {
+    pieces = piecesOf(line)
+  } catch (error) {
+    if (error instanceof ShellNestingLimit) return []
+    throw error
+  }
   const only = pieces[0]
   // The tokenizer discards heredocs and substitutions and does not evaluate expansions.
   // Those can supply their own output or turn an argument into a dry-run flag.
