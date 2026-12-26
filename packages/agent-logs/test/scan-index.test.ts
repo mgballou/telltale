@@ -17,7 +17,8 @@ import type { AbsPath, Instant, RunId, SourceId } from '../src/primitives.js'
 import { absPath, dollars, instant, runId, sourceId } from '../src/primitives.js'
 import { PRICES_VERSION } from '../src/pricing.js'
 import type { ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate } from '../src/scan-index.js'
-import { SCAN_INDEX_FORMAT, ScanIndex, scanIndexSnapshotOf } from '../src/scan-index.js'
+import { SCAN_INDEX_FORMAT, ScanIndex, WARM_RUNS, scanIndexSnapshotOf } from '../src/scan-index.js'
+import { HeadCache } from '../src/head-cache.js'
 import { RunAssembler } from '../src/assemble/run-assembler.js'
 import { readStepDetail } from '../src/assemble/step-detail.js'
 import type { Source } from '../src/types/source.js'
@@ -123,6 +124,16 @@ function tree(): MemoryFileAccess {
   return files
 }
 
+/** `count` more one-file Claude Code runs, each a copy of the fixture run under a session of its own. */
+function addClaudeRuns(files: MemoryFileAccess, count: number): void {
+  const template = readFileSync(join(FIXTURES, 'claude', SLUG, '00000000-0000-4000-8000-000000000101.jsonl'), 'utf8')
+  for (let i = 0; i < count; i += 1) {
+    const tail = String(1000 + i).padStart(12, '0')
+    const session = `00000000-0000-4000-8000-${tail}`
+    files.put(absPath(`${CLAUDE_ROOT}/${SLUG}/${session}.jsonl`), template.replaceAll('000000000101', tail))
+  }
+}
+
 interface CountingHost extends ScanHost {
   readonly gitCalls: string[]
   readonly agyCalls: string[]
@@ -149,7 +160,7 @@ function host(): CountingHost {
 
 const update = (
   index: ScanIndex,
-  files: MemoryFileAccess,
+  files: FileAccess,
   h: ScanHost,
   extra: { mode?: 'incremental' | 'full'; verifyCopyContents?: boolean; signal?: AbortSignal; onProgress?: (p: ScanProgress) => void; clock?: () => number } = {},
 ): Promise<ScanUpdate> =>
@@ -228,6 +239,63 @@ async function freshEntry(files: MemoryFileAccess, id: RunId): Promise<unknown> 
 /* ------------------------------------------------------------------ tests -- */
 
 describe('ScanIndex: the first scan', () => {
+  it('stats the first pass over the files more than one and at most 16 at a time', async () => {
+    const base = tree()
+    addClaudeRuns(base, 24)
+    const statted = new Set<AbsPath>()
+    let inFlight = 0
+    let peak = 0
+    const files: FileAccess = {
+      async stat(path) {
+        // Reading heads stats a log again, several at once, so only each log's first stat counts.
+        if (!path.endsWith('.jsonl') || statted.has(path)) return base.stat(path)
+        statted.add(path)
+        inFlight += 1
+        peak = Math.max(peak, inFlight)
+        try {
+          await Promise.resolve()
+          return await base.stat(path)
+        } finally {
+          inFlight -= 1
+        }
+      },
+      list: (path) => base.list(path),
+      readRange: (path, offset, length) => base.readRange(path, offset, length),
+    }
+    await update(ScanIndex.fromSnapshot(null), files, host())
+
+    expect(statted.size).toBeGreaterThan(16)
+    expect(peak).toBeGreaterThan(1)
+    expect(peak).toBeLessThanOrEqual(16)
+  })
+
+  it('reads independent heads concurrently and keeps the same entries', async () => {
+    const base = tree()
+    let readsInFlight = 0
+    let readPeak = 0
+    const files: FileAccess = {
+      stat: (path) => base.stat(path),
+      list: (path) => base.list(path),
+      async readRange(path, offset, length) {
+        readsInFlight += 1
+        readPeak = Math.max(readPeak, readsInFlight)
+        try {
+          await Promise.resolve()
+          return await base.readRange(path, offset, length)
+        } finally {
+          readsInFlight -= 1
+        }
+      },
+    }
+    const index = ScanIndex.fromSnapshot(null)
+    const result = await update(index, files, host())
+
+    expect(readPeak).toBeGreaterThan(1)
+    expect(base.reads.filter((read) => read.path === claudeRootFile)).toHaveLength(1)
+    expect(index.entries().map((entry) => entry.runId).sort()).toEqual([AGY_RUN, CLAUDE_MAIN, CLAUDE_WT, CODEX_RUN].sort())
+    expect(result.problems).toEqual([])
+  })
+
   it('keeps one entry per run, with sub-agent files joined to their roots', async () => {
     const files = tree()
     const index = ScanIndex.fromSnapshot(null)
@@ -249,6 +317,28 @@ describe('ScanIndex: the first scan', () => {
       expect(entry.tokensByModel.length).toBeGreaterThan(0)
       for (const fp of entry.fileFingerprints) expect(fp.byteOffset).toBe(fp.sizeBytes)
     }
+  })
+
+  it('bounds warm assemblers while a first scan commits many runs', async () => {
+    const files = tree()
+    addClaudeRuns(files, WARM_RUNS + 8)
+
+    const index = ScanIndex.fromSnapshot(null)
+    // The end of an update trims the warm runs too, so the final size says nothing about the scan itself.
+    // The size just before each insertion is what the commit before it left behind.
+    const warm = index._warm
+    const sizes: number[] = []
+    const set = warm.set.bind(warm)
+    vi.spyOn(warm, 'set').mockImplementation((run, value) => {
+      sizes.push(warm.size)
+      return set(run, value)
+    })
+    await update(index, files, host())
+    sizes.push(warm.size)
+
+    expect(index.entries().filter((entry) => entry.runner === 'claude_code')).toHaveLength(WARM_RUNS + 10)
+    expect(sizes.length).toBeGreaterThan(WARM_RUNS + 10)
+    expect(Math.max(...sizes)).toBeLessThanOrEqual(WARM_RUNS)
   })
 
   it('folds a worktree into its repository and asks git once per distinct cwd', async () => {
@@ -1997,6 +2087,12 @@ describe('ScanIndex: galaxy layout', () => {
   const putLive = (files: MemoryFileAccess): void => {
     newProjectRun(files, LIVE)
   }
+  /** `putLive` with a log over one head chunk, so its body is read apart from its head. */
+  const putLongLive = async (files: MemoryFileAccess): Promise<void> => {
+    putLive(files)
+    const line = new TextDecoder().decode(await files.readRange(liveFile, 0, 100_000))
+    files.put(liveFile, `${line}${'\n'.repeat(70_000)}`, later(5000))
+  }
   it.each(
     (['claude_code', 'codex', 'mixed'] as const).flatMap((runner) =>
       (['incremental', 'full'] as const).map((mode) => ({ runner, mode })),
@@ -2054,7 +2150,7 @@ describe('ScanIndex: galaxy layout', () => {
     {
       name: 'its body cannot be read, though its header can',
       project: LIVE,
-      put: putLive,
+      put: putLongLive,
       files: (files) => {
         let reads = 0
         return failing(files, { readRange: (p) => (p === liveFile && (reads += 1) > 1 ? io(p) : null) })
@@ -2752,5 +2848,127 @@ describe('openRun', () => {
     const opened = await index.openRun(files, host(), CLAUDE_MAIN, SOURCES, { now: T0 })
     if (opened.kind !== 'open') throw new Error(opened.kind)
     expect(opened.files.map((f) => f.path)).not.toContain(claudeSubFile)
+  })
+})
+
+describe('ScanIndex: a rescan of more runs than stay warm', () => {
+  const COUNT = WARM_RUNS + 16
+  const sessionOf = (i: number): string => `00000000-0000-4000-8000-${(0x2000 + i).toString(16).padStart(12, '0')}`
+  const fixtureSession = '00000000-0000-4000-8000-000000000101'
+  const subText = readFileSync(join(FIXTURES, 'claude', SLUG, fixtureSession, 'subagents', 'agent-a0000000000000101.jsonl'), 'utf8')
+  const codexText = readFileSync(fixtureCodexRootFile, 'utf8')
+
+  const claudeFile = (i: number): AbsPath => absPath(`${CLAUDE_ROOT}/${SLUG}/${sessionOf(i)}.jsonl`)
+  const subFile = (i: number): AbsPath =>
+    absPath(`${CLAUDE_ROOT}/${SLUG}/${sessionOf(i)}/subagents/agent-a0000000000000101.jsonl`)
+  const codexFile = (i: number): AbsPath => absPath(`${codexDir}/rollout-2026-11-20T10-00-00-${sessionOf(i)}.jsonl`)
+
+  const putClaude = (files: MemoryFileAccess, i: number): void => {
+    files.put(claudeFile(i), claudeLine(sessionOf(i), '00000000-0000-4000-8000-000000000a01', '2026-11-20T09:00:00.000Z'), later(i))
+  }
+  const putSub = (files: MemoryFileAccess, i: number, at: number): void => {
+    files.put(subFile(i), subText.replaceAll(fixtureSession, sessionOf(i)), later(at))
+  }
+
+  const CHANGES: readonly {
+    readonly name: string
+    readonly before: (files: MemoryFileAccess, i: number) => void
+    readonly change: (files: MemoryFileAccess, i: number) => void
+  }[] = [
+    {
+      name: 'every Claude Code log grows',
+      before: putClaude,
+      change: (files, i) => {
+        files.append(claudeFile(i), claudeLine(sessionOf(i), '00000000-0000-4000-8000-000000000a02', '2026-11-20T09:05:00.000Z'), later(1000 + i))
+      },
+    },
+    {
+      name: 'every Codex log grows',
+      before: (files, i) => {
+        files.put(codexFile(i), codexText.replaceAll('00000000-0000-4000-8000-0000000000d1', sessionOf(i)), later(i))
+      },
+      change: (files, i) => {
+        const last = codexText.trimEnd().split('\n').at(-1) ?? ''
+        files.append(codexFile(i), `${last.replaceAll('00000000-0000-4000-8000-0000000000d1', sessionOf(i))}\n`, later(1000 + i))
+      },
+    },
+    {
+      name: 'every sub-agent log grows',
+      before: (files, i) => {
+        putClaude(files, i)
+        putSub(files, i, i)
+      },
+      change: (files, i) => {
+        const last = subText.trimEnd().split('\n').at(-1) ?? ''
+        files.append(subFile(i), `${last.replaceAll(fixtureSession, sessionOf(i))}\n`, later(1000 + i))
+      },
+    },
+    {
+      name: 'a sub-agent log appears in every run',
+      before: putClaude,
+      change: (files, i) => {
+        putSub(files, i, 1000 + i)
+      },
+    },
+  ]
+
+  const byRun = (index: ScanIndex): unknown => [...index.entries()].sort((a, b) => (a.runId < b.runId ? -1 : 1))
+
+  it.each(CHANGES)('reads every run again when $name', async ({ before, change }) => {
+    const files = memoryFileAccess(T0)
+    for (let i = 0; i < COUNT; i += 1) before(files, i)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    for (let i = 0; i < COUNT; i += 1) change(files, i)
+
+    const result = await index.update(files, host(), SOURCES, { now: T0, mode: 'incremental', verifyCopyContents: false })
+
+    expect(result.changedRunIds).toHaveLength(COUNT)
+    const fresh = ScanIndex.fromSnapshot(null)
+    await update(fresh, files, host())
+    expect(byRun(index)).toEqual(byRun(fresh))
+    expect(index._warm.size).toBeLessThanOrEqual(WARM_RUNS)
+  })
+})
+
+describe('ScanIndex: what a scan keeps of the heads it read', () => {
+  const LIMIT = 8 * 1024 * 1024
+  const paths = (count: number): readonly AbsPath[] =>
+    Array.from({ length: count }, (_, i) =>
+      absPath(`${CLAUDE_ROOT}/${SLUG}/00000000-0000-4000-8000-${(0x3000 + i).toString(16).padStart(12, '0')}.jsonl`),
+    )
+  /** A one-record run of exactly `size` bytes, padded with blank lines. */
+  const putRun = (files: MemoryFileAccess, path: AbsPath, size: number): void => {
+    const session = path.slice(path.lastIndexOf('/') + 1, -'.jsonl'.length)
+    const line = claudeLine(session, '00000000-0000-4000-8000-000000000a01', '2026-11-20T09:00:00.000Z')
+    files.put(path, `${line}${'\n'.repeat(size - line.length)}`)
+  }
+  const scan = async (count: number, size: number) => {
+    const files = memoryFileAccess(T0)
+    for (const path of paths(count)) putRun(files, path, size)
+    const keep = vi.spyOn(HeadCache.prototype, 'keep')
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    expect(index.entries()).toHaveLength(count)
+    /** Files read from their start only once: the second use came from the cache. */
+    const reused = paths(count).filter((path) => files.reads.filter((r) => r.path === path && r.offset === 0).length === 1)
+    return { kept: keep.mock.calls.map(([, bytes]) => bytes.length), reused }
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('keeps no transcript that only assembly read whole', async () => {
+    const { kept, reused } = await scan(40, 512 * 1024)
+    expect(kept).toEqual([])
+    expect(reused).toEqual([])
+  })
+
+  it('holds at most 8 MiB of the files a head read took in whole', async () => {
+    const size = 60_000
+    const { reused } = await scan(150, size)
+    expect(reused.length * size).toBeLessThanOrEqual(LIMIT)
+    expect(reused.length).toBe(Math.floor(LIMIT / size))
   })
 })

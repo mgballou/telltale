@@ -7,7 +7,7 @@ import { listen } from '@tauri-apps/api/event'
 import { absPath, instant, joinPath } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, FileStat, StorageDisk } from 'agent-logs'
 
-import type { ListedEntry, ReaderHostServices, SourceFolder } from './bridge'
+import type { ListedEntry, ReadRequest, ReaderHostServices, SourceFolder } from './bridge'
 import { asFolders, asListing } from './bridge'
 import type { GitAnswer, Invoke, SourceHost, WslSource } from './host'
 import type { DefaultRoot, SourceDefaults } from './sources/config'
@@ -148,6 +148,7 @@ export function tauriServices(invoke: RawInvoke = tauriInvoke): ReaderHostServic
       return asListing(await invoke('reader_list', { path }))
     },
     read: async (path, offset, length) => bytesOf(await invoke('reader_read', { path, offset, length })),
+    readBatch: async (requests: readonly ReadRequest[]) => bytesOf(await invoke('reader_read_batch', { requests })),
     gitCommonDirs: (cwds) => host.gitCommonDirs(cwds),
     agySummaries: (root) => host.agySummaries(root),
     readSnapshot: async () => bytesOf(await invoke('reader_snapshot_read')),

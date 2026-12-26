@@ -27,6 +27,18 @@ use crate::ProfilePaths;
 pub const SNAPSHOT_FILE: &str = "scan-index.json";
 /// The largest read one call may ask for.
 pub const MAX_READ: u64 = 16 * 1024 * 1024;
+/// The most reads a single worker bridge batch can contain.
+pub const MAX_BATCH_READS: usize = 32;
+/// The most requested bytes a single worker bridge batch can contain.
+pub const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadRequest {
+    pub path: String,
+    pub offset: u64,
+    pub length: u64,
+}
 
 /// A failed read, in the words of the package's `FileAccessError` reasons.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -268,6 +280,72 @@ pub async fn reader_read(
     let allowed = scope_of(&app);
     let bytes = off_main(
         move || read_at(&checked(&path, allowed)?, offset, length),
+        |m| ReadError::new("io", m),
+    )
+    .await?;
+    Ok(Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn reader_read_batch(
+    app: AppHandle,
+    requests: Vec<ReadRequest>,
+) -> Result<Response, ReadError> {
+    if requests.len() > MAX_BATCH_READS {
+        return Err(ReadError::new("io", "Too many reads in one batch"));
+    }
+    let requested_bytes = requests.iter().try_fold(0_u64, |total, row| {
+        total
+            .checked_add(row.length)
+            .ok_or_else(|| ReadError::new("io", "Batched read size overflow"))
+    })?;
+    if requested_bytes > MAX_BATCH_BYTES {
+        return Err(ReadError::new(
+            "io",
+            "Batched read exceeds the 64 MiB limit",
+        ));
+    }
+    let allowed = scope_of(&app);
+    let bytes = off_main(
+        move || {
+            let paths: Vec<_> = requests
+                .iter()
+                .map(|request| {
+                    Ok((
+                        checked(&request.path, &allowed)?,
+                        request.offset,
+                        request.length,
+                    ))
+                })
+                .collect::<Result<_, ReadError>>()?;
+            let mut rows = Vec::with_capacity(paths.len());
+            for batch in paths.chunks(16) {
+                let batch_rows = std::thread::scope(|scope| {
+                    let jobs: Vec<_> = batch
+                        .iter()
+                        .map(|(path, offset, length)| {
+                            scope.spawn(move || read_at(path, *offset, *length))
+                        })
+                        .collect();
+                    jobs.into_iter()
+                        .map(|job| {
+                            job.join().map_err(|_| {
+                                ReadError::new("io", "A batched read worker panicked")
+                            })?
+                        })
+                        .collect::<Result<Vec<_>, ReadError>>()
+                })?;
+                rows.extend(batch_rows);
+            }
+            let mut out = Vec::with_capacity(usize::try_from(requested_bytes).unwrap_or(0));
+            for row in rows {
+                let size = u32::try_from(row.len())
+                    .map_err(|_| ReadError::new("io", "Read result is too large"))?;
+                out.extend_from_slice(&size.to_le_bytes());
+                out.extend_from_slice(&row);
+            }
+            Ok(out)
+        },
         |m| ReadError::new("io", m),
     )
     .await?;
