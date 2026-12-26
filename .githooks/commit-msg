@@ -1,6 +1,81 @@
-#!/bin/sh
-# Git reads hooks only from core.hooksPath once it is set, so a commit-msg hook installed
-# in this clone's .git/hooks would stop running. This runs it when one is there.
-hook="$(git rev-parse --git-common-dir)/hooks/commit-msg" || exit 1
-[ -x "$hook" ] || exit 0
-exec "$hook" "$@"
+#!/usr/bin/env python3
+# Managed by agents-template.
+"""Reject AI attribution and then run an optional local message check."""
+
+from pathlib import Path
+import os
+import re
+import subprocess
+import sys
+
+# Match attribution forms so ordinary discussion of tools can pass.
+AI_IDENTITY = (
+    r"\b(?:claude (?:code|opus|sonnet|haiku|fable)|anthropic|chatgpt|openai|codex|copilot|"
+    r"gemini|cursor(?:\.com|\.sh| agent)|windsurf|aider|devin (?:ai|bot)|codeium|ai assistant)\b"
+)
+TRAILER = r"^\s*(?:co-authored-by|assisted-by|generated-by):"
+GENERATED = r"^[^\w+\-]*generated\s+(?:with|by)\s+"
+ATTRIBUTION = (
+    re.compile(rf"{TRAILER}.*{AI_IDENTITY}", re.I),
+    re.compile(rf"{TRAILER}\s*claude(?:\[bot\])?\s*(?:<|$)", re.I),
+    re.compile(rf"{GENERATED}\[?(?:{AI_IDENTITY}|claude\b|devin\b)", re.I),
+    re.compile(rf"{GENERATED}(?:ai|cursor|\[(?:ai|cursor)\]\([^)]*\))[.!]?\s*$", re.I),
+    re.compile(r"^\s*(?:(?:claude|codex)-session:|(?:https?://)?claude\.ai/code/session)", re.I),
+)
+VERBOSE_DIFF = re.compile(
+    r"^(?P<comment>.+) ------------------------ >8 ------------------------\n"
+    r"(?P=comment) [^\n]+\n"
+    r"(?P=comment) [^\n]+\n"
+    r"(?:(?P=comment)(?: [^\n]*)?\n)*"
+    r"(?=diff --git )",
+    re.M,
+)
+HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@")
+
+
+def message_lines(message):
+    # Git sets GIT_EDITOR=: for commits that skip the editor. Scan a
+    # supplied message in full, including any literal scissors line.
+    if os.environ.get("GIT_EDITOR") == ":":
+        yield from message.splitlines()
+        return
+
+    # Identify the scissors, two (possibly translated) Git comments, and
+    # diff header. Only unified diff context can look like indented credit.
+    diff = VERBOSE_DIFF.search(message)
+    if not diff:
+        yield from message.splitlines()
+        return
+
+    yield from message[:diff.end()].splitlines()
+    in_hunk = False
+    for line in message[diff.end():].splitlines():
+        if in_hunk and line.startswith(" "):
+            continue
+        if not line.startswith(("+", "-", "\\")):
+            in_hunk = bool(HUNK_HEADER.match(line))
+        yield line
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit("commit-msg: expected a message file")
+    try:
+        message = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        sys.exit("commit-msg: cannot read the message file")
+
+    if any(pattern.search(line) for line in message_lines(message) for pattern in ATTRIBUTION):
+        sys.exit("commit-msg: remove the AI attribution line")
+
+    extra = Path(__file__).absolute().with_name("commit-msg.local")
+    if extra.exists() or extra.is_symlink():
+        try:
+            return subprocess.call([str(extra), sys.argv[1]])
+        except OSError:
+            sys.exit("commit-msg: cannot run commit-msg.local")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -22,13 +22,16 @@ checks and every package's tests. While iterating, run one test file with:
 pnpm --filter <package> exec vitest run <file>
 ```
 
-`pnpm install` also sets `core.hooksPath` to `.githooks`. Before a push, the hook runs lint
-and type checks on the whole repo, then only the tests the branch's changes reach. A change
-to a `package.json`, the lockfile, a tsconfig or a Vitest config runs the full `pnpm check`;
-a change to the Tauri crate runs `check:rust`. Set `RUNS_PRE_PUSH_FULL=1` to run every
-check. An install that is already up to date skips `prepare`, so in an older clone run
-`pnpm run prepare` once. The setting is shared by every worktree of a clone, so a worktree
-on a branch cut before the hook existed runs no hooks until it merges `main`.
+`pnpm install` also sets `core.hooksPath` to `.githooks`. The commit hook refuses AI
+attribution, then runs your clone's own `.git/hooks/commit-msg` if there is one.
+
+Before a push, the hook runs lint and type checks on the whole repo, then only the tests
+the branch's changes reach. A change to a `package.json`, the lockfile, a tsconfig or a
+Vitest config runs the full `pnpm check`; a change to the Tauri crate runs `check:rust`.
+Set `RUNS_PRE_PUSH_FULL=1` to run every check. An install that is already up to date skips
+`prepare`, so in an older clone run `pnpm run prepare` once. The setting is shared by every
+worktree of a clone, so a worktree on a branch cut before the hook existed runs no hooks
+until it merges `main`.
 
 A failed push ends by naming each failed test on stderr, the only part of a hook's output that
 `positronic push` shows. A new Vitest config adds `namesFailedTests()` from
