@@ -5,7 +5,8 @@
  * It keeps text apart from commands. A quoted argument, a `$(...)`, a heredoc body and a
  * comment never become a command, so a pull request body that quotes `gh pr merge` merges
  * nothing. Arithmetic and `${...}` are stepped past whole, since a `<<` in them is a shift or
- * plain text and opens no heredoc. What it does not follow (`if`, loops, variables) it leaves
+ * plain text and opens no heredoc. The same holds inside an array assignment’s subscript.
+ * What it does not follow (`if`, loops, variables) it leaves
  * as words nobody recognizes: a link is lost, never made up.
  *
  * Pure: no Node built-ins, no clock reads.
@@ -119,17 +120,19 @@ class Scanner {
   }
 
   /**
-   * At `((`, `$[` or `${`: steps past it, up to its own close. False, and no step, where it does
-   * not close that way: `((a); b)` is two groups of commands.
+   * Steps over arithmetic, a parameter expansion, or the subscript of an array assignment.
+   * If its delimiter is missing, leave the input alone. For an array assignment the
+   * subscript must also end right before the assignment operator.
    */
-  enclosed(): boolean {
+  enclosed(subscript = false): boolean {
     const start = this.i
     if (this.#notEnclosed.has(start)) return false
     const held = [...this.#heredocs]
     const arithmetic = this.text.startsWith('((', start)
-    const [open, close] = arithmetic ? ['(', ')'] : this.text.charAt(start + 1) === '[' ? ['[', ']'] : [null, '}']
+    const brackets = subscript || this.text.charAt(start + 1) === '['
+    const [open, close] = arithmetic ? ['(', ')'] : brackets ? ['[', ']'] : [null, '}']
     let depth = arithmetic ? 2 : 1
-    this.i += 2
+    this.i += subscript ? 1 : 2
     while (this.i < this.text.length) {
       const c = this.text.charAt(this.i)
       if (this.text.startsWith("$'", this.i)) this.ansi()
@@ -143,7 +146,10 @@ class Scanner {
         if (c === open) depth += 1
         if (c !== close) continue
         depth -= 1
-        if (depth === 0) return true
+        if (depth === 0) {
+          if (!subscript || this.text.startsWith('=', this.i) || this.text.startsWith('+=', this.i)) return true
+          break
+        }
         // The two that opened it close it together.
         if (arithmetic && depth === 1) {
           if (this.text.charAt(this.i) !== ')') break
@@ -199,17 +205,25 @@ function piecesOf(text: string): readonly Piece[] {
   const pieces: Piece[] = []
   let words: string[] = []
   let word: string | null = null
+  let wordStart = 0
+  const command = { assignmentsOnly: true, arrayAssignment: false }
   const endWord = (): void => {
-    if (word !== null) words.push(word)
+    if (word !== null) {
+      command.assignmentsOnly &&= command.arrayAssignment || ASSIGNMENT.test(text.slice(wordStart, s.i))
+      words.push(word)
+    }
     word = null
+    command.arrayAssignment = false
   }
   const endPiece = (after: Joint): void => {
     endWord()
     if (words.length > 0) pieces.push({ words, after })
     words = []
+    command.assignmentsOnly = true
   }
   while (s.i < text.length) {
     const at = s.i
+    if (word === null) wordStart = at
     const c = text.charAt(at)
     if (text.startsWith("$'", s.i)) word = (word ?? '') + s.ansi()
     else if (c === "'") word = (word ?? '') + s.single()
@@ -226,6 +240,11 @@ function piecesOf(text: string): readonly Piece[] {
       s.i += 1
     } else if (c === '#' && word === null) {
       while (s.i < text.length && text.charAt(s.i) !== '\n') s.i += 1
+    } else if (c === '[' && command.assignmentsOnly && word !== null &&
+      IDENTIFIER.test(word) && text.slice(wordStart, at) === word && s.enclosed(true)) {
+      command.arrayAssignment = true
+      word += '='
+      s.i += text.charAt(s.i) === '+' ? 2 : 1
     } else if (c === '<' && s.heredoc()) {
       endWord()
     } else if (OPENER.test(text.slice(s.i, s.i + 2)) && (c === '$' || word === null) && s.enclosed()) {
@@ -259,6 +278,7 @@ function piecesOf(text: string): readonly Piece[] {
 }
 
 const SHELL = /^(?:.*\/)?(?:ba|z|da)?sh$/
+const IDENTIFIER = /^[A-Za-z_]\w*$/
 const ASSIGNMENT = /^[A-Za-z_]\w*=/
 
 /** The words without a leading `NAME=value` or `timeout 60`. */

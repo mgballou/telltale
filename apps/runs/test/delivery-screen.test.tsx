@@ -671,6 +671,19 @@ describe('the three made-up goals on the page', () => {
     await answer('Shipped')
   })
 
+  it('keeps a shipped loose commit free of another run’s self-approval', async () => {
+    const own = edited(approvalOf(RETRY_PR, '719', '2026-11-11T13'), '000000719', '000000701').text
+    const { user } = await open([{ ...writerLog, text: writerLog.text + own }, looseFix, checkerLog], CORRECTED.fixer)
+    await answer('Unknown')
+    await record(user, 'worked', CORRECTED.checker)
+    await answer('Shipped')
+    await link(user, RETRY_PR)
+    await waitFor(() => { expect(stepTexts()).toContain('1a2b3c4') })
+    await answer('Shipped')
+    expect(stepTexts()).toContain('It worked')
+    expect(stepTexts()).not.toContain('Approved')
+  })
+
   it('does not let a run approve its own pull request by way of a commit that another run made', async () => {
     // The writer's own approval counts for nothing on its pull request, so it lifts nothing here either.
     const own = edited(approvalOf(RETRY_PR, '719', '2026-11-11T13'), '000000719', '000000701').text

@@ -197,6 +197,12 @@ describe('wslHost', () => {
     expect(await host.gitCommonDir(absPath(nested))).toBe(nestedGitDir)
   })
 
+  it('distinguishes a Windows folder recorded in WSL from a confirmed non-repository', async () => {
+    const host = wslHost()
+    expect(await host.gitCommonDir(absPath('C:\\sandbox\\notes'))).toBe('unsupported')
+    expect(host.calls()).toBe(0)
+  })
+
   it('accepts a missing folder and rejects missing git, an unexplained exit or a signal', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'runs-wsl-git-'))
     const path = process.env['PATH']
@@ -521,7 +527,7 @@ function services(
 }
 
 /** `wsl_reader_scan` as a stand-in: the same `runJob`, in this process, on the Linux disk. */
-function inProcessWsl(index: string): WslReaderPort & { runs: number; modes: string[] } {
+function inProcessWsl(index: string, host: () => ScanHost = fakeGit): WslReaderPort & { runs: number; modes: string[] } {
   const port = {
     runs: 0,
     modes: [] as string[],
@@ -534,7 +540,7 @@ function inProcessWsl(index: string): WslReaderPort & { runs: number; modes: str
         { format: 1, mode: job.mode, index, sources: job.sources, keep: job.keep },
         {
           files: nodeFileAccess(),
-          host: fakeGit(),
+          host: host(),
           store: fileStore(index),
           print: (l) => {
             last = JSON.stringify(l)
@@ -695,6 +701,28 @@ describe('the app with the WSL reader', () => {
     const reopened = await CopyStore.open(storageDisk, storageRoot)
     expect(writes).toHaveLength(0)
     expect(reopened.copies()).toEqual([])
+  })
+
+  it('reopens a record under the project in an adopted snapshot even when its log is unchanged', async () => {
+    const { root, roots } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const index = join(root, 'wsl-index.json')
+    let project = REPO
+    const wsl = inProcessWsl(index, () => ({
+      ...fakeGit(),
+      gitCommonDir: (cwd) => Promise.resolve(absPath((cwd.startsWith(REPO) ? project : cwd) + '/.git')),
+    }))
+    const h = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, wsl, appFormAccess(nodeFileAccess())))
+    await h.service.idle()
+    const saved = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(disk.snapshot)))
+    const run = saved?.entries.find((entry) => entry.runner === 'codex')
+    if (run === undefined) throw new Error('missing fixture run')
+    expect(await h.client.getRecordView({ runId: run.runId })).toMatchObject({ ok: true, value: { project: { repoRoot: REPO } } })
+
+    project = '/home/dev/projects/renamed'
+    expect(await h.client.rescanSources({ sourceIds: null, mode: 'full' })).toMatchObject({ ok: true })
+    await h.service.idle()
+    expect(await h.client.getRecordView({ runId: run.runId })).toMatchObject({ ok: true, value: { project: { repoRoot: project } } })
   })
 
   it('closes a WSL record folder that finishes opening after its source was removed', async () => {

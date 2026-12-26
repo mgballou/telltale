@@ -36,21 +36,23 @@ const WSL_BATCH_TIMEOUT: Duration = Duration::from_secs(300);
 /// Longest one `git.exe` may take.
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What git said about one `cwd`. A lookup that failed is `NotAsked`, never
-/// `NoRepository`: the app saves the one and asks again after the other.
+/// What Git said about one cwd. A failed lookup can be retried. An unsupported
+/// path cannot be sent by this host, so it keeps its own project.
 #[derive(Debug, Clone, PartialEq)]
 pub enum GitAnswer {
     Dir(String),
     NoRepository,
+    Unsupported,
     NotAsked,
 }
 
-/// A string, `null` or `false`, as `GitAnswer` in the app's `host.ts` reads it.
+/// The reply shape consumed by the app's Git batch decoder.
 impl Serialize for GitAnswer {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Dir(dir) => serializer.serialize_str(dir),
             Self::NoRepository => serializer.serialize_none(),
+            Self::Unsupported => serializer.serialize_str("unsupported"),
             Self::NotAsked => serializer.serialize_bool(false),
         }
     }
@@ -100,14 +102,14 @@ pub fn parse_answers(stdout: &str, expected: usize) -> Result<Vec<GitAnswer>, St
 }
 
 /// Puts each answer back in the slot of the path it belongs to. A path that was never
-/// sent has no way to be asked about, so its slot is `NoRepository`.
+/// sent gets an unsupported answer.
 fn place(asked: &[Option<String>], answers: Vec<GitAnswer>) -> Vec<GitAnswer> {
     let mut answers = answers.into_iter();
     asked
         .iter()
         .map(|path| match path {
             Some(_) => answers.next().unwrap_or(GitAnswer::NotAsked),
-            None => GitAnswer::NoRepository,
+            None => GitAnswer::Unsupported,
         })
         .collect()
 }
@@ -132,7 +134,7 @@ fn wsl_common_dirs(distro: &str, cwds: &[String]) -> Result<Vec<GitAnswer>, Stri
     let asked: Vec<Option<String>> = cwds.iter().map(|c| path_in_distro(distro, c)).collect();
     let sent: Vec<&str> = asked.iter().flatten().map(String::as_str).collect();
     if sent.is_empty() {
-        return Ok(vec![GitAnswer::NoRepository; cwds.len()]);
+        return Ok(vec![GitAnswer::Unsupported; cwds.len()]);
     }
     let mut input = sent.join("\n");
     input.push('\n');
@@ -206,7 +208,7 @@ fn windows_answer(cwd: &str, run: Result<Finished, String>) -> Result<GitAnswer,
 
 fn windows_common_dir(cwd: &str) -> Result<GitAnswer, String> {
     if !sendable(cwd) {
-        return Ok(GitAnswer::NoRepository);
+        return Ok(GitAnswer::Unsupported);
     }
     let mut args = vec!["-C", cwd];
     args.extend_from_slice(&GIT_ARGS);
@@ -318,11 +320,11 @@ mod tests {
             placed,
             vec![
                 GitAnswer::Dir("/home/ada/orchard/.git".into()),
-                GitAnswer::NoRepository,
-                GitAnswer::NoRepository,
+                GitAnswer::Unsupported,
+                GitAnswer::Unsupported,
                 GitAnswer::Dir("/x/.git".into()),
-                GitAnswer::NoRepository,
-                GitAnswer::NoRepository
+                GitAnswer::Unsupported,
+                GitAnswer::Unsupported
             ]
         );
     }
@@ -393,15 +395,16 @@ mod tests {
     }
 
     #[test]
-    fn sends_each_answer_as_a_string_null_or_false() {
+    fn serializes_each_git_answer() {
         let dirs = vec![
             GitAnswer::Dir("/x/.git".into()),
             GitAnswer::NoRepository,
+            GitAnswer::Unsupported,
             GitAnswer::NotAsked,
         ];
         assert_eq!(
             serde_json::to_string(&dirs).expect("json"),
-            r#"["/x/.git",null,false]"#
+            r#"["/x/.git",null,"unsupported",false]"#
         );
     }
 

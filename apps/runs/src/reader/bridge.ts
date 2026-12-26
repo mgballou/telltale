@@ -7,7 +7,7 @@
 // window -> worker: `{ bridgeReply, ... }`, `{ bridgeSources }` and `{ bridgeWslLine }`
 
 import { absPath, FileAccessError, instant, runId } from 'agent-logs'
-import type { AbsPath, AgySummaryRow, DiskEntry, FileAccessReason, FileStat, RunId, ScanHost, StorageDisk } from 'agent-logs'
+import type { AbsPath, AgySummaryRow, DiskEntry, FileAccessReason, FileStat, GitLookup, RunId, ScanHost, StorageDisk } from 'agent-logs'
 
 import type { GitAnswer, SourceHost } from './host'
 import type { ReaderNote, SnapshotStore, WslReaderPort, WslRun } from './service'
@@ -632,7 +632,7 @@ export function workerBridge(port: Port): WorkerBridge {
   }
 
   // git calls made in one turn go to the window as one batch, so Rust starts `wsl.exe` once.
-  let gitBatch: { cwd: AbsPath; resolve: (d: AbsPath | null) => void; reject: (e: Error) => void }[] = []
+  let gitBatch: { cwd: AbsPath; resolve: (d: GitLookup) => void; reject: (e: Error) => void }[] = []
   const flushGit = (): void => {
     const batch = gitBatch
     gitBatch = []
@@ -642,8 +642,8 @@ export function workerBridge(port: Port): WorkerBridge {
         const dirs: readonly unknown[] = Array.isArray(value) ? value : []
         for (const b of batch) {
           const dir = dirs[cwds.indexOf(b.cwd)]
-          if (typeof dir === 'string') b.resolve(absPath(dir))
-          else if (dir === null) b.resolve(null)
+          if (dir === 'unsupported' || dir === null) b.resolve(dir)
+          else if (typeof dir === 'string') b.resolve(absPath(dir))
           else b.reject(new Error(`git could not be asked about ${b.cwd}`))
         }
       },

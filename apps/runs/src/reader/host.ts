@@ -10,7 +10,7 @@
 
 import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { absPath, isAbsolutePath } from 'agent-logs'
-import type { AbsPath } from 'agent-logs'
+import type { AbsPath, GitLookup } from 'agent-logs'
 
 /** `invoke` from `@tauri-apps/api/core`, or a stand-in in tests. */
 export type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>
@@ -38,13 +38,13 @@ export interface AgySummaryRow {
 /** `ScanHost`, the host side of a scan. */
 export interface ScanHost {
   /** Runs `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; null when git gives none. Rejects when git could not be asked. */
-  gitCommonDir(cwd: AbsPath): Promise<AbsPath | null>
+  gitCommonDir(cwd: AbsPath): Promise<GitLookup>
   /** agy only: rows of conversation_summaries.db under the source root; [] when there is none. Rejects when it cannot be read. */
   agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]>
 }
 
-/** One `cwd`'s answer where many travel together: git's folder, null for none, false when git could not be asked. */
-export type GitAnswer = AbsPath | null | false
+/** One `cwd`'s answer where many travel together: a Git lookup or false when the lookup failed. */
+export type GitAnswer = GitLookup | false
 
 export interface GitBatch {
   /** git's answer for each `cwd`, in the order asked. */
@@ -138,9 +138,9 @@ export function decodeGitBatch(value: unknown, expected: number): GitBatch {
     throw new HostReplyError(command, `${String(dirs.length)} answers for ${String(expected)} folders`)
   }
   const answers = Array.from(dirs, (value): GitAnswer => {
-    if (value === null || value === false) return value
+    if (value === null || value === 'unsupported' || value === false) return value
     const path = pathOrNull(value)
-    if (path === null) throw new HostReplyError(command, 'expected an absolute Git directory, null or false')
+    if (path === null) throw new HostReplyError(command, 'expected an absolute Git directory, null, unsupported, or false')
     return path
   })
   return { dirs: answers, elapsedMs: numberField(command, fields, 'elapsedMs') }
@@ -237,7 +237,7 @@ export function hostOfRoot(root: AbsPath, sources: readonly WslSource[]): Source
 
 interface Waiting {
   readonly cwd: AbsPath
-  readonly resolve: (dir: AbsPath | null) => void
+  readonly resolve: (dir: GitLookup) => void
   readonly reject: (why: Error) => void
 }
 
@@ -250,7 +250,7 @@ const errorOf = (thrown: unknown): Error => (thrown instanceof Error ? thrown : 
  * call asks again.
  */
 export class AppScanHost implements ScanHost {
-  private readonly known = new Map<string, AbsPath | null>()
+  private readonly known = new Map<string, GitLookup>()
   private waiting: Waiting[] = []
   private flushQueued = false
   private lastAgy: AgyRead | null = null
@@ -263,7 +263,7 @@ export class AppScanHost implements ScanHost {
     },
   ) {}
 
-  gitCommonDir(cwd: AbsPath): Promise<AbsPath | null> {
+  gitCommonDir(cwd: AbsPath): Promise<GitLookup> {
     const known = this.known.get(cwd)
     if (known !== undefined) return Promise.resolve(known)
     return new Promise((resolve, reject) => {
@@ -278,7 +278,7 @@ export class AppScanHost implements ScanHost {
   }
 
   /** Asks for many `cwd`s at once; answers in the same order, and rejects when any could not be asked. */
-  gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly (AbsPath | null)[]> {
+  gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly GitLookup[]> {
     return Promise.all(cwds.map((cwd) => this.gitCommonDir(cwd)))
   }
 

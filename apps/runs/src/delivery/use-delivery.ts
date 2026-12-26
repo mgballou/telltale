@@ -102,7 +102,7 @@ const owns = ({ view }: Alone, { commit }: DeliveryAttempt): boolean =>
 
 /** Whether the approval also counts among its own pull request's attempts, and not only where it landed here. */
 const countsAlone = ({ view }: Alone, approval: DeliveryReview): boolean =>
-  view.attempts.some((own) => own.reviews.some((review) => review.runId === approval.runId && review.at === approval.at && countsAsApproval(review)))
+  view.attempts.some((own) => own.reviews.some((review) => review.runId === approval.runId && review.at === approval.at && review.pullRequest === approval.pullRequest && countsAsApproval(review)))
 
 /**
  * The view without the approvals that stand on an attempt they do not show to be approved. The
@@ -131,10 +131,9 @@ function withoutStrayApprovals(view: DeliveryView, asked: readonly Alone[]): Del
       if (attempt.runIds.length > 0 && (alone === undefined || !hasWork(alone))) return false
       if (tied && (alone === undefined || !hasResult(alone, attempt))) return false
       if (!countsAsApproval(review)) return true
-      if (alone !== undefined && countsAlone(alone, review)) {
-        const isOwner = owns(alone, attempt)
-        refusals = refusals.filter((refusal) => (refusal.pullRequest === null ? !isOwner : refusal.pullRequest !== pullRequest))
-      }
+      if (alone === undefined || !countsAlone(alone, review)) return false
+      const isOwner = owns(alone, attempt)
+      refusals = refusals.filter((refusal) => (refusal.pullRequest === null ? !isOwner : refusal.pullRequest !== pullRequest))
       return refusals.length === 0
     })
     return { ...attempt, reviews }

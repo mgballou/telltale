@@ -33,8 +33,9 @@
  * **Projects** fold worktrees and group confirmed git-less folders by parent.
  * `ScanHost.gitCommonDir` is called once
  * per distinct `cwd`, in one batch per update, and a `cwd` the snapshot
- * already placed is never asked again. A run's project comes from its root's
- * `cwd`; a run with none goes to `unassigned`.
+ * already placed is never asked again. A run's project comes from
+ * its root folder. A run with none goes to `unassigned`.
+ * Failed Git lookups retry using the recorded root folder without rereading the log.
  *
  * **Galaxy layout.** A project's `galaxyCenter` is set once, the first time the
  * index holds a run of it, and saved in the snapshot's `layout`; `galaxy-layout.ts` holds
@@ -44,9 +45,7 @@
  * root folder. A scan of one source proves nothing, since a log may have moved to or from another.
  * Until then its slot stays, at the size it last had; then the slot is free.
  * `snapshot().unfinished` carries that across a launch. Every call a scan makes counts, through
- * `watchedFiles` and the `ScanHost`'s rejections, so a new read needs no rule of its own. A run
- * filed while git or Antigravity's records could not be asked may be under the wrong project,
- * so its root file waits in the snapshot and the next scan reads it again.
+ * watched files and host results.
  *
  * **One run in two places.** A folder and a copy of it can both be sources, and one source can
  * hold two copies of a log. A run has one entry, read from one root file; the other copies wait.
@@ -85,8 +84,8 @@ import { codexRunOf, codexSessionFile } from './assemble/codex.js'
 import { claudeMetaPathOf } from './claude-head.js'
 import type { RunRecord, SessionFile, StepSource } from './assemble/run-assembler.js'
 import { RunAssembler, UNREAD_MTIME } from './assemble/run-assembler.js'
-import { claudeLogPathOf } from './claude-head.js'
-import { codexLogPathOf } from './codex-head.js'
+import { claudeLogPathOf, readClaudeHeadFile } from './claude-head.js'
+import { codexLogPathOf, readCodexHeadFile } from './codex-head.js'
 import type { FileAccessReason } from './errors.js'
 import type { JsonRecord } from './head.js'
 import { readFact } from './head.js'
@@ -101,9 +100,10 @@ import { readLines } from './file-access.js'
 import { readLineRanges } from './line-ranges.js'
 import { PRICES_VERSION } from './pricing.js'
 import type { AbsPath, Instant, ProjectId, RunId, SessionId, SourceId, StepId } from './primitives.js'
-import { absPath, joinPath, projectId, runId } from './primitives.js'
+import { absPath, isAbsolutePath, joinPath, projectId, runId } from './primitives.js'
 import { costEstimateOf, refreshStoredCostReason, sumCostEstimates } from './rollups.js'
 import type { RunnerKind } from './runner.js'
+import type { StoredCopies } from './storage/stored-files.js'
 import { projectRootOf } from './step-rules.js'
 import type { FileFingerprint, ScanIndexEntry } from './types/scan-index.js'
 import type { LogFile, Project, Source } from './types/source.js'
@@ -229,7 +229,8 @@ const isEntry = (v: unknown): v is ScanIndexEntry =>
   strings(v, 'runId', 'sourceId', 'projectId', 'runner', 'rootFilePath') &&
   numbers(v, 'startedAt', 'endedAt') &&
   arrays(v, 'fileFingerprints', 'tokensByModel', 'tokensBySession') &&
-  isObject(v['costEstimate'])
+  isObject(v['costEstimate']) &&
+  (v['rootCwd'] === undefined || v['rootCwd'] === null || (typeof v['rootCwd'] === 'string' && isAbsolutePath(v['rootCwd'])))
 const isWaiting = (v: unknown): v is WaitingFile => isObject(v) && strings(v, 'path')
 
 const isRunCount = (v: unknown): v is UnfinishedScan['runs'][number] =>
@@ -298,13 +299,13 @@ export interface ScanUpdate {
   readonly problems: readonly FileProblemReport[]
 }
 
-/** What the index needs from outside the package. Node runs `git`; Tauri asks Rust. */
+/** Git’s common directory, null for a confirmed non-repository, or an unqueryable path. */
+export type GitLookup = AbsPath | null | 'unsupported'
+
+/** What the index needs from outside the package. Node runs Git; Tauri asks Rust. */
 export interface ScanHost {
-  /**
-   * `git -C <cwd> rev-parse --path-format=absolute --git-common-dir`; `null` when git gives none.
-   * Rejects when git could not be asked, so the run is read again at the next scan.
-   */
-  gitCommonDir(cwd: AbsPath): Promise<AbsPath | null>
+  /** Runs Git rev-parse. Rejects a failed lookup so the next scan can try again. */
+  gitCommonDir(cwd: AbsPath): Promise<GitLookup>
   /**
    * `agy` only: the rows of `conversation_summaries.db` under the source root; `[]` when there is
    * none. Rejects when it is there but cannot be read, so its sessions are held back from a copy
@@ -352,6 +353,8 @@ export interface AdoptOptions extends RoundOptions {
   /** False for a snapshot that may be older than the sources: they then count as unfinished. Defaults to true. */
   readonly current?: boolean
   readonly retain?: ((rootFilePath: AbsPath) => boolean) | undefined
+  /** Root folders recovered from older stored copies before adoption. */
+  readonly retainedCwds?: ReadonlyMap<RunId, AbsPath | null>
 }
 
 export interface ScanOptions extends RoundOptions {
@@ -402,7 +405,6 @@ type Hash = ReturnType<typeof sha256.create>
 
 interface WarmRun {
   readonly assembler: RunAssembler
-  readonly project: Project
   readonly sessions: Map<AbsPath, WarmSession>
 }
 
@@ -1131,6 +1133,16 @@ export class ScanIndex {
     const problems: FileProblemReport[] = []
     const newest = new Map<RunId, number>()
     const finished: SourceId[] = []
+    const refreshProjects = (): void => {
+      for (const [id, entry] of this.#entries) {
+        const placed = this.#withResolvedProject(entry)
+        if (placed === entry) continue
+        this.#entries.set(id, placed)
+        changed.add(id)
+        projectsTouched.add(entry.projectId)
+        projectsTouched.add(placed.projectId)
+      }
+    }
 
     try {
       for (const source of sources) {
@@ -1145,6 +1157,7 @@ export class ScanIndex {
       options.signal?.throwIfAborted()
     } catch (thrown) {
       if (options.signal?.aborted === true) this.#forgetUnfinished()
+      refreshProjects()
       // A project first seen before the scan stopped keeps its runs, so it needs its center now,
       // not at the next scan: `projects()` would put it at the origin until then.
       this.#place(false)
@@ -1152,6 +1165,7 @@ export class ScanIndex {
     }
     this.#coolDown(newest)
     for (const id of finished) this.#finish(id)
+    refreshProjects()
     this.#place(true)
 
     for (const [path, state] of this.#files) {
@@ -1258,6 +1272,58 @@ export class ScanIndex {
   }
 
   /**
+   * An older entry lacks its root folder. For the copies that will survive adoption,
+   * recover it from their headers once. The copy is read directly through storage.
+   */
+  async adoptSourcesWithCopies(
+    snapshot: ScanIndexSnapshot,
+    sources: readonly Source[],
+    copies: StoredCopies | null,
+    options: AdoptOptions & { readonly signal?: AbortSignal } = {},
+  ): Promise<ScanUpdate> {
+    const ids = sources.map((source) => source.id)
+    const adopt = (ready: AdoptOptions): ScanUpdate =>
+      this.adoptSources(snapshot, ids, options.signal?.aborted === true ? { ...ready, current: false } : ready)
+    if (copies === null || snapshot.format !== SCAN_INDEX_FORMAT) return adopt(options)
+    const legacy = [...this.#entries.values()].filter((entry) =>
+      entry.rootCwd === undefined && ids.includes(entry.sourceId) && options.retain?.(entry.rootFilePath) === true,
+    )
+    if (legacy.length === 0) return adopt(options)
+    const read = new Set(snapshot.entries.flatMap((entry) => entry.fileFingerprints.map((file) => file.path)))
+    const retainedCwds = new Map<RunId, AbsPath | null>()
+    for (const entry of legacy) {
+      if (options.signal?.aborted === true) break
+      if (read.has(entry.rootFilePath)) continue
+      const source = sources.find(({ id }) => id === entry.sourceId)
+      const copy = source === undefined ? null : copies.copyOf(entry.rootFilePath)
+      if (source === undefined || copy === null) continue
+      const log = this.#files.get(entry.rootFilePath)?.log
+      if (copy.sizeBytes !== log?.sizeBytes || copy.mtimeMs !== log.mtimeMs) continue
+      if (log.copyDigest !== null && copy.copyDigest !== undefined && copy.copyDigest !== log.copyDigest) continue
+
+      if (entry.runner === 'agy') {
+        // The transcript has no workspace. Use the stored ordering used when its rows are absent.
+        const cwd = log.cwds[0]
+        if (cwd !== undefined && !log.hasUnreadCwd && this.#cwdProject.get(cwd) === entry.projectId) retainedCwds.set(entry.runId, cwd)
+        continue
+      }
+      const files: FileAccess = {
+        stat: (path) => Promise.resolve(path === copy.original ? copies.statCopyOf(path) : null),
+        list: () => Promise.resolve([]),
+        readRange: (path, offset, length) => path === copy.original
+          ? copies.readCopy(copy, offset, length)
+          : Promise.reject(FileAccessError.of('not-found', path)),
+      }
+      const relative = entry.rootFilePath.slice(source.rootPath.length).replace(/^[\\/]+/, '').replaceAll('\\', '/')
+      const head = await (entry.runner === 'claude_code'
+        ? readClaudeHeadFile(files, source.rootPath, relative)
+        : readCodexHeadFile(files, entry.rootFilePath)).catch(() => null)
+      if (head?.kind === 'head') retainedCwds.set(entry.runId, head.head.cwd.kind === 'read' ? head.head.cwd.value : null)
+    }
+    return adopt({ ...options, retainedCwds })
+  }
+
+  /**
    * Takes the files and runs of sources `ids` from `snapshot`, in place of what this
    * index holds for them; every other source stays as it is. Another reader scanned
    * those sources (the app's WSL reader writes such a snapshot), so this reads no file.
@@ -1309,8 +1375,10 @@ export class ScanIndex {
     }
 
     for (const entry of kept) {
-      after.set(entry.runId, entry)
-      this.#entries.set(entry.runId, entry)
+      const rootCwd = options.retainedCwds?.get(entry.runId)
+      const placed = this.#withResolvedProject(rootCwd === undefined ? entry : { ...entry, rootCwd })
+      after.set(entry.runId, placed)
+      this.#entries.set(entry.runId, placed)
     }
     for (const state of keptFiles) this.#files.set(state.log.path, state)
 
@@ -1416,14 +1484,14 @@ export class ScanIndex {
   }
 
   /** @internal Asks the host about every `cwd` not yet placed, all at once. */
-  async _resolveCwds(host: ScanHost, cwds: Iterable<AbsPath>): Promise<void> {
-    const unknown = [...new Set(cwds)].filter((cwd) => !this.#cwdProject.has(cwd))
+  async _resolveCwds(host: ScanHost, cwds: Iterable<AbsPath>, recheck: ReadonlySet<AbsPath>): Promise<void> {
+    const unknown = [...new Set(cwds)].filter((cwd) => !this.#cwdProject.has(cwd) || recheck.has(cwd))
     const answers = await Promise.all(
       unknown.map((cwd) => host.gitCommonDir(cwd).then((common) => ({ asked: true, common }), () => ({ asked: false, common: null }))),
     )
     unknown.forEach((cwd, i) => {
       const { asked, common } = answers[i] ?? { asked: false, common: null }
-      const inferredRoot = projectRootOf(cwd, common)
+      const inferredRoot = common === 'unsupported' ? cwd : projectRootOf(cwd, common)
       const repoRoot = asked && common === null && inferredRoot === cwd ? parentFolderOf(cwd) : inferredRoot
       let id: ProjectId
       try {
@@ -1436,7 +1504,10 @@ export class ScanIndex {
         project = { id, name: lastSegment(repoRoot), repoRoot, cwds: new Set() }
         this.#projects.set(id, project)
       }
+      const previous = this.#cwdProject.get(cwd)
+      if (previous !== undefined) this.#projects.get(previous)?.cwds.delete(cwd)
       if (!asked) {
+        this.#cwdProject.delete(cwd)
         this.#guessedProject.set(cwd, id)
         return
       }
@@ -1446,9 +1517,19 @@ export class ScanIndex {
     })
   }
 
-  /** @internal True while git has not answered for `cwd`, so its project is a guess. */
-  _isGuessed(cwd: AbsPath): boolean {
-    return this.#guessedProject.has(cwd)
+  /** Applies a confirmed folder mapping without opening the log. */
+  #withResolvedProject(entry: ScanIndexEntry): ScanIndexEntry {
+    if (entry.rootCwd == null) return entry
+    const id = this.#cwdProject.get(entry.rootCwd)
+    const project = id === undefined ? undefined : this.#projects.get(id)
+    return project === undefined || (project.id === entry.projectId && project.name === entry.projectName)
+      ? entry
+      : { ...entry, projectId: project.id, projectName: project.name }
+  }
+
+  /** @internal True while Git still needs to answer for this run’s folder. */
+  _needsGit(entry: ScanIndexEntry): boolean {
+    return entry.rootCwd != null && !this.#cwdProject.has(entry.rootCwd)
   }
 
   /** @internal The project of a run whose root ran in `cwd`. Call `_resolveCwds` first. */
@@ -1530,8 +1611,6 @@ class SourceScan {
   #agyRead: Promise<AgyIndex> | null = null
   /** Every path this scan could not reach, whatever asked for it: any one leaves the source unfinished. */
   readonly #unreached = new Set<AbsPath>()
-  /** A run was filed on a guess, and will be read again. */
-  #misfiled = false
   #filesDone = 0
   #filesTotal: number | null = null
   #bytesDone = 0
@@ -1626,11 +1705,14 @@ class SourceScan {
       const sameMetadata = state?.log.mtimeMs === info.mtimeMs && state.log.sizeBytes === info.sizeBytes
       const same = sameMetadata && (!verify || await this.#matchesDigest(path, info.sizeBytes, state.log.scanDigest))
       const run = state?.run ?? null
-      const inRun = run !== null && entries.has(run)
+      const held = run === null ? undefined : entries.get(run)
+      const inRun = held !== undefined
+      const needsRootFolder = held?.rootFilePath === path && held.rootCwd === undefined
       /* new; placed in a run but never read into it; waiting and changed; or a root whose run lost its entry */
       if (
         state === undefined ||
         (inRun && !state.indexed) ||
+        needsRootFolder ||
         (!inRun && !same) ||
         (this.index._lacksEntry(state) && state.refused !== true)
       ) {
@@ -1701,10 +1783,16 @@ class SourceScan {
       const root = rootPath === undefined ? undefined : plan.heads?.get(rootPath)
       plan.cwd = root?.head.cwd.kind === 'read' ? root.head.cwd.value : null
     }
-    await this.index._resolveCwds(
-      this.host,
-      plans.flatMap((p) => (p.cwd === null ? [] : [p.cwd])),
+    const retry = [...entries.values()].flatMap((entry) =>
+      entry.sourceId === this.source.id && this.index._needsGit(entry) && entry.rootCwd != null ? [entry.rootCwd] : [],
     )
+    // Older projects may have treated an unsupported path as a confirmed non-repository.
+    const recheck = new Set(plans.flatMap(({ run, cwd }) => {
+      const held = entries.get(run)
+      return held !== undefined && held.rootCwd === undefined && cwd !== null ? [cwd] : []
+    }))
+    await this.index._resolveCwds(this.host, [...retry, ...plans.flatMap(({ cwd }) => cwd === null ? [] : [cwd])], recheck)
+    this.#signal?.throwIfAborted()
 
     this.#bytesTotal = plans.reduce((n, p) => n + this.#bytesToRead(p), 0)
     this.#emit(true)
@@ -1748,9 +1836,9 @@ class SourceScan {
     }
     for (const path of this.#unreadable) await this.#holdBack(path)
     this.#emit(true)
+    const pendingGit = [...entries.values()].some((entry) => entry.sourceId === this.source.id && this.index._needsGit(entry))
     // A root can be reachable again at the final stat even though discovery missed its logs.
-    if (discovery.unlisted.length > 0) return false
-    if (this.#unreached.size > 0 || this.#misfiled || this.options.partial === true) return false
+    if (discovery.unlisted.length > 0 || this.#unreached.size > 0 || pendingGit || this.options.partial === true) return false
     if (this.#agyRead !== null && (await this.#agyRead).unread) return false
     return this.#hasRoot()
   }
@@ -2074,8 +2162,6 @@ class SourceScan {
     const root = rootPath === undefined ? undefined : heads?.get(rootPath)
     if (heads === null || root === undefined) return
     const project = this.index._projectOf(plan.cwd)
-    // An `agy` run filed without its rows needs no mark: every scan compares its place with them.
-    const guess = plan.cwd !== null && this.index._isGuessed(plan.cwd)
     const assembler = new RunAssembler(root, {
       sourceId: this.source.id,
       sourceLabel: this.source.label,
@@ -2095,7 +2181,7 @@ class SourceScan {
       sessions.set(path, { session: head.head.sessionId, lines: fed.lines, hash: fed.hash })
       logs.set(path, this.#logAfter(head.file, path, fed, null))
     }
-    this.#commit(plan, assembler, project, sessions, logs, guess)
+    this.#commit(plan, assembler, sessions, logs)
   }
 
   async #resume(plan: Plan): Promise<void> {
@@ -2123,8 +2209,8 @@ class SourceScan {
       warm.sessions.set(path, { session: head.head.sessionId, lines: fed.lines, hash: fed.hash })
       logs.set(path, this.#logAfter(head.file, path, fed, null))
     }
-    // A run filed on a guess has a root that is not indexed, so it is never resumed.
-    this.#commit(plan, warm.assembler, warm.project, warm.sessions, logs, false)
+    plan.cwd = this.index._entries.get(plan.run)?.rootCwd ?? null
+    this.#commit(plan, warm.assembler, warm.sessions, logs)
   }
 
   #feed(
@@ -2166,18 +2252,15 @@ class SourceScan {
   #commit(
     plan: Plan,
     assembler: RunAssembler,
-    project: Project,
     sessions: Map<AbsPath, WarmSession>,
     logs: ReadonlyMap<AbsPath, LogFile>,
-    guess: boolean,
   ): void {
     const files = this.index._files
     const [rootPath] = plan.paths
-    if (guess) this.#misfiled = true
     for (const [path, log] of logs) {
       const isRoot = path === rootPath
       // A root not marked as indexed is read again by the next scan, and its run with it.
-      files.set(path, { log, run: plan.run, isRoot, indexed: sessions.has(path) && !(isRoot && guess) })
+      files.set(path, { log, run: plan.run, isRoot, indexed: sessions.has(path) })
     }
     // A file whose head did not fit the run was left out of it: the next scan reads its head again.
     for (const path of plan.paths) {
@@ -2191,17 +2274,21 @@ class SourceScan {
       fingerprints.push({ path, mtimeMs: log.mtimeMs, sizeBytes: log.sizeBytes, byteOffset: log.byteOffset })
     }
     const summary = assembler.summarize(fingerprints)
+    const before = this.index._entries.get(plan.run)
+    const project = this.index._projectOf(plan.cwd)
     const entry: ScanIndexEntry = {
       ...summary,
+      rootCwd: plan.cwd,
+      projectId: project.id,
+      projectName: project.name,
       filesTouched: summary.filesTouched.slice(0, FILES_TOUCHED_CAP),
     }
-    const before = this.index._entries.get(plan.run)
     if (before !== undefined) this.tallies.projectsTouched.add(before.projectId)
     this.index._entries.set(plan.run, entry)
     this.tallies.changed.add(plan.run)
     this.tallies.projectsTouched.add(entry.projectId)
     this.tallies.newest.set(plan.run, fingerprints.reduce((n, f) => Math.max(n, f.mtimeMs), 0))
-    if (RESUMABLE.has(plan.runner)) this.index._warm.set(plan.run, { assembler, project, sessions })
+    if (RESUMABLE.has(plan.runner)) this.index._warm.set(plan.run, { assembler, sessions })
     else this.index._warm.delete(plan.run)
   }
 
