@@ -2287,8 +2287,8 @@ class SourceScan {
       logs.set(path, this.#logAfter(head.file, path, fed, null))
     }
     this.#resuming.delete(plan.run)
-    // A run filed on a guess has a root that is not indexed, so it is never resumed.
-    this.#commit(plan, warm.assembler, warm.project, warm.sessions, logs, false)
+    plan.cwd = this.index._entries.get(plan.run)?.rootCwd ?? null
+    this.#commit(plan, warm.assembler, warm.sessions, logs)
   }
 
   #feed(
@@ -2370,7 +2370,7 @@ class SourceScan {
     this.tallies.projectsTouched.add(entry.projectId)
     this.tallies.newest.set(plan.run, fingerprints.reduce((n, f) => Math.max(n, f.mtimeMs), 0))
     if (RESUMABLE.has(plan.runner)) {
-      this.index._warm.set(plan.run, { assembler, project, sessions })
+      this.index._warm.set(plan.run, { assembler, sessions })
       this.#coolDownWarm()
     } else this.index._warm.delete(plan.run)
   }
