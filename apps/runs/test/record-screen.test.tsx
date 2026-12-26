@@ -230,17 +230,17 @@ describe('the header', () => {
 describe('the breadcrumb', () => {
   const noop = (): void => undefined
   it('reads All projects › project › title once the call names them, for that run only', () => {
-    const names: RecordNames = { runId: 'r-1', project: 'billing-api', title: 'Add retry' }
+    const names: RecordNames = { runId: 'r-1', project: 'billing-api', projectId: 'p-2', title: 'Add retry' }
     expect(breadcrumbsFor({ screen: 'record', runId: 'r-1' }, noop, names).map((s) => s.label)).toEqual(['All projects', 'billing-api', 'Add retry'])
     expect(breadcrumbsFor({ screen: 'record', runId: 'r-2' }, noop, names).map((s) => s.label)).toEqual(['All projects', 'Project', 'Run'])
   })
 
-  it('leads All projects and the project to the Index until the Project screen is built', () => {
-    const went: string[] = []
-    const crumbs = breadcrumbsFor({ screen: 'record', runId: 'r-1' }, (r) => went.push(r.screen), { runId: 'r-1', project: 'p', title: 't' })
+  it('leads All projects to the Index and the project\u2019s name to that project', () => {
+    const went: unknown[] = []
+    const crumbs = breadcrumbsFor({ screen: 'record', runId: 'r-1' }, (r) => went.push(r), { runId: 'r-1', project: 'p', projectId: 'p-1', title: 't' })
     crumbs[0]?.onClick?.()
     crumbs[1]?.onClick?.()
-    expect(went).toEqual(['index', 'index'])
+    expect(went).toEqual([{ screen: 'index' }, { screen: 'project', projectId: 'p-1' }])
     expect(crumbs[2]?.onClick).toBeUndefined()
   })
 })
@@ -331,7 +331,7 @@ describe('the record page', () => {
     expect(screen.getAllByTestId('stat-cell')[0]?.dataset['label']).toBe('Est. $')
     expect(cellValue('Est. $')).toBe('$3.20')
     expect(FIELDS.map(textOf)).toEqual(['claude-opus', 'Claude Code', 'dana-mbp', dateSpanText(START, START + 72 * 60_000), 'wall 1h 12m', 'active 41m', '164 steps', '2 sub-agents', '3 turns'])
-    expect(crumbs.at(-1)).toEqual({ runId: ID, project: 'billing-api', title: 'Add retry to webhook sender' })
+    expect(crumbs.at(-1)).toEqual({ runId: ID, project: 'billing-api', projectId: expect.any(String) as string, title: 'Add retry to webhook sender' })
     // No plan reading and no % anywhere on the page.
     const text = screen.getByTestId('screen-record').textContent
     expect(text).not.toMatch(/plan|%/i)
@@ -402,7 +402,7 @@ describe('the record page', () => {
     expect(['Read', 'Command', 'Edit', 'Web', 'Waits'].map(cellValue)).toEqual(['42', '37', '61', '22', '2 · 1m 36s'])
     expect(screen.getByTestId('record-missing').textContent).toBe(MISSING_TEXT)
     expect(screen.getByTestId('screen-record').textContent).not.toContain('/logs/')
-    expect(crumbs.at(-1)).toEqual({ runId: ID, project: 'billing-api', title: run.title })
+    expect(crumbs.at(-1)).toEqual({ runId: ID, project: 'billing-api', projectId: expect.any(String) as string, title: run.title })
   })
 
   it('marks the reply as it came, not the page’s reading of it, and leaves out every path', async () => {

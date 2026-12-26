@@ -42,7 +42,7 @@ export function errorText(error: ApiError, sources: readonly Source[]): string {
     case 'source-overlaps':
       return `That folder overlaps ${error.path}, which is already a source (${labelOf(error.sourceId)}).`
     case 'source-unreadable':
-      return error.reason === 'not-found' ? `${error.path} was not found.` : `Runs cannot read ${error.path} (${error.reason}).`
+      return error.reason === 'not-found' ? `${error.path} was not found.` : `${APP_NAME} cannot read ${error.path} (${error.reason}).`
     case 'copy-running':
       return 'App storage is being updated. Save again when it finishes.'
     case 'preview-stale':

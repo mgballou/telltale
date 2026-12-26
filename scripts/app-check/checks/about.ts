@@ -3,9 +3,10 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { PACKAGE_NAME, PRICES_VERSION } from 'agent-logs'
-import readerPackage from 'agent-logs/package.json' with { type: 'json' }
-
+// Relative paths: Windows Node cannot follow the Linux link pnpm puts in node_modules.
+import { PACKAGE_NAME } from '../../../packages/agent-logs/dist/package-name.js'
+import { PRICES_VERSION } from '../../../packages/agent-logs/dist/pricing.js'
+import readerPackage from '../../../packages/agent-logs/package.json' with { type: 'json' }
 import appPackage from '../../../apps/runs/package.json' with { type: 'json' }
 import { APP_NAME } from '../../../apps/runs/src/app-name.ts'
 import desktopConfig from '../../../apps/runs/src-tauri/tauri.conf.json' with { type: 'json' }

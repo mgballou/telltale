@@ -88,6 +88,22 @@ describe('the three made-up goals on the page', () => {
     expect(window.location.hash).toBe(hashOf({ screen: 'record', runId: REFUSED.writer }))
   })
 
+  it('keeps the project a run was opened from through "Did it ship?" and back', async () => {
+    // The last step lands on Project, which draws a galaxy.
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ setTransform: vi.fn() } as unknown as CanvasRenderingContext2D)
+    const { user } = await open(REFUSED.logs, REFUSED.writer, 'record')
+    act(() => {
+      window.history.replaceState({ returnProjectId: 'p-1' }, '', window.location.hash)
+      window.dispatchEvent(new PopStateEvent('popstate'))
+    })
+    await user.click(await screen.findByRole('button', { name: 'Did it ship?' }))
+    await screen.findByTestId('screen-delivery')
+    await user.keyboard('{Escape}')
+    await screen.findByTestId('screen-record')
+    await user.keyboard('{Escape}')
+    expect(window.location.hash).toBe(hashOf({ screen: 'project', projectId: 'p-1' }))
+  })
+
   it('goes from refused to fixed to shipped, keeps the record, and takes it back', async () => {
     const opened = await open(REFUSED.logs, REFUSED.writer)
     const { user, page, show } = opened
