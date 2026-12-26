@@ -201,6 +201,16 @@ test('a step that is not Vitest sends all its output to stderr', () => {
   assert.match(got.stderr, /a type error/)
 })
 
+test('every package with tests has a Vitest config that names its failed tests', () => {
+  const root = join(HERE, '..', '..')
+  const tested = workspacePackages(root).filter((p) => p.hasTests)
+  assert.ok(tested.length >= 3)
+  for (const { dir } of tested) {
+    const config = readFileSync(join(root, dir, 'vitest.config.ts'), 'utf8')
+    assert.match(config, /plugins: \[[^\]]*namesFailedTests\(\)/, `${dir}/vitest.config.ts`)
+  }
+})
+
 test('failureLines names a failed test, a failed hook, a file that did not load and a stray error', () => {
   const module = (file, { errors = [], suites = [], tests = [] }) => ({
     moduleId: join(HERE, '..', '..', file),

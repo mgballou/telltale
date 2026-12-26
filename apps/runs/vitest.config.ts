@@ -2,7 +2,10 @@ import { resolve } from 'node:path'
 
 import { defineConfig } from 'vitest/config'
 
+import { namesFailedTests } from '../../scripts/pre-push/failed-tests.mjs'
+
 export default defineConfig({
+  plugins: [namesFailedTests()],
   resolve: {
     alias: {
       '@': resolve(import.meta.dirname, 'src'),
