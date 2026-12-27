@@ -165,12 +165,19 @@ pub fn windows_slashes(dir: &str) -> String {
     }
 }
 
-/// Whether git's refusal means there is no repository: the folder is gone, or git says
-/// so and no folder above it holds a `.git` that git passed over.
+/// Whether git's refusal means there is no repository: the folder is gone on a
+/// reachable volume, or git says so and no ancestor holds a `.git` it passed over.
 fn no_repository(cwd: &Path, code: Option<i32>, diagnostic: &str) -> bool {
     match fs::metadata(cwd) {
         Ok(_) => {}
-        Err(e) => return matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+        Err(e) => {
+            // Windows can report a missing path for an unavailable drive or share.
+            return matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                && cwd
+                    .ancestors()
+                    .last()
+                    .is_some_and(|root| root != cwd && fs::metadata(root).is_ok());
+        }
     }
     code == Some(128)
         && diagnostic.starts_with(NOT_A_REPOSITORY)
