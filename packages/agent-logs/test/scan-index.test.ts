@@ -3026,11 +3026,16 @@ describe('ScanIndex: what a scan keeps of the heads it read', () => {
     Array.from({ length: count }, (_, i) =>
       absPath(`${CLAUDE_ROOT}/${SLUG}/00000000-0000-4000-8000-${(0x3000 + i).toString(16).padStart(12, '0')}.jsonl`),
     )
-  /** A one-record run of exactly `size` bytes, padded with blank lines. */
+  /**
+   * A one-record run of exactly `size` bytes, padded with blank lines a kilobyte long. A
+   * padding of bare newlines is as many lines as bytes, and parsing them took the test past
+   * its time limit on a busy machine.
+   */
   const putRun = (files: MemoryFileAccess, path: AbsPath, size: number): void => {
     const session = path.slice(path.lastIndexOf('/') + 1, -'.jsonl'.length)
     const line = claudeLine(session, '00000000-0000-4000-8000-000000000a01', '2026-11-20T09:00:00.000Z')
-    files.put(path, `${line}${'\n'.repeat(size - line.length)}`)
+    const blank = `${' '.repeat(1023)}\n`
+    files.put(path, `${line}\n${blank.repeat(Math.ceil((size - line.length) / blank.length))}`.slice(0, size))
   }
   const scan = async (count: number, size: number) => {
     const files = memoryFileAccess(T0)

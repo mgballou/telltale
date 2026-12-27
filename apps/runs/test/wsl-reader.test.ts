@@ -936,7 +936,7 @@ describe('the app with the WSL reader', () => {
     }
     /** Settles when the local scan has ended: it gives its projects their centers then, and `id` one off the origin. */
     const localDone = (h: Harness, id: string): Promise<void> =>
-      expect.poll(async () => (await centers(h))[id] ?? { x: 0, y: 0 }, { timeout: 4000 }).not.toEqual({ x: 0, y: 0 })
+      expect.poll(async () => (await centers(h))[id] ?? { x: 0, y: 0 }).not.toEqual({ x: 0, y: 0 })
     /** The first launch, the local scan ending before WSL's, so `removed` takes the origin. */
     const firstCenters = async (): ReturnType<typeof centers> => {
       const { h, answer } = launchGated()
@@ -1021,9 +1021,9 @@ describe('the app with the WSL reader', () => {
     disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, files: [], entries: [], projects: [], waiting: [] }))
 
     const { h, answer } = launchGated()
-    await expect.poll(async () => Object.keys(await centers(h)), { timeout: 4000 }).toEqual([REPO])
+    await expect.poll(async () => Object.keys(await centers(h))).toEqual([REPO])
     // The index gives the local project a center only as that scan ends.
-    await expect.poll(async () => (await centers(h))[REPO], { timeout: 4000 }).toEqual(before[REPO])
+    await expect.poll(async () => (await centers(h))[REPO]).toEqual(before[REPO])
     await new Promise((resolve) => setTimeout(resolve, 50))
     answer()
     await h.service.idle()
@@ -1096,7 +1096,7 @@ describe('the app with the WSL reader', () => {
     cpSync(dirname(file), join(folder, 'moved'), { recursive: true })
     rmSync(file)
     const { h: next, answer } = launchGated()
-    await expect.poll(async () => (await centers(next))[added], { timeout: 4000 }).toBeUndefined()
+    await expect.poll(async () => (await centers(next))[added]).toBeUndefined()
     const reply = await next.client.addSource({ rootPath: absPath(folder), label: null })
     expect(reply.ok).toBe(true)
     answer()

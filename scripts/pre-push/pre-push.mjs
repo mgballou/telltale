@@ -12,12 +12,16 @@
 //      Windows build.
 // Hosted CI runs the full suite on every ready pull request.
 //
+// A failed push ends with the name of each failed test on stderr, and everything but Vitest's
+// own output goes there too: `positronic push` reports only a hook's stderr.
+//
 // An unknown scope runs the full check: no origin/main, or a pushed commit that is not
 // HEAD (the tests read the working tree, not the commit). So does a push to main, which
 // no pull request check covers. RUNS_PRE_PUSH_FULL=1 asks for the full check.
 
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -156,15 +160,51 @@ function gitOk(...args) {
   return spawnSync('git', args, { stdio: 'ignore' }).status === 0
 }
 
-/** Runs a command with output shown; stops the push if it fails. */
-function step(what, cmd, args) {
+/**
+ * Runs a command with its output shown. A failure ends the output with what failed: the
+ * names Vitest recorded (failed-tests.mjs), and stops the push.
+ *
+ * `vitest` leaves stdout where it is. Its output is long, and the names repeat what matters.
+ * Every other command's stdout goes to stderr, where a push tool will show its errors.
+ */
+export function runStep(what, cmd, args, { vitest = false } = {}) {
   say(what)
-  const got = spawnSync(cmd, args, { stdio: 'inherit' })
-  if (got.status !== 0) {
-    say(`${what} failed. Fix it, then push again (git push --no-verify skips this hook).`)
-    process.exit(1)
+  const dir = mkdtempSync(join(tmpdir(), 'pre-push-'))
+  const names = join(dir, 'failed-tests')
+  try {
+    const got = spawnSync(cmd, args, {
+      stdio: ['inherit', vitest ? 'inherit' : 2, 'inherit'],
+      env: { ...process.env, TELLTALE_FAILED_TESTS: names },
+    })
+    if (got.status === 0) return true
+    say(`${what} failed (${[cmd, ...args.slice(0, 4)].join(' ')}).`)
+    const failed = existsSync(names) ? readFileSync(names, 'utf8').split('\n').filter(Boolean) : []
+    if (failed.length) {
+      say(`${String(failed.length)} failed:`)
+      for (const line of failed) say(`  ${line}`)
+    } else if (vitest) {
+      say('no failed test was recorded; the output above has the error')
+    }
+    say('Fix it, then push again (git push --no-verify skips this hook).')
+    return false
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 }
+
+function step(what, cmd, args, options) {
+  if (!runStep(what, cmd, args, options)) process.exit(1)
+}
+
+/**
+ * `pnpm check`, one part at a time, so that only Vitest's output stays on stdout.
+ * pre-push.test.mjs keeps these the same as the `check` script in package.json.
+ */
+export const FULL_CHECK = [
+  { args: ['check:static'] },
+  { args: ['-r', '--if-present', 'test'], vitest: true },
+  { args: ['test:pre-push'] },
+]
 
 /** The workspace packages from pnpm-workspace.yaml, with their names and test scripts. */
 export function workspacePackages(root) {
@@ -265,7 +305,9 @@ function main() {
   }
 
   if (reason) {
-    step(`full check (${reason})`, 'pnpm', ['check'])
+    for (const { args, vitest } of FULL_CHECK) {
+      step(`full check (${reason}): pnpm ${args.join(' ')}`, 'pnpm', args, { vitest })
+    }
     if (scope?.rust) rustStep()
     else if (!scope) say('Rust checks not run: the scope is unknown. Run `pnpm --filter runs check:rust` if the branch changed the Tauri crate.')
     return
@@ -275,10 +317,10 @@ function main() {
   const packages = workspacePackages(root).filter((p) => p.hasTests)
   for (const pkg of packages) {
     if (scope.suites.includes(pkg.dir)) {
-      step(`every ${pkg.name} test (the branch changed a file its tests read by path)`, 'pnpm', ['--filter', pkg.name, 'test'])
+      step(`every ${pkg.name} test (the branch changed a file its tests read by path)`, 'pnpm', ['--filter', pkg.name, 'test'], { vitest: true })
     } else if (scope.related.length) {
       const files = scope.related.map((f) => join(root, f))
-      step(`${pkg.name} tests the branch reaches`, 'pnpm', ['--filter', pkg.name, 'exec', 'vitest', 'related', '--run', ...files])
+      step(`${pkg.name} tests the branch reaches`, 'pnpm', ['--filter', pkg.name, 'exec', 'vitest', 'related', '--run', ...files], { vitest: true })
     }
   }
   if (!scope.related.length && !scope.suites.length) say('no changed file reaches a test; Vitest skipped')

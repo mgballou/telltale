@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { builtPath, plan, pushedBranches, workspacePackages } from './pre-push.mjs'
+import { failureLines } from './failed-tests.mjs'
+import { builtPath, FULL_CHECK, plan, pushedBranches, workspacePackages } from './pre-push.mjs'
 
 const PACKAGES = [
   { dir: 'packages/agent-logs', name: 'agent-logs', hasTests: true },
@@ -159,6 +160,79 @@ test('workspacePackages reads this repo', () => {
   assert.equal(byDir['apps/runs']?.hasTests, true)
   assert.equal(byDir['scripts/app-check']?.hasTests, true)
   assert.equal(byDir['scratch/report']?.hasTests, false)
+})
+
+// --- what a failed push says ---
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+
+test('the full check runs the same parts as `pnpm check`', () => {
+  const { scripts } = JSON.parse(readFileSync(join(HERE, '..', '..', 'package.json'), 'utf8'))
+  assert.equal(FULL_CHECK.map((s) => `pnpm ${s.args.join(' ')}`).join(' && '), scripts.check)
+})
+
+/** Runs one hook step around `body`, a script, and returns what a push tool would get. */
+const stepOver = (body, options) =>
+  spawnSync(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `import { runStep } from ${JSON.stringify(join(HERE, 'pre-push.mjs'))}
+       process.exitCode = runStep('tests', process.execPath, ['-e', ${JSON.stringify(body)}], ${JSON.stringify(options)}) ? 0 : 1`,
+    ],
+    { encoding: 'utf8' },
+  )
+
+test('a failed test step ends stderr with the names it recorded', () => {
+  const got = stepOver(
+    `console.log('long output'); require('fs').appendFileSync(process.env.TELLTALE_FAILED_TESTS, 'a.test.ts > breaks: boom\\n'); process.exit(1)`,
+    { vitest: true },
+  )
+  assert.equal(got.status, 1)
+  assert.equal(got.stdout, 'long output\n')
+  assert.match(got.stderr, /1 failed:\npre-push:   a\.test\.ts > breaks: boom\npre-push: Fix it/)
+})
+
+test('a step that is not Vitest sends all its output to stderr', () => {
+  const got = stepOver(`console.log('src/a.ts: a type error'); process.exit(2)`, {})
+  assert.equal(got.status, 1)
+  assert.equal(got.stdout, '')
+  assert.match(got.stderr, /a type error/)
+})
+
+test('every package with tests has a Vitest config that names its failed tests', () => {
+  const root = join(HERE, '..', '..')
+  const tested = workspacePackages(root).filter((p) => p.hasTests)
+  assert.ok(tested.length >= 3)
+  for (const { dir } of tested) {
+    const config = readFileSync(join(root, dir, 'vitest.config.ts'), 'utf8')
+    assert.match(config, /plugins: \[[^\]]*namesFailedTests\(\)/, `${dir}/vitest.config.ts`)
+  }
+})
+
+test('failureLines names a failed test, a failed hook, a file that did not load and a stray error', () => {
+  const module = (file, { errors = [], suites = [], tests = [] }) => ({
+    moduleId: join(HERE, '..', '..', file),
+    errors: () => errors,
+    children: { allSuites: () => suites, allTests: () => tests },
+  })
+  const got = failureLines(
+    [
+      module('a.test.ts', {
+        suites: [{ fullName: 'group', errors: () => [{ message: 'beforeAll broke' }] }],
+        tests: [{ fullName: 'group > breaks', result: () => ({ errors: [{ message: 'boom\ndiff' }] }) }],
+      }),
+      module('b.test.ts', { errors: [{ message: 'cannot import' }] }),
+    ],
+    [{ message: 'unhandled' }],
+  )
+  assert.deepEqual(got, [
+    'a.test.ts > group: beforeAll broke',
+    'a.test.ts > group > breaks: boom',
+    'b.test.ts: cannot import',
+    'outside any test: unhandled',
+  ])
 })
 
 // --- install-hooks.mjs, the prepare script ---
