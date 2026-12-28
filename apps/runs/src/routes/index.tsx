@@ -6,7 +6,8 @@
 //   #/run/<id>         Record
 //   #/compare[/<id>]   Compare, optionally with ?a=start,end&b=start,end
 //   #/sources          Sources
-//   #/delivery/<id>    Did it ship? For the goal the run <id> belongs to; opened from Record
+//   #/delivery/<id>    Did it ship? For the goal the run <id> belongs to; opened from Record or
+//                      Project. ?pr=<address> names the goal when the run worked on several
 //
 // `#/gallery`, `#/type-sheet` and `#/canvas-bench` are for checks, not users; nothing in the top
 // bar links to them.
@@ -14,6 +15,7 @@
 //
 // Until a screen is built, its route says what will be there.
 
+import { pullRequestAddress } from 'agent-logs'
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 
@@ -30,11 +32,22 @@ import { TYPE_SHEET_ROUTE } from './type-sheet'
  */
 export const READOUTS_ROUTE = '#/readouts'
 
+/** What a goal's page was opened with. A run opened from it carries both, for the way back. */
+export interface GoalPage {
+  /** The pull request that names the goal, when the run alone does not. */
+  readonly pullRequest?: string
+  /** Opened from the project's list, so Back and Escape return there and not to the run. */
+  readonly fromList?: true
+}
+
+export const goalPageOf = ({ pullRequest, fromList }: GoalPage): GoalPage =>
+  ({ ...(pullRequest !== undefined && { pullRequest }), ...(fromList === true && { fromList }) })
+
 export type Route =
   | { readonly screen: 'index' }
   | { readonly screen: 'project'; readonly projectId: string }
-  | { readonly screen: 'record'; readonly runId: string; readonly returnProjectId?: string; readonly returnDeliveryId?: string }
-  | { readonly screen: 'delivery'; readonly runId: string; readonly returnProjectId?: string }
+  | ({ readonly screen: 'record'; readonly runId: string; readonly returnProjectId?: string; readonly returnDeliveryId?: string } & GoalPage)
+  | ({ readonly screen: 'delivery'; readonly runId: string; readonly returnProjectId?: string } & GoalPage)
   | { readonly screen: 'compare'; readonly projectId?: string; readonly periods?: Periods }
   | { readonly screen: 'sources' }
   | { readonly screen: 'gallery' }
@@ -73,7 +86,7 @@ export function parseHash(hash: string): Route {
     const periods = readPeriods(query)
     return { screen: 'compare', ...(projectId && { projectId }), ...(periods && { periods }) }
   }
-  const parts = hash.replace(/^#/, '').split('/')
+  const parts = (path.startsWith('#/delivery/') ? path : hash).replace(/^#/, '').split('/')
   // A hash always starts with '/', so parts[0] is ''.
   if (parts[0] !== '' || parts.length < 2) return START_ROUTE
   const [, head = '', id = '', ...rest] = parts
@@ -93,7 +106,8 @@ export function parseHash(hash: string): Route {
     }
     case 'delivery': {
       const runId = segment(id)
-      return runId === null ? START_ROUTE : { screen: 'delivery', runId }
+      const pullRequest = pullRequestAddress(new URLSearchParams(query).get('pr') ?? '')
+      return runId === null ? START_ROUTE : { screen: 'delivery', runId, ...(pullRequest !== null && { pullRequest }) }
     }
     default:
       return START_ROUTE
@@ -109,7 +123,7 @@ export function hashOf(route: Route): string {
     case 'record':
       return `#/run/${encodeURIComponent(route.runId)}`
     case 'delivery':
-      return `#/delivery/${encodeURIComponent(route.runId)}`
+      return `#/delivery/${encodeURIComponent(route.runId)}${route.pullRequest === undefined ? '' : `?pr=${encodeURIComponent(route.pullRequest)}`}`
     case 'compare':
       return '#/compare' + (route.projectId ? '/' + encodeURIComponent(route.projectId) : '') + periodQuery(route.periods)
     case 'sources':
@@ -135,6 +149,8 @@ function currentRoute(): Route {
     ...route,
     ...('returnProjectId' in state && typeof state.returnProjectId === 'string' ? { returnProjectId: state.returnProjectId } : {}),
     ...('returnDeliveryId' in state && typeof state.returnDeliveryId === 'string' ? { returnDeliveryId: state.returnDeliveryId } : {}),
+    ...('pullRequest' in state && typeof state.pullRequest === 'string' ? { pullRequest: state.pullRequest } : {}),
+    ...('fromList' in state && state.fromList === true ? { fromList: true } : {}),
   }
 }
 
@@ -164,7 +180,8 @@ export function useRoute(): readonly [Route, Navigate] {
     if (window.location.hash === next) return
     const returnProjectId = route.screen === 'record' || route.screen === 'delivery' ? route.returnProjectId : undefined
     const returnDeliveryId = route.screen === 'record' ? route.returnDeliveryId : undefined
-    window.history.pushState(returnProjectId === undefined && returnDeliveryId === undefined ? null : { returnProjectId, returnDeliveryId }, '', next)
+    const goal = route.screen === 'record' || route.screen === 'delivery' ? goalPageOf(route) : {}
+    window.history.pushState(returnProjectId === undefined && returnDeliveryId === undefined ? null : { returnProjectId, returnDeliveryId, ...goal }, '', next)
     setRoute(currentRoute())
   }, [])
 
@@ -202,13 +219,16 @@ export function breadcrumbsFor(route: Route, navigate: Navigate, record: RecordN
       return [allProjects, { label: projectName ?? 'Project' }]
     case 'delivery': {
       const { runId, returnProjectId } = route
+      if (route.fromList === true && returnProjectId !== undefined) {
+        return [allProjects, { label: projectName ?? 'Project', onClick: () => { navigate({ screen: 'project', projectId: returnProjectId }) } }, { label: 'Did it ship?' }]
+      }
       const toRun = (): void => { navigate({ screen: 'record', runId, ...(returnProjectId !== undefined && { returnProjectId }) }) }
       return [allProjects, { label: 'Run', onClick: toRun }, { label: 'Did it ship?' }]
     }
     case 'record':
       if (route.returnDeliveryId !== undefined) {
         const { returnDeliveryId: runId, returnProjectId } = route
-        const toDelivery = (): void => { navigate({ screen: 'delivery', runId, ...(returnProjectId !== undefined && { returnProjectId }) }) }
+        const toDelivery = (): void => { navigate({ screen: 'delivery', runId, ...goalPageOf(route), ...(returnProjectId !== undefined && { returnProjectId }) }) }
         return [allProjects, { label: 'Did it ship?', onClick: toDelivery }, { label: record?.runId === route.runId ? record.title : 'Run' }]
       }
       if (record?.runId !== route.runId) return [allProjects, { label: 'Project' }, { label: 'Run' }]

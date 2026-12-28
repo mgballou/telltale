@@ -141,6 +141,7 @@ function scriptedClient(): Scripted {
       getProjectView: unbuilt,
       getProjectTrends: unbuilt,
       getDeliveryView: unbuilt,
+      getDeliveryList: unbuilt,
       getRecordView: unbuilt,
       getRecordSteps: unbuilt,
       getStepDetail: unbuilt,

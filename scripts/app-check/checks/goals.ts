@@ -1,0 +1,141 @@
+/// <reference lib="dom" />
+// `goals`: the Project drawer's "Did it ship?" tab over made-up logs, by mouse and by keys.
+//
+//   node scripts/app-check.mjs goals
+//
+// The profile holds 28 goals: two refused, six with no review, twenty approved or merged and never
+// used. The check opens the tab, finds the refused ones on top, opens each and reads the same answer
+// on its page, and comes back with Escape and with Back to the same tab, groups and scroll.
+
+import { strict as assert } from 'node:assert'
+
+import type { Locator } from 'playwright-core'
+
+import { pickRange } from '../../app-check-m2/index.ts'
+import { defineCheck } from '../check-api.ts'
+import type { CheckContext } from '../check-api.ts'
+import { prepareWith } from './delivery.ts'
+import { openProject } from './project-shell.ts'
+
+const TIMINGS = 5
+
+export default defineCheck({
+  description: 'List a project\'s work by whether it shipped, open a refused goal and come back',
+  prepare: (profile) => { prepareWith(profile, '--list') },
+  async run(ctx: CheckContext) {
+    const { page } = ctx
+    const tab = page.getByRole('tab', { name: 'Did it ship?', exact: true })
+    const list = page.getByRole('region', { name: 'Work by outcome' })
+    const rows = list.locator('tr[data-row-id]:not([data-row-id^="group "])')
+    const group = (id: string): Locator => list.locator(`tr[data-row-id="group ${id}"]`)
+    const answer = page.getByTestId('delivery-answer')
+    const listed = async (): Promise<void> => {
+      await page.locator('[data-testid="goals-tab"][data-state="list"]').waitFor()
+      await rows.first().waitFor()
+    }
+    const scrollTop = (): Promise<number> => list.locator('[data-slot="table-viewport"]').evaluate((el) => el.scrollTop)
+    const text = async (el: Locator): Promise<string> => (await el.textContent() ?? '').replaceAll(/\s+/g, ' ').trim()
+    /** Opens a row and checks that its page gives the same answer, reason and next step. */
+    const openAndCompare = async (row: Locator): Promise<void> => {
+      const shown = await text(row)
+      const why = await row.locator('[title$="."]').first().evaluate((el) => el.closest('tr')?.querySelectorAll('[title]')[1]?.getAttribute('title') ?? '')
+      await row.click()
+      await answer.waitFor()
+      const status = (await text(answer)).replace(/^\S\s*/, '')
+      assert.ok(shown.includes(status), `The row reads "${shown}", its page ${status}`)
+      assert.equal(await text(page.getByTestId('delivery-why')), why, 'The page gives another reason than the row')
+      assert.ok(shown.includes(await text(page.getByTestId('delivery-next'))), 'The page gives another next step than the row')
+      ctx.info(status, why)
+    }
+
+    await ctx.step('the tab lists the refused work first', async () => {
+      await openProject(ctx, 'double-click')
+      await tab.click()
+      await listed()
+      assert.equal(await text(page.getByTestId('goals-counts')), '28 goals: 2 not shipped, 26 unknown, 0 shipped')
+      assert.equal(await rows.count(), 2, 'Only the refused goals should show at first')
+      for (const row of await rows.all()) assert.match(await text(row), /Not shipped · No correction followed the review.*Next: Correct attempt 1/)
+      await ctx.screenshot('goals-refused-first')
+    })
+
+    await ctx.step('time from the click on the tab to the list', async () => {
+      for (let i = 1; i <= TIMINGS; i += 1) {
+        await page.getByRole('tab', { name: 'Trends' }).click()
+        await page.evaluate(() => { performance.clearMarks('runs:goals-page'); performance.clearMarks('check:tab') })
+        await tab.evaluate((el) => { el.addEventListener('mousedown', () => { performance.mark('check:tab') }, { once: true, capture: true }) })
+        await tab.click()
+        const taken = await page.waitForFunction(() => {
+          const [from, to] = ['check:tab', 'runs:goals-page'].map((name) => performance.getEntriesByName(name).at(-1))
+          return from && to ? { ms: to.startTime - from.startTime } : null
+        })
+        ctx.timing(`click to list ${String(i)}`, Math.round((await taken.jsonValue())?.ms ?? NaN))
+      }
+      await listed()
+    })
+
+    await ctx.step('a refused goal opens the page that says why, and Escape comes back', async () => {
+      await openAndCompare(rows.filter({ hasText: 'Add a retry to the upload step' }))
+      assert.match(await text(answer), /Not shipped/)
+      assert.match(await text(page.getByTestId('delivery-why')), /A review asked for changes to attempt 1/)
+      await ctx.screenshot('goals-opened')
+      await page.keyboard.press('Escape')
+      await listed()
+      assert.equal(await tab.getAttribute('aria-selected'), 'true')
+    })
+
+    await ctx.step('one of two pull requests from a single run opens on its own answer', async () => {
+      const row = rows.filter({ hasText: 'Split the upload page' })
+      await openAndCompare(row)
+      assert.match(await page.evaluate(() => decodeURIComponent(location.hash)), /pr=https:\/\/github\.com\/example-org\/example-app\/pull\/182$/)
+      // To the run behind it and back: the page keeps the pull request and the way to the list.
+      await page.getByTestId('delivery-broken').getByRole('button').click()
+      await page.getByTestId('screen-record').waitFor()
+      await page.keyboard.press('Escape')
+      await answer.waitFor()
+      assert.match(await text(answer), /Not shipped/)
+      await page.keyboard.press('Escape')
+      await listed()
+    })
+
+    await ctx.step('a group opens, and Back returns to the same scroll', async () => {
+      await group('unknown-use').click()
+      const viewport = list.locator('[data-slot="table-viewport"]')
+      await viewport.hover()
+      await page.mouse.wheel(0, 700)
+      await page.waitForFunction(() => (document.querySelector('[aria-label="Work by outcome"] [data-slot="table-viewport"]')?.scrollTop ?? 0) >= 400)
+      await page.waitForTimeout(300)
+      const [before, middle] = [await scrollTop(), await viewport.boundingBox()]
+      await ctx.screenshot('goals-unknown-open')
+      assert.ok(middle !== null)
+      const id = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('tr')?.dataset['rowId'] ?? '', { x: middle.x + 80, y: middle.y + middle.height / 2 })
+      await openAndCompare(list.locator(`tr[data-row-id="${id}"]`))
+      await page.goBack()
+      await listed()
+      await page.waitForFunction((top) => Math.abs((document.querySelector('[aria-label="Work by outcome"] [data-slot="table-viewport"]')?.scrollTop ?? 0) - top) <= 1, before)
+      assert.equal(await list.locator('tr[data-selected="true"]').getAttribute('data-row-id'), id, 'Another row is marked')
+      ctx.info('scroll', `${String(before)} before, ${String(await scrollTop())} after`)
+    })
+
+    await ctx.step('the keyboard closes a group and opens a goal', async () => {
+      await list.getByRole('grid').focus()
+      await page.keyboard.press('Home')
+      await page.keyboard.press('Enter')
+      assert.equal(await group('not-shipped').getAttribute('aria-expanded'), 'false')
+      await page.keyboard.press('Enter')
+      assert.equal(await group('not-shipped').getAttribute('aria-expanded'), 'true')
+      await page.keyboard.press('ArrowDown')
+      await page.keyboard.press('Enter')
+      await answer.waitFor()
+      assert.match(await text(answer), /Not shipped/)
+      await page.keyboard.press('Escape')
+      await listed()
+    })
+
+    await ctx.step('a range with no work says so', async () => {
+      await pickRange(ctx, '24h')
+      await page.locator('[data-testid="goals-tab"][data-state="empty"]').waitFor()
+      assert.equal(await text(page.getByTestId('goals-counts')), 'No run in this time range worked on a pull request or a commit.')
+      await ctx.screenshot('goals-empty-range')
+    })
+  },
+})

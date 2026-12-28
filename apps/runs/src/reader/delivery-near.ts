@@ -1,0 +1,84 @@
+// Which runs can bear on a goal. `deliveryViewOf` reads every run it is given, so a list of goals
+// would read the whole index once for each. This keeps, for each pull request and commit, the runs
+// whose marks name it, and hands `deliveryViewOf` only those a goal can reach. It decides nothing:
+// it may hand over a run too many, never one too few, so the answer is the same as over all runs.
+
+import type { DeliveryMark, RunId, ScanIndexEntry } from 'agent-logs'
+
+import type { DeliveryGoal } from './delivery-types'
+import { isWork, marksIn } from './delivery-view'
+
+/** Two spellings of one commit share their first seven digits, the fewest a commit id has. */
+const commitKey = (commit: string): string => commit.slice(0, 7)
+
+export function keysOf(mark: DeliveryMark): readonly string[] {
+  const commits = mark.kind === 'pushed' ? [mark.from, mark.to] : 'commit' in mark ? [mark.commit] : []
+  const pullRequest = 'pullRequest' in mark ? mark.pullRequest : null
+  return [...(pullRequest === null ? [] : [pullRequest]), ...commits.flatMap((commit) => (commit === null ? [] : [commitKey(commit)]))]
+}
+
+interface Touch {
+  readonly place: number                          // the run's place in the index
+  readonly mark: DeliveryMark
+}
+
+export class DeliveryNear {
+  readonly #entries: readonly ScanIndexEntry[]
+  readonly #places = new Map<RunId, number>()
+  readonly #touches = new Map<string, Touch[]>()
+
+  constructor(entries: readonly ScanIndexEntry[]) {
+    this.#entries = entries
+    for (const [place, entry] of entries.entries()) {
+      this.#places.set(entry.runId, place)
+      for (const mark of marksIn(entry)) {
+        for (const key of keysOf(mark)) {
+          const held = this.#touches.get(key)
+          if (held === undefined) this.#touches.set(key, [{ place, mark }])
+          else held.push({ place, mark })
+        }
+      }
+    }
+  }
+
+  entry(id: RunId): ScanIndexEntry | undefined {
+    return this.#entries[this.#places.get(id) ?? -1]
+  }
+
+  /** The runs with a mark that names this pull request or commit, in the index's order. */
+  naming(name: string): readonly ScanIndexEntry[] {
+    return this.#at((this.#touches.get(name.startsWith('https:') ? name : commitKey(name)) ?? []).map((t) => t.place))
+  }
+
+  /** Every run that can bear on this goal, in the index's order. */
+  of({ links, records }: DeliveryGoal): readonly ScanIndexEntry[] {
+    const places = new Set<number>()
+    const keys = new Set<string>()
+    const take = (id: RunId | null): number | undefined => {
+      const place = id === null ? undefined : this.#places.get(id)
+      if (place !== undefined) places.add(place)
+      return place
+    }
+    for (const link of links) {
+      if (link.kind === 'pull-request') keys.add(link.address)
+      else if (link.kind === 'commit') keys.add(commitKey(link.commit))
+      else {
+        const entry = this.#entries[take(link.runId) ?? -1]
+        if (entry !== undefined) for (const mark of marksIn(entry)) for (const key of keysOf(mark)) keys.add(key)
+      }
+    }
+    for (const record of records) take(record.runId)
+    // A set hands over what is added while it is read, so this follows each new key too.
+    for (const key of keys) {
+      for (const { place, mark } of this.#touches.get(key) ?? []) {
+        places.add(place)
+        if (isWork(mark)) for (const next of keysOf(mark)) keys.add(next)
+      }
+    }
+    return this.#at([...places])
+  }
+
+  #at(places: readonly number[]): readonly ScanIndexEntry[] {
+    return [...new Set(places)].sort((a, b) => a - b).flatMap((place) => this.#entries[place] ?? [])
+  }
+}

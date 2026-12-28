@@ -104,13 +104,15 @@ export interface RecordFormProps {
   readonly links: readonly SavedLink[]
   readonly records: readonly SavedAnswer[]
   readonly uncounted: ReadonlySet<SavedAnswer>
+  /** False when the page is about one of several pull requests of its run: a link is kept with a run, and would tie in the others. */
+  readonly canLink: boolean
   readonly onLink: (link: GoalLink) => void
   readonly onRecord: (answer: SavedAnswer) => void
   readonly onRemoveLink: (link: SavedLink) => void
   readonly onRemoveRecord: (answer: SavedAnswer) => void
 }
 
-export function RecordForm({ view, links, records, uncounted, onLink, onRecord, onRemoveLink, onRemoveRecord }: RecordFormProps) {
+export function RecordForm({ view, links, records, uncounted, canLink, onLink, onRecord, onRemoveLink, onRemoveRecord }: RecordFormProps) {
   const [text, setText] = useState('')
   const [invalid, setInvalid] = useState(false)
 
@@ -125,7 +127,7 @@ export function RecordForm({ view, links, records, uncounted, onLink, onRecord, 
   return (
     <div className="space-y-4 px-4 pb-4">
       <EventFields view={view} onRecord={onRecord} />
-      <div>
+      {canLink ? <div>
         <div className="flex max-w-[560px] items-center gap-3">
           <Input
             ariaLabel="Pull request address or commit"
@@ -139,7 +141,7 @@ export function RecordForm({ view, links, records, uncounted, onLink, onRecord, 
           <Button onClick={add}>Link it</Button>
         </div>
         {invalid ? <p id="delivery-link-error" role="alert" className="mt-1 text-data text-bad">Paste a whole pull request address, or 7 to 40 hex digits of a commit.</p> : null}
-      </div>
+      </div> : <p className="text-data text-rx-dim">The run behind this page worked on several pull requests. To link another one, open a run that worked only on this one.</p>}
       {links.length + records.length === 0 ? null : (
         <ul aria-label="What you recorded" className="space-y-1">
           {records.map((r) => (

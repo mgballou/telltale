@@ -1,0 +1,278 @@
+// `getDeliveryList` over made-up logs and generated marks. The one rule that matters: a row and the
+// page it opens give the same answer. No real log, name or figure.
+
+import { duration, instant, runId } from 'agent-logs'
+import type { DeliveryMark, RunId, ScanIndexEntry } from 'agent-logs'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { answerFor, nextText, NOTHING_SAVED } from '../src/delivery/goal-store'
+import type { Saved } from '../src/delivery/goal-store'
+import { resolveGoal } from '../src/delivery/resolve-goal'
+import type { Ask, Opener } from '../src/delivery/resolve-goal'
+import type { ReaderClient } from '../src/reader/api'
+import { checkDeliveryListRequest, deliveryListOf } from '../src/reader/delivery-list'
+import { DeliveryNear } from '../src/reader/delivery-near'
+import type { DeliveryList, DeliveryListRequest, DeliveryRow, DeliveryView, GoalLink } from '../src/reader/delivery-types'
+import { deliveryViewOf } from '../src/reader/delivery-view'
+import { AS_OF, app, closeApps } from './delivery-app'
+import type { MadeLog } from './delivery-fixtures'
+import { CORRECTED, REFUSED, RETRY_PR, UNKNOWN } from './delivery-fixtures'
+import { BILLING, DAY, entry, HOUR, PROJECTS, WEB } from './project-fixtures'
+
+afterEach(closeApps)
+
+const SCOPE = { range: 'all', asOf: AS_OF, timeZone: 'UTC', hiddenSourceLabels: [], filters: [] } as const
+const openerOf = ({ openFrom: { runId, pullRequest } }: DeliveryRow): Opener =>
+  pullRequest === null ? { kind: 'run', runId } : { kind: 'pull-request', address: pullRequest }
+
+/** What the list shows of a page's answer. */
+const shownOf = (view: DeliveryView) => ({
+  asked: view.asked,
+  status: view.status,
+  why: view.why,
+  brokenHandoff: view.brokenHandoff,
+  next: nextText(view),
+  attempts: view.attempts.length,
+  openWait: view.totals.openWait,
+  tokens: view.totals.tokens,
+  costEstimate: view.totals.costEstimate,
+})
+const answerIn = ({ asked, status, why, brokenHandoff, next, attempts, openWait, tokens, costEstimate }: DeliveryRow) =>
+  ({ asked, status, why, brokenHandoff, next, attempts, openWait, tokens, costEstimate })
+
+/* ------------------------------------------------------ over made-up logs -- */
+
+/** The page's own question, over the same wire. */
+const pageAsk = (client: ReaderClient): Ask => (links, answers = []) =>
+  client.getDeliveryView({ goal: { asked: null, links, records: answers.map((a) => a.record) }, asOf: AS_OF })
+
+async function listed(client: ReaderClient, saved: Saved = NOTHING_SAVED): Promise<DeliveryList> {
+  const index = await client.getIndexView({ ...SCOPE, brush: null })
+  if (!index.ok) throw new Error(JSON.stringify(index.error))
+  const project = index.value.projectGalaxies[0]?.project.id
+  if (project === undefined) throw new Error('No project')
+  const reply = await client.getDeliveryList({ ...SCOPE, projectId: project, saved })
+  if (!reply.ok) throw new Error(JSON.stringify(reply.error))
+  return reply.value
+}
+
+async function expectSameAsPages(client: ReaderClient, saved: Saved): Promise<DeliveryList> {
+  const list = await listed(client, saved)
+  for (const row of list.rows) {
+    const page = await resolveGoal(pageAsk(client), openerOf(row), saved)
+    if (!page.ok) throw new Error(JSON.stringify(page.error))
+    expect(answerIn(row)).toStrictEqual(shownOf(page.value.view))
+  }
+  return list
+}
+
+const statuses = (list: DeliveryList) => list.rows.map((row) => row.status)
+const WORKED: Saved = { links: [], records: [answerFor('5d6e7f8', { kind: 'use', runId: CORRECTED.checker, at: null, result: 'worked', commit: '5d6e7f8' })] }
+
+describe('the list over the made-up logs', () => {
+  it('puts the refused work first, and agrees with each page', async () => {
+    const { client } = await app([...REFUSED.logs, ...UNKNOWN.logs])
+    const list = await expectSameAsPages(client, NOTHING_SAVED)
+    expect(statuses(list)).toEqual(['not-shipped', 'unknown'])
+    expect(list.rows[0]).toMatchObject({ openFrom: { runId: REFUSED.writer, pullRequest: null }, attempts: 1, runCount: 2, brokenHandoff: { step: 'correction', state: 'broken' } })
+    // Nobody measured the second one's usage, and it says so.
+    expect(list.rows[1]).toMatchObject({ tokens: { kind: 'unmeasured' }, costEstimate: { kind: 'unmeasured' } })
+    expect(list.hasHandoffs).toBe(true)
+  })
+
+  it('counts a use the person recorded', async () => {
+    const { client } = await app([...REFUSED.logs, ...CORRECTED.logs, ...UNKNOWN.logs])
+    expect(statuses(await expectSameAsPages(client, NOTHING_SAVED))).toEqual(['unknown', 'unknown'])
+    const list = await expectSameAsPages(client, WORKED)
+    expect(statuses(list)).toEqual(['unknown', 'shipped'])
+    expect(list.rows[1]).toMatchObject({ attempts: 2, runCount: 4, brokenHandoff: null })
+  })
+
+  it('counts a link the person made by hand', async () => {
+    const loose: MadeLog = { ...CORRECTED.logs[0], text: CORRECTED.logs[0].text.replaceAll('1a2b3c4..5d6e7f8', 'ad12345..5d6e7f8') }
+    const { client } = await app([...REFUSED.logs, loose])
+    expect(statuses(await expectSameAsPages(client, NOTHING_SAVED))).toEqual(['not-shipped', 'unknown'])
+    const joined = await expectSameAsPages(client, { links: [{ openedFrom: CORRECTED.fixer, link: { kind: 'pull-request', address: RETRY_PR } }], records: [] })
+    expect(joined.rows).toHaveLength(1)
+    expect(joined.rows[0]).toMatchObject({ status: 'unknown', attempts: 2 })
+  })
+
+  it('says when no log shows a pull request or a commit', async () => {
+    const { client } = await app(UNKNOWN.logs.slice(1))
+    expect(await listed(client)).toMatchObject({ rows: [], hasHandoffs: false, runsInScope: 1 })
+  })
+})
+
+/* --------------------------------------------------------- over the marks -- */
+
+const pr = (n: number): string => `https://github.com/example-org/example-app/pull/${String(n)}`
+const T0 = Date.parse('2026-11-01T00:00:00Z')
+const at = (hours: number) => instant(T0 + hours * HOUR)
+type Marks = readonly DeliveryMark[]
+const run = (hours: number, marks: Marks, more: Partial<ScanIndexEntry> = {}): ScanIndexEntry =>
+  entry(T0 + hours * HOUR, { delivery: { marks, cut: false, turnEndedAt: null }, ...more })
+const opened = (n: number, commit: string | null, hours: number): DeliveryMark => ({ kind: 'opened', at: at(hours), pullRequest: pr(n), commit })
+const refused = (n: number, hours: number): DeliveryMark => ({ kind: 'reviewed', at: at(hours), pullRequest: pr(n), answer: 'changes-requested', confirmed: true })
+
+const request = (more: Partial<DeliveryListRequest> = {}): DeliveryListRequest => ({ ...SCOPE, projectId: WEB, saved: NOTHING_SAVED, ...more })
+async function listOf(entries: readonly ScanIndexEntry[], more: Partial<DeliveryListRequest> = {}): Promise<DeliveryList> {
+  const list = await deliveryListOf(request(more), { entries, projects: PROJECTS, near: new DeliveryNear(entries) })
+  if (!list.ok) throw new Error(JSON.stringify(list.error))
+  return list.value
+}
+/** The page's answer, read over every run. */
+const fullAsk = (entries: readonly ScanIndexEntry[]): Ask => (links, answers = []) =>
+  Promise.resolve(deliveryViewOf({ goal: { asked: null, links, records: answers.map((a) => a.record) }, asOf: AS_OF }, { entries }))
+
+describe('which goals are listed', () => {
+  it('lists each pull request of runs that worked on several, and opens it by its address', async () => {
+    const entries = [run(0, [opened(1, 'aaaaaa1', 0), opened(2, 'aaaaaa2', 1)]), run(5, [refused(1, 5), refused(2, 5)])]
+    const { rows } = await listOf(entries)
+    expect(rows.map((r) => [r.status, r.openFrom.pullRequest]).sort()).toEqual([['not-shipped', pr(1)], ['not-shipped', pr(2)]])
+  })
+
+  it('lists a goal with one run in the range whole, and says how many are outside', async () => {
+    const entries = [run(0, [opened(1, 'aaaaaa1', 0)]), run(12 * 24 - 5, [refused(1, 12 * 24 - 5)])]
+    const { rows } = await listOf(entries, { range: '24h' })
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ status: 'not-shipped', attempts: 1, runCount: 2, outOfScope: 1, tokens: { value: 2000 } })
+    expect((await listOf(entries.slice(0, 1), { range: '24h' })).rows).toEqual([])
+  })
+
+  it('follows the source filter and the project', async () => {
+    const entries = [run(0, [opened(1, 'aaaaaa1', 0)], { sourceLabel: 'hidden' }), run(1, [opened(2, 'aaaaaa2', 1)]), run(2, [opened(3, 'aaaaaa3', 2)], { projectId: BILLING })]
+    const { rows } = await listOf(entries, { hiddenSourceLabels: ['hidden'] })
+    expect(rows.map((r) => r.id)).toEqual([`aaaaaa2 ${pr(2)}`])
+  })
+
+  it('leaves out a pull request that a run only looked at', async () => {
+    expect((await listOf([run(0, [{ kind: 'looked', at: at(0), pullRequest: pr(9), commit: null }])]))).toMatchObject({ rows: [], hasHandoffs: false })
+  })
+
+  it('orders each group by the newest handoff', async () => {
+    const { rows } = await listOf([run(0, [opened(1, 'aaaaaa1', 0)]), run(1, [refused(1, 1)]), run(9, [opened(2, 'aaaaaa2', 9)]), run(10, [refused(2, 10)]), run(20, [opened(3, 'aaaaaa3', 20)])])
+    expect(rows.map((r) => [r.status, r.id.split('/').at(-1)])).toEqual([['not-shipped', '2'], ['not-shipped', '1'], ['unknown', '3']])
+  })
+
+  it('drops a record it cannot read and refuses a bad scope', () => {
+    const checked = checkDeliveryListRequest({ ...request(), saved: { links: [{ openedFrom: 7 }], records: 'no' } })
+    expect(checked).toMatchObject({ ok: true, value: { saved: NOTHING_SAVED } })
+    expect(checkDeliveryListRequest({ ...request(), projectId: 4 })).toMatchObject({ ok: false })
+  })
+})
+
+function dice(seed: number): (n: number) => number {
+  let state = Math.imul(seed, 2654435761) >>> 0
+  return (n) => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    return Math.floor((state / 2 ** 32) * n)
+  }
+}
+
+/** Runs with marks drawn from few enough names that they often meet, and records on the same names. */
+function made(seed: number): { readonly entries: readonly ScanIndexEntry[]; readonly saved: Saved } {
+  const roll = dice(seed)
+  const commit = (): string => `abcde${String(10 + roll(8))}${roll(3) === 0 ? 'f00d' : ''}`
+  const address = (): string => pr(1 + roll(5))
+  const entries = Array.from({ length: 3 + roll(7) }, (_, i) => run(i * 3, Array.from({ length: roll(4) }, (_, j): DeliveryMark => {
+    const when = at(i * 3 + j / 4)
+    switch (roll(7)) {
+      case 0: return { kind: 'looked', at: when, pullRequest: roll(2) === 0 ? address() : null, commit: commit() }
+      case 1: return { kind: 'committed', at: when, commit: commit() }
+      case 2: return { kind: 'pushed', at: when, pullRequest: roll(3) === 0 ? address() : null, from: roll(3) === 0 ? null : commit(), to: commit() }
+      case 3: return { kind: 'merged', at: when, pullRequest: address(), confirmed: roll(4) > 0 }
+      case 4:
+      case 5: return { kind: 'reviewed', at: when, pullRequest: address(), answer: (['approved', 'changes-requested', 'commented'] as const)[roll(3)] ?? 'commented', confirmed: roll(5) > 0 }
+      default: return { kind: 'opened', at: when, pullRequest: address(), commit: roll(4) === 0 ? null : commit() }
+    }
+  }), { endedAt: at(i * 3 + 1), wallDuration: duration(HOUR) }))
+  const id = (): RunId => entries[roll(entries.length)]?.runId ?? runId('none')
+  return {
+    entries,
+    saved: {
+      links: Array.from({ length: roll(3) }, () => ({ openedFrom: id(), link: roll(2) === 0 ? { kind: 'pull-request' as const, address: address() } : { kind: 'commit' as const, commit: commit() } })),
+      records: Array.from({ length: roll(3) }, () => {
+        const c = commit()
+        return answerFor(c, roll(2) === 0
+          ? { kind: 'use', runId: id(), at: null, result: roll(3) === 0 ? 'failed' : 'worked', commit: c }
+          : { kind: 'review', runId: id(), at: null, answer: roll(2) === 0 ? 'approved' : 'changes-requested' })
+      }),
+    },
+  }
+}
+
+describe('over generated marks', () => {
+  it('hands each goal every run that can bear on it', () => {
+    for (let seed = 1; seed <= 400; seed += 1) {
+      const { entries, saved } = made(seed)
+      const near = new DeliveryNear(entries)
+      const links: GoalLink[][] = [...entries.map((e): GoalLink[] => [{ kind: 'run', runId: e.runId }]), [{ kind: 'pull-request', address: pr(1) }], saved.links.map((l) => l.link)]
+      for (const l of links) {
+        const goal = { asked: null, links: l, records: saved.records.map((r) => r.record) }
+        expect(deliveryViewOf({ goal, asOf: AS_OF }, { entries: near.of(goal) }), `seed ${String(seed)}`).toStrictEqual(deliveryViewOf({ goal, asOf: AS_OF }, { entries }))
+      }
+    }
+  })
+
+  it('gives each row the answer of the page it opens, and lists every refusal a page shows', async () => {
+    const seen = { rows: 0, notShipped: 0, shipped: 0, byAddress: 0, manual: 0 }
+    for (let seed = 1; seed <= 600; seed += 1) {
+      const { entries, saved } = made(seed)
+      const ask = fullAsk(entries)
+      const { rows } = await listOf(entries, { saved })
+      expect(new Set(rows.map((r) => r.id)).size).toBe(rows.length)
+      for (const row of rows) {
+        const page = await resolveGoal(ask, openerOf(row), saved)
+        if (!page.ok) throw new Error(JSON.stringify(page.error))
+        expect(answerIn(row), `seed ${String(seed)} ${row.id}`).toStrictEqual(shownOf(page.value.view))
+        seen.rows += 1
+        seen.notShipped += Number(row.status === 'not-shipped')
+        seen.shipped += Number(row.status === 'shipped')
+        seen.byAddress += Number(row.openFrom.pullRequest !== null)
+        seen.manual += Number(page.value.links.length + page.value.records.length > 0)
+      }
+      // The other way: no run's own page says Not shipped for a goal the list calls something else.
+      for (const e of entries) {
+        const page = await resolveGoal(ask, { kind: 'run', runId: e.runId }, saved)
+        if (!page.ok || page.value.view.status !== 'not-shipped') continue
+        const { pullRequests, commits } = page.value.view
+        const id = [...pullRequests, ...commits.map((c) => c.slice(0, 7))].sort().join(' ')
+        expect(rows.find((r) => r.id === id)?.status, `seed ${String(seed)} run ${e.runId}: ${id} among ${rows.map((r) => `${r.id} ${r.status}`).join('; ')}`).toBe('not-shipped')
+      }
+    }
+    // The histories did reach what they are for. Few are used and worked, with nothing against it.
+    expect(seen.shipped, JSON.stringify(seen)).toBeGreaterThan(10)
+    expect(Math.min(seen.notShipped, seen.byAddress, seen.manual), JSON.stringify(seen)).toBeGreaterThan(100)
+  })
+})
+
+/* -------------------------------------------------------------- the speed -- */
+
+describe('the reply on 1,000 and 10,000 runs', () => {
+  // A year of one project: three in four runs commit, half of those open a pull request, and some are reviewed.
+  const team = (count: number): readonly ScanIndexEntry[] => Array.from({ length: count }, (_, i) => {
+    const hours = (i / count) * 365 * 24
+    const commit = (n: number): string => n.toString(16).padStart(7, '0')
+    const marks: DeliveryMark[] = i % 4 === 3
+      ? [{ kind: 'reviewed', at: at(hours), pullRequest: pr(i - 1), answer: i % 20 === 3 ? 'changes-requested' : 'approved', confirmed: true }]
+      : [{ kind: 'committed', at: at(hours), commit: commit(i) }, ...(i % 4 === 2 ? [opened(i, commit(i), hours)] : [])]
+    return run(hours, marks)
+  })
+
+  it.each([1_000, 10_000])('counts every goal of %i runs', async (count) => {
+    const entries = team(count)
+    const inputs = { entries, projects: PROJECTS, near: new DeliveryNear(entries) }
+    const asked = request({ asOf: instant(T0 + 366 * DAY) })
+    const list = await deliveryListOf(asked, inputs)
+    expect(list.ok && list.value.rows.length).toBe((count * 3) / 4)
+    if (process.env['DELIVERY_LIST_TIMES'] === undefined) return
+    const times: number[] = []
+    for (let i = 0; i < 20; i += 1) {
+      const start = performance.now()
+      await deliveryListOf(asked, inputs)
+      times.push(performance.now() - start)
+    }
+    times.sort((a, b) => a - b)
+    console.log(`${String(count)} runs: p50 ${(times[9] ?? 0).toFixed(1)} ms, p95 ${(times[18] ?? 0).toFixed(1)} ms`)
+  })
+})

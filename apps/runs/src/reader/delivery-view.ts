@@ -128,9 +128,9 @@ export function checkDeliveryViewRequest(params: unknown): Checked<DeliveryViewR
 
 /* -------------------------------------------------------------- the links -- */
 
-const marksIn = (entry: ScanIndexEntry): readonly DeliveryMark[] => entry.delivery?.marks ?? []
+export const marksIn = (entry: ScanIndexEntry): readonly DeliveryMark[] => entry.delivery?.marks ?? []
 
-const isWork = (m: DeliveryMark): m is Extract<DeliveryMark, { kind: 'opened' | 'committed' | 'pushed' }> =>
+export const isWork = (m: DeliveryMark): m is Extract<DeliveryMark, { kind: 'opened' | 'committed' | 'pushed' }> =>
   m.kind === 'opened' || m.kind === 'committed' || m.kind === 'pushed'
 
 /** The pull requests and commits of one goal. */
@@ -190,7 +190,7 @@ class Links {
 }
 
 /** The pull requests a run worked on; failing any, those it reviewed or merged; failing any, those it looked at. */
-function pullRequestsOf(entry: ScanIndexEntry): readonly string[] {
+export function pullRequestsOf(entry: ScanIndexEntry): readonly string[] {
   const of = (...kinds: readonly DeliveryMark['kind'][]): readonly string[] => [
     ...new Set(marksIn(entry).flatMap((m) => (kinds.includes(m.kind) && m.kind !== 'committed' && m.pullRequest !== null ? [m.pullRequest] : []))),
   ]

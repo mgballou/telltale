@@ -142,6 +142,45 @@ export function proposedFix(push: string, output: string): MadeLog {
   })
 }
 
+/* a project's worth of goals, for the list: many approved and never tried, a few refused */
+
+const PLAIN = [
+  'Sort the invoice table by due date.', 'Show the total in the invoice footer.', 'Cache the exchange rates for an hour.', 'Trim spaces from imported names.',
+  'Add a dark theme to the settings page.', 'Log out idle sessions after a day.', 'Group the report by region.', 'Warn before a file is replaced.',
+  'Load the map tiles as they scroll in.', 'Keep the filter when the page reloads.', 'Print the order number on the label.', 'Round the tax to the cent.',
+  'Send one mail for each batch.', 'Check the address before it is saved.', 'Name the backup after its date.', 'Skip empty rows in the import.',
+  'Show who changed a price.', 'Add a search box to the archive.', 'Retry the webhook once.', 'Fold long comments.',
+  'Show the time zone beside each time.', 'Read the port from the config file.', 'Close the menu on Escape.', 'Mark a paid order as paid.',
+] as const
+const address = (n: number): string => `https://github.com/example-org/example-app/pull/${String(n)}`
+const startOf = (day: number, hour: number): string => `2026-11-${String(day).padStart(2, '0')}T${String(hour).padStart(2, '0')}:00:00Z`
+const make = (n: number, day: number, prompt: string, pulls: readonly number[]): MadeLog => claudeLog({
+  n: String(n), start: startOf(day, 9), prompt,
+  commands: pulls.flatMap((pull) => [
+    [`git commit -am "Work on ${String(pull)}"`, `[work ${`c0de${String(pull)}`.padEnd(7, '0')}] Work on ${String(pull)}\n 1 file changed`],
+    ['gh pr create --fill', address(pull)],
+  ] as const),
+})
+const review = (n: number, day: number, pull: number, answer: '--approve' | '--request-changes'): MadeLog => claudeLog({
+  n: String(n), start: startOf(day, 15), prompt: 'Review the open pull request.', commands: [[`gh pr review ${address(pull)} ${answer} --body "Read it all."`, '']],
+})
+
+/** One run opened both and one reviewed both, so only their addresses tell them apart. The second was refused. */
+export const PAIR_PRS = [address(181), address(182)] as const
+export const LISTED = {
+  logs: [
+    ...PLAIN.flatMap((prompt, i) => [make(720 + i, 1 + (i % 25), prompt, [120 + i]), ...(i % 6 === 5 ? [] : [review(760 + i, 1 + (i % 25), 120 + i, '--approve')])]),
+    make(800, 26, 'Split the upload page and the download page.', [181, 182]),
+    claudeLog({
+      n: '801', start: startOf(26, 15), prompt: 'Review both open pull requests.',
+      commands: [[`gh pr review ${address(181)} --comment --body "Read it all."`, ''], [`gh pr review ${address(182)} --request-changes --body "The link is wrong."`, '']],
+    }),
+  ],
+  /** Four of the plain ones have no review, and the first of the pair has only a comment. */
+  unreviewed: 5,
+  approved: 20,
+}
+
 /* (c) usage and links are missing */
 
 const unmetered = claudeLog({

@@ -30,7 +30,7 @@ import type {
   Wait,
 } from 'agent-logs'
 
-import type { DeliveryView, DeliveryViewRequest } from './delivery-types.js'
+import type { DeliveryList, DeliveryListRequest, DeliveryView, DeliveryViewRequest } from './delivery-types.js'
 
 export interface ReaderCalls {
   getIndexView:     { params: IndexViewRequest;     result: IndexView }
@@ -38,6 +38,7 @@ export interface ReaderCalls {
   getProjectView:   { params: ProjectViewRequest;   result: ProjectView }
   getProjectTrends: { params: ProjectTrendsRequest; result: ProjectTrends }
   getDeliveryView:  { params: DeliveryViewRequest;  result: DeliveryView }
+  getDeliveryList:  { params: DeliveryListRequest;  result: DeliveryList }
   getRecordView:    { params: RecordViewRequest;    result: RecordView }
   getRecordSteps:   { params: RecordStepsRequest;   result: StepPage }
   getStepDetail:    { params: StepDetailRequest;    result: Step }

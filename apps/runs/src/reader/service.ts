@@ -61,6 +61,8 @@ import {
   withSource,
 } from './sources'
 import { checkCompareViewRequest, compareViewOf } from './compare-view'
+import { checkDeliveryListRequest, deliveryListOf } from './delivery-list'
+import { DeliveryNear } from './delivery-near'
 import { checkDeliveryViewRequest, deliveryViewOf } from './delivery-view'
 import { checkIndexViewRequest, indexRowOf, indexViewKey, indexViewOf } from './index-view'
 import { checkProjectTrendsRequest, projectTrendsOf } from './project-trends'
@@ -363,6 +365,7 @@ export class ReaderService {
   #viewsAt = -1
   /** `search`'s folded index, built once per index version. */
   #searchIndex: { readonly version: number; readonly index: SearchIndex } | null = null
+  #near: { readonly version: number; readonly near: DeliveryNear } | null = null
   /** Runs open for the record page, oldest first. */
   readonly #records = new Map<RunId, OpenRecord>()
   /** Opens under way, so two calls for one run read it once. */
@@ -1066,6 +1069,13 @@ export class ReaderService {
         const request = checkDeliveryViewRequest(params)
         if (!request.ok) return request
         return deliveryViewOf(request.value, { entries: this.#index.entries() })
+      }
+      case 'getDeliveryList': {
+        const request = checkDeliveryListRequest(params)
+        if (!request.ok) return request
+        const entries = this.#index.entries()
+        if (this.#near?.version !== this.#version) this.#near = { version: this.#version, near: new DeliveryNear(entries) }
+        return deliveryListOf(request.value, { entries, projects: this.#index.projects(), near: this.#near.near })
       }
       case 'search': {
         const request = checkSearchRequest(params)

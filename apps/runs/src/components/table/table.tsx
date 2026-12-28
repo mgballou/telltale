@@ -61,6 +61,12 @@ export interface TableProps<Row> {
   readonly fixedRows?: boolean;
   /** The height of a row, when it is not `TABLE_ROW_HEIGHT`: 45 holds two lines. */
   readonly rowHeight?: number;
+  /** The height of each row, when they are not all alike. It takes the place of `rowHeight`. */
+  readonly rowHeightOf?: (row: Row) => number;
+  /** What a row shows as one cell over every column, such as a group's heading; null for a plain row. */
+  readonly renderSpan?: (row: Row) => ReactNode;
+  /** Whether a row that opens and closes others is open; undefined for a plain row. */
+  readonly rowExpanded?: (row: Row) => boolean | undefined;
   /** Where a virtual table starts, read once as it mounts: a scroll offset `onScroll` gave. */
   readonly initialScrollTop?: number;
   readonly onScroll?: (scrollTop: number) => void;
@@ -111,6 +117,8 @@ interface RowViewProps<Row extends RowData> {
   readonly index: number
   readonly columns: readonly TableColumn<Row>[]
   readonly tone: Tone
+  readonly span: ReactNode
+  readonly expanded: boolean | undefined
   readonly selected: boolean
   readonly hovered: boolean
   readonly height: number | undefined
@@ -119,7 +127,8 @@ interface RowViewProps<Row extends RowData> {
   readonly onEnter: (rowId: string) => void
 }
 
-function RowView<Row extends RowData>({ row, rowId, domId, index, columns, tone, selected, hovered, height, measure, onClick, onEnter }: RowViewProps<Row>) {
+function RowView<Row extends RowData>({ row, rowId, domId, index, columns, tone, span, expanded, selected, hovered, height, measure, onClick, onEnter }: RowViewProps<Row>) {
+  const accent = selected && 'shadow-[inset_2px_0_0_var(--rx-focus-ring)]'
   return (
     <TableRow
       id={domId}
@@ -131,6 +140,7 @@ function RowView<Row extends RowData>({ row, rowId, domId, index, columns, tone,
       data-hovered={hovered ? 'true' : undefined}
       aria-rowindex={index + 2}
       aria-selected={selected}
+      aria-expanded={expanded}
       style={height === undefined ? undefined : { height }}
       className={cn(
         'cursor-default hover:bg-rx-hover data-[hovered=true]:bg-rx-hover data-[selected=true]:bg-rx-hover',
@@ -143,7 +153,7 @@ function RowView<Row extends RowData>({ row, rowId, domId, index, columns, tone,
         onEnter(rowId)
       }}
     >
-      {columns.map((column, i) => (
+      {span != null ? <TableCell colSpan={columns.length} className={cn(accent)}>{span}</TableCell> : columns.map((column, i) => (
         <TableCell
           key={column.id}
           className={cn(
@@ -151,7 +161,7 @@ function RowView<Row extends RowData>({ row, rowId, domId, index, columns, tone,
             // Selected: a 2px white accent on the left edge. An error row
             // carries a faint red one there instead (a subtle marker), unless selected.
             // While the grid shows its focus ring, the viewport widens both to 4px (below).
-            i === 0 && selected && 'shadow-[inset_2px_0_0_var(--rx-focus-ring)]',
+            i === 0 && accent,
             i === 0 && !selected && tone === 'error' && 'shadow-[inset_2px_0_0_color-mix(in_srgb,var(--rx-bad)_55%,transparent)]',
           )}
         >
@@ -239,11 +249,15 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
   // ---- virtual rows --------------------------------------------------------------------------
   // Stable, because the virtualizer recomputes every row when this function changes.
   const getItemKey = useCallback((i: number) => sortedRows[i]?.id ?? i, [sortedRows])
+  const sizeOf = (i: number): number => {
+    const row = sortedRows[i]?.original
+    return row === undefined ? rowHeight : (props.rowHeightOf?.(row) ?? rowHeight)
+  }
   const virtualizer = useVirtualizer({
     count: sortedRows.length,
     enabled: virtualize,
     getScrollElement: () => scrollRef.current,
-    estimateSize: () => rowHeight,
+    estimateSize: (i) => sizeOf(i),
     getItemKey,
     overscan: OVERSCAN,
     paddingStart: TABLE_HEADER_HEIGHT,
@@ -355,7 +369,9 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
         tone={rowTone?.(row.original) ?? 'default'}
         selected={row.id === active}
         hovered={props.hoveredRowId != null && row.id === props.hoveredRowId}
-        height={props.rowHeight}
+        height={props.rowHeightOf?.(row.original) ?? props.rowHeight}
+        span={props.renderSpan?.(row.original)}
+        expanded={props.rowExpanded?.(row.original)}
         measure={virtualize && props.fixedRows !== true ? virtualizer.measureElement : undefined}
         onClick={onRowClickId}
         onEnter={onRowEnterId}
