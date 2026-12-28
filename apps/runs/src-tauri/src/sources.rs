@@ -23,6 +23,7 @@ use tauri::ipc::{InvokeBody, Request, Response};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_fs::FsExt;
 
+use crate::host::local::computer_name;
 use crate::ProfilePaths;
 
 /// The sources config's file name in the config folder.
@@ -75,7 +76,8 @@ impl std::fmt::Display for FolderRefusal {
 }
 
 /// Refuses a folder that would open too much: one named folder below a drive or share
-/// (`C:\Users`, `\\wsl.localhost\Ubuntu\home`), or a WSL drive mount (`.../mnt/c`).
+/// (`C:\Users`, `\\wsl.localhost\Ubuntu\home`), a WSL drive mount (`.../mnt/c`), or one of
+/// a Mac's other disks (`/Volumes/Backup`).
 fn check_breadth(path: &Path) -> Result<(), FolderRefusal> {
     let names: Vec<String> = path
         .components()
@@ -84,10 +86,24 @@ fn check_breadth(path: &Path) -> Result<(), FolderRefusal> {
             _ => None,
         })
         .collect();
-    match names.as_slice() {
+    let mac = cfg!(target_os = "macos");
+    let names = match names.as_slice() {
+        // The longer path of the Mac volume that holds `/Users`.
+        [system, volumes, data, rest @ ..]
+            if mac && system == "system" && volumes == "volumes" && data == "data" =>
+        {
+            rest
+        }
+        all => all,
+    };
+    match names {
         [] => Err(FolderRefusal::WholeDrive),
         [_] => Err(FolderRefusal::TooBroad),
         [mnt, _] if mnt == "mnt" => Err(FolderRefusal::TooBroad),
+        [volumes, _] if mac && volumes == "volumes" => Err(FolderRefusal::TooBroad),
+        [system, volumes] if mac && system == "system" && volumes == "volumes" => {
+            Err(FolderRefusal::TooBroad)
+        }
         _ => Ok(()),
     }
 }
@@ -248,13 +264,23 @@ pub fn sources_config_write(
     write_sources_config(&paths.config_dir, bytes)
 }
 
+/// A Mac app gets no `HOSTNAME`, so the Mac is asked for its name, off the main thread.
 #[tauri::command]
-pub fn machine_name() -> Option<String> {
-    machine_name_from(|key| std::env::var(key).ok())
+pub async fn machine_name() -> Option<String> {
+    let named = machine_name_from(|key| std::env::var(key).ok());
+    if named.is_some() || !cfg!(target_os = "macos") {
+        return named;
+    }
+    tauri::async_runtime::spawn_blocking(computer_name)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    use super::{add_source_folder_to, FsExt};
     use super::{
         checked_folder_shape, machine_name_from, read_sources_config, write_sources_config,
         FolderRefusal, Runner, SourceFolder, SourceFolders,
@@ -322,6 +348,60 @@ mod tests {
         }
         #[cfg(not(windows))]
         assert!(checked_folder_shape("/home/dev/.claude/projects").is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn refuses_a_macs_other_disks_and_the_long_path_of_its_own() {
+        for whole in [
+            "/Volumes",
+            "/Volumes/Backup",
+            "/volumes/backup",
+            "/System/Volumes",
+            "/System/Volumes/Data/Users",
+            "/System/Volumes/Data/Volumes/Backup",
+        ] {
+            assert_eq!(
+                checked_folder_shape(whole),
+                Err(FolderRefusal::TooBroad),
+                "{whole}"
+            );
+        }
+        assert_eq!(
+            checked_folder_shape("/System/Volumes/Data"),
+            Err(FolderRefusal::WholeDrive)
+        );
+        assert!(checked_folder_shape("/Volumes/Backup/logs").is_ok());
+        assert!(checked_folder_shape("/Users/ada/.claude/projects").is_ok());
+    }
+
+    /// `agy` keeps its transcripts under `.system_generated`, and Tauri hides dot folders
+    /// on a Mac unless `tauri.macos.conf.json` says otherwise.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_source_opens_the_dot_folders_inside_it() {
+        let root = std::env::temp_dir().join(format!("runs-dots-{}", std::process::id()));
+        let logs = root.join("source/brain/one/.system_generated/logs");
+        std::fs::create_dir_all(&logs).expect("folders");
+        let transcript = logs.join("transcript.jsonl");
+        std::fs::write(&transcript, b"{}\n").expect("transcript");
+        std::fs::write(root.join("outside.jsonl"), b"{}\n").expect("outside");
+
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_fs::init())
+            .build(tauri::generate_context!(test = true))
+            .expect("app");
+        let source = root.join("source");
+        add_source_folder_to(
+            app.handle(),
+            &SourceFolders::default(),
+            &source.to_string_lossy(),
+            Runner::Agy,
+        )
+        .expect("the folder opens");
+        assert!(app.fs_scope().is_allowed(&transcript));
+        assert!(!app.fs_scope().is_allowed(root.join("outside.jsonl")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

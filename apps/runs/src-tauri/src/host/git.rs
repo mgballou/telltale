@@ -4,7 +4,7 @@
 //! webview cannot run git, so this does. For a WSL source, one `wsl.exe` call loops over
 //! every `cwd` inside the distro, since each start of `wsl.exe` costs hundreds of
 //! milliseconds and Windows `git` over `\\wsl.localhost` fails on "dubious ownership".
-//! For a source on the Windows disk, `git.exe` runs directly, once per `cwd`.
+//! For a source on the Windows disk or on a Mac, git runs directly, once per `cwd`.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Serialize, Serializer};
 
+use super::local::git_program;
 use super::wsl::{run_in_distro, run_program_with_env, split_wsl_unc, Finished};
 use super::SourceHost;
 
@@ -165,6 +166,15 @@ pub fn windows_slashes(dir: &str) -> String {
     }
 }
 
+/// The folder that is there only while the volume holding `cwd` is: a drive or share on
+/// Windows, `/` on a Mac, or `/Volumes/<name>` for a Mac's other disks.
+fn volume_of(cwd: &Path) -> Option<&Path> {
+    let volumes = Path::new("/Volumes");
+    cwd.ancestors()
+        .find(|dir| cfg!(target_os = "macos") && dir.parent() == Some(volumes))
+        .or_else(|| cwd.ancestors().last())
+}
+
 /// Whether git's refusal means there is no repository: the folder is gone on a
 /// reachable volume, or git says so and no ancestor holds a `.git` it passed over.
 fn no_repository(cwd: &Path, code: Option<i32>, diagnostic: &str) -> bool {
@@ -173,10 +183,7 @@ fn no_repository(cwd: &Path, code: Option<i32>, diagnostic: &str) -> bool {
         Err(e) => {
             // Windows can report a missing path for an unavailable drive or share.
             return matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-                && cwd
-                    .ancestors()
-                    .last()
-                    .is_some_and(|root| root != cwd && fs::metadata(root).is_ok());
+                && volume_of(cwd).is_some_and(|root| root != cwd && fs::metadata(root).is_ok());
         }
     }
     code == Some(128)
@@ -186,8 +193,8 @@ fn no_repository(cwd: &Path, code: Option<i32>, diagnostic: &str) -> bool {
         })
 }
 
-/// Reads one run of `git.exe`. Only git being absent fails the whole batch.
-fn windows_answer(cwd: &str, run: Result<Finished, String>) -> Result<GitAnswer, String> {
+/// Reads one run of git on this computer. Only git being absent fails the whole batch.
+fn direct_answer(cwd: &str, run: Result<Finished, String>) -> Result<GitAnswer, String> {
     let finished = match run {
         Ok(finished) => finished,
         Err(e) if e.starts_with("could not start") => {
@@ -213,17 +220,21 @@ fn windows_answer(cwd: &str, run: Result<Finished, String>) -> Result<GitAnswer,
     })
 }
 
-fn windows_common_dir(cwd: &str) -> Result<GitAnswer, String> {
+fn direct_common_dir(git: &str, cwd: &str) -> Result<GitAnswer, String> {
     if !sendable(cwd) {
         return Ok(GitAnswer::Unsupported);
     }
     let mut args = vec!["-C", cwd];
     args.extend_from_slice(&GIT_ARGS);
     // English, so `no_repository` can read the message.
-    windows_answer(
+    direct_answer(
         cwd,
-        run_program_with_env("git", &args, &[("LC_ALL", "C")], &[], GIT_TIMEOUT),
+        run_program_with_env(git, &args, &[("LC_ALL", "C")], &[], GIT_TIMEOUT),
     )
+}
+
+fn direct_common_dirs(git: &str, cwds: &[String]) -> Result<Vec<GitAnswer>, String> {
+    cwds.iter().map(|cwd| direct_common_dir(git, cwd)).collect()
 }
 
 /// git's common dir for each `cwd`, answered in the source's own system.
@@ -231,10 +242,10 @@ pub fn common_dirs(source: &SourceHost, cwds: &[String]) -> Result<GitCommonDirs
     let started = Instant::now();
     let dirs = match source {
         SourceHost::Wsl { distro, .. } => wsl_common_dirs(distro, cwds)?,
-        SourceHost::Windows => cwds
-            .iter()
-            .map(|cwd| windows_common_dir(cwd))
-            .collect::<Result<Vec<_>, _>>()?,
+        SourceHost::Windows if cfg!(windows) => direct_common_dirs("git", cwds)?,
+        SourceHost::Local if !cfg!(windows) => direct_common_dirs(&git_program()?, cwds)?,
+        // The other system's paths name nothing here.
+        SourceHost::Windows | SourceHost::Local => vec![GitAnswer::Unsupported; cwds.len()],
     };
     Ok(GitCommonDirs {
         dirs,
@@ -259,6 +270,18 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// The host of a folder on the computer the tests run on, and of the other kind.
+    const HERE: SourceHost = if cfg!(windows) {
+        SourceHost::Windows
+    } else {
+        SourceHost::Local
+    };
+    const ELSEWHERE: SourceHost = if cfg!(windows) {
+        SourceHost::Local
+    } else {
+        SourceHost::Windows
+    };
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -353,7 +376,7 @@ mod tests {
             plain.to_string_lossy().into_owned(),
             missing.to_string_lossy().into_owned(),
         ];
-        let answer = common_dirs(&SourceHost::Windows, &cwds).expect("git runs");
+        let answer = common_dirs(&HERE, &cwds).expect("git runs");
         assert_eq!(answer.dirs, vec![GitAnswer::NoRepository; 2]);
         let _ = fs::remove_dir_all(&plain);
     }
@@ -369,7 +392,7 @@ mod tests {
             broken.to_string_lossy().into_owned(),
             skipped.to_string_lossy().into_owned(),
         ];
-        let answer = common_dirs(&SourceHost::Windows, &cwds).expect("git runs");
+        let answer = common_dirs(&HERE, &cwds).expect("git runs");
         assert_eq!(answer.dirs, vec![GitAnswer::NotAsked; 2]);
         let _ = fs::remove_dir_all(&broken);
         let _ = fs::remove_dir_all(&skipped);
@@ -388,16 +411,16 @@ mod tests {
         };
         let not_asked = Ok(GitAnswer::NotAsked);
         let timed_out = Err("git took longer than 30 s".to_owned());
-        assert_eq!(windows_answer(&cwd, timed_out), not_asked);
-        assert_eq!(windows_answer(&cwd, exit(1, "")), not_asked);
+        assert_eq!(direct_answer(&cwd, timed_out), not_asked);
+        assert_eq!(direct_answer(&cwd, exit(1, "")), not_asked);
         let refused = "fatal: detected dubious ownership in repository";
-        assert_eq!(windows_answer(&cwd, exit(128, refused)), not_asked);
+        assert_eq!(direct_answer(&cwd, exit(128, refused)), not_asked);
         let none = "fatal: not a git repository (or any of the parent directories): .git";
         assert_eq!(
-            windows_answer(&cwd, exit(128, none)),
+            direct_answer(&cwd, exit(128, none)),
             Ok(GitAnswer::NoRepository)
         );
-        assert!(windows_answer(&cwd, Err("could not start git: gone".into())).is_err());
+        assert!(direct_answer(&cwd, Err("could not start git: gone".into())).is_err());
         let _ = fs::remove_dir_all(&plain);
     }
 
@@ -425,12 +448,68 @@ mod tests {
             repo.to_string_lossy().into_owned(),
             sub.to_string_lossy().into_owned(),
         ];
-        let answer = common_dirs(&SourceHost::Windows, &cwds).expect("git runs");
+        let answer = common_dirs(&HERE, &cwds).expect("git runs");
         let GitAnswer::Dir(first) = &answer.dirs[0] else {
             panic!("no common dir: {:?}", answer.dirs[0]);
         };
         assert!(first.ends_with(".git"), "{first}");
         assert_eq!(answer.dirs[1], answer.dirs[0]);
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn a_worktree_has_its_repositorys_common_dir() {
+        let parent = temp_dir("worktree");
+        let repo = parent.join("orchard");
+        assert!(git_init(&repo), "git init failed");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                .args(["-c", "core.hooksPath=", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        assert!(git(&["commit", "--quiet", "--allow-empty", "-m", "start"]));
+        let tree = parent.join("orchard-docs");
+        let tree_arg = tree.to_string_lossy().into_owned();
+        assert!(git(&["worktree", "add", "--quiet", "--detach", &tree_arg]));
+        let cwds = vec![repo.to_string_lossy().into_owned(), tree_arg];
+        let answer = common_dirs(&HERE, &cwds).expect("git runs");
+        assert!(matches!(answer.dirs[0], GitAnswer::Dir(_)));
+        assert_eq!(answer.dirs[1], answer.dirs[0]);
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn the_other_systems_folders_cannot_be_asked_about() {
+        let cwds = vec![
+            r"C:\src\orchard".to_owned(),
+            "/Users/ada/orchard".to_owned(),
+        ];
+        let answer = common_dirs(&ELSEWHERE, &cwds).expect("nothing to run");
+        assert_eq!(answer.dirs, vec![GitAnswer::Unsupported; 2]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_on_a_disk_that_is_not_mounted_is_not_answered_none() {
+        let cwds = vec![
+            "/Volumes/runs-no-such-disk/orchard".to_owned(),
+            "/Volumes/runs-no-such-disk".to_owned(),
+            // Another computer's home: this disk is here, so the folder is gone.
+            "/home/ada/orchard".to_owned(),
+        ];
+        let answer = common_dirs(&HERE, &cwds).expect("git runs");
+        assert_eq!(
+            answer.dirs,
+            vec![
+                GitAnswer::NotAsked,
+                GitAnswer::NotAsked,
+                GitAnswer::NoRepository
+            ]
+        );
     }
 }

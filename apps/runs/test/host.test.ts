@@ -137,6 +137,24 @@ describe('RoutedScanHost', () => {
   })
 })
 
+describe('RoutedScanHost on a Mac', () => {
+  const ROOT = '/Users/ada/.claude/projects'
+  const MAC_REPO = absPath('/Users/ada/projects/orchard')
+  const WINDOWS_DIR = absPath('C:\\Users\\ada\\orchard')
+
+  it('asks this computer about its own folders, never WSL, and says a Windows folder cannot be asked about', async () => {
+    const { invoke, calls } = fakeInvoke({ [MAC_REPO]: `${MAC_REPO}/.git` })
+    const host = new RoutedScanHost(() => [ROOT], invoke)
+    expect(await host.gitCommonDirs([MAC_REPO, NOTES, WINDOWS_DIR])).toEqual([`${MAC_REPO}/.git`, null, 'unsupported'])
+    expect(calls).toEqual([{ command: 'git_common_dirs', args: { source: { kind: 'local' }, cwds: [MAC_REPO, NOTES] } }])
+  })
+
+  it('leaves a folder unanswered when git could not run', async () => {
+    const { invoke } = fakeInvoke({}, true)
+    expect(await new RoutedScanHost(() => [ROOT], invoke).gitCommonDirs([MAC_REPO])).toEqual([false])
+  })
+})
+
 describe('decodeGitBatch', () => {
   it('accepts absolute paths and explicit nulls only', () => {
     expect(decodeGitBatch({ dirs: [ORCHARD_GIT, null], elapsedMs: 3 }, 2)).toEqual({
@@ -242,6 +260,7 @@ describe('wslSources and hostOfRoot', () => {
     expect(hostOfRoot(claude, sources)).toEqual(WSL)
     expect(hostOfRoot(absPath('//wsl$/ubuntu/home/ada/.codex/sessions'), sources)).toEqual(WSL)
     expect(hostOfRoot(absPath('C:\\Users\\ada\\.claude\\projects'), sources)).toEqual({ kind: 'windows' })
+    expect(hostOfRoot(absPath('/Users/ada/.claude/projects'), sources)).toEqual({ kind: 'local' })
     expect(hostOfRoot(absPath('\\\\wsl.localhost\\docker-desktop\\root'), sources)).toBeNull()
     expect(hostOfRoot(absPath('\\\\wsl.localhost\\Fedora\\home\\ada'), sources)).toBeNull()
   })

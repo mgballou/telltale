@@ -58,7 +58,7 @@ const isPatterns = (v: unknown): v is readonly string[] =>
 
 function hostOf(v: unknown): SourceHost | null {
   if (!isObject(v)) return null
-  if (v['kind'] === 'windows') return { kind: 'windows' }
+  if (v['kind'] === 'windows' || v['kind'] === 'local') return { kind: v['kind'] }
   const { distro, home } = v
   if (v['kind'] === 'wsl' && typeof distro === 'string' && typeof home === 'string') return { kind: 'wsl', distro, home }
   return null

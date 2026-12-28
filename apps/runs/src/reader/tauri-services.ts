@@ -11,7 +11,8 @@ import type { ListedEntry, ReadRequest, ReaderHostServices, SourceFolder } from 
 import { asFolders, asListing } from './bridge'
 import type { GitAnswer, Invoke, SourceHost, WslSource } from './host'
 import type { DefaultRoot, SourceDefaults } from './sources/config'
-import { AppScanHost, hostOfRoot, wslSources } from './host'
+import { AppScanHost, hostOfRoot, localRoots, wslSources } from './host'
+import { isLocalPath } from './sources/id'
 import { isObject } from './wire'
 
 function bytesOf(v: unknown): Uint8Array {
@@ -47,6 +48,10 @@ export const WSL_IDLE_SECS = 60
  * no host, the first WSL source folder names the distro. With no WSL source folder there is
  * nowhere to ask about a POSIX `cwd`, and a distro that is not running cannot be asked: both
  * answer `false`, never `null`.
+ *
+ * A source folder with a Mac path, and none in WSL, means the app runs on a Mac: git runs
+ * there for every POSIX `cwd`, and a Windows path in its logs is `unsupported`, so it keeps
+ * its own project.
  */
 export class RoutedScanHost {
   #wsl: Promise<readonly WslSource[]> | null = null
@@ -69,8 +74,8 @@ export class RoutedScanHost {
 
   /** The host to ask about POSIX folders; false when no source is in WSL or its distro gave no answer. */
   async #wslHost(): Promise<SourceHost | false> {
-    // With no distros given, only a Windows root still has a host.
-    const roots = this.roots().map((root) => absPath(root)).filter((root) => hostOfRoot(root, [])?.kind !== 'windows')
+    // With no distros given, only a WSL root has no host.
+    const roots = this.roots().map((root) => absPath(root)).filter((root) => hostOfRoot(root, []) === null)
     if (roots.length === 0) return false
     this.#wsl ??= wslSources(this.invoke)
     const distros = await this.#wsl.catch((): readonly WslSource[] => [])
@@ -84,8 +89,12 @@ export class RoutedScanHost {
   }
 
   async gitCommonDirs(cwds: readonly AbsPath[]): Promise<readonly GitAnswer[]> {
-    const wsl = cwds.some(isPosix) ? await this.#wslHost() : false
     const ask = (host: SourceHost, cwd: AbsPath): Promise<GitAnswer> => this.#hostFor(host).gitCommonDir(cwd).catch(() => false as const)
+    const kinds = new Set(this.roots().map((root) => hostOfRoot(absPath(root), [])?.kind ?? 'wsl'))
+    if (kinds.has('local') && !kinds.has('wsl')) {
+      return Promise.all(cwds.map((cwd) => (isLocalPath(cwd) ? ask({ kind: 'local' }, cwd) : Promise.resolve('unsupported' as const))))
+    }
+    const wsl = cwds.some(isPosix) ? await this.#wslHost() : false
     return Promise.all(
       cwds.map((cwd) => {
         if (!isPosix(cwd)) return ask({ kind: 'windows' }, cwd)
@@ -95,7 +104,7 @@ export class RoutedScanHost {
   }
 
   async agySummaries(root: AbsPath): Promise<readonly AgySummaryRow[]> {
-    const host = this.#hostFor({ kind: 'windows' })
+    const host = this.#hostFor({ kind: isLocalPath(root) ? 'local' : 'windows' })
     const rows = await host.agySummaries(root)
     // Rust calls the file missing whenever it cannot see it, so ask again in a way that tells the two apart.
     if (host.lastAgyRead?.database === 'missing' && statOf(await this.invoke('reader_stat', { path: joinPath(root, 'conversation_summaries.db') })) !== null) {
@@ -209,15 +218,17 @@ export function tauriServices(invoke: RawInvoke = tauriInvoke): ReaderHostServic
       readIndex: async (distro) => bytesOf(await invoke('wsl_index_read', { distro })),
     },
     sourceDefaults: async (): Promise<SourceDefaults> => {
-      const [name, distros] = await Promise.all([
+      const [name, distros, local] = await Promise.all([
         invoke('machine_name'),
         wslSources(invoke),
+        localRoots(invoke),
       ])
       if (name !== null && typeof name !== 'string') throw new Error('Invalid machine name reply')
       if (distros.some((distro) => distro.running && distro.home === null)) {
         throw new Error('Discovery could not read the home directory of a running WSL distro')
       }
-      return { machineName: name, roots: defaultRootsOf(distros) }
+      const here = local.filter((r) => r.exists).map((r) => ({ path: r.path, runner: r.runner, host: { kind: 'local' as const } }))
+      return { machineName: name, roots: [...defaultRootsOf(distros), ...here] }
     },
     storageRoot: async () => {
       const root = await invoke('storage_root')
