@@ -1,0 +1,66 @@
+name: Mac app
+
+# Started by hand only. It keeps the unsigned .dmg as a build result and publishes no release.
+# The app inside is built for Apple silicon and Intel, for macOS 13.3 or newer.
+on:
+  workflow_dispatch:
+  # TEMPORARY: a workflow can be started by hand only once it is on the default branch.
+  push:
+    branches: [tt-mac-build]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      # Rust embeds the page and the WSL reader, so both come first.
+      - run: pnpm --filter runs build
+      - run: cargo fmt --check
+        working-directory: apps/runs/src-tauri
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: apps/runs/src-tauri
+      - run: cargo test
+        working-directory: apps/runs/src-tauri
+      # The repo's @tauri-apps/api is a minor version ahead of the tauri crate.
+      - run: pnpm --filter runs exec tauri build --target universal-apple-darwin --ignore-version-mismatches
+      - uses: actions/upload-artifact@v4
+        with:
+          name: telltale-mac
+          path: apps/runs/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
+  # Opens the app from the file a person downloads, on both kinds of Mac, with made-up logs.
+  open:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: telltale-mac
+          path: dmg
+      - run: node scripts/app-check-mac/open.ts --dmg dmg/*.dmg --out shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: telltale-window-${{ matrix.runner }}
+          path: shots

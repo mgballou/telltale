@@ -12,6 +12,7 @@ in this workspace.
 - `apps/runs/wsl-reader` holds the Node reader for logs inside WSL.
 - `scratch/report` is a local development report tool.
 - `scripts/app-check` drives checks against the built Windows app.
+- `scripts/app-check-mac` opens the built Mac app on a GitHub runner.
 
 ## Build and check
 
@@ -49,6 +50,11 @@ Rust tests through `apps/runs/scripts/win.py`.
 Rust embeds the esbuild bundle of `apps/runs/wsl-reader/`. Run
 `pnpm --filter runs build:wsl-reader` before a direct Cargo command. The Windows helper and
 `pnpm --filter runs build` do this for you.
+
+`.github/workflows/mac.yml`, started by hand, builds the Mac app on a GitHub runner, then opens
+it from its `.dmg` and compares its counts with a made-up corpus
+(`scripts/app-check-mac/open.ts`). The Rust tests marked `target_os = "macos"` run only there.
+Mac bundle settings are in `apps/runs/src-tauri/tauri.macos.conf.json`.
 
 `node scripts/app-check.mjs <check>` drives the built app through the WebView2 DevTools port
 and exits 1 naming a failed step. See `scripts/app-check/README.md`. It writes screenshots
