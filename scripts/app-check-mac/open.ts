@@ -73,6 +73,15 @@ function report(want: Expected, got: Reported): void {
   if (summary !== undefined) appendFileSync(summary, `${table}\n`)
 }
 
+/** How far the window went when its top bar was pulled 60 right and 40 down. */
+function pulled(pid: string, before: string): string {
+  const drag = tool('swift', SCREEN, 'drag', pid)
+  if (!drag.ok) return drag.out
+  const at = (line: string): number[] => line.split(' ').slice(1, 3).map(Number)
+  const from = at(before)
+  return at(tool('swift', SCREEN, 'window', pid).out).map((n, i) => String(n - (from[i] ?? 0))).join(', ')
+}
+
 async function check(dmg: string, out: string, scratch: string): Promise<void> {
   const app = join(scratch, 'Applications', 'Telltale.app')
   const mount = join(scratch, 'dmg')
@@ -101,6 +110,7 @@ async function check(dmg: string, out: string, scratch: string): Promise<void> {
   for (let i = 0; i < 20 && pidOf() === ''; i += 1) await sleep(500)
   const pid = pidOf()
   if (pid === '') throw new Error(`the app did not start: ${existsSync(log) ? readFileSync(log, 'utf8').slice(-2000) : 'no output'}`)
+  let dragged = ''
   try {
     const got = await settled(profile, () => pidOf() === pid)
     say(`scanned and saved ${String(Math.round((Date.now() - started) / 1000))} s after the start`)
@@ -111,10 +121,12 @@ async function check(dmg: string, out: string, scratch: string): Promise<void> {
   } finally {
     const window = tool('swift', SCREEN, 'window', pid)
     say(`window: ${window.out}`)
+    dragged = pulled(pid, window.out)
     tool('screencapture', '-x', join(out, 'screen.png'))
     if (window.ok) tool('screencapture', '-x', '-o', `-l${window.out.split(' ')[0] ?? ''}`, join(out, 'window.png'))
     tool('kill', pid)
   }
+  say(`pulling the top bar moved the window by ${dragged}`)
   const picture = join(out, 'window.png')
   if (!existsSync(picture)) throw new Error('macOS gave no picture of the window')
   const words = must('swift', SCREEN, 'text', picture)

@@ -116,6 +116,14 @@ pub fn run() {
                     builder = builder.incognito(true);
                 }
             }
+            // The page's top bar leaves room for a Mac's window buttons and moves the window.
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .traffic_light_position(tauri::LogicalPosition::new(14.0, 22.0))
+                    .hidden_title(true);
+            }
             builder.build()?;
 
             app.manage(paths);
