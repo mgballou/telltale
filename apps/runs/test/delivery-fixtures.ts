@@ -201,6 +201,14 @@ export const SAME_START = {
   others: [otherMaker.runId, otherLater.runId],
 }
 
+/* a pull request, and a run that goes on from its commit and names no pull request */
+
+const [firstMaker, laterMaker] = [
+  commits('831', '2026-11-10T09:00:00Z', 'Sign the export file.', 'abcdeff1', CWD, [['gh pr create --fill', address(191)]]),
+  commits('832', '2026-11-11T09:00:00Z', 'Sign the import file too.', 'abcdeff1', CWD, [['git commit -am "Sign the import"', '[work bbbbbbb2] Sign the import\n 1 file changed']]),
+]
+export const LATER_COMMIT = { logs: [firstMaker, laterMaker], opener: firstMaker.runId, later: laterMaker.runId, commit: 'bbbbbbb2', usedAt: '2026-11-12T09:00:00Z' }
+
 /* (c) usage and links are missing */
 
 const unmetered = claudeLog({

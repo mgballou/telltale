@@ -6,9 +6,9 @@ import type { DeliveryMark, RunId, ScanIndexEntry } from 'agent-logs'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { answerFor, nextText, NOTHING_SAVED } from '../src/delivery/goal-store'
-import type { Saved } from '../src/delivery/goal-store'
+import type { Saved, SavedAnswer } from '../src/delivery/goal-store'
 import { openerNamed, resolveGoal } from '../src/delivery/resolve-goal'
-import type { Ask, Opener } from '../src/delivery/resolve-goal'
+import type { Ask, Opener, Resolved } from '../src/delivery/resolve-goal'
 import type { ReaderClient } from '../src/reader/api'
 import { checkDeliveryListRequest, deliveryListOf } from '../src/reader/delivery-list'
 import { DeliveryNear } from '../src/reader/delivery-near'
@@ -16,7 +16,7 @@ import type { DeliveryList, DeliveryListRequest, DeliveryRow, DeliveryView, Goal
 import { deliveryViewOf } from '../src/reader/delivery-view'
 import { AS_OF, app, closeApps } from './delivery-app'
 import type { MadeLog } from './delivery-fixtures'
-import { CORRECTED, REFUSED, RETRY_PR, SAME_START, UNKNOWN } from './delivery-fixtures'
+import { CORRECTED, LATER_COMMIT, REFUSED, RETRY_PR, SAME_START, UNKNOWN } from './delivery-fixtures'
 import { BILLING, DAY, entry, HOUR, PROJECTS, WEB } from './project-fixtures'
 
 afterEach(closeApps)
@@ -105,6 +105,14 @@ describe('the list over the made-up logs', () => {
     ])
     const refusedIn = await expectSameAsPages(client, NOTHING_SAVED, SAME_START.project.refused)
     expect(refusedIn.rows.map((r) => [r.status, r.openFrom.runId, r.runCount])).toEqual([['not-shipped', SAME_START.refused, 2]])
+  })
+
+  it('lists a failed use of a commit made after the one a pull request holds', async () => {
+    const { client } = await app(LATER_COMMIT.logs)
+    expect(statuses(await expectSameAsPages(client, NOTHING_SAVED))).toEqual(['unknown'])
+    const { commit, usedAt } = LATER_COMMIT
+    const list = await expectSameAsPages(client, { links: [], records: [answerFor(commit, { kind: 'use', runId: null, at: instant(Date.parse(usedAt)), result: 'failed', commit })] })
+    expect(list.rows.map((r) => [r.status, r.openFrom.runId, r.brokenHandoff?.step])).toEqual([['not-shipped', LATER_COMMIT.later, 'use'], ['unknown', LATER_COMMIT.opener, 'review']])
   })
 
   it('says when no log shows a pull request or a commit', async () => {
@@ -230,6 +238,49 @@ describe('which goals are listed', () => {
     expect((await listOf(entries, { saved })).rows.map((r) => [r.status, r.id])).toContainEqual(['not-shipped', `${pr(1)} ${pr(5)}`])
   })
 
+  it('keeps a refusal when a linked run that names no single pull request leads to the same one', async () => {
+    const entries = [run(0, [refused(4, 0)]), run(1, [looked(1, 1), committed('ddddddd', 1.1), looked(3, 1.2)])]
+    const saved: Saved = { links: [{ openedFrom: entries[1]?.runId ?? runId('none'), link: { kind: 'pull-request', address: pr(4) } }], records: [] }
+    for (const order of [entries, [...entries].reverse()]) {
+      const { rows } = await listOf(order, { saved })
+      expect(rows.map((r) => [r.status, r.id, r.openFrom.runId])).toContainEqual(['not-shipped', pr(4), entries[0]?.runId])
+      expect(rows.filter((r) => r.id === pr(4))).toHaveLength(1)
+    }
+  })
+
+  const LATER = [run(0, [opened(1, 'abcdeff1', 0)]), run(1, [committed('abcdeff1', 1), committed('bbbbbbb2', 1.1)])]
+  const failedOn = (commit: string, by: RunId | null = null): Saved =>
+    ({ links: [], records: [answerFor(commit, { kind: 'use', runId: by, at: at(2), result: 'failed', commit })] })
+
+  it('lists a failed use of a later commit that the pull request does not hold', async () => {
+    for (const order of [LATER, [...LATER].reverse()]) {
+      const { rows } = await listOf(order, { saved: failedOn('bbbbbbb2') })
+      expect(rows.map((r) => [r.status, r.id])).toEqual([['not-shipped', `abcdeff1 bbbbbbb2 ${pr(1)}`], ['unknown', `abcdeff1 ${pr(1)}`]])
+    }
+    // With nothing recorded on it, the later commit is a step toward the pull request.
+    expect((await listOf(LATER)).rows.map((r) => r.id)).toEqual([`abcdeff1 ${pr(1)}`])
+  })
+
+  it("lists a failed use by its commit when the run's own page is about another pull request", async () => {
+    const entries = [run(0, [opened(1, 'abcdeff1', 0)]), run(1, [committed('abcdeff1', 1), committed('bbbbbbb2', 1.1), looked(5, 1.2)])]
+    const { rows } = await listOf(entries, { saved: failedOn('bbbbbbb2') })
+    expect(rows.map((r) => [r.status, r.id, r.openFrom.goal])).toContainEqual(['not-shipped', 'bbbbbbb2', 'bbbbbbb2'])
+  })
+
+  it('keeps each of two answers on one commit, though the first came too early to count', async () => {
+    const entries = [run(-1, []), ...LATER]
+    const early: Saved = { links: [], records: [answerFor('bbbbbbb2', { kind: 'review', runId: entries[0]?.runId ?? runId('none'), at: at(-1), answer: 'approved' }), ...failedOn('bbbbbbb2').records] }
+    for (const saved of [early, { links: [], records: early.records.slice(0, 1) }]) {
+      const { rows } = await listOf(entries, { saved })
+      expect(rows.map((r) => r.id)).toContain(`abcdeff1 bbbbbbb2 ${pr(1)}`)
+    }
+  })
+
+  it('shows one refusal once, though the page of a run with a later commit has it too', async () => {
+    const { rows } = await listOf([...LATER, run(2, [refused(1, 2)])])
+    expect(rows.map((r) => [r.status, r.id])).toEqual([['not-shipped', `abcdeff1 ${pr(1)}`]])
+  })
+
   it('puts refused work before older unknown work, and the longest wait first in each', async () => {
     const { rows } = await listOf([run(-9, [opened(4, 'aaaaaa4', -9)]), run(0, [opened(1, 'aaaaaa1', 0)]), run(1, [refused(1, 1)]), run(9, [opened(2, 'aaaaaa2', 9)]), run(10, [refused(2, 10)]), run(20, [opened(3, 'aaaaaa3', 20)])])
     expect(rows.map((r) => [r.status, r.id.split('/').at(-1)])).toEqual([['not-shipped', '1'], ['not-shipped', '2'], ['unknown', '4'], ['unknown', '3']])
@@ -290,6 +341,23 @@ function made(seed: number, commitOf: Commits): { readonly entries: readonly Sca
   }
 }
 
+/** 600 histories, and four later ones whose goals the list once left out. `DELIVERY_LIST_SEEDS=2000` runs that many. */
+const LAST_SEED = Number(process.env['DELIVERY_LIST_SEEDS'] ?? 600)
+const SEEDS = [...new Set([...Array.from({ length: LAST_SEED }, (_, i) => i + 1), 717, 1129, 1810, 1944])]
+
+/** The refusal or failed use that a Not shipped page rests on. */
+function restsOn({ attempts, brokenHandoff }: DeliveryView): unknown {
+  const last = attempts.at(-1)
+  if (brokenHandoff?.step === 'use') return last?.uses.findLast((use) => use.counts.kind === 'yes')
+  return last?.reviews.findLast((review) => review.answer === 'changes-requested')
+}
+
+/** The recorded answers a page counts: none while it lacks a link. */
+const countedIn = ({ view, records, uncounted }: Resolved): readonly SavedAnswer[] =>
+  view.gaps.length > 0 ? [] : records.filter((answer) => !uncounted.has(answer))
+
+const namesOf = ({ pullRequests, commits }: DeliveryView): string => [...pullRequests, ...commits].sort().join(' ')
+
 const isSameName = (a: string, b: string): boolean => a === b || (!a.startsWith('https:') && !b.startsWith('https:') && sameCommit(a, b))
 
 describe.each(COMMITS)('over generated marks, %s', (_, commitOf) => {
@@ -307,7 +375,7 @@ describe.each(COMMITS)('over generated marks, %s', (_, commitOf) => {
 
   it("lists the goal of each run that made commits alone, as the run's own page has it", async () => {
     let seen = 0
-    for (let seed = 1; seed <= 600; seed += 1) {
+    for (const seed of SEEDS) {
       const { entries } = made(seed, commitOf)
       const { rows } = await listOf(entries)
       for (const e of entries) {
@@ -322,31 +390,72 @@ describe.each(COMMITS)('over generated marks, %s', (_, commitOf) => {
     expect(seen).toBeGreaterThan(100)
   })
 
+  it('lists every refusal on the page of a run that is part of it or linked by hand, with half the runs filtered out', async () => {
+    let seen = 0
+    for (const seed of SEEDS) {
+      const { entries: all, saved } = made(seed, commitOf)
+      const entries = all.map((e, i) => (i % 2 === 0 ? e : { ...e, sourceLabel: 'hidden' }))
+      const { rows } = await listOf(entries, { saved, hiddenSourceLabels: ['hidden'] })
+      const pages = await Promise.all(rows.map((row) => resolveGoal(fullAsk(entries), openerOf(row), saved)))
+      const refusals = pages.flatMap((page) => (page.ok && page.value.view.status === 'not-shipped' ? [page.value.view] : []))
+      for (const e of entries.filter((e) => e.sourceLabel !== 'hidden')) {
+        const page = await resolveGoal(fullAsk(entries), { kind: 'run', runId: e.runId }, saved)
+        if (!page.ok || page.value.view.status !== 'not-shipped') continue
+        const { view } = page.value
+        // To only look at a pull request brings nothing: its goal has no run in scope.
+        const hasPart = view.runs.some((r) => r.runId === e.runId && r.roles.some((role) => role !== 'mention'))
+        if (!hasPart && !saved.links.some((link) => link.openedFrom === e.runId)) continue
+        expect(refusals.some((r) => namesOf(r) === namesOf(view) || JSON.stringify(restsOn(r)) === JSON.stringify(restsOn(view))), `seed ${String(seed)} run ${e.runId}: ${namesOf(view)}`).toBe(true)
+        seen += 1
+      }
+    }
+    expect(seen).toBeGreaterThan(100)
+  })
+
   it('gives each row the answer of the page it opens, and lists every refusal a page shows', async () => {
     const seen = { rows: 0, notShipped: 0, shipped: 0, byAddress: 0, manual: 0 }
-    for (let seed = 1; seed <= 600; seed += 1) {
+    for (const seed of SEEDS) {
       const { entries, saved } = made(seed, commitOf)
       const ask = fullAsk(entries)
       const { rows } = await listOf(entries, { saved })
       expect(new Set(rows.map((r) => r.id)).size).toBe(rows.length)
+      const counted = new Set<SavedAnswer>()
+      const shown = new Set<SavedAnswer>()
+      const refusals: { readonly id: string; readonly on: string }[] = []
       for (const row of rows) {
         const page = await resolveGoal(ask, openerOf(row), saved)
         if (!page.ok) throw new Error(JSON.stringify(page.error))
         expect(answerIn(row), `seed ${String(seed)} ${row.id}`).toStrictEqual(shownOf(page.value.view))
+        if (row.status === 'not-shipped') refusals.push({ id: row.id, on: JSON.stringify(restsOn(page.value.view)) })
+        for (const answer of countedIn(page.value)) counted.add(answer)
+        for (const answer of page.value.records) shown.add(answer)
         seen.rows += 1
         seen.notShipped += Number(row.status === 'not-shipped')
         seen.shipped += Number(row.status === 'shipped')
         seen.byAddress += Number(row.openFrom.goal !== null)
         seen.manual += Number(page.value.links.length + page.value.records.length > 0)
       }
-      // The other way: no run's own page says Not shipped for a goal the list calls something else.
-      for (const e of entries) {
-        const page = await resolveGoal(ask, { kind: 'run', runId: e.runId }, saved)
+      // The other way: each page that says Not shipped has a row that says so for the same refusal.
+      // The pages are those of each run and of each pull request that a run did something to.
+      const marks = entries.flatMap((e) => e.delivery?.marks ?? [])
+      const openers = new Map<string, Opener>([
+        ...entries.map((e): [string, Opener] => [e.runId, { kind: 'run', runId: e.runId }]),
+        ...marks.flatMap((m): [string, Opener][] => (m.kind !== 'looked' && m.kind !== 'committed' && m.pullRequest !== null ? [[m.pullRequest, { kind: 'pull-request', address: m.pullRequest }]] : [])),
+      ])
+      for (const [name, opener] of openers) {
+        const page = await resolveGoal(ask, opener, saved)
         if (!page.ok || page.value.view.status !== 'not-shipped') continue
-        const { pullRequests, commits } = page.value.view
-        const names = [...pullRequests, ...commits]
-        const id = names.join(' ')
-        expect(rows.filter((r) => r.id.split(' ').some((name) => names.some((n) => isSameName(n, name)))).map((r) => r.status), `seed ${String(seed)} run ${e.runId}: ${id} among ${rows.map((r) => `${r.id} ${r.status}`).join('; ')}`).toContain('not-shipped')
+        const id = namesOf(page.value.view)
+        const on = JSON.stringify(restsOn(page.value.view))
+        expect(refusals.some((r) => r.id === id || r.on === on), `seed ${String(seed)} page of ${name}: ${id} among ${rows.map((r) => `${r.id} ${r.status}`).join('; ')}`).toBe(true)
+      }
+      // An answer recorded on a commit that a run made has a row, which counts it if its commit's page does.
+      for (const answer of saved.records) {
+        const { commit } = answer
+        if (!marks.some((m) => (m.kind === 'committed' && sameCommit(m.commit, commit)) || (m.kind === 'pushed' && sameCommit(m.to, commit)))) continue
+        expect(shown.has(answer), `seed ${String(seed)} answer on ${commit}`).toBe(true)
+        const page = await resolveGoal(ask, { kind: 'commit', commit }, saved)
+        if (page.ok && countedIn(page.value).includes(answer)) expect(counted.has(answer), `seed ${String(seed)} answer on ${commit}`).toBe(true)
       }
       // An id that could be either of two commits can land in another goal once a link joins them.
       if (commitOf === EITHER) continue
