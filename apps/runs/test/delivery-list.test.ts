@@ -1,7 +1,7 @@
 // `getDeliveryList` over made-up logs and generated marks. The one rule that matters: a row and the
 // page it opens give the same answer. No real log, name or figure.
 
-import { duration, instant, runId } from 'agent-logs'
+import { duration, instant, runId, sameCommit } from 'agent-logs'
 import type { DeliveryMark, RunId, ScanIndexEntry } from 'agent-logs'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -16,7 +16,7 @@ import type { DeliveryList, DeliveryListRequest, DeliveryRow, DeliveryView, Goal
 import { deliveryViewOf } from '../src/reader/delivery-view'
 import { AS_OF, app, closeApps } from './delivery-app'
 import type { MadeLog } from './delivery-fixtures'
-import { CORRECTED, REFUSED, RETRY_PR, UNKNOWN } from './delivery-fixtures'
+import { CORRECTED, REFUSED, RETRY_PR, SAME_START, UNKNOWN } from './delivery-fixtures'
 import { BILLING, DAY, entry, HOUR, PROJECTS, WEB } from './project-fixtures'
 
 afterEach(closeApps)
@@ -45,18 +45,18 @@ const answerIn = ({ asked, status, why, brokenHandoff, next, attempts, openWait,
 const pageAsk = (client: ReaderClient): Ask => (links, answers = []) =>
   client.getDeliveryView({ goal: { asked: null, links, records: answers.map((a) => a.record) }, asOf: AS_OF })
 
-async function listed(client: ReaderClient, saved: Saved = NOTHING_SAVED): Promise<DeliveryList> {
+async function listed(client: ReaderClient, saved: Saved = NOTHING_SAVED, named?: string): Promise<DeliveryList> {
   const index = await client.getIndexView({ ...SCOPE, brush: null })
   if (!index.ok) throw new Error(JSON.stringify(index.error))
-  const project = index.value.projectGalaxies[0]?.project.id
+  const project = index.value.projectGalaxies.find((g) => named === undefined || g.project.name === named)?.project.id
   if (project === undefined) throw new Error('No project')
   const reply = await client.getDeliveryList({ ...SCOPE, projectId: project, saved })
   if (!reply.ok) throw new Error(JSON.stringify(reply.error))
   return reply.value
 }
 
-async function expectSameAsPages(client: ReaderClient, saved: Saved): Promise<DeliveryList> {
-  const list = await listed(client, saved)
+async function expectSameAsPages(client: ReaderClient, saved: Saved, named?: string): Promise<DeliveryList> {
+  const list = await listed(client, saved, named)
   for (const row of list.rows) {
     const page = await resolveGoal(pageAsk(client), openerOf(row), saved)
     if (!page.ok) throw new Error(JSON.stringify(page.error))
@@ -94,6 +94,17 @@ describe('the list over the made-up logs', () => {
     const joined = await expectSameAsPages(client, { links: [{ openedFrom: CORRECTED.fixer, link: { kind: 'pull-request', address: RETRY_PR } }], records: [] })
     expect(joined.rows).toHaveLength(1)
     expect(joined.rows[0]).toMatchObject({ status: 'unknown', attempts: 2 })
+  })
+
+  it('keeps commits apart that share their first seven digits, in one project and across two', async () => {
+    const { client } = await app(SAME_START.logs)
+    const other = await expectSameAsPages(client, NOTHING_SAVED, SAME_START.project.other)
+    expect(other.rows.map((r) => [r.id, r.status, r.openFrom.runId, r.outOfScope])).toEqual([
+      ['abcdeff2', 'unknown', SAME_START.others[0], 0],
+      ['abcdeff3', 'unknown', SAME_START.others[1], 0],
+    ])
+    const refusedIn = await expectSameAsPages(client, NOTHING_SAVED, SAME_START.project.refused)
+    expect(refusedIn.rows.map((r) => [r.status, r.openFrom.runId, r.runCount])).toEqual([['not-shipped', SAME_START.refused, 2]])
   })
 
   it('says when no log shows a pull request or a commit', async () => {
@@ -177,6 +188,39 @@ describe('which goals are listed', () => {
     expect((await listOf(entries)).rows.map((r) => r.id)).toEqual([`aaaaaa1 aaaaaa2 ${pr(1)}`])
   })
 
+  it("lists a project's own commit, not the refused one of another that starts with the same seven digits", async () => {
+    const entries = [run(0, [opened(1, 'abcdeff1', 0)], { projectId: BILLING }), run(1, [refused(1, 1)], { projectId: BILLING }), run(2, [committed('abcdeff2', 2)])]
+    expect((await listOf(entries)).rows.map((r) => [r.id, r.status, r.outOfScope])).toEqual([['abcdeff2', 'unknown', 0]])
+    expect((await listOf(entries, { projectId: BILLING })).rows.map((r) => [r.id, r.status])).toEqual([[`abcdeff1 ${pr(1)}`, 'not-shipped']])
+  })
+
+  it('gives two commits that start with the same seven digits a row each', async () => {
+    const { rows } = await listOf([run(0, [committed('abcdeff1', 0)]), run(1, [committed('abcdeff2', 1)])])
+    expect(rows.map((r) => r.id)).toEqual(['abcdeff1', 'abcdeff2'])
+  })
+
+  it('gives one commit one row, however long each log and record spells it', async () => {
+    const entries = [run(0, [committed('abcdeff', 0)]), run(1, [committed('abcdeff1', 1)]), run(2, [])]
+    const record = answerFor('abcdeff1234', { kind: 'use', runId: entries[2]?.runId ?? runId('none'), at: null, result: 'worked', commit: 'abcdeff1234' })
+    expect((await listOf(entries, { saved: { links: [], records: [record] } })).rows.map((r) => r.status)).toEqual(['shipped'])
+  })
+
+  it('brings no other goal for an answer recorded on a commit that starts with the same seven digits', async () => {
+    const entries = [run(0, [committed('abcdeff1', 0)], { projectId: BILLING }), run(1, [committed('abcdeff2', 1)], { projectId: BILLING }), run(2, [])]
+    const record = answerFor('abcdeff2', { kind: 'use', runId: entries[2]?.runId ?? runId('none'), at: null, result: 'worked', commit: 'abcdeff2' })
+    expect((await listOf(entries, { saved: { links: [], records: [record] } })).rows.map((r) => [r.id, r.status])).toEqual([['abcdeff2', 'shipped']])
+  })
+
+  it('gives work its own row when a short commit id could be either of two', async () => {
+    const entries = [run(0, [opened(1, 'abcdeff', 0)]), run(1, [committed('abcdeff1', 1)]), run(2, [committed('abcdeff2', 2)])]
+    for (const order of [entries, [...entries].reverse()]) expect((await listOf(order)).rows.map((r) => r.id).sort()).toEqual([`abcdeff1 ${pr(1)}`, `abcdeff2 ${pr(1)}`])
+  })
+
+  it('reads a short commit id by the longer one in the same log', async () => {
+    const entries = [run(0, [opened(1, 'abcdeff1', 0)]), run(1, [committed('abcdeff2', 1), committed('abcdeff', 1.1)])]
+    expect((await listOf(entries)).rows.map((r) => r.id).sort()).toEqual([`abcdeff1 ${pr(1)}`, 'abcdeff2'])
+  })
+
   it("lists a linked run's own page when its commit went to another pull request", async () => {
     const entries = [run(0, [refused(1, 0)]), run(1, [committed('bbbbbb1', 1), looked(5, 1.1)]), run(2, [opened(2, 'bbbbbb1', 2)])]
     const openedFrom = entries[1]?.runId ?? runId('none')
@@ -206,10 +250,18 @@ function dice(seed: number): (n: number) => number {
   }
 }
 
+type Commits = (roll: (n: number) => number) => string
+const PLAIN: Commits = (roll) => `abcde${String(10 + roll(8))}${roll(3) === 0 ? 'f00d' : ''}`
+/** Eight commits, each two of which start with the same seven digits. */
+const SHARED_START: Commits = (roll) => `abcde${String(10 + roll(4))}${roll(2) === 0 ? 'f00d' : 'beef'}`
+/** The same, with some ids so short that they could be either. */
+const EITHER: Commits = (roll) => SHARED_START(roll).slice(0, roll(4) === 0 ? 7 : 11)
+const COMMITS = [['commits that differ early', PLAIN], ['commits that share a start', SHARED_START], ['ids that could be either of two', EITHER]] as const
+
 /** Runs with marks drawn from few enough names that they often meet, and records on the same names. */
-function made(seed: number): { readonly entries: readonly ScanIndexEntry[]; readonly saved: Saved } {
+function made(seed: number, commitOf: Commits): { readonly entries: readonly ScanIndexEntry[]; readonly saved: Saved } {
   const roll = dice(seed)
-  const commit = (): string => `abcde${String(10 + roll(8))}${roll(3) === 0 ? 'f00d' : ''}`
+  const commit = (): string => commitOf(roll)
   const address = (): string => pr(1 + roll(5))
   const entries = Array.from({ length: 3 + roll(7) }, (_, i) => run(i * 3, Array.from({ length: roll(4) }, (_, j): DeliveryMark => {
     const when = at(i * 3 + j / 4)
@@ -238,10 +290,12 @@ function made(seed: number): { readonly entries: readonly ScanIndexEntry[]; read
   }
 }
 
-describe('over generated marks', () => {
+const isSameName = (a: string, b: string): boolean => a === b || (!a.startsWith('https:') && !b.startsWith('https:') && sameCommit(a, b))
+
+describe.each(COMMITS)('over generated marks, %s', (_, commitOf) => {
   it('hands each goal every run that can bear on it', () => {
     for (let seed = 1; seed <= 400; seed += 1) {
-      const { entries, saved } = made(seed)
+      const { entries, saved } = made(seed, commitOf)
       const near = new DeliveryNear(entries)
       const links: GoalLink[][] = [...entries.map((e): GoalLink[] => [{ kind: 'run', runId: e.runId }]), [{ kind: 'pull-request', address: pr(1) }], saved.links.map((l) => l.link)]
       for (const l of links) {
@@ -251,10 +305,27 @@ describe('over generated marks', () => {
     }
   })
 
+  it("lists the goal of each run that made commits alone, as the run's own page has it", async () => {
+    let seen = 0
+    for (let seed = 1; seed <= 600; seed += 1) {
+      const { entries } = made(seed, commitOf)
+      const { rows } = await listOf(entries)
+      for (const e of entries) {
+        const page = await resolveGoal(fullAsk(entries), { kind: 'run', runId: e.runId }, NOTHING_SAVED)
+        if (!page.ok) throw new Error(JSON.stringify(page.error))
+        const { pullRequests, commits } = page.value.view
+        if (pullRequests.length > 0 || commits.length === 0) continue
+        expect(rows.map((r) => r.id), `seed ${String(seed)} run ${e.runId}`).toContain([...commits].sort().join(' '))
+        seen += 1
+      }
+    }
+    expect(seen).toBeGreaterThan(100)
+  })
+
   it('gives each row the answer of the page it opens, and lists every refusal a page shows', async () => {
     const seen = { rows: 0, notShipped: 0, shipped: 0, byAddress: 0, manual: 0 }
     for (let seed = 1; seed <= 600; seed += 1) {
-      const { entries, saved } = made(seed)
+      const { entries, saved } = made(seed, commitOf)
       const ask = fullAsk(entries)
       const { rows } = await listOf(entries, { saved })
       expect(new Set(rows.map((r) => r.id)).size).toBe(rows.length)
@@ -273,17 +344,19 @@ describe('over generated marks', () => {
         const page = await resolveGoal(ask, { kind: 'run', runId: e.runId }, saved)
         if (!page.ok || page.value.view.status !== 'not-shipped') continue
         const { pullRequests, commits } = page.value.view
-        const names = [...pullRequests, ...commits.map((c) => c.slice(0, 7))]
+        const names = [...pullRequests, ...commits]
         const id = names.join(' ')
-        expect(rows.filter((r) => r.id.split(' ').some((name) => names.includes(name))).map((r) => r.status), `seed ${String(seed)} run ${e.runId}: ${id} among ${rows.map((r) => `${r.id} ${r.status}`).join('; ')}`).toContain('not-shipped')
+        expect(rows.filter((r) => r.id.split(' ').some((name) => names.some((n) => isSameName(n, name)))).map((r) => r.status), `seed ${String(seed)} run ${e.runId}: ${id} among ${rows.map((r) => `${r.id} ${r.status}`).join('; ')}`).toContain('not-shipped')
       }
+      // An id that could be either of two commits can land in another goal once a link joins them.
+      if (commitOf === EITHER) continue
       // Nothing is left out: each pull request and commit that a run worked on has a row that names it,
       // or, for a commit on the way to a pull request, one of the run's others does.
-      const named = new Set(rows.flatMap((r) => r.id.split(' ')))
+      const named = [...new Set(rows.flatMap((r) => r.id.split(' ')))]
       for (const e of entries) {
         for (const m of e.delivery?.marks ?? []) if (m.kind !== 'looked' && m.kind !== 'committed' && m.pullRequest !== null) expect(named, `seed ${String(seed)}`).toContain(m.pullRequest)
-        const own = (e.delivery?.marks ?? []).flatMap((m) => (m.kind === 'pushed' ? [m.pullRequest, m.to] : m.kind === 'committed' ? [m.commit] : m.kind === 'opened' ? [m.pullRequest, m.commit] : [])).flatMap((k) => (k === null ? [] : [k.startsWith('https:') ? k : k.slice(0, 7)]))
-        if (own.length > 0) expect(own.some((k) => named.has(k)), `seed ${String(seed)} run ${e.runId}`).toBe(true)
+        const own = (e.delivery?.marks ?? []).flatMap((m) => (m.kind === 'pushed' ? [m.pullRequest, m.to] : m.kind === 'committed' ? [m.commit] : m.kind === 'opened' ? [m.pullRequest, m.commit] : [])).filter((k) => k !== null)
+        if (own.length > 0) expect(own.some((k) => named.some((name) => isSameName(k, name))), `seed ${String(seed)} run ${e.runId}`).toBe(true)
       }
     }
     // The histories did reach what they are for. Few are used and worked, with nothing against it.

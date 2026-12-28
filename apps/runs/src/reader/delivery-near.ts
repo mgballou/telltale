@@ -1,22 +1,28 @@
 // Which runs can bear on a goal. `deliveryViewOf` reads every run it is given, so a list of goals
 // would read the whole index once for each. This keeps, for each pull request and commit, the runs
-// whose marks name it, and hands `deliveryViewOf` only those a goal can reach. It decides nothing:
-// it may hand over a run too many, never one too few, so the answer is the same as over all runs.
+// whose marks name it, and hands `deliveryViewOf` only those a goal can reach. It may hand over a
+// run too many, never one too few, so the answer is the same as over all runs.
+//
+// Commits are looked up by their first seven digits, which two commits can share. So a lookup only
+// finds candidates: what `namingCommit` and `pullRequestsWith` return has passed `sameCommit` too.
 
+import { sameCommit } from 'agent-logs'
 import type { DeliveryMark, RunId, ScanIndexEntry } from 'agent-logs'
 
 import type { DeliveryGoal } from './delivery-types'
-import { isWork, marksIn } from './delivery-view'
+import { isWork, marksIn, pullRequestsTiedTo } from './delivery-view'
 
 /** Two spellings of one commit share their first seven digits, the fewest a commit id has. */
 const commitKey = (commit: string): string => commit.slice(0, 7)
 
 const isAddress = (key: string): boolean => key.startsWith('https:')
 
+const commitsIn = (mark: DeliveryMark): readonly string[] =>
+  (mark.kind === 'pushed' ? [mark.from, mark.to] : 'commit' in mark ? [mark.commit] : []).filter((commit) => commit !== null)
+
 export function keysOf(mark: DeliveryMark): readonly string[] {
-  const commits = mark.kind === 'pushed' ? [mark.from, mark.to] : 'commit' in mark ? [mark.commit] : []
   const pullRequest = 'pullRequest' in mark ? mark.pullRequest : null
-  return [...(pullRequest === null ? [] : [pullRequest]), ...commits.flatMap((commit) => (commit === null ? [] : [commitKey(commit)]))]
+  return [...(pullRequest === null ? [] : [pullRequest]), ...commitsIn(mark).map(commitKey)]
 }
 
 interface Touch {
@@ -47,9 +53,14 @@ export class DeliveryNear {
     return this.#entries[this.#places.get(id) ?? -1]
   }
 
-  /** The runs with a mark that names this pull request or commit, in the index's order. */
-  naming(name: string): readonly ScanIndexEntry[] {
-    return this.#at((this.#touches.get(isAddress(name) ? name : commitKey(name)) ?? []).map((t) => t.place))
+  /** The runs with a mark that names this pull request, in the index's order. */
+  naming(address: string): readonly ScanIndexEntry[] {
+    return this.#at((this.#touches.get(address) ?? []).map((t) => t.place))
+  }
+
+  /** The runs with a mark that names this commit, in the index's order. */
+  namingCommit(commit: string): readonly ScanIndexEntry[] {
+    return this.#at((this.#touches.get(commitKey(commit)) ?? []).filter(({ mark }) => commitsIn(mark).some((c) => sameCommit(c, commit))).map((t) => t.place))
   }
 
   /** Every run that can bear on this goal, in the index's order. */
@@ -77,8 +88,9 @@ export class DeliveryNear {
   /** The pull requests that work ties to this commit, straight or through other commits. */
   pullRequestsWith(commit: string): readonly string[] {
     const keys = new Set([commitKey(commit)])
-    this.#follow(keys, new Set())
-    return [...keys].filter(isAddress)
+    const places = new Set<number>()
+    this.#follow(keys, places)
+    return [...keys].some(isAddress) ? pullRequestsTiedTo(commit, this.#at([...places])) : []
   }
 
   /** Adds every key that work ties to `keys`, and the place of each run that names one. */

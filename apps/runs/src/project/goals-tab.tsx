@@ -8,6 +8,7 @@
 // Asked only while the tab is open: over a long history the reply costs more than the rest of the
 // screen. The open groups, the scroll and the opened goal are kept in `place` while a page is open.
 
+import { commitId, sameCommit } from 'agent-logs'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
 
@@ -162,10 +163,12 @@ function linesOf(rows: readonly DeliveryRow[], open: readonly GroupId[]): readon
 }
 
 /** The row of the goal that was opened. A push or a link gives a goal more names, so one shared name is enough. */
-function sameGoalId(rows: readonly DeliveryRow[], id: string | null): string | null {
+export function sameGoalId(rows: readonly Pick<DeliveryRow, 'id'>[], id: string | null): string | null {
   if (id === null || rows.some((row) => row.id === id)) return id
-  const names = new Set(id.split(' '))
-  return rows.find((row) => row.id.split(' ').some((name) => names.has(name)))?.id ?? null
+  const names = id.split(' ')
+  // A later log can spell a commit in full. An address must match whole: pull/1 also starts pull/12.
+  const isSame = (a: string, b: string): boolean => a === b || (commitId(a) !== null && commitId(b) !== null && sameCommit(a, b))
+  return rows.find((row) => row.id.split(' ').some((name) => names.some((n) => isSame(n, name))))?.id ?? null
 }
 
 /** Why the list has no goal, in one sentence. */

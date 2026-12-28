@@ -12,6 +12,7 @@
 // of its runs is in scope, and its answer, attempts and cost still count every one of its runs:
 // half a goal would have a wrong answer.
 
+import { sameCommit } from 'agent-logs'
 import type { RunId, ScanIndexEntry } from 'agent-logs'
 
 import { checkSaved, linkText, nextText } from '../delivery/goal-store'
@@ -37,9 +38,11 @@ const actedOn = (entry: ScanIndexEntry): readonly string[] => [
   ...new Set(marksIn(entry).flatMap((m) => (m.kind !== 'looked' && m.kind !== 'committed' && m.pullRequest !== null ? [m.pullRequest] : []))),
 ]
 
-/** The commits a run handed over, the last one last. A push hands over the one it ends on. */
-const commitsOf = (entry: ScanIndexEntry): readonly string[] =>
-  marksIn(entry).filter(isWork).map((m) => (m.kind === 'pushed' ? m.to : m.commit)).filter((commit) => commit !== null)
+/** The commits a run handed over, the last one last, each as long as the run spells it. A push hands over the one it ends on. */
+function commitsOf(entry: ScanIndexEntry): readonly string[] {
+  const commits = marksIn(entry).filter(isWork).map((m) => (m.kind === 'pushed' ? m.to : m.commit)).filter((commit) => commit !== null)
+  return commits.map((commit) => commits.reduce((long, c) => (c.length > long.length && c.startsWith(long) ? c : long), commit))
+}
 
 const byAddress = (address: string): Opener => ({ kind: 'pull-request', address })
 
@@ -70,7 +73,7 @@ function openersOf(entry: ScanIndexEntry, near: DeliveryNear, saved: Saved, isLi
     if (record.runId !== entry.runId) continue
     const tied = near.pullRequestsWith(commit)
     if (tied.length > 0) openers.push(...tied.map(byAddress))
-    else for (const maker of near.naming(commit)) openers.push(...loggedOpeners(maker, near, isLinked))
+    else for (const maker of near.namingCommit(commit)) openers.push(...loggedOpeners(maker, near, isLinked))
   }
   return openers
 }
@@ -91,10 +94,28 @@ function soleRunOf(address: string, near: DeliveryNear, isLinked: ReadonlySet<st
   return (best ?? runs[0])?.runId ?? null
 }
 
-/** Two openers name one goal when they lead to the same pull requests and commits. */
-const nameOf = (view: DeliveryView, opener: Opener): string => {
-  const keys = [...view.pullRequests, ...view.commits.map((c) => c.slice(0, 7))]
+const nameOf = (view: DeliveryView, opener: Opener, spell = (commit: string): string => commit): string => {
+  const keys = [...view.pullRequests, ...view.commits.map(spell)]
   return keys.length === 0 ? linkText(opener) : keys.sort().join(' ')
+}
+
+/**
+ * Two openers name one goal when they lead to the same pull requests and commits. A commit that a
+ * person recorded can be spelled longer than any log spells it, so the texts alone do not say so.
+ */
+class Listed {
+  readonly #byStart = new Map<string, (readonly string[])[]>()
+
+  /** True when no goal with these pull requests and commits was added before. */
+  add(view: DeliveryView, opener: Opener): boolean {
+    const start = nameOf(view, opener, (commit) => commit.slice(0, 7))
+    const held = this.#byStart.get(start) ?? []
+    const isHeld = (commits: readonly string[]): boolean =>
+      commits.every((commit) => view.commits.some((c) => sameCommit(c, commit))) && view.commits.every((commit) => commits.some((c) => sameCommit(c, commit)))
+    if (held.some(isHeld)) return false
+    this.#byStart.set(start, [...held, view.commits])
+    return true
+  }
 }
 
 function rowOf(id: string, view: DeliveryView, openFrom: DeliveryRow['openFrom'], inScope: ReadonlySet<RunId>): DeliveryRow {
@@ -132,7 +153,8 @@ export async function deliveryListOf(request: DeliveryListRequest, inputs: Proje
   const isLinked = new Set<string>(saved.links.map((link) => link.openedFrom))
   const shown = scope.value.runs.filter((run) => run.visible).map((run) => run.entry)
   const inScope = new Set(shown.map((entry) => entry.runId))
-  const rows = new Map<string, DeliveryRow>()
+  const rows: DeliveryRow[] = []
+  const listed = new Listed()
   const done = new Set<string>()
   for (const entry of shown) {
     for (const opener of openersOf(entry, near, saved, isLinked)) {
@@ -143,10 +165,10 @@ export async function deliveryListOf(request: DeliveryListRequest, inputs: Proje
       const goal = await resolveGoal(ask, from, saved)
       if (!goal.ok) return goal
       const { view } = goal.value
-      for (const address of view.pullRequests) done.add(address)
-      const id = nameOf(view, from)
-      if (rows.has(id) || !view.runs.some((run) => run.roles.some((role) => role !== 'mention'))) continue
-      rows.set(id, rowOf(id, view, { runId: sole ?? entry.runId, goal: sole === null ? linkText(opener) : null }, inScope))
+      // Work whose commit no pull request's goal takes in can still name one, so that one stays to do.
+      if (opener.kind === 'pull-request') for (const address of view.pullRequests) done.add(address)
+      if (!view.runs.some((run) => run.roles.some((role) => role !== 'mention')) || !listed.add(view, from)) continue
+      rows.push(rowOf(nameOf(view, from), view, { runId: sole ?? entry.runId, goal: sole === null ? linkText(opener) : null }, inScope))
     }
   }
   return {
@@ -154,7 +176,7 @@ export async function deliveryListOf(request: DeliveryListRequest, inputs: Proje
     value: {
       window: scope.value.window,
       // Longest wait first: what the list is for is the work everyone has forgotten.
-      rows: [...rows.values()].sort((a, b) => RANK[a.status] - RANK[b.status] || waitOf(b) - waitOf(a) || (a.id < b.id ? -1 : 1)),
+      rows: rows.sort((a, b) => RANK[a.status] - RANK[b.status] || waitOf(b) - waitOf(a) || (a.id < b.id ? -1 : 1)),
       runsInScope: shown.length,
       hasHandoffs: inputs.entries.some((e) => e.projectId === request.projectId && marksIn(e).some((m) => m.kind !== 'looked')),
     },

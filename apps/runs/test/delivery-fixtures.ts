@@ -27,18 +27,20 @@ interface MadeRun {
   readonly commands: readonly (readonly [command: string, output: string])[]
   /** False writes a log that holds no token usage. */
   readonly usage?: boolean
+  /** The folder it worked in, when that is another project's. */
+  readonly cwd?: string
 }
 
 const linesOf = (records: readonly object[]): string => `${records.map((r) => JSON.stringify(r)).join('\n')}\n`
 
-function claudeLog({ n, start, prompt, commands, usage = true }: MadeRun): MadeLog {
+function claudeLog({ n, start, prompt, commands, usage = true, cwd = CWD }: MadeRun): MadeLog {
   const session = `00000000-0000-4000-8000-000000000${n}`
   const t0 = Date.parse(start)
   let line = 0
   const record = (seconds: number, type: 'user' | 'assistant', message: object): object => {
     line += 1
     return {
-      parentUuid: null, isSidechain: false, userType: 'external', cwd: CWD, sessionId: session, version: '2.9.0', gitBranch: 'work', entrypoint: 'cli',
+      parentUuid: null, isSidechain: false, userType: 'external', cwd, sessionId: session, version: '2.9.0', gitBranch: 'work', entrypoint: 'cli',
       uuid: `00000000-0000-4000-9${n}-${String(line).padStart(12, '0')}`, timestamp: new Date(t0 + seconds * 1000).toISOString(), type,
       ...(type === 'assistant' ? { requestId: `req_${n}_${String(line)}` } : {}),
       message,
@@ -56,7 +58,7 @@ function claudeLog({ n, start, prompt, commands, usage = true }: MadeRun): MadeL
     records.push(record(60 * i + 20, 'user', { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: output, is_error: false }] }))
   }
   records.push(says(60 * commands.length, { type: 'text', text: 'Done.' }, 'end_turn'))
-  return { runner: 'claude', path: `-home-dev-projects-example-app/${session}.jsonl`, text: linesOf(records), runId: runId(`claude_code:${session}`) }
+  return { runner: 'claude', path: `${cwd.replaceAll('/', '-')}/${session}.jsonl`, text: linesOf(records), runId: runId(`claude_code:${session}`) }
 }
 
 function codexLog({ n, start, prompt, commands }: MadeRun): MadeLog {
@@ -179,6 +181,24 @@ export const LISTED = {
   /** Four of the plain ones have no review, and the first of the pair has only a comment. */
   unreviewed: 5,
   approved: 20,
+}
+
+/* two projects whose commits share their first seven digits, and a refusal of the first one's */
+
+const OTHER_CWD = '/home/dev/tools/parts-app'
+const commits = (n: string, start: string, prompt: string, id: string, cwd: string, more: MadeRun['commands'] = []): MadeLog =>
+  claudeLog({ n, start, prompt, cwd, commands: [[`git commit -am "${prompt}"`, `[work ${id}] ${prompt}\n 1 file changed`], ...more] })
+const [refusedMaker, refusedReview, otherMaker, otherLater] = [
+  commits('821', '2026-11-10T09:00:00Z', 'Sign the export file.', 'abcdeff1', CWD, [['gh pr create --fill', address(191)]]),
+  review(822, 10, 191, '--request-changes'),
+  commits('823', '2026-11-11T09:00:00Z', 'Sort the parts list.', 'abcdeff2', OTHER_CWD),
+  commits('824', '2026-11-11T12:00:00Z', 'Fold the parts list.', 'abcdeff3', OTHER_CWD),
+]
+export const SAME_START = {
+  logs: [refusedMaker, refusedReview, otherMaker, otherLater],
+  project: { refused: 'projects', other: 'tools' },
+  refused: refusedMaker.runId,
+  others: [otherMaker.runId, otherLater.runId],
 }
 
 /* (c) usage and links are missing */

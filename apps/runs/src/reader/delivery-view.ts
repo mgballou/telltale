@@ -229,6 +229,17 @@ function linksOf(goal: DeliveryViewRequest['goal'], entries: ReadonlyMap<RunId, 
   return links
 }
 
+/**
+ * The pull requests that the logs alone tie to this commit, by the rules of a goal's own page. A
+ * short id can stand for two commits, and a goal takes in only one of them. So the tie must hold
+ * from both ends: the commit's goal has the pull request, and the pull request's goal the commit.
+ */
+export function pullRequestsTiedTo(commit: string, entries: readonly ScanIndexEntry[]): readonly string[] {
+  const byId = new Map(entries.map((e) => [e.runId, e]))
+  const goalOf = (link: GoalLink): Links => linksOf({ asked: null, links: [link], records: [] }, byId, [])
+  return [...goalOf({ kind: 'commit', commit }).pullRequests].filter((address) => goalOf({ kind: 'pull-request', address }).has(commit))
+}
+
 /* ------------------------------------------------------------- the events -- */
 
 type GoalEvent =

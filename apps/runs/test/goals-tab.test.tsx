@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { App } from '../src/App'
 import { STORE_KEY } from '../src/delivery/goal-store'
-import { emptyText, shortNext } from '../src/project/goals-tab'
+import { emptyText, sameGoalId, shortNext } from '../src/project/goals-tab'
 import type { ReaderClient } from '../src/reader/api'
 import type { DeliveryRow } from '../src/reader/delivery-types'
 import { hashOf, parseHash } from '../src/routes'
@@ -155,6 +155,11 @@ it('keeps the group being read open, and the goal marked, when a refresh changes
   escape()
   await listed()
   expect(list().querySelector<HTMLElement>('tr[data-selected="true"]')?.dataset['rowId']).toBe(`0000000 ${id}`)
+})
+
+it('finds the opened goal again when a log spells its commit longer, and no other with a like address', () => {
+  expect(sameGoalId([{ id: 'abcdeff2' }, { id: 'abcdeff1234' }], 'abcdeff1')).toBe('abcdeff1234')
+  expect(sameGoalId([{ id: 'https://github.com/example-org/example-app/pull/12' }], 'https://github.com/example-org/example-app/pull/1')).toBeNull()
 })
 
 it('shows the step and not the reason before it, and says when a filter hides the work', () => {
