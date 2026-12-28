@@ -12,7 +12,27 @@ permissions:
   contents: read
 
 jobs:
-  # Built on Intel, where GitHub has machines free when Apple silicon ones run short.
+  # Both run on Intel, where GitHub has machines free when Apple silicon ones run short.
+  rust:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Rust embeds the page and the WSL reader, so both come first.
+      - run: pnpm --filter runs build
+      - run: cargo fmt --check
+        working-directory: apps/runs/src-tauri
+      - run: cargo clippy --all-targets -- -D warnings
+        working-directory: apps/runs/src-tauri
+      - run: cargo test
+        working-directory: apps/runs/src-tauri
+
   build:
     runs-on: macos-15-intel
     timeout-minutes: 45
@@ -25,14 +45,6 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      # Rust embeds the page and the WSL reader, so both come first.
-      - run: pnpm --filter runs build
-      - run: cargo fmt --check
-        working-directory: apps/runs/src-tauri
-      - run: cargo clippy --all-targets -- -D warnings
-        working-directory: apps/runs/src-tauri
-      - run: cargo test
-        working-directory: apps/runs/src-tauri
       # The repo's @tauri-apps/api is a minor version ahead of the tauri crate.
       - run: pnpm --filter runs exec tauri build --target universal-apple-darwin --ignore-version-mismatches
       - uses: actions/upload-artifact@v4
