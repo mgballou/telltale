@@ -4,36 +4,87 @@
 
 <h1>Telltale</h1>
 
-<p><strong>See what your coding agents did, and what each run cost.</strong></p>
+<p><strong>See what your coding agents did, and about what each run cost.</strong></p>
 
-<p>Telltale is a desktop app for exploring coding-agent runs. It reads the logs that Claude Code,<br />
-Codex and Antigravity write on your own machine. This repository holds the app source for<br />contributors to build and improve it.</p>
+<p>Telltale is a desktop app that reads the logs Claude Code, Codex and Antigravity<br />
+already write on your own machine. It needs no account and no server.</p>
+
+<p><a href="#install-on-windows">Install on Windows</a> · <a href="#on-a-mac">On a Mac</a> · <a href="#what-it-reads">What it reads</a> · <a href="#build-and-check">Build it</a></p>
 
 </div>
 
 <br />
 
-<img src="docs/assets/index.png" alt="The Index. Six projects, each a galaxy of dots, one dot per run. A rail on the left totals est. $ and tokens and counts runs by model and source; a strip along the bottom shows runs per day; a tooltip shows one run." />
+<img src="docs/assets/index.png" alt="The Index: six made-up projects drawn as circles of colored dots, one dot for each of 1,070 runs, with an estimated total of $3,198.79, a list of models and a chart of runs per day" />
 
-The Index. Each project is a galaxy, each dot one run. Color is the model, size is tokens.
-The screenshots use sample data.
+The Index draws each project as a circle and each run as a dot: color is the model, size is
+tokens. It opens on the last 30 days; choose **All** to see every run. Every screenshot here uses
+made-up logs.
 
-<img src="docs/assets/record.png" alt="The Record page for one run: its title, estimated cost and tokens; the river, a timeline with one dot per step colored by tool, two waits on the user marked in red and a 17m 57s idle gap folded out; and a strip of counts for steps, reads, commands, edits, web calls, sub-agents, turns and waits. The step table's panels are still empty." />
+## What you can do today
 
-The Record page shows estimated cost, tokens and the run's steps. The river marks waits and
-folds long idle gaps. The step table is still in progress.
+- **Find a run.** Hover a dot to see its title, estimated cost and tokens. Press `Ctrl+K` (the
+  app's label says `⌘K`) to search runs, files and tools in the days you chose. Drag across the
+  strip at the bottom to choose other days.
+- **Open a project.** Double-click its circle. See its totals, a table of its runs you can sort,
+  and charts by day or week.
+- **Read a run step by step.** Click a run in a project. The timeline marks each step, each
+  sub-agent and each wait on you, and folds long idle gaps. The table lists every step with
+  `Est. $` and tokens. Pick one to see its command and output, its edit or the file it read.
+- **Ask "Did it ship?"** on a run's page. Telltale follows the change through its commits, pull
+  request, reviews and merge, and says where it stopped.
+- **Compare two periods.** In a project, choose **Compare periods** to see runs, tokens, active
+  time, `Est. $`, waits on you, and the mix of models and tools. You can switch to all projects
+  there.
 
----
+<img src="docs/assets/record.png" alt="A run called Plan invoice PDFs, at an estimated $3.72: a timeline of 164 steps with two sub-agents and two waits, a table of steps with cost and tokens, and step 11, a git command, open with its output" />
 
-## The product
+A run with one step open.
 
-Telltale helps people review coding-agent runs across projects. The desktop app reads the
-logs that Claude Code, Codex and Antigravity keep on your own machine, including logs inside
-WSL. This repository contains the desktop app source for contributors.
+<img src="docs/assets/delivery.png" alt="The Did it ship? page reads Not shipped: attempt 1 was handed over, a review asked for changes, and no correction followed" />
 
-This source repository is for contributors. You can build the app here, run its checks and
-help shape the product. It is not an end-user install guide; see [SETUP.md](SETUP.md) to set
-up a contributor workspace.
+"Did it ship?" on a change that a review refused and nobody fixed. Telltale reads the `git` and
+`gh` commands your agents ran, so it misses a merge you made in the browser. A merged change
+shows **Unknown** until you record that someone used it and it worked.
+
+## What it reads
+
+| Agent | Folder in your home folder |
+| --- | --- |
+| Claude Code | `.claude/projects` |
+| Codex | `.codex/sessions` |
+| Antigravity | `.gemini/antigravity-cli` |
+
+On Windows, Telltale looks for these folders once, at first launch, and only inside WSL distros
+that are running. Add any others on **Sources** with **Add folder**.
+
+- **It works on local logs.** It reads the folders listed on Sources and never changes a log. It
+  asks your own Git which repository a run belongs to. It does not ask GitHub: "Did it ship?"
+  knows only what the logs show and what you record.
+- **Dollar figures are estimates**, from list prices built into the app. They are not your bill.
+  When a log holds no usage, or the app has no price for a model, the cost shows as `—`, not `$0`.
+- **Agents delete old logs.** To hold on to them, turn on **Keep a copy in app storage** on
+  Sources. It is off until you do.
+
+## Install on Windows
+
+1. Get `Telltale_0.1.0_x64-setup.exe` from
+   [Releases](https://github.com/mgballou/telltale/releases). If no release is there yet,
+   [build the file](apps/runs/README.md#build-the-installer).
+2. Open it. The file is not signed, so Windows may say "Windows protected your PC". Choose
+   **More info**, then **Run anyway**.
+3. Follow the steps. If your agents run in WSL, start WSL, then open **Telltale** from the Start
+   menu; it finds their logs.
+4. If your agents run on Windows itself, open **Sources**, choose **Add folder**, and pick each
+   folder you have, such as `C:\Users\<you>\.claude\projects`.
+
+It installs for you alone and asks for no admin rights. You need no Node.js, Rust or copy of this
+repository. If the PC lacks WebView2, the setup file downloads it from Microsoft.
+
+## On a Mac
+
+GitHub builds an unsigned Mac app for Apple silicon and Intel;
+[step 6 of SETUP.md](SETUP.md#6-get-the-mac-app-and-open-it) says how to get it and open it.
 
 ## Build and check
 
@@ -64,6 +115,7 @@ workspace and its code rules.
 | `apps/runs/wsl-reader` | Reader for logs inside WSL |
 | `scratch/report` | Local report tool for development |
 | `scripts/app-check` | Driver for checks against the built Windows app |
+| `scripts/app-check-mac` | Opens the built Mac app on a GitHub runner |
 
 ## License
 

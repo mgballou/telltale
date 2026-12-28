@@ -58,8 +58,8 @@ To open the last build again without rebuilding, add `--no-build`:
 pnpm --filter runs run:win --detach --no-build
 ```
 
-The app window should be titled **Telltale**. This workspace builds the desktop app and
-its local reader. Server behavior is not documented here.
+The app window should be titled **Telltale**. The app reads local logs and connects to no
+server.
 
 ## 5. Run Rust checks when changing the host app
 

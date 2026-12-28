@@ -1,8 +1,8 @@
 # Telltale contributor guide
 
 Telltale is a desktop app for reviewing coding-agent runs. This pnpm workspace builds the
-app and its log readers. The user app is a binary that connects to a server. Server behavior is not defined
-in this workspace.
+app and its log readers. The app reads logs on the local machine; nothing in it connects
+to a server.
 
 ## Workspace map
 
