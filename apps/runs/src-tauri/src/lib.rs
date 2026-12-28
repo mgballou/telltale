@@ -109,6 +109,20 @@ pub fn run() {
             let mut builder = WebviewWindowBuilder::from_config(app.handle(), &window_config)?;
             if let Some(webview_dir) = &paths.webview_data_dir {
                 builder = builder.data_directory(webview_dir.clone());
+                // A Mac's webview takes no data folder. Keep a scratch profile out of the
+                // person's own web storage by saving none.
+                #[cfg(target_os = "macos")]
+                {
+                    builder = builder.incognito(true);
+                }
+            }
+            // The page's top bar leaves room for a Mac's window buttons and moves the window.
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder
+                    .title_bar_style(tauri::TitleBarStyle::Overlay)
+                    .traffic_light_position(tauri::LogicalPosition::new(14.0, 22.0))
+                    .hidden_title(true);
             }
             builder.build()?;
 
@@ -126,6 +140,7 @@ pub fn run() {
             host::git_common_dirs,
             host::agy_summaries,
             host::wsl_sources,
+            host::local_roots,
             reader::reader_stat,
             reader::reader_list,
             reader::reader_read,

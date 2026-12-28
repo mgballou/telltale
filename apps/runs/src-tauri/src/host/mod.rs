@@ -1,6 +1,7 @@
-//! The host side of the app's `ScanHost`: three read-only commands the webview
+//! The host side of the app's `ScanHost`: four read-only commands the webview
 //! cannot do itself. `git_common_dirs` folds worktrees, `agy_summaries` reads `agy`'s
-//! database, and `wsl_sources` finds the WSL distros and their default roots.
+//! database, `wsl_sources` finds the WSL distros and their default roots, and
+//! `local_roots` finds the default roots in a Mac's home folder.
 //!
 //! Each command reads only. `agy_summaries` writes a temp copy of the database and
 //! deletes it; nothing else writes. Each runs off the main thread, so a slow `wsl.exe`
@@ -8,11 +9,13 @@
 
 pub mod agy;
 pub mod git;
+pub mod local;
 pub mod wsl;
 
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
 
 /// Where a source's logs live, and so where its paths make sense. A WSL source's logs
 /// record Linux paths, so git runs inside its distro. This is the host mapping a source's
@@ -22,6 +25,8 @@ use serde::{Deserialize, Serialize};
 pub enum SourceHost {
     /// The logs sit on the Windows disk and record Windows paths.
     Windows,
+    /// The logs sit on this computer, whose own paths start with `/`: a Mac.
+    Local,
     /// The logs sit in a WSL distro and record its POSIX paths.
     Wsl { distro: String, home: String },
 }
@@ -65,6 +70,20 @@ pub async fn wsl_sources() -> Result<Vec<wsl::WslSource>, String> {
     off_main(wsl::find_wsl_sources).await
 }
 
+/// The three default roots in this computer's home folder. None on Windows, where the
+/// logs' default roots are in WSL.
+#[tauri::command]
+pub async fn local_roots(app: AppHandle) -> Result<Vec<wsl::DefaultRoot>, String> {
+    if cfg!(windows) {
+        return Ok(Vec::new());
+    }
+    let home = app
+        .path()
+        .home_dir()
+        .map_err(|e| format!("could not find the home folder: {e}"))?;
+    off_main(move || Ok(local::default_roots(&home, Path::is_dir))).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::SourceHost;
@@ -83,6 +102,8 @@ mod tests {
         );
         let windows: SourceHost = serde_json::from_str(r#"{"kind":"windows"}"#).expect("windows");
         assert_eq!(windows, SourceHost::Windows);
+        let local: SourceHost = serde_json::from_str(r#"{"kind":"local"}"#).expect("local");
+        assert_eq!(local, SourceHost::Local);
         assert_eq!(
             serde_json::to_string(&wsl).expect("json"),
             r#"{"kind":"wsl","distro":"Ubuntu","home":"/home/ada"}"#

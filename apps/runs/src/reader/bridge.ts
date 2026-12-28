@@ -540,7 +540,7 @@ export function asListing(v: unknown): readonly ListedEntry[] {
 
 function asHost(v: unknown): SourceHost | null {
   if (!isObject(v)) return null
-  if (v['kind'] === 'windows') return { kind: 'windows' }
+  if (v['kind'] === 'windows' || v['kind'] === 'local') return { kind: v['kind'] }
   const { distro, home } = v
   return v['kind'] === 'wsl' && isString(distro) && isString(home) ? { kind: 'wsl', distro, home } : null
 }

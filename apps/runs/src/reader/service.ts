@@ -7,8 +7,8 @@
 // scan that changed it, including one that was cancelled, since "the index keeps
 // whatever it finished" (`cancelScan`).
 //
-// The sources: the saved config (`sources/config.ts`), the three WSL defaults
-// on a fresh profile, and `getSourcesView`, `addSource`, `relabelSource` and
+// The sources: the saved config (`sources/config.ts`), the three default roots (in WSL, or in
+// a Mac's home folder) on a fresh profile, and `getSourcesView`, `addSource`, `relabelSource` and
 // `removeSource`. The index holds the runs of saved sources only: a launch drops the rest.
 //
 // The WSL reader: a source whose logs sit inside WSL is read
@@ -45,6 +45,7 @@ import {
   checkRemoveSource,
   conflictOf,
   defaultLabelOf,
+  isLocalPath,
   EMPTY_CONFIG,
   DEFAULT_STORAGE_POLICY,
   encodeSourcesConfig,
@@ -635,10 +636,10 @@ export class ReaderService {
     }, ADD_SETTLE_MS)
   }
 
-  /** The host of a folder: its WSL distro, with the home the defaults found there, or Windows. */
+  /** The host of a folder: its WSL distro, with the home the defaults found there, this computer (a Mac), or Windows. */
   #hostOf(path: string): SourceHost | null {
     const share = /^[\\/]{2}(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)/i.exec(path)
-    if (share === null) return { kind: 'windows' }
+    if (share === null) return { kind: isLocalPath(path) ? 'local' : 'windows' }
     const distro = (share[1] ?? '').toLowerCase()
     return this.#hosts.find((h) => h.kind === 'wsl' && h.distro.toLowerCase() === distro) ?? null
   }

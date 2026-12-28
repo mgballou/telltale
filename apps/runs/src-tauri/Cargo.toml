@@ -21,3 +21,7 @@ serde_json = "1"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
+
+# A Mac test opens a source folder in a windowless app. Windows needs no such feature.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tauri = { version = "2", features = ["test"] }

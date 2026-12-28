@@ -17,7 +17,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import type { ReaderClient, ReaderEvent, SourcesView } from '../src/reader/api'
 import type { ListedEntry, Port, ReaderHostServices, SourceFolder } from '../src/reader/bridge'
-import { serveBridge } from '../src/reader/bridge'
+import { asDefaults, serveBridge } from '../src/reader/bridge'
 import { readerClient } from '../src/reader/client'
 import type { ReaderNote, ReaderService, WslReaderPort } from '../src/reader/service'
 import { NO_NODE_EXIT } from '../src/reader/service'
@@ -1287,6 +1287,7 @@ describe('the source calls', () => {
         return absPath((mixed ? fixture.path + '-missing' : fixture.path) + normalized.slice(share.length))
       }
       const calls: string[] = []
+      const sourcesAsked: unknown[] = []
       let folders: readonly SourceFolder[] = []
       const adapter = tauriServices((command, args) => {
         calls.push(command)
@@ -1300,6 +1301,8 @@ describe('the source calls', () => {
             return Promise.resolve([{ ...wslHost, isDefault: true, running: true, roots: [] }])
           case 'git_common_dirs': {
             const cwds: unknown = args instanceof Uint8Array ? undefined : args?.['cwds']
+            const source: unknown = args instanceof Uint8Array ? undefined : args?.['source']
+            sourcesAsked.push(typeof source === 'object' && source !== null && 'kind' in source ? source.kind : null)
             return Promise.resolve({ dirs: Array.isArray(cwds) ? cwds.map(() => null) : [], elapsedMs: 0 })
           }
           default:
@@ -1330,7 +1333,8 @@ describe('the source calls', () => {
       expect(h.service.runCount).toBeGreaterThan(0)
       expect(calls.filter((command) => command === 'machine_name' || command === 'wsl_sources'))
         .toEqual(mode === 'local' ? [] : ['wsl_sources'])
-      expect(calls.includes('git_common_dirs')).toBe(mode !== 'local')
+      // The fixture folder has a Mac path, so git runs on this computer when no source is in WSL.
+      expect(sourcesAsked).toEqual([mode === 'local' ? 'local' : 'wsl'])
     },
   )
 
@@ -1358,7 +1362,7 @@ describe('the source calls', () => {
   it('rejects incomplete discovery of a running distro but skips a stopped distro', async () => {
     const distro = { distro: 'Fixture', home: null, isDefault: true, running: true, roots: [] }
     const host = (running: boolean) => tauriServices((command) => Promise.resolve(
-      command === 'machine_name' ? null : [{ ...distro, running }],
+      command === 'machine_name' ? null : command === 'local_roots' ? [] : [{ ...distro, running }],
     ))
     await expect(host(true).sourceDefaults()).rejects.toThrow('running WSL distro')
     await expect(host(false).sourceDefaults()).resolves.toEqual({ machineName: null, roots: [] })
@@ -1367,6 +1371,35 @@ describe('the source calls', () => {
   it('accepts a successful empty Tauri probe without a machine name', async () => {
     const host = tauriServices((command) => Promise.resolve(command === 'machine_name' ? null : []))
     await expect(host.sourceDefaults()).resolves.toEqual({ machineName: null, roots: [] })
+  })
+
+  it("starts a Mac with the default folders its home holds, each on this computer", async () => {
+    const at = (runner: string, below: string, exists: boolean) => ({ runner, path: `/Users/ada/${below}`, exists })
+    const roots = [at('claude_code', '.claude/projects', true), at('codex', '.codex/sessions', false), at('agy', '.gemini/antigravity-cli', true)]
+    const host = tauriServices((command) => Promise.resolve(command === 'machine_name' ? 'Ada MacBook' : command === 'local_roots' ? roots : []))
+    const defaults = await host.sourceDefaults()
+    expect(defaults).toEqual({
+      machineName: 'Ada MacBook',
+      roots: [
+        { path: '/Users/ada/.claude/projects', runner: 'claude_code', host: { kind: 'local' } },
+        { path: '/Users/ada/.gemini/antigravity-cli', runner: 'agy', host: { kind: 'local' } },
+      ],
+    })
+    // The worker reads the same list from the bridge's message.
+    expect(asDefaults(structuredClone(defaults))).toEqual(defaults)
+  })
+
+  it('saves a folder with a Mac path as one on this computer, and reads it back', async () => {
+    const { defaults } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const root = defaults[0]
+    if (root === undefined) throw new Error('no fixture root')
+    const h = launch(services([], disk))
+    await h.service.idle()
+    expect(await h.client.addSource({ rootPath: absPath(root.path), label: null })).toMatchObject({ ok: true })
+    await h.service.idle()
+    const read = readSourcesConfig(disk.config)
+    expect(read.state === 'loaded' ? read.config.sources.map((s) => s.host) : []).toEqual([{ kind: 'local' }])
   })
 
   it('groups defaults by distro when more than one supplies folders', async () => {

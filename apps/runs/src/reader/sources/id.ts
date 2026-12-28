@@ -10,6 +10,9 @@ const VERBATIM_UNC = /^\\\\\?\\UNC\\/i
 
 const isWindowsShaped = (path: string): boolean => /^[A-Za-z]:[\\/]/.test(path) || /^[\\/]{2}/.test(path)
 
+/** A path as a Mac writes it: one leading `/`. The Windows app opens no such folder. */
+export const isLocalPath = (path: string): boolean => /^\/(?!\/)/.test(path)
+
 /** The segments of `rest`, without empty and `.` segments. */
 const segmentsOf = (rest: string, sep: RegExp): string[] => rest.split(sep).filter((s) => s.length > 0 && s !== '.')
 

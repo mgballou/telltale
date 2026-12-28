@@ -1,7 +1,8 @@
 // The app's `ScanHost` over the three host commands in
 // `src-tauri/src/host/`. The webview cannot run git or open SQLite, so it asks
 // Rust: `git_common_dirs` folds worktrees, `agy_summaries` reads agy's database, and
-// `wsl_sources` finds the WSL distros and their default roots.
+// `wsl_sources` finds the WSL distros and their default roots. On a Mac `local_roots`
+// finds the default roots in the home folder, and git runs on the Mac itself.
 //
 // Every reply is checked here before it is trusted; a reply of the wrong shape reads as
 // a failure. A failure rejects: null and [] are answers, and a scan that took one for the
@@ -12,15 +13,19 @@ import { invoke as tauriInvoke } from '@tauri-apps/api/core'
 import { absPath, isAbsolutePath } from 'agent-logs'
 import type { AbsPath, GitLookup } from 'agent-logs'
 
+import { isLocalPath } from './sources/id'
+
 /** `invoke` from `@tauri-apps/api/core`, or a stand-in in tests. */
 export type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>
 
 /**
  * Where a source's logs live, and so where its paths make sense. A WSL source's logs
- * record Linux paths, so git runs inside its distro. A source's config keeps this.
+ * record Linux paths, so git runs inside its distro. `local` is a computer whose own paths
+ * start with `/`: a Mac. A source's config keeps this.
  */
 export type SourceHost =
   | { readonly kind: 'windows' }
+  | { readonly kind: 'local' }
   | { readonly kind: 'wsl'; readonly distro: string; readonly home: string }
 
 /**
@@ -219,16 +224,25 @@ export async function wslSources(invoke: Invoke = tauriInvoke): Promise<readonly
   return decodeWslSources(await invoke('wsl_sources'))
 }
 
+/** The default roots in this computer's home folder; none on Windows, whose roots come from WSL. */
+export async function localRoots(invoke: Invoke = tauriInvoke): Promise<readonly DefaultRoot[]> {
+  const command = 'local_roots'
+  const value = await invoke(command)
+  if (!Array.isArray(value)) throw new HostReplyError(command, 'not a list')
+  return value.map((root: unknown) => decodeRoot(command, root))
+}
+
 const WSL_SHARE = /^[\\/]{2}(?:wsl\.localhost|wsl\$)[\\/]([^\\/]+)/i
 
 /**
  * The host of a source root: a `\\wsl.localhost\<distro>\...` root is that distro (with the
- * home `wsl_sources` found for it); any other root is on the Windows disk. Null for a WSL
+ * home `wsl_sources` found for it); a root that starts with one `/` is on this computer, a
+ * Mac; any other root is on the Windows disk. Null for a WSL
  * root whose distro is not running or gave no home.
  */
 export function hostOfRoot(root: AbsPath, sources: readonly WslSource[]): SourceHost | null {
   const distro = WSL_SHARE.exec(root)?.[1]
-  if (distro === undefined) return { kind: 'windows' }
+  if (distro === undefined) return { kind: isLocalPath(root) ? 'local' : 'windows' }
   const found = sources.find((s) => s.distro.toLowerCase() === distro.toLowerCase())
   const home = found?.home ?? null
   if (found === undefined || home === null) return null
