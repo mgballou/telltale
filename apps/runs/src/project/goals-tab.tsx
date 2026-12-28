@@ -16,7 +16,7 @@ import type { Narrowing } from '@/components/filter-bar'
 import { Table } from '@/components/table/table'
 import type { TableColumn } from '@/components/table/table'
 import { countText, durationText } from '@/lib/time-format'
-import { costLine, tokensExact, tokensShort } from '@/lib/usage-format'
+import { costText, tokensExact, tokensShort } from '@/lib/usage-format'
 import { missingText, SIGN } from '../delivery/chain'
 import { TONE_CLASS } from '../delivery/chain-list'
 import { loadSaved } from '../delivery/goal-store'
@@ -80,7 +80,7 @@ function Group({ line }: { readonly line: Extract<Line, { kind: 'group' }> }) {
   return (
     <span data-testid="goals-group" data-group={line.id} className="flex items-baseline gap-2 font-sans text-body font-medium text-rx-fg">
       <span aria-hidden="true" className="w-3 text-rx-dim">{line.count === 0 ? '' : line.open ? '▾' : '▸'}</span>
-      <span aria-hidden="true" className={tone}>{sign}</span>
+      <span aria-hidden="true" className={`w-3 text-center ${tone}`}>{sign}</span>
       {line.text}
       <span className="font-mono text-data font-normal text-rx-dim">{line.count === 0 ? 'none' : countText(line.count)}</span>
     </span>
@@ -88,6 +88,9 @@ function Group({ line }: { readonly line: Extract<Line, { kind: 'group' }> }) {
 }
 
 const LINE = 'block truncate'
+
+/** The first clause of the next step, which fits a row. The page has the rest, and so does the title. */
+export const shortNext = (next: string): string => next.replace(/\.$/, '').split(', ')[0] ?? next
 
 function Goal({ goal }: { readonly goal: DeliveryRow }) {
   const { sign, tone, text } = ANSWER[goal.status]
@@ -99,7 +102,7 @@ function Goal({ goal }: { readonly goal: DeliveryRow }) {
       <span className={LINE} title={`${goal.why}.`}>
         <span aria-hidden="true" className={tone}>{sign} </span>{text}{missing === null ? null : <span className="text-rx-dim"> · {missing}</span>}
       </span>
-      <span className={`${LINE} text-rx-dim`} title={goal.next}>{goal.status === 'shipped' ? goal.next : `Next: ${goal.next}`}</span>
+      <span className={`${LINE} text-rx-dim`} title={goal.next}>{goal.status === 'shipped' ? shortNext(goal.next) : `Next: ${shortNext(goal.next)}`}</span>
     </span>
   )
 }
@@ -112,9 +115,9 @@ function Waited({ goal: { openWait, status } }: { readonly goal: DeliveryRow }) 
 function Usage({ goal: { costEstimate, tokens } }: { readonly goal: DeliveryRow }) {
   return (
     <span className="block">
-      <span className={LINE} title={costEstimate.kind === 'priced' ? undefined : costEstimate.why}>{costLine(costEstimate)}</span>
+      <span className={LINE} title={costEstimate.kind === 'priced' ? undefined : `${costText(costEstimate).note ?? ''}: ${costEstimate.why}`}>{costText(costEstimate).lead}</span>
       {tokens.kind === 'unmeasured'
-        ? <span className={`${LINE} text-rx-dim`} title={tokens.why}>— tok</span>
+        ? <span className={`${LINE} text-rx-dim`} title={tokens.why}>unmeasured</span>
         : <span className={`${LINE} text-rx-dim`} title={tokens.kind === 'partial' ? tokens.why : tokensExact(tokens.value)}>{tokensShort(tokens.value)}{tokens.kind === 'partial' ? '+' : ''} tok</span>}
     </span>
   )
@@ -126,7 +129,7 @@ const COLUMNS: readonly TableColumn<Line>[] = [
   { id: 'asked', header: 'ASKED', renderCell: cell((goal) => <Goal goal={goal} />) },
   { id: 'waited', header: 'WAITING', align: 'right', width: '72px', renderCell: cell((goal) => <Waited goal={goal} />) },
   { id: 'attempts', header: 'TRIES', align: 'right', width: '48px', renderCell: cell((goal) => countText(goal.attempts)) },
-  { id: 'usage', header: 'EST. $', align: 'right', width: 'clamp(98px, 20cqw, 168px)', renderCell: cell((goal) => <Usage goal={goal} />) },
+  { id: 'usage', header: 'EST. $', align: 'right', width: 'clamp(98px, 16cqw, 130px)', renderCell: cell((goal) => <Usage goal={goal} />) },
 ]
 const NO_LINES: readonly Line[] = []
 

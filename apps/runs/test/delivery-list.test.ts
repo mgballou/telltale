@@ -259,12 +259,14 @@ describe('the reply on 1,000 and 10,000 runs', () => {
     return run(hours, marks)
   })
 
-  it.each([1_000, 10_000])('counts every goal of %i runs', async (count) => {
+  it.each([[1_000, 'all'], [10_000, 'all'], [10_000, '30d']] as const)('counts every goal of %i runs in range %s', async (count, range) => {
     const entries = team(count)
     const inputs = { entries, projects: PROJECTS, near: new DeliveryNear(entries) }
-    const asked = request({ asOf: instant(T0 + 366 * DAY) })
+    const asked = request({ range, asOf: instant(T0 + 365 * DAY) })
     const list = await deliveryListOf(asked, inputs)
-    expect(list.ok && list.value.rows.length).toBe((count * 3) / 4)
+    const goals = list.ok ? list.value.rows.length : 0
+    if (range === 'all') expect(goals).toBe((count * 3) / 4)
+    else expect(goals).toBeGreaterThan(500)
     if (process.env['DELIVERY_LIST_TIMES'] === undefined) return
     const times: number[] = []
     for (let i = 0; i < 20; i += 1) {
@@ -273,6 +275,6 @@ describe('the reply on 1,000 and 10,000 runs', () => {
       times.push(performance.now() - start)
     }
     times.sort((a, b) => a - b)
-    console.log(`${String(count)} runs: p50 ${(times[9] ?? 0).toFixed(1)} ms, p95 ${(times[18] ?? 0).toFixed(1)} ms`)
+    console.log(`${String(count)} runs, ${range}, ${String(goals)} goals: p50 ${(times[9] ?? 0).toFixed(1)} ms, p95 ${(times[18] ?? 0).toFixed(1)} ms`)
   })
 })

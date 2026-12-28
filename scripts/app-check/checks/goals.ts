@@ -44,7 +44,8 @@ export default defineCheck({
       const status = (await text(answer)).replace(/^\S\s*/, '')
       assert.ok(shown.includes(status), `The row reads "${shown}", its page ${status}`)
       assert.equal(await text(page.getByTestId('delivery-why')), why, 'The page gives another reason than the row')
-      assert.ok(shown.includes(await text(page.getByTestId('delivery-next'))), 'The page gives another next step than the row')
+      const next = await text(page.getByTestId('delivery-next'))
+      assert.ok(shown.includes(next.replace(/\.$/, '').split(', ')[0] ?? next), `The row reads "${shown}", its page ${next}`)
       ctx.info(status, why)
     }
 

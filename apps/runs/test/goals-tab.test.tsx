@@ -80,6 +80,7 @@ it('opens on the refused work, with every other group counted and closed', async
     expect.stringMatching(/^Split the upload page.*✕ Not shipped · No correction followed the review.*Next: Correct attempt 1/),
     expect.stringMatching(/^Add a retry to the upload step\.✕ Not shipped.*1Est\. \$[\d.]+\d+ tok$/),
   ])
+  expect(row('Add a retry').querySelector('[title^="Correct attempt 1, then use the result in a separate run"]')?.textContent).toBe('Next: Correct attempt 1')
   expect(screen.getByTestId('goals-range-note').textContent).toMatch(/count all its runs, those outside too/)
 })
 
@@ -136,7 +137,7 @@ it('reads Shipped once a use is recorded', async () => {
   await openTab(client)
   await listed()
   expect(groups()).toEqual(['✕Not shippednone', '✓Shipped1'])
-  expect(goals()[0]?.textContent).toMatch(/✓ Shipped.*Nothing is left to do\..*—2/)
+  expect(goals()[0]?.textContent).toMatch(/✓ Shipped.*Nothing is left to do—2/)
 })
 
 const NO_MARKS: readonly MadeLog[] = UNKNOWN.logs.slice(1)
