@@ -11,5 +11,5 @@
     "declarationMap": false,
     "sourceMap": false
   },
-  "include": ["*.ts", "checks/**/*.ts", "test/**/*.ts"]
+  "include": ["*.ts", "checks/**/*.ts", "test/**/*.ts", "../app-check-mac/*.ts"]
 }

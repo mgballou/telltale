@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { nodeFileAccess } from 'agent-logs/node'
 import { act, cleanup, render, screen, within } from '@testing-library/react'
 import { userEvent } from '@testing-library/user-event'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ReaderClient, ReaderEvent, Reply, ReplyMeta, ScanId, ScanStatus, SourcesView } from '../src/reader/api'
 import { ReaderService } from '../src/reader/service'
@@ -268,6 +268,18 @@ describe('the shell', () => {
     })
     await flush()
     expect(sourcesButton().textContent).toBe('Sources (3)')
+  })
+
+  it('moves the window by its bar on a Mac, whose window buttons sit in it, and not on Windows', () => {
+    const bar = (userAgent: string): HTMLElement => {
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent)
+      cleanup()
+      render(<AppShell appName="Telltale" route={ROUTES.index} navigate={() => undefined} client={null}>x</AppShell>)
+      return screen.getByRole('banner')
+    }
+    cleanups.push(() => { vi.restoreAllMocks() })
+    expect(bar('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)').getAttribute('data-tauri-drag-region')).toBe('deep')
+    expect(bar('Mozilla/5.0 (Windows NT 10.0; Win64; x64)').hasAttribute('data-tauri-drag-region')).toBe(false)
   })
 
   it('shows Sources (0) with no reader, and never blocks the screen', () => {

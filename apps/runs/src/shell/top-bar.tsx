@@ -125,6 +125,8 @@ export function TopBar({
       role="banner"
       className="grid h-[var(--rx-topbar-h)] shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-[14px] border-b border-rx-border bg-rx-bar px-[14px] whitespace-nowrap"
       data-testid="app-topbar"
+      // With the window controls in this bar there is no title bar, so the bar moves the window. Its buttons still click.
+      data-tauri-drag-region={windowInset > 0 ? 'deep' : undefined}
     >
       <div className="flex min-w-0 items-center gap-[14px]" style={windowInset > 0 ? { paddingLeft: windowInset } : undefined}>
         <span className="shrink-0 font-sans text-brand tracking-tight text-rx-fg" data-testid="app-name">
