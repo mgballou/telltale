@@ -70,7 +70,7 @@ describe('the Mac app', () => {
   })
 })
 
-describe.each([['Windows', 'installer.yml']])('the %s build workflow', (_system, file) => {
+describe.each([['Windows', 'installer.yml'], ['Mac', 'mac.yml']])('the %s build workflow', (_system, file) => {
   const workflow = (): string => read(`../../.github/workflows/${file}`)
 
   it('starts by hand only', () => {

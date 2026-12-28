@@ -4,9 +4,6 @@ name: Mac app
 # The app inside is built for Apple silicon and Intel, for macOS 13.3 or newer.
 on:
   workflow_dispatch:
-  # TEMPORARY: a workflow can be started by hand only once it is on the default branch.
-  push:
-    branches: [tt-mac-build]
 
 permissions:
   contents: read
