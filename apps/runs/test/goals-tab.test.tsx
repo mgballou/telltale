@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { App } from '../src/App'
 import { STORE_KEY } from '../src/delivery/goal-store'
 import type { ReaderClient } from '../src/reader/api'
+import { hashOf, parseHash } from '../src/routes'
 import { AS_OF, app, closeApps } from './delivery-app'
 import type { MadeLog } from './delivery-fixtures'
 import { CORRECTED, LISTED, PAIR_PRS, REFUSED, UNKNOWN } from './delivery-fixtures'
@@ -130,6 +131,13 @@ it('opens one of two pull requests that a single run made, and keeps it through 
   await waitFor(() => { expect(screen.getByTestId('delivery-answer').textContent).toBe('✕Not shipped') })
   escape()
   await listed()
+})
+
+it('keeps the pull request in the address, and drops one it cannot read', () => {
+  const route = { screen: 'delivery', runId: 'claude_code:a/b', pullRequest: PAIR_PRS[1] } as const
+  expect(parseHash(hashOf(route))).toEqual(route)
+  expect(parseHash('#/delivery/run-1?pr=nonsense')).toEqual({ screen: 'delivery', runId: 'run-1' })
+  expect(parseHash('#/run/run-1')).toEqual({ screen: 'record', runId: 'run-1' })
 })
 
 it('reads Shipped once a use is recorded', async () => {
