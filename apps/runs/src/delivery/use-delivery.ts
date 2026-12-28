@@ -6,7 +6,7 @@ import { useEffect, useState } from 'react'
 
 import type { ApiError, ReaderClient } from '../reader/api'
 import type { Saved } from './goal-store'
-import { resolveGoal } from './resolve-goal'
+import { openerNamed, resolveGoal } from './resolve-goal'
 import type { Opener, Resolved } from './resolve-goal'
 
 export type DeliveryState =
@@ -31,8 +31,8 @@ async function askFor(client: ReaderClient, opener: Opener, saved: Saved, signal
   return goal.ok ? { kind: 'view', ...goal.value } : { kind: 'error', text: errorText(goal.error) }
 }
 
-/** `pullRequest` names the goal when the run alone does not. */
-export function useDelivery(client: ReaderClient | null, runId: string, pullRequest: string | null, saved: Saved): DeliveryState {
+/** `goal`, a pull request or a commit, names the goal when the run alone does not. */
+export function useDelivery(client: ReaderClient | null, runId: string, goal: string | null, saved: Saved): DeliveryState {
   // Held with its run, so a new run reads Loading and never the last one's answer.
   const [held, setHeld] = useState<{ readonly runId: string; readonly state: DeliveryState }>({ runId, state: LOADING })
 
@@ -46,7 +46,7 @@ export function useDelivery(client: ReaderClient | null, runId: string, pullRequ
     }
     let opener: Opener
     try {
-      opener = pullRequest === null ? { kind: 'run', runId: runIdOf(runId) } : { kind: 'pull-request', address: pullRequest }
+      opener = goal === null ? { kind: 'run', runId: runIdOf(runId) } : openerNamed(goal)
     } catch {
       put({ kind: 'error', text: 'Not a run id.' })
       return
@@ -68,7 +68,7 @@ export function useDelivery(client: ReaderClient | null, runId: string, pullRequ
       pending?.abort()
       stop()
     }
-  }, [client, runId, pullRequest, saved])
+  }, [client, runId, goal, saved])
 
   return held.runId === runId ? held.state : LOADING
 }

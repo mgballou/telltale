@@ -45,7 +45,7 @@ export default defineCheck({
       assert.ok(shown.includes(status), `The row reads "${shown}", its page ${status}`)
       assert.equal(await text(page.getByTestId('delivery-why')), why, 'The page gives another reason than the row')
       const next = await text(page.getByTestId('delivery-next'))
-      assert.ok(shown.includes(next.replace(/\.$/, '').split(', ')[0] ?? next), `The row reads "${shown}", its page ${next}`)
+      assert.ok(shown.includes(next.replace(/\.$/, '').split('. ').at(-1)?.split(', ')[0] ?? next), `The row reads "${shown}", its page ${next}`)
       ctx.info(status, why)
     }
 
@@ -59,7 +59,7 @@ export default defineCheck({
       await ctx.screenshot('goals-refused-first')
     })
 
-    await ctx.step('nothing a person needs is cut off at the drawer\'s least width', async () => {
+    await ctx.step('the refused rows fit the drawer at its least width', async () => {
       const full = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
       await page.setViewportSize({ width: 960, height: full.height })
       await page.waitForFunction(() => document.querySelector('[aria-label="Project details"]')?.getBoundingClientRect().width === 480)

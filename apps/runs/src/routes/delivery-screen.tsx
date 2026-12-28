@@ -67,16 +67,16 @@ export interface DeliveryScreenProps {
   readonly client: ReaderClient | null
   readonly runId: string
   /** The pull request that names the goal, when the run worked on several. */
-  readonly pullRequest?: string | null
+  readonly goal?: string | null
   readonly onOpenRun: (runId: RunId) => void
 }
 
-export function DeliveryScreen({ client, runId, pullRequest = null, onOpenRun }: DeliveryScreenProps) {
+export function DeliveryScreen({ client, runId, goal = null, onOpenRun }: DeliveryScreenProps) {
   const [saved, setSaved] = useState(loadSaved)
   const [unsaved, setUnsaved] = useState(false)
   // Once used, the form stays open: closing it as the answer changes would drop the keyboard's place.
   const [used, setUsed] = useState(false)
-  const state = useDelivery(client, runId, pullRequest, saved)
+  const state = useDelivery(client, runId, goal, saved)
   const view = state.kind === 'view' ? state.view : null
 
   const save = (next: Saved): void => {
@@ -109,7 +109,7 @@ export function DeliveryScreen({ client, runId, pullRequest = null, onOpenRun }:
                 links={state.kind === 'view' ? state.links : []}
                 records={state.kind === 'view' ? state.records : []}
                 uncounted={state.kind === 'view' ? state.uncounted : new Set()}
-                canLink={pullRequest === null}
+                canLink={goal === null}
                 onLink={(link) => { save({ ...saved, links: [...saved.links, { openedFrom: runId, link }] }) }}
                 onRecord={(answer) => {
                   // The same answer again takes the earlier one's place, and counts as the latest.

@@ -15,7 +15,7 @@
 //
 // Until a screen is built, its route says what will be there.
 
-import { pullRequestAddress } from 'agent-logs'
+import { commitId, pullRequestAddress } from 'agent-logs'
 import { useCallback, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 
@@ -34,14 +34,14 @@ export const READOUTS_ROUTE = '#/readouts'
 
 /** What a goal's page was opened with. A run opened from it carries both, for the way back. */
 export interface GoalPage {
-  /** The pull request that names the goal, when the run alone does not. */
-  readonly pullRequest?: string
+  /** The pull request or commit that names the goal, when the run alone does not. */
+  readonly goal?: string
   /** Opened from the project's list, so Back and Escape return there and not to the run. */
   readonly fromList?: true
 }
 
-export const goalPageOf = ({ pullRequest, fromList }: GoalPage): GoalPage =>
-  ({ ...(pullRequest !== undefined && { pullRequest }), ...(fromList === true && { fromList }) })
+export const goalPageOf = ({ goal, fromList }: GoalPage): GoalPage =>
+  ({ ...(goal !== undefined && { goal }), ...(fromList === true && { fromList }) })
 
 export type Route =
   | { readonly screen: 'index' }
@@ -106,8 +106,9 @@ export function parseHash(hash: string): Route {
     }
     case 'delivery': {
       const runId = segment(id)
-      const pullRequest = pullRequestAddress(new URLSearchParams(query).get('pr') ?? '')
-      return runId === null ? START_ROUTE : { screen: 'delivery', runId, ...(pullRequest !== null && { pullRequest }) }
+      const named = new URLSearchParams(query)
+      const goal = pullRequestAddress(named.get('pr') ?? '') ?? commitId(named.get('commit') ?? '')
+      return runId === null ? START_ROUTE : { screen: 'delivery', runId, ...(goal !== null && { goal }) }
     }
     default:
       return START_ROUTE
@@ -123,7 +124,7 @@ export function hashOf(route: Route): string {
     case 'record':
       return `#/run/${encodeURIComponent(route.runId)}`
     case 'delivery':
-      return `#/delivery/${encodeURIComponent(route.runId)}${route.pullRequest === undefined ? '' : `?pr=${encodeURIComponent(route.pullRequest)}`}`
+      return `#/delivery/${encodeURIComponent(route.runId)}${route.goal === undefined ? '' : `?${commitId(route.goal) === null ? 'pr' : 'commit'}=${encodeURIComponent(route.goal)}`}`
     case 'compare':
       return '#/compare' + (route.projectId ? '/' + encodeURIComponent(route.projectId) : '') + periodQuery(route.periods)
     case 'sources':
@@ -149,7 +150,7 @@ function currentRoute(): Route {
     ...route,
     ...('returnProjectId' in state && typeof state.returnProjectId === 'string' ? { returnProjectId: state.returnProjectId } : {}),
     ...('returnDeliveryId' in state && typeof state.returnDeliveryId === 'string' ? { returnDeliveryId: state.returnDeliveryId } : {}),
-    ...('pullRequest' in state && typeof state.pullRequest === 'string' ? { pullRequest: state.pullRequest } : {}),
+    ...('goal' in state && typeof state.goal === 'string' ? { goal: state.goal } : {}),
     ...('fromList' in state && state.fromList === true ? { fromList: true } : {}),
   }
 }

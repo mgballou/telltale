@@ -11,6 +11,8 @@ import { isWork, marksIn } from './delivery-view'
 /** Two spellings of one commit share their first seven digits, the fewest a commit id has. */
 const commitKey = (commit: string): string => commit.slice(0, 7)
 
+const isAddress = (key: string): boolean => key.startsWith('https:')
+
 export function keysOf(mark: DeliveryMark): readonly string[] {
   const commits = mark.kind === 'pushed' ? [mark.from, mark.to] : 'commit' in mark ? [mark.commit] : []
   const pullRequest = 'pullRequest' in mark ? mark.pullRequest : null
@@ -47,7 +49,7 @@ export class DeliveryNear {
 
   /** The runs with a mark that names this pull request or commit, in the index's order. */
   naming(name: string): readonly ScanIndexEntry[] {
-    return this.#at((this.#touches.get(name.startsWith('https:') ? name : commitKey(name)) ?? []).map((t) => t.place))
+    return this.#at((this.#touches.get(isAddress(name) ? name : commitKey(name)) ?? []).map((t) => t.place))
   }
 
   /** Every run that can bear on this goal, in the index's order. */
@@ -68,6 +70,19 @@ export class DeliveryNear {
       }
     }
     for (const record of records) take(record.runId)
+    this.#follow(keys, places)
+    return this.#at([...places])
+  }
+
+  /** The pull requests that work ties to this commit, straight or through other commits. */
+  pullRequestsWith(commit: string): readonly string[] {
+    const keys = new Set([commitKey(commit)])
+    this.#follow(keys, new Set())
+    return [...keys].filter(isAddress)
+  }
+
+  /** Adds every key that work ties to `keys`, and the place of each run that names one. */
+  #follow(keys: Set<string>, places: Set<number>): void {
     // A set hands over what is added while it is read, so this follows each new key too.
     for (const key of keys) {
       for (const { place, mark } of this.#touches.get(key) ?? []) {
@@ -75,7 +90,6 @@ export class DeliveryNear {
         if (isWork(mark)) for (const next of keysOf(mark)) keys.add(next)
       }
     }
-    return this.#at([...places])
   }
 
   #at(places: readonly number[]): readonly ScanIndexEntry[] {

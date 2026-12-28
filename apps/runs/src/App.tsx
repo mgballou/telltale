@@ -191,7 +191,7 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
     case 'record':
       return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} onDelivery={() => { navigate({ screen: 'delivery', runId: route.runId, ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
     case 'delivery':
-      return <DeliveryScreen key={`${route.runId} ${route.pullRequest ?? ''}`} client={reader?.client ?? null} runId={route.runId} pullRequest={route.pullRequest ?? null} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId, ...goalPageOf(route), ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
+      return <DeliveryScreen key={`${route.runId} ${route.goal ?? ''}`} client={reader?.client ?? null} runId={route.runId} goal={route.goal ?? null} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId, ...goalPageOf(route), ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
     case 'project':
       return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onProject} runsPlace={runsPlace} goalsPlace={goalsPlace} tabPlace={tabPlace} />
     case 'compare':

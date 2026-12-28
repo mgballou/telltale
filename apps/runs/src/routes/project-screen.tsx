@@ -147,8 +147,8 @@ export function ProjectScreen({ client, id, range, narrowing, filterBar, navigat
                 scope: current?.request ?? null,
                 narrowing,
                 place: goalsPlace,
-                onOpenGoal: ({ runId, pullRequest }) => {
-                  navigate({ screen: 'delivery', runId, returnProjectId: id, fromList: true, ...(pullRequest !== null && { pullRequest }) })
+                onOpenGoal: ({ runId, goal }) => {
+                  navigate({ screen: 'delivery', runId, returnProjectId: id, fromList: true, ...(goal !== null && { goal }) })
                 },
               }}
               tabPlace={tabPlace}

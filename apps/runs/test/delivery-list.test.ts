@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { answerFor, nextText, NOTHING_SAVED } from '../src/delivery/goal-store'
 import type { Saved } from '../src/delivery/goal-store'
-import { resolveGoal } from '../src/delivery/resolve-goal'
+import { openerNamed, resolveGoal } from '../src/delivery/resolve-goal'
 import type { Ask, Opener } from '../src/delivery/resolve-goal'
 import type { ReaderClient } from '../src/reader/api'
 import { checkDeliveryListRequest, deliveryListOf } from '../src/reader/delivery-list'
@@ -22,8 +22,7 @@ import { BILLING, DAY, entry, HOUR, PROJECTS, WEB } from './project-fixtures'
 afterEach(closeApps)
 
 const SCOPE = { range: 'all', asOf: AS_OF, timeZone: 'UTC', hiddenSourceLabels: [], filters: [] } as const
-const openerOf = ({ openFrom: { runId, pullRequest } }: DeliveryRow): Opener =>
-  pullRequest === null ? { kind: 'run', runId } : { kind: 'pull-request', address: pullRequest }
+const openerOf = ({ openFrom: { runId, goal } }: DeliveryRow): Opener => (goal === null ? { kind: 'run', runId } : openerNamed(goal))
 
 /** What the list shows of a page's answer. */
 const shownOf = (view: DeliveryView) => ({
@@ -74,7 +73,7 @@ describe('the list over the made-up logs', () => {
     const { client } = await app([...REFUSED.logs, ...UNKNOWN.logs])
     const list = await expectSameAsPages(client, NOTHING_SAVED)
     expect(statuses(list)).toEqual(['not-shipped', 'unknown'])
-    expect(list.rows[0]).toMatchObject({ openFrom: { runId: REFUSED.writer, pullRequest: null }, attempts: 1, runCount: 2, brokenHandoff: { step: 'correction', state: 'broken' } })
+    expect(list.rows[0]).toMatchObject({ openFrom: { runId: REFUSED.writer, goal: null }, attempts: 1, runCount: 2, brokenHandoff: { step: 'correction', state: 'broken' } })
     // Nobody measured the second one's usage, and it says so.
     expect(list.rows[1]).toMatchObject({ tokens: { kind: 'unmeasured' }, costEstimate: { kind: 'unmeasured' } })
     expect(list.hasHandoffs).toBe(true)
@@ -128,7 +127,7 @@ describe('which goals are listed', () => {
   it('lists each pull request of runs that worked on several, and opens it by its address', async () => {
     const entries = [run(0, [opened(1, 'aaaaaa1', 0), opened(2, 'aaaaaa2', 1)]), run(5, [refused(1, 5), refused(2, 5)])]
     const { rows } = await listOf(entries)
-    expect(rows.map((r) => [r.status, r.openFrom.pullRequest]).sort()).toEqual([['not-shipped', pr(1)], ['not-shipped', pr(2)]])
+    expect(rows.map((r) => [r.status, r.openFrom.goal]).sort()).toEqual([['not-shipped', pr(1)], ['not-shipped', pr(2)]])
   })
 
   it('lists a goal with one run in the range whole, and says how many are outside', async () => {
@@ -147,6 +146,35 @@ describe('which goals are listed', () => {
 
   it('leaves out a pull request that a run only looked at', async () => {
     expect((await listOf([run(0, [{ kind: 'looked', at: at(0), pullRequest: pr(9), commit: null }])]))).toMatchObject({ rows: [], hasHandoffs: false })
+  })
+
+  const committed = (commit: string, hours: number): DeliveryMark => ({ kind: 'committed', at: at(hours), commit })
+  const pushed = (from: string, to: string, hours: number): DeliveryMark => ({ kind: 'pushed', at: at(hours), pullRequest: null, from, to })
+  const looked = (n: number, hours: number): DeliveryMark => ({ kind: 'looked', at: at(hours), pullRequest: pr(n), commit: null })
+  const approved = (n: number, hours: number): DeliveryMark => ({ kind: 'reviewed', at: at(hours), pullRequest: pr(n), answer: 'approved', confirmed: true })
+  const LATE = 12 * 24 - 5                                   // inside the last 24 hours
+  const REFUSED_ONCE = [run(0, [opened(1, 'aaaaaa1', 0)]), run(1, [refused(1, 1)])]
+
+  it('lists the commits of a run that also looked at a pull request, by their commit', async () => {
+    const { rows } = await listOf([run(0, [committed('bbbbbb1', 0), committed('bbbbbb2', 0.1), looked(5, 0.2)])])
+    expect(rows.map((r) => [r.status, r.attempts, r.openFrom.goal])).toEqual([['unknown', 1, 'bbbbbb2']])
+  })
+
+  it('lists a goal whose fix alone is in the range, when the fixer names no pull request', async () => {
+    for (const marks of [[pushed('aaaaaa1', 'aaaaaa2', LATE)], [committed('aaaaaaf', LATE), pushed('aaaaaa1', 'aaaaaa2', LATE), looked(1, LATE + 0.1)]]) {
+      const { rows } = await listOf([...REFUSED_ONCE, run(LATE, marks)], { range: '24h' })
+      expect(rows.map((r) => [r.id, r.status, r.attempts, r.outOfScope])).toEqual([[`aaaaaa1 aaaaaa2 ${pr(1)}`, 'unknown', 2, 2]])
+    }
+  })
+
+  it('lists both goals of a run that reviewed one and fixed the other', async () => {
+    const { rows } = await listOf([...REFUSED_ONCE, run(LATE - 90, [opened(9, 'ccccccc', LATE - 90)]), run(LATE, [approved(9, LATE), pushed('aaaaaa1', 'aaaaaa2', LATE + 0.1)])], { range: '24h' })
+    expect(rows.map((r) => r.id).sort()).toEqual([`aaaaaa1 aaaaaa2 ${pr(1)}`, `ccccccc ${pr(9)}`])
+  })
+
+  it('gives one pull request one row, however many commits its runs made', async () => {
+    const entries = [run(0, [committed('aaaaaa0', 0), opened(1, 'aaaaaa1', 0.1)]), run(1, [refused(1, 1)]), run(2, [committed('aaaaaae', 2), pushed('aaaaaa1', 'aaaaaa2', 2.1)])]
+    expect((await listOf(entries)).rows.map((r) => r.id)).toEqual([`aaaaaa1 aaaaaa2 ${pr(1)}`])
   })
 
   it('orders each group by the longest wait', async () => {
@@ -228,7 +256,7 @@ describe('over generated marks', () => {
         seen.rows += 1
         seen.notShipped += Number(row.status === 'not-shipped')
         seen.shipped += Number(row.status === 'shipped')
-        seen.byAddress += Number(row.openFrom.pullRequest !== null)
+        seen.byAddress += Number(row.openFrom.goal !== null)
         seen.manual += Number(page.value.links.length + page.value.records.length > 0)
       }
       // The other way: no run's own page says Not shipped for a goal the list calls something else.
@@ -236,8 +264,17 @@ describe('over generated marks', () => {
         const page = await resolveGoal(ask, { kind: 'run', runId: e.runId }, saved)
         if (!page.ok || page.value.view.status !== 'not-shipped') continue
         const { pullRequests, commits } = page.value.view
-        const id = [...pullRequests, ...commits.map((c) => c.slice(0, 7))].sort().join(' ')
-        expect(rows.find((r) => r.id === id)?.status, `seed ${String(seed)} run ${e.runId}: ${id} among ${rows.map((r) => `${r.id} ${r.status}`).join('; ')}`).toBe('not-shipped')
+        const names = [...pullRequests, ...commits.map((c) => c.slice(0, 7))]
+        const id = names.join(' ')
+        expect(rows.filter((r) => r.id.split(' ').some((name) => names.includes(name))).map((r) => r.status), `seed ${String(seed)} run ${e.runId}: ${id} among ${rows.map((r) => `${r.id} ${r.status}`).join('; ')}`).toContain('not-shipped')
+      }
+      // Nothing is left out: each pull request and commit that a run worked on has a row that names it,
+      // or, for a commit on the way to a pull request, one of the run's others does.
+      const named = new Set(rows.flatMap((r) => r.id.split(' ')))
+      for (const e of entries) {
+        for (const m of e.delivery?.marks ?? []) if (m.kind !== 'looked' && m.kind !== 'committed' && m.pullRequest !== null) expect(named, `seed ${String(seed)}`).toContain(m.pullRequest)
+        const own = (e.delivery?.marks ?? []).flatMap((m) => (m.kind === 'pushed' ? [m.pullRequest, m.to] : m.kind === 'committed' ? [m.commit] : m.kind === 'opened' ? [m.pullRequest, m.commit] : [])).flatMap((k) => (k === null ? [] : [k.startsWith('https:') ? k : k.slice(0, 7)]))
+        if (own.length > 0) expect(own.some((k) => named.has(k)), `seed ${String(seed)} run ${e.runId}`).toBe(true)
       }
     }
     // The histories did reach what they are for. Few are used and worked, with nothing against it.

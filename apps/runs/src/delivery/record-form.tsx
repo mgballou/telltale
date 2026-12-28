@@ -104,7 +104,7 @@ export interface RecordFormProps {
   readonly links: readonly SavedLink[]
   readonly records: readonly SavedAnswer[]
   readonly uncounted: ReadonlySet<SavedAnswer>
-  /** False when the page is about one of several pull requests of its run: a link is kept with a run, and would tie in the others. */
+  /** False when the page was opened by a pull request or a commit, since its run has other work too: a link is kept with a run, and would tie that in. */
   readonly canLink: boolean
   readonly onLink: (link: GoalLink) => void
   readonly onRecord: (answer: SavedAnswer) => void
@@ -141,7 +141,7 @@ export function RecordForm({ view, links, records, uncounted, canLink, onLink, o
           <Button onClick={add}>Link it</Button>
         </div>
         {invalid ? <p id="delivery-link-error" role="alert" className="mt-1 text-data text-bad">Paste a whole pull request address, or 7 to 40 hex digits of a commit.</p> : null}
-      </div> : <p className="text-data text-rx-dim">The run behind this page worked on several pull requests. To link another one, open a run that worked only on this one.</p>}
+      </div> : <p className="text-data text-rx-dim">The run behind this page has other work too, and a link would join the two. To link a pull request or a commit, open a run that did only this work.</p>}
       {links.length + records.length === 0 ? null : (
         <ul aria-label="What you recorded" className="space-y-1">
           {records.map((r) => (

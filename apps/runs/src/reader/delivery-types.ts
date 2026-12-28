@@ -181,8 +181,8 @@ export interface DeliveryListRequest extends QueryScope {
 /** One goal, in the words of its own "Did it ship?" page. */
 export interface DeliveryRow {
   readonly id: string                             // its pull requests and commits; steady while they are
-  /** What the page opens on. The pull request is set when no run names this goal alone. */
-  readonly openFrom: { readonly runId: RunId; readonly pullRequest: string | null }
+  /** What the page opens on. `goal`, a pull request or a commit, is set when no run names this goal alone. */
+  readonly openFrom: { readonly runId: RunId; readonly goal: string | null }
   readonly asked: DeliveryView['asked']
   readonly status: DeliveryStatus
   readonly why: string

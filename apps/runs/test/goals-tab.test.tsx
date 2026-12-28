@@ -7,7 +7,9 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { App } from '../src/App'
 import { STORE_KEY } from '../src/delivery/goal-store'
+import { emptyText, shortNext } from '../src/project/goals-tab'
 import type { ReaderClient } from '../src/reader/api'
+import type { DeliveryRow } from '../src/reader/delivery-types'
 import { hashOf, parseHash } from '../src/routes'
 import { AS_OF, app, closeApps } from './delivery-app'
 import type { MadeLog } from './delivery-fixtures'
@@ -116,6 +118,52 @@ it('opens a goal’s own page, and Escape and Back return to the same groups, sc
   expect(list().querySelector<HTMLElement>('tr[data-selected="true"]')?.dataset['rowId']).toBe(id)
 })
 
+it('keeps the group being read open, and the goal marked, when a refresh changes the list', async () => {
+  const { client } = await app([...REFUSED.logs, ...UNKNOWN.logs])
+  const told = new Set<Parameters<ReaderClient['subscribe']>[0]>()
+  let change = (rows: readonly DeliveryRow[]): readonly DeliveryRow[] => rows.filter((r) => r.status !== 'not-shipped')
+  const changing: ReaderClient = {
+    ...client,
+    subscribe: (hear) => {
+      told.add(hear)
+      const stop = client.subscribe(hear)
+      return () => {
+        told.delete(hear)
+        stop()
+      }
+    },
+    getDeliveryList: async (...args) => {
+      const reply = await client.getDeliveryList(...args)
+      return reply.ok ? { ...reply, value: { ...reply.value, rows: change(reply.value.rows) } } : reply
+    },
+  }
+  await openTab(changing)
+  await listed()
+  expect(groups()).toEqual(['✕Not shippednone', '?Unknown: no use recorded1'])
+  const id = goals()[0]?.dataset['rowId'] ?? ''
+
+  // A refusal arrives. It is counted on top, and the open group stays open.
+  change = (rows) => rows
+  act(() => { for (const hear of told) hear({ kind: 'index-changed', indexVersion: 99, projectIds: 'all', runIds: 'all' }) })
+  await waitFor(() => { expect(groups()).toEqual(['✕Not shipped1', '?Unknown: no use recorded1']) })
+  expect(goals().map((el) => el.dataset['rowId'])).toEqual([id])
+
+  // A push while its page is open gives the goal one more commit.
+  fireEvent.click(goals()[0] ?? document.body)
+  await screen.findByTestId('delivery-answer')
+  change = (rows) => rows.map((r) => (r.id === id ? { ...r, id: `0000000 ${id}` } : r))
+  escape()
+  await listed()
+  expect(list().querySelector<HTMLElement>('tr[data-selected="true"]')?.dataset['rowId']).toBe(`0000000 ${id}`)
+})
+
+it('shows the step and not the reason before it, and says when a filter hides the work', () => {
+  expect(shortNext('No log shows the commit of attempt 1, so an answer recorded here could later count for another result. Hand attempt 1 over again in a run whose log shows the commit.')).toBe('Hand attempt 1 over again in a run whose log shows the commit')
+  const list = { hasHandoffs: true, runsInScope: 1 }
+  expect(emptyText(list, { filters: [], hiddenSourceLabels: ['laptop'] }, 'all')).toBe('No run that passes the filters worked on a pull request or a commit.')
+  expect(emptyText({ ...list, runsInScope: 0 }, { filters: [], hiddenSourceLabels: ['laptop'] }, 'all')).toMatch(/filter/i)
+})
+
 it('opens one of two pull requests that a single run made, and keeps it through the run behind it', async () => {
   const { client } = await app([...REFUSED.logs, ...LISTED.logs])
   await openTab(client)
@@ -133,9 +181,10 @@ it('opens one of two pull requests that a single run made, and keeps it through 
   await listed()
 })
 
-it('keeps the pull request in the address, and drops one it cannot read', () => {
-  const route = { screen: 'delivery', runId: 'claude_code:a/b', pullRequest: PAIR_PRS[1] } as const
+it('keeps the pull request or commit in the address, and drops one it cannot read', () => {
+  const route = { screen: 'delivery', runId: 'claude_code:a/b', goal: PAIR_PRS[1] } as const
   expect(parseHash(hashOf(route))).toEqual(route)
+  expect(parseHash(hashOf({ ...route, goal: '5d6e7f8' }))).toEqual({ ...route, goal: '5d6e7f8' })
   expect(parseHash('#/delivery/run-1?pr=nonsense')).toEqual({ screen: 'delivery', runId: 'run-1' })
   expect(parseHash('#/run/run-1')).toEqual({ screen: 'record', runId: 'run-1' })
 })

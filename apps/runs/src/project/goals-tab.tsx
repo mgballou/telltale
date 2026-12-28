@@ -34,7 +34,7 @@ export interface GoalsPlace {
   readonly projectId: string
   readonly range: ProjectViewRequest['range']
   readonly narrowing: Narrowing
-  readonly open: readonly GroupId[] | null        // null: the groups the list opens by itself
+  readonly open: readonly GroupId[]
   readonly scrollTop: number
   readonly goalId: string | null
 }
@@ -103,8 +103,8 @@ function shortMissing({ step, state }: NonNullable<DeliveryRow['brokenHandoff']>
   }
 }
 
-/** The first clause of the next step, which fits a row. The page has the rest, and so does the title. */
-export const shortNext = (next: string): string => next.replace(/\.$/, '').split(', ')[0] ?? next
+/** The next step's first clause, which fits a row. A reason can stand before the step. The page and the title have it all. */
+export const shortNext = (next: string): string => next.replace(/\.$/, '').split('. ').at(-1)?.split(', ')[0] ?? next
 
 function Goal({ goal }: { readonly goal: DeliveryRow }) {
   const { sign, tone, text } = ANSWER[goal.status]
@@ -147,48 +147,57 @@ const COLUMNS: readonly TableColumn<Line>[] = [
 ]
 const NO_LINES: readonly Line[] = []
 
-function linesOf(rows: readonly DeliveryRow[], chosen: readonly GroupId[] | null): { readonly lines: readonly Line[]; readonly open: readonly GroupId[] } {
-  const held = GROUPS.map((group) => ({ group, goals: rows.filter((row) => groupOf(row) === group.id) }))
-  const first = held.find(({ goals }) => goals.length > 0)?.group.id
-  const open = chosen ?? (first === undefined ? [] : [first])
-  return {
-    open,
-    lines: held.flatMap(({ group, goals }): Line[] => {
-      // "Not shipped" shows with none too: that nothing was refused is an answer.
-      if (goals.length === 0 && group.id !== 'not-shipped') return []
-      const isOpen = goals.length > 0 && open.includes(group.id)
-      return [{ kind: 'group', ...group, count: goals.length, open: isOpen }, ...(isOpen ? goals.map((goal): Line => ({ kind: 'goal', goal })) : [])]
-    }),
-  }
+/** The first group that holds a goal: Not shipped when there is one. */
+const firstOpen = (rows: readonly DeliveryRow[]): readonly GroupId[] =>
+  GROUPS.filter(({ id }) => rows.some((row) => groupOf(row) === id)).slice(0, 1).map(({ id }) => id)
+
+function linesOf(rows: readonly DeliveryRow[], open: readonly GroupId[]): readonly Line[] {
+  return GROUPS.flatMap((group): Line[] => {
+    const goals = rows.filter((row) => groupOf(row) === group.id)
+    // "Not shipped" shows with none too: that nothing was refused is an answer.
+    if (goals.length === 0 && group.id !== 'not-shipped') return []
+    const isOpen = goals.length > 0 && open.includes(group.id)
+    return [{ kind: 'group', ...group, count: goals.length, open: isOpen }, ...(isOpen ? goals.map((goal): Line => ({ kind: 'goal', goal })) : [])]
+  })
+}
+
+/** The row of the goal that was opened. A push or a link gives a goal more names, so one shared name is enough. */
+function sameGoalId(rows: readonly DeliveryRow[], id: string | null): string | null {
+  if (id === null || rows.some((row) => row.id === id)) return id
+  const names = new Set(id.split(' '))
+  return rows.find((row) => row.id.split(' ').some((name) => names.has(name)))?.id ?? null
 }
 
 /** Why the list has no goal, in one sentence. */
-function emptyText({ hasHandoffs, runsInScope }: DeliveryList, narrowing: Narrowing, range: ProjectViewRequest['range'] | undefined): string {
+export function emptyText({ hasHandoffs, runsInScope }: Pick<DeliveryList, 'hasHandoffs' | 'runsInScope'>, narrowing: Narrowing, range: ProjectViewRequest['range'] | undefined): string {
   if (!hasHandoffs) return 'No log of this project shows a pull request or a commit, so there is no work to follow here.'
-  if (runsInScope === 0 && (narrowing.filters.length > 0 || narrowing.hiddenSourceLabels.length > 0)) return NO_RUNS_TEXT
-  return `No run in this time range worked on a pull request or a commit.${range === 'all' ? '' : ' Older work may show under All.'}`
+  const filtered = narrowing.filters.length > 0 || narrowing.hiddenSourceLabels.length > 0
+  if (runsInScope === 0 && filtered) return NO_RUNS_TEXT
+  return `No run ${filtered ? 'that passes the filters' : 'in this time range'} worked on a pull request or a commit.${range === 'all' ? '' : ' Older work may show under All.'}`
 }
 
 function LoadedGoals({ list, scope, narrowing, place, onOpenGoal }: Omit<GoalsTabProps, 'client' | 'scope'> & { readonly list: DeliveryList; readonly scope: ProjectViewRequest }) {
   const [start] = useState((): GoalsPlace => {
     const left = place.current
     const isSame = left?.projectId === scope.projectId && left.range === scope.range && left.narrowing === narrowing
-    return isSame ? left : { projectId: scope.projectId, range: scope.range, narrowing, open: null, scrollTop: 0, goalId: null }
+    // The groups it opens by itself are settled once: a refresh must not close the one being read.
+    return isSame ? left : { projectId: scope.projectId, range: scope.range, narrowing, open: firstOpen(list.rows), scrollTop: 0, goalId: null }
   })
-  const [chosen, setChosen] = useState(start.open)
+  const [open, setOpen] = useState(start.open)
   const now = useRef(start)
   const keep = (change: Partial<GoalsPlace>): void => {
     now.current = { ...now.current, ...change }
     place.current = now.current
   }
-  const { lines, open } = useMemo(() => linesOf(list.rows, chosen), [list, chosen])
+  const lines = useMemo(() => linesOf(list.rows, open), [list, open])
+  const leftId = useMemo(() => sameGoalId(list.rows, start.goalId), [list, start])
 
   return (
     <Table
       columns={COLUMNS}
       rows={lines}
       getRowId={lineId}
-      selectedRowId={start.goalId}
+      selectedRowId={leftId}
       virtualize
       fixedRows
       rowHeightOf={heightOf}
@@ -201,12 +210,11 @@ function LoadedGoals({ list, scope, narrowing, place, onOpenGoal }: Omit<GoalsTa
       }}
       onRowClick={(line) => {
         if (line.kind === 'goal') {
-          // Kept with the groups as they stand, so a list that changes meanwhile opens the same ones.
-          keep({ goalId: line.goal.id, open })
+          keep({ goalId: line.goal.id })
           onOpenGoal(line.goal.openFrom)
         } else if (line.count > 0) {
           const next = line.open ? open.filter((id) => id !== line.id) : [...open, line.id]
-          setChosen(next)
+          setOpen(next)
           keep({ open: next })
         }
       }}

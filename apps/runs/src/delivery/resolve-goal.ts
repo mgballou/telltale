@@ -15,10 +15,14 @@ import type { Saved, SavedAnswer, SavedLink } from './goal-store'
 export type Ask = (links: readonly GoalLink[], answers?: readonly SavedAnswer[]) => Promise<Checked<DeliveryView>>
 
 /**
- * What a goal is opened by: a run, or the pull request itself. A run that worked on several pull
- * requests does not say which one is meant, so only the address names the goal then.
+ * What a goal is opened by: a run, or the pull request or commit itself. A run that worked on
+ * several pull requests does not say which one is meant, so only the address names the goal then.
  */
-export type Opener = Extract<GoalLink, { kind: 'run' | 'pull-request' }>
+export type Opener = GoalLink
+
+/** The opener that a page's address or a row names: a commit id holds no colon, an address does. */
+export const openerNamed = (goal: string): Opener =>
+  goal.includes(':') ? { kind: 'pull-request', address: goal } : { kind: 'commit', commit: goal }
 
 /** The answer for one goal, and what a person recorded that is in it. */
 export interface Resolved {

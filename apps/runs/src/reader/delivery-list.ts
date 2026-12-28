@@ -3,9 +3,10 @@
 // **One answer.** Each row is what `resolveGoal` says for `openFrom`, and the page a row opens asks
 // `resolveGoal` the same thing. Nothing here reads a mark to decide an answer.
 //
-// **Finding the goals.** A run in scope brings each pull request it worked on, reviewed or merged.
-// Failing any, it brings the commits it made. A run a person recorded or linked by hand brings the
-// goal of that record. A run that only looked at a pull request brings nothing.
+// **Finding the goals.** A run in scope brings each pull request it worked on, reviewed or merged,
+// by name or through a commit that work ties to one. A run whose own work is tied to none brings
+// its commits as a goal, even when it also reviewed or looked at a pull request. A run a person
+// recorded or linked by hand brings the goal of that record. To only look brings nothing.
 //
 // **Range and filters.** They choose the goals, not what a goal counts. A goal is listed when any
 // of its runs is in scope, and its answer, attempts and cost still count every one of its runs:
@@ -19,7 +20,7 @@ import { resolveGoal } from '../delivery/resolve-goal'
 import type { Ask, Opener } from '../delivery/resolve-goal'
 import type { DeliveryNear } from './delivery-near'
 import type { DeliveryList, DeliveryListRequest, DeliveryRow, DeliveryView } from './delivery-types'
-import { deliveryViewOf, marksIn, pullRequestsOf } from './delivery-view'
+import { deliveryViewOf, isWork, marksIn, pullRequestsOf } from './delivery-view'
 import { checkProjectScope, projectScopeOf } from './project-view'
 import type { ProjectInputs } from './project-view'
 import type { Checked } from './wire'
@@ -36,21 +37,38 @@ const actedOn = (entry: ScanIndexEntry): readonly string[] => [
   ...new Set(marksIn(entry).flatMap((m) => (m.kind !== 'looked' && m.kind !== 'committed' && m.pullRequest !== null ? [m.pullRequest] : []))),
 ]
 
-const madeCommits = (entry: ScanIndexEntry): boolean => marksIn(entry).some((m) => m.kind === 'committed' || m.kind === 'pushed')
+/** The commits a run handed over, the last one last. A push hands over the one it ends on. */
+const commitsOf = (entry: ScanIndexEntry): readonly string[] =>
+  marksIn(entry).filter(isWork).map((m) => (m.kind === 'pushed' ? m.to : m.commit)).filter((commit) => commit !== null)
+
+const byAddress = (address: string): Opener => ({ kind: 'pull-request', address })
+
+/** The goals `entry` has a part in by its own log. */
+function loggedOpeners(entry: ScanIndexEntry, near: DeliveryNear, isLinked: ReadonlySet<string>): readonly Opener[] {
+  const commits = commitsOf(entry)
+  const worked = new Set(marksIn(entry).flatMap((m) => (isWork(m) && m.kind !== 'committed' && m.pullRequest !== null ? [m.pullRequest] : [])))
+  for (const commit of commits) for (const address of near.pullRequestsWith(commit)) worked.add(address)
+  const openers = [...new Set([...worked, ...actedOn(entry)])].map(byAddress)
+  const last = commits.at(-1)
+  // Commits beside a pull request of the run's own are taken as steps toward it, not as more goals.
+  if (worked.size > 0 || last === undefined) return openers
+  if (pullRequestsOf(entry).length === 0) return [...openers, { kind: 'run', runId: entry.runId }]
+  // Its log names a pull request too, so the run's own page is about that one and not its commits.
+  // A link made by hand is kept with the run, so then that page is a goal as well.
+  return [...openers, ...(isLinked.has(entry.runId) ? [{ kind: 'run', runId: entry.runId } as const] : []), { kind: 'commit', commit: last }]
+}
 
 /** The openers that bring in every goal `entry` has a part in. */
 function openersOf(entry: ScanIndexEntry, near: DeliveryNear, saved: Saved, isLinked: ReadonlySet<string>): readonly Opener[] {
   const run: Opener = { kind: 'run', runId: entry.runId }
-  const openers: Opener[] = actedOn(entry).map((address) => ({ kind: 'pull-request', address }))
+  const openers = [...loggedOpeners(entry, near, isLinked)]
   const isRecorded = saved.records.some(({ record }) => record.runId === entry.runId)
-  if (openers.length === 0 && (((madeCommits(entry) || isRecorded) && pullRequestsOf(entry).length === 0) || isLinked.has(entry.runId))) openers.push(run)
+  if (openers.length === 0 && ((isRecorded && pullRequestsOf(entry).length === 0) || isLinked.has(entry.runId))) openers.push(run)
   for (const { commit, record } of saved.records) {
     if (record.runId !== entry.runId) continue
-    for (const maker of near.naming(commit)) {
-      const own = actedOn(maker)
-      if (own.length > 0) openers.push(...own.map((address): Opener => ({ kind: 'pull-request', address })))
-      else if (madeCommits(maker)) openers.push({ kind: 'run', runId: maker.runId })
-    }
+    const tied = near.pullRequestsWith(commit)
+    if (tied.length > 0) openers.push(...tied.map(byAddress))
+    else for (const maker of near.naming(commit)) openers.push(...loggedOpeners(maker, near, isLinked))
   }
   return openers
 }
@@ -118,7 +136,7 @@ export async function deliveryListOf(request: DeliveryListRequest, inputs: Proje
     for (const opener of openersOf(entry, near, saved, isLinked)) {
       if (done.has(linkText(opener))) continue
       done.add(linkText(opener))
-      const sole = opener.kind === 'run' ? opener.runId : soleRunOf(opener.address, near, isLinked)
+      const sole = opener.kind === 'run' ? opener.runId : opener.kind === 'commit' ? null : soleRunOf(opener.address, near, isLinked)
       const from: Opener = sole === null ? opener : { kind: 'run', runId: sole }
       const goal = await resolveGoal(ask, from, saved)
       if (!goal.ok) return goal
@@ -126,7 +144,7 @@ export async function deliveryListOf(request: DeliveryListRequest, inputs: Proje
       for (const address of view.pullRequests) done.add(address)
       const id = nameOf(view, from)
       if (rows.has(id) || !view.runs.some((run) => run.roles.some((role) => role !== 'mention'))) continue
-      rows.set(id, rowOf(id, view, { runId: sole ?? entry.runId, pullRequest: sole === null ? linkText(opener) : null }, inScope))
+      rows.set(id, rowOf(id, view, { runId: sole ?? entry.runId, goal: sole === null ? linkText(opener) : null }, inScope))
     }
   }
   return {
