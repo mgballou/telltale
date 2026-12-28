@@ -469,19 +469,20 @@ describe('the reader', () => {
 
   it('sends index-changed when a price reread is cancelled partway', async () => {
     const { root, folders } = corpus()
+    const codex = folders.filter((folder) => folder.runner === 'codex')
     // Logs over one head chunk, so the reread goes back to disk and takes long enough to cancel.
     for (const path of filesUnder(join(root, 'codex'))) appendFileSync(path, '\n'.repeat(70_000))
     const snapshot = { bytes: new Uint8Array(0) }
-    const first = start(nodeServices(folders, snapshot))
+    const first = start(nodeServices(codex, snapshot))
     await first.next('scan-finished')
-    // Under older prices every Codex run waits to be read again. Its files, steps and tokens stay as they were.
+    // The old snapshot retains the run rows but needs a scan for per-call pricing data.
     const saved = JSON.parse(new TextDecoder().decode(snapshot.bytes)) as object
-    snapshot.bytes = new TextEncoder().encode(JSON.stringify({ ...saved, pricesVersion: '2026-01-01' }))
+    snapshot.bytes = new TextEncoder().encode(JSON.stringify({ ...saved, format: 12, pricesVersion: '2026-12-11' }))
 
-    const h = start(nodeServices(folders, snapshot, { readDelayMs: 150 }))
+    const h = start(nodeServices(codex, snapshot, { readDelayMs: 150 }))
     const started = await h.next('scan-started')
     const id = started.event.kind === 'scan-started' ? started.event.scanId : ('' as ScanId)
-    // Let some rereads land first. Only Codex has files to read again.
+    // Let some rereads land before cancelling the migration scan.
     while (!h.seen.some((s) => s.event.kind === 'scan-progress' && s.event.progress.bytesDone > (s.event.progress.bytesTotal ?? Infinity) / 4)) {
       await h.next('scan-progress', h.seen.length)
     }

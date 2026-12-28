@@ -90,7 +90,7 @@ describe('costEstimateOf', () => {
       kind: 'unpriced',
       priceTableVersion: PRICES_VERSION,
       unpricedModels: ['gemini-4-argon-high'],
-      why: 'no published rate for gemini-4-argon-high',
+      why: 'call date not recorded for gemini-4-argon-high',
     })
 
     const before = costEstimateOf([
@@ -132,7 +132,7 @@ describe('costEstimateOf', () => {
       kind: 'unpriced',
       priceTableVersion: PRICES_VERSION,
       unpricedModels: ['gemini-4-hydrogen-tiered-high'],
-      why: 'no published rate for gemini-4-hydrogen-tiered-high',
+      why: 'gemini-4-hydrogen-tiered-high does not identify a published Google service tier',
       partialDollars: dollars(2),
       pricedRunCount: 0,
       totalRunCount: 1,

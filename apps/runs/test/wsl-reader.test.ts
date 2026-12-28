@@ -849,7 +849,7 @@ describe('the app with the WSL reader', () => {
     // current, as a reader left running by a window reloaded mid-scan leaves it.
     const old: unknown = JSON.parse(new TextDecoder().decode(disk.snapshot))
     if (typeof old !== 'object' || old === null) throw new Error('no saved snapshot')
-    disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: SCAN_INDEX_FORMAT - 1 }))
+    disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: 11 }))
 
     // `wsl.exe` failed to start node on every try (exit -1, no line), as on 4 Dec.
     const failedStart: WslReaderPort = {
@@ -995,7 +995,7 @@ describe('the app with the WSL reader', () => {
     const before = await firstCenters()
 
     const old = JSON.parse(new TextDecoder().decode(disk.snapshot)) as Record<string, unknown>
-    disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: SCAN_INDEX_FORMAT - 1 }))
+    disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: 11 }))
     rmSync(removedFile)
     localRun(added, '000000000302', '2026-11-22')
 
@@ -1116,7 +1116,7 @@ describe('the app with the WSL reader', () => {
     if (state === 'unreachable') {
       // Its file is taken only when the app holds no run of its sources, as after a format change.
       const old = JSON.parse(new TextDecoder().decode(disk.snapshot)) as Record<string, unknown>
-      disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: SCAN_INDEX_FORMAT - 1 }))
+      disk.snapshot = new TextEncoder().encode(JSON.stringify({ ...old, format: 11 }))
     }
     const stale = launch(
       windowOver({
@@ -1187,6 +1187,7 @@ describe('the app with the WSL reader', () => {
     if (current === null) throw new Error('no reader index')
     const older = new TextEncoder().encode(JSON.stringify({
       ...current,
+      format: 12,
       pricesVersion: '2026-01-01',
       entries: current.entries.map((e) => ({
         ...e,
@@ -1221,7 +1222,7 @@ describe('the app with the WSL reader', () => {
     const h = launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, port))
     await h.service.idle()
     expect(h.notes.find((n) => n.kind === 'wsl-scanned')).toMatchObject({ outcome: state === 'busy' ? 'busy' : 'unreachable' })
-    expect(savedCodex()).toEqual({ kind: 'unmeasured', why: 'Codex usage rescan pending after pricing migration', waiting: 3 })
+    expect(savedCodex()).toEqual({ kind: 'unmeasured', why: 'pricing rescan pending to recover per-call usage', waiting: 3 })
 
     // The reader answers at the next launch, and rereads the rollout.
     await launch(services(() => Promise.resolve(defaultsOf(root, roots)), disk, working)).service.idle()

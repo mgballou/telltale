@@ -25,11 +25,11 @@ import type { AgyLogEvent } from '../events/agy.js'
 import type { ClaudeLogEvent } from '../events/claude.js'
 import type { CodexLogEvent } from '../events/codex.js'
 import type { TokenSums } from '../pricing.js'
-import { NO_USAGE, PRICES_VERSION, plusUsage, priceUsageAt } from '../pricing.js'
+import { NO_USAGE, PRICES_VERSION, plusUsage, promptTokensOf } from '../pricing.js'
 import type { AbsPath, Duration, Instant, RunId, SessionId, StepId } from '../primitives.js'
 import { dollars, duration, instant, runId, stepId } from '../primitives.js'
 import type { ModelCostPart } from '../rollups.js'
-import { costEstimateOf, sumCostEstimates, unpricedWhy } from '../rollups.js'
+import { costEstimateOf, sumCostEstimates } from '../rollups.js'
 import type { RunnerKind } from '../runner.js'
 import { idleThreshold, shareCallTokens } from '../step-rules.js'
 import type { AssistantRecord } from '../transcript.js'
@@ -263,7 +263,7 @@ interface SessionTotals {
   calls: number
   readonly models: Map<string, number>
   readonly modelTokens: Map<string, number>
-  readonly parts: ModelCostPart[]
+  readonly parts: Map<string, ModelCostPart>
 }
 
 interface Settled {
@@ -320,13 +320,20 @@ const modelCountsOf = (t: SessionTotals | undefined): readonly ModelCount[] =>
         .sort((a, b) => b.calls - a.calls || b.tokens - a.tokens || a.model.localeCompare(b.model))
         .map(({ model, calls }) => ({ model, calls }))
 
-/** A session's tokens by model, largest first; `[]` for a session with no token usage. */
-const modelTokensOf = (t: SessionTotals | undefined): readonly ModelTokens[] => {
-  const byModel = new Map<string, TokenSums>()
-  for (const part of t?.parts ?? []) byModel.set(part.model, plusUsage(byModel.get(part.model) ?? NO_USAGE, part.tokens))
-  return [...byModel.entries()]
-    .map(([model, tokens]) => ({ model, tokens }))
-    .sort((a, b) => totalOf(b.tokens) - totalOf(a.tokens) || a.model.localeCompare(b.model))
+/** Keep calls together only when future rates will apply identically. */
+function addPricingPart(totals: SessionTotals, model: string, usage: TokenSums, at: number | null): void {
+  const promptTokens = promptTokensOf(usage)
+  // Rate changes are at UTC midnight. Keep exact prompt length so cutoffs can change too.
+  const day = at === null ? undefined : instant(Math.floor(at / 86_400_000) * 86_400_000)
+  const key = JSON.stringify([model, day, promptTokens, usage.fast, (usage.cacheWriteUnknownTokens ?? 0) > 0])
+  const previous = totals.parts.get(key)
+  const searches = (previous?.tokens.webSearchRequests ?? 0) + (usage.webSearchRequests ?? 0)
+  const tokens: TokenSums = previous === undefined ? usage : {
+    ...plusUsage(previous.tokens, usage),
+    ...(usage.fast === true ? { fast: true } : {}),
+    ...(searches > 0 ? { webSearchRequests: searches } : {}),
+  }
+  totals.parts.set(key, { model, tokens, promptTokens, ...(day === undefined ? {} : { at: day }) })
 }
 
 const emptyTotals = (): SessionTotals => ({
@@ -334,7 +341,7 @@ const emptyTotals = (): SessionTotals => ({
   calls: 0,
   models: new Map(),
   modelTokens: new Map(),
-  parts: [],
+  parts: new Map(),
 })
 
 const emptyToolCounts = (): Record<ToolCategory, number> => ({
@@ -770,7 +777,7 @@ export class RunAssembler implements RunSink {
       toolCounts: run.toolCounts,
       tokens: run.tokens,
       tokensByModel: settled.tokensByModel,
-      tokensBySession: [...this.#sessions.values()].map((s) => modelTokensOf(settled.totals.get(s))),
+      tokensBySession: [...this.#sessions.values()].map((s) => [...(settled.totals.get(s)?.parts.values() ?? [])]),
       tokensTotal: run.tokensTotal,
       costEstimate: run.costEstimate,
       filesTouched: run.filesTouched,
@@ -858,15 +865,12 @@ export class RunAssembler implements RunSink {
         t = emptyTotals()
         totals.set(owner, t)
       }
-      const at = meta?.at ?? null
-      const part: ModelCostPart =
-        at === null ? { model: call.model, tokens: call.usage } : { model: call.model, tokens: call.usage, at: instant(at) }
+      addPricingPart(t, call.model, call.usage, meta?.at ?? null)
       for (const target of [t, runTotals]) {
         target.tokens = plusUsage(target.tokens, call.usage)
         target.calls += 1
         target.models.set(call.model, (target.models.get(call.model) ?? 0) + 1)
         target.modelTokens.set(call.model, (target.modelTokens.get(call.model) ?? 0) + totalOf(call.usage))
-        target.parts.push(part)
       }
       byModel.set(call.model, plusUsage(byModel.get(call.model) ?? NO_USAGE, call.usage))
     }
@@ -969,7 +973,7 @@ export class RunAssembler implements RunSink {
   }
 
   #costOf(t: SessionTotals | undefined): CostEstimate {
-    return costEstimateOf(t?.parts ?? [])
+    return costEstimateOf([...(t?.parts.values() ?? [])])
   }
 
   #buildSession(s: SessionState, settled: Settled): Session {
@@ -1095,16 +1099,14 @@ export class RunAssembler implements RunSink {
         shares.set(draft.apiCallId, split)
       }
       const model = this.#modelOf(call, settled.primaryModels)
-      const priced = priceUsageAt(model, call.usage, instant(meta.at ?? draft.startedAt))
-      const cost: CostEstimate =
-        priced.kind === 'priced'
-          ? { kind: 'priced', dollars: dollars(priced.dollars / meta.toolCalls), priceTableVersion: PRICES_VERSION }
-          : {
-              kind: 'unpriced',
-              priceTableVersion: PRICES_VERSION,
-              unpricedModels: [priced.model],
-              why: unpricedWhy(priced.model, call.usage),
-            }
+      const priced = costEstimateOf([{
+        model,
+        tokens: call.usage,
+        ...(meta.at === null ? {} : { at: instant(meta.at) }),
+      }])
+      const cost: CostEstimate = priced.kind === 'priced'
+        ? { ...priced, dollars: dollars(priced.dollars / meta.toolCalls) }
+        : priced
       return { share: split[j] ?? NO_USAGE, cost }
     }
 

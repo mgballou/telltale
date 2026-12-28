@@ -1,4 +1,4 @@
-import { dollars } from 'agent-logs'
+import { costEstimateOf, dollars, NO_USAGE } from 'agent-logs'
 import type { CostEstimate } from 'agent-logs'
 import { describe, expect, it } from 'vitest'
 
@@ -28,11 +28,16 @@ describe('the Est. $ and token formatter', () => {
     const none: CostEstimate = { kind: 'unpriced', priceTableVersion: V, unpricedModels: ['a'], why: 'no rate' }
     const unmeasured: CostEstimate = { kind: 'unmeasured', priceTableVersion: V, why: 'no usage' }
     expect(costText(none).lead).toBe('Est. —')
-    expect(costLine(none)).toBe('Est. — (unpriced)')
+    expect(costLine(none)).toBe('Est. — (no rate)')
     expect(costLine(unmeasured)).toBe('Est. — (unmeasured)')
     // A stat cell's value says Est. —, not a bare dash, which is Loading.
     expect(costText(unmeasured)).toEqual({ kind: 'none', lead: 'Est. —', note: 'unmeasured', value: 'Est. —' })
     for (const c of [none, unmeasured]) expect(costLine(c)).not.toContain('$0')
+  })
+
+  it('explains why automated review has no public token price', () => {
+    const estimate = costEstimateOf([{ model: 'codex-auto-review', tokens: { ...NO_USAGE, inputTokens: 100 } }])
+    expect(costLine(estimate)).toBe('Est. — (codex-auto-review has no public per-token rate for automated safety checks)')
   })
 
   it('shortens tokens: 4.1M tok, 840K tok, and never 10.0K, 1000K or 1000.0M', () => {

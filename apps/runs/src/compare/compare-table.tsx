@@ -28,7 +28,8 @@ function dollars(n: number): string {
 
 function costText(cost: CostEstimate): string {
   if (cost.kind === 'priced') return dollars(cost.dollars)
-  if (cost.kind === 'unmeasured' || cost.partialDollars === undefined) return 'unmeasured'
+  if (cost.kind === 'unmeasured') return 'unmeasured'
+  if (cost.partialDollars === undefined) return `Est. — (${cost.why})`
   const missing = cost.totalRunCount !== undefined && cost.pricedRunCount !== undefined
     ? String(cost.totalRunCount - cost.pricedRunCount) + ' ' : ''
   return dollars(cost.partialDollars) + '+ (' + missing + 'unpriced)'
