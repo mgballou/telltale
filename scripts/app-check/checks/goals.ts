@@ -55,8 +55,20 @@ export default defineCheck({
       await listed()
       assert.equal(await text(page.getByTestId('goals-counts')), '28 goals: 2 not shipped, 26 unknown, 0 shipped')
       assert.equal(await rows.count(), 2, 'Only the refused goals should show at first')
-      for (const row of await rows.all()) assert.match(await text(row), /Not shipped · No correction followed the review.*Next: Correct attempt 1/)
+      for (const row of await rows.all()) assert.match(await text(row), /Not shipped · no correction.*Next: Correct attempt 1/)
       await ctx.screenshot('goals-refused-first')
+    })
+
+    await ctx.step('nothing a person needs is cut off at the drawer\'s least width', async () => {
+      const full = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+      await page.setViewportSize({ width: 960, height: full.height })
+      await page.waitForFunction(() => document.querySelector('[aria-label="Project details"]')?.getBoundingClientRect().width === 480)
+      await page.waitForTimeout(200)
+      await ctx.screenshot('goals-narrow')
+      // What was asked can be any length. The answer, the next step and the figures must fit.
+      const cut = await rows.evaluateAll((all) => all.flatMap((row) => [...row.querySelectorAll<HTMLElement>('.truncate')].slice(1).filter((el) => el.scrollWidth > el.clientWidth).map((el) => el.textContent)))
+      await page.setViewportSize(full)
+      assert.deepEqual(cut, [], 'Cut off at 480 px')
     })
 
     await ctx.step('time from the click on the tab to the list', async () => {
@@ -135,7 +147,7 @@ export default defineCheck({
     await ctx.step('a range with no work says so', async () => {
       await pickRange(ctx, '24h')
       await page.locator('[data-testid="goals-tab"][data-state="empty"]').waitFor()
-      assert.equal(await text(page.getByTestId('goals-counts')), 'No run in this time range worked on a pull request or a commit.')
+      assert.equal(await text(page.getByTestId('goals-counts')), 'No run in this time range worked on a pull request or a commit. Older work may show under All.')
       await ctx.screenshot('goals-empty-range')
     })
   },

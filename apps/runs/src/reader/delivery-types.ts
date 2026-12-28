@@ -198,7 +198,7 @@ export interface DeliveryRow {
 
 export interface DeliveryList {
   readonly window: DateRangeValue
-  readonly rows: readonly DeliveryRow[]           // not shipped, unknown, shipped; the newest handoff first in each
+  readonly rows: readonly DeliveryRow[]           // not shipped, unknown, shipped; the longest wait first in each
   readonly runsInScope: number
   readonly hasHandoffs: boolean                   // false: no log of the project, in any range, shows a pull request or commit
 }

@@ -149,9 +149,9 @@ describe('which goals are listed', () => {
     expect((await listOf([run(0, [{ kind: 'looked', at: at(0), pullRequest: pr(9), commit: null }])]))).toMatchObject({ rows: [], hasHandoffs: false })
   })
 
-  it('orders each group by the newest handoff', async () => {
+  it('orders each group by the longest wait', async () => {
     const { rows } = await listOf([run(0, [opened(1, 'aaaaaa1', 0)]), run(1, [refused(1, 1)]), run(9, [opened(2, 'aaaaaa2', 9)]), run(10, [refused(2, 10)]), run(20, [opened(3, 'aaaaaa3', 20)])])
-    expect(rows.map((r) => [r.status, r.id.split('/').at(-1)])).toEqual([['not-shipped', '2'], ['not-shipped', '1'], ['unknown', '3']])
+    expect(rows.map((r) => [r.status, r.id.split('/').at(-1)])).toEqual([['not-shipped', '1'], ['not-shipped', '2'], ['unknown', '3']])
   })
 
   it('drops a record it cannot read and refuses a bad scope', () => {

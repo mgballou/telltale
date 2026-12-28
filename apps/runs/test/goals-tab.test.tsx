@@ -77,8 +77,9 @@ it('opens on the refused work, with every other group counted and closed', async
   expect(counts()).toBe(`28 goals: 2 not shipped, ${String(LISTED.approved + LISTED.unreviewed + 1)} unknown, 0 shipped`)
   expect(groups()).toEqual(['✕Not shipped2', `?Unknown: no review answer${String(LISTED.unreviewed)}`, `?Unknown: no use recorded${String(LISTED.approved + 1)}`])
   expect(goals().map((el) => el.textContent)).toEqual([
-    expect.stringMatching(/^Split the upload page.*✕ Not shipped · No correction followed the review.*Next: Correct attempt 1/),
-    expect.stringMatching(/^Add a retry to the upload step\.✕ Not shipped.*1Est\. \$[\d.]+\d+ tok$/),
+    // The one forgotten longest leads.
+    expect.stringMatching(/^Add a retry to the upload step\.✕ Not shipped · no correctionNext: Correct attempt 1.*1Est\. \$[\d.]+\d+ tok$/),
+    expect.stringMatching(/^Split the upload page.*✕ Not shipped · no correction/),
   ])
   expect(row('Add a retry').querySelector('[title^="Correct attempt 1, then use the result in a separate run"]')?.textContent).toBe('Next: Correct attempt 1')
   expect(screen.getByTestId('goals-range-note').textContent).toMatch(/count all its runs, those outside too/)
@@ -143,7 +144,7 @@ it('reads Shipped once a use is recorded', async () => {
 const NO_MARKS: readonly MadeLog[] = UNKNOWN.logs.slice(1)
 it.each([
   ['no log shows a pull request or a commit', NO_MARKS, 'All', 'No log of this project shows a pull request or a commit, so there is no work to follow here.'],
-  ['none is in the range', REFUSED.logs, '24h', 'No run in this time range worked on a pull request or a commit.'],
+  ['none is in the range', REFUSED.logs, '24h', 'No run in this time range worked on a pull request or a commit. Older work may show under All.'],
 ])('says so when %s', async (_name, logs, range, words) => {
   const { client } = await app(logs)
   await openTab(client, range)

@@ -97,7 +97,7 @@ function rowOf(id: string, view: DeliveryView, openFrom: DeliveryRow['openFrom']
 }
 
 const RANK = { 'not-shipped': 0, unknown: 1, shipped: 2 } as const
-const waitOf = ({ openWait }: DeliveryRow): number => (openWait.kind === 'unmeasured' ? Infinity : openWait.value)
+const waitOf = ({ openWait }: DeliveryRow): number => (openWait.kind === 'unmeasured' ? -1 : openWait.value)
 
 export async function deliveryListOf(request: DeliveryListRequest, inputs: ProjectInputs & { readonly near: DeliveryNear }): Promise<Checked<DeliveryList>> {
   const scope = projectScopeOf(request, inputs)
@@ -133,8 +133,8 @@ export async function deliveryListOf(request: DeliveryListRequest, inputs: Proje
     ok: true,
     value: {
       window: scope.value.window,
-      // Least wait first, so the newest handoff leads each group as the newest run leads the runs table.
-      rows: [...rows.values()].sort((a, b) => RANK[a.status] - RANK[b.status] || waitOf(a) - waitOf(b) || (a.id < b.id ? -1 : 1)),
+      // Longest wait first: what the list is for is the work everyone has forgotten.
+      rows: [...rows.values()].sort((a, b) => RANK[a.status] - RANK[b.status] || waitOf(b) - waitOf(a) || (a.id < b.id ? -1 : 1)),
       runsInScope: shown.length,
       hasHandoffs: inputs.entries.some((e) => e.projectId === request.projectId && marksIn(e).some((m) => m.kind !== 'looked')),
     },

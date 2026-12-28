@@ -17,14 +17,14 @@ import { Table } from '@/components/table/table'
 import type { TableColumn } from '@/components/table/table'
 import { countText, durationText } from '@/lib/time-format'
 import { costText, tokensExact, tokensShort } from '@/lib/usage-format'
-import { missingText, SIGN } from '../delivery/chain'
+import { SIGN } from '../delivery/chain'
 import { TONE_CLASS } from '../delivery/chain-list'
 import { loadSaved } from '../delivery/goal-store'
 import type { ProjectViewRequest, ReaderClient } from '../reader/api'
 import type { DeliveryList, DeliveryRow, HandoffStep } from '../reader/delivery-types'
 
-/** Three lines of 12px type at 1.4, 5px of padding above and below, and the hairline. */
-const GOAL_HEIGHT = 62
+/** One line of 13px type and two of 12px, 5px of padding above and below, and the hairline. */
+const GOAL_HEIGHT = 64
 const GROUP_HEIGHT = 31
 
 type GroupId = 'not-shipped' | `unknown-${HandoffStep}` | 'shipped'
@@ -89,16 +89,30 @@ function Group({ line }: { readonly line: Extract<Line, { kind: 'group' }> }) {
 
 const LINE = 'block truncate'
 
+/** What is missing, short enough for a 480px drawer. The page says the same at more length. */
+function shortMissing({ step, state }: NonNullable<DeliveryRow['brokenHandoff']>): string {
+  switch (step) {
+    case 'correction':
+      return 'no correction'
+    case 'use':
+      return state === 'broken' ? 'no fix after a failed use' : 'no use recorded'
+    case 'review':
+      return 'no review answer'
+    case 'attempt':
+      return 'a link is missing'
+  }
+}
+
 /** The first clause of the next step, which fits a row. The page has the rest, and so does the title. */
 export const shortNext = (next: string): string => next.replace(/\.$/, '').split(', ')[0] ?? next
 
 function Goal({ goal }: { readonly goal: DeliveryRow }) {
   const { sign, tone, text } = ANSWER[goal.status]
   const asked = goal.asked.kind === 'unknown' ? 'What was asked is unknown' : goal.asked.text
-  const missing = goal.brokenHandoff === null ? null : missingText(goal.brokenHandoff)
+  const missing = goal.brokenHandoff === null ? null : shortMissing(goal.brokenHandoff)
   return (
     <span className="block min-w-0">
-      <span className={`${LINE} text-rx-fg`} title={asked}>{asked}</span>
+      <span className={`${LINE} font-sans text-body font-medium text-rx-fg`} title={asked}>{asked}</span>
       <span className={LINE} title={`${goal.why}.`}>
         <span aria-hidden="true" className={tone}>{sign} </span>{text}{missing === null ? null : <span className="text-rx-dim"> · {missing}</span>}
       </span>
@@ -127,7 +141,7 @@ const cell = (render: (goal: DeliveryRow) => ReactNode) => (line: Line): ReactNo
 
 const COLUMNS: readonly TableColumn<Line>[] = [
   { id: 'asked', header: 'ASKED', renderCell: cell((goal) => <Goal goal={goal} />) },
-  { id: 'waited', header: 'WAITING', align: 'right', width: '72px', renderCell: cell((goal) => <Waited goal={goal} />) },
+  { id: 'waited', header: 'WAITING ↓', align: 'right', width: '76px', renderCell: cell((goal) => <Waited goal={goal} />) },
   { id: 'attempts', header: 'TRIES', align: 'right', width: '48px', renderCell: cell((goal) => countText(goal.attempts)) },
   { id: 'usage', header: 'EST. $', align: 'right', width: 'clamp(98px, 16cqw, 130px)', renderCell: cell((goal) => <Usage goal={goal} />) },
 ]
@@ -149,10 +163,10 @@ function linesOf(rows: readonly DeliveryRow[], chosen: readonly GroupId[] | null
 }
 
 /** Why the list has no goal, in one sentence. */
-function emptyText({ hasHandoffs, runsInScope }: DeliveryList, narrowing: Narrowing): string {
+function emptyText({ hasHandoffs, runsInScope }: DeliveryList, narrowing: Narrowing, range: ProjectViewRequest['range'] | undefined): string {
   if (!hasHandoffs) return 'No log of this project shows a pull request or a commit, so there is no work to follow here.'
   if (runsInScope === 0 && (narrowing.filters.length > 0 || narrowing.hiddenSourceLabels.length > 0)) return NO_RUNS_TEXT
-  return 'No run in this time range worked on a pull request or a commit.'
+  return `No run in this time range worked on a pull request or a commit.${range === 'all' ? '' : ' Older work may show under All.'}`
 }
 
 function LoadedGoals({ list, scope, narrowing, place, onOpenGoal }: Omit<GoalsTabProps, 'client' | 'scope'> & { readonly list: DeliveryList; readonly scope: ProjectViewRequest }) {
@@ -246,16 +260,16 @@ export function GoalsTab({ client, scope, ...rest }: GoalsTabProps) {
   const isEmpty = list !== null && list.rows.length === 0
   return (
     <div data-testid="goals-tab" data-state={list === null ? 'loading' : isEmpty ? 'empty' : 'list'} className="flex flex-1 flex-col pt-4">
-      <p role="status" data-testid="goals-counts" className="font-mono text-data text-rx-fg">{list === null ? 'Loading…' : isEmpty ? emptyText(list, rest.narrowing) : countsText(list)}</p>
+      <p role="status" data-testid="goals-counts" className="font-mono text-data text-rx-fg">{list === null ? 'Loading…' : isEmpty ? emptyText(list, rest.narrowing, scope?.range) : countsText(list)}</p>
       {isEmpty ? null : (
         <>
           <p data-testid="goals-range-note" className="mt-1 mb-3 text-data text-rx-dim">
-            Listed if any of its runs is in this range and passes the filters. Its answer, tries and cost count all its runs, those outside too.
+            A goal is listed if any of its runs is in this range and passes the filters. Its answer, tries and cost count all its runs, those outside too.
           </p>
           <section aria-label="Work by outcome" className="@container -mx-4 min-h-[180px] flex-1 basis-0 border-t border-rx-border">
-            {list === null || scope === null
+            <div className="h-full [&_td]:px-[5px] [&_th]:px-[5px] @min-[690px]:[&_td]:px-[10px] @min-[690px]:[&_th]:px-[10px]">{list === null || scope === null
               ? <Table columns={COLUMNS} rows={NO_LINES} getRowId={lineId} loading emptyMessage="" />
-              : <LoadedGoals key={scope.range} list={list} scope={scope} {...rest} />}
+              : <LoadedGoals key={scope.range} list={list} scope={scope} {...rest} />}</div>
           </section>
         </>
       )}
