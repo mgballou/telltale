@@ -48,14 +48,16 @@ function loggedOpeners(entry: ScanIndexEntry, near: DeliveryNear, isLinked: Read
   const commits = commitsOf(entry)
   const worked = new Set(marksIn(entry).flatMap((m) => (isWork(m) && m.kind !== 'committed' && m.pullRequest !== null ? [m.pullRequest] : [])))
   for (const commit of commits) for (const address of near.pullRequestsWith(commit)) worked.add(address)
-  const openers = [...new Set([...worked, ...actedOn(entry)])].map(byAddress)
+  const named = pullRequestsOf(entry)
+  const openers: Opener[] = [...new Set([...worked, ...actedOn(entry)])].map(byAddress)
   const last = commits.at(-1)
-  // Commits beside a pull request of the run's own are taken as steps toward it, not as more goals.
-  if (worked.size > 0 || last === undefined) return openers
-  if (pullRequestsOf(entry).length === 0) return [...openers, { kind: 'run', runId: entry.runId }]
-  // Its log names a pull request too, so the run's own page is about that one and not its commits.
+  if (last === undefined) return openers
+  // Where its log also names a pull request, the run's own page is about that one, not its commits.
   // A link made by hand is kept with the run, so then that page is a goal as well.
-  return [...openers, ...(isLinked.has(entry.runId) ? [{ kind: 'run', runId: entry.runId } as const] : []), { kind: 'commit', commit: last }]
+  if (isLinked.has(entry.runId) && named.some((address) => !worked.has(address))) openers.push({ kind: 'run', runId: entry.runId })
+  // Commits beside a pull request of the run's own are taken as steps toward it, not as more goals.
+  if (worked.size > 0) return openers
+  return [...openers, named.length === 0 ? { kind: 'run', runId: entry.runId } : { kind: 'commit', commit: last }]
 }
 
 /** The openers that bring in every goal `entry` has a part in. */

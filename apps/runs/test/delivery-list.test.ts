@@ -177,6 +177,15 @@ describe('which goals are listed', () => {
     expect((await listOf(entries)).rows.map((r) => r.id)).toEqual([`aaaaaa1 aaaaaa2 ${pr(1)}`])
   })
 
+  it("lists a linked run's own page when its commit went to another pull request", async () => {
+    const entries = [run(0, [refused(1, 0)]), run(1, [committed('bbbbbb1', 1), looked(5, 1.1)]), run(2, [opened(2, 'bbbbbb1', 2)])]
+    const openedFrom = entries[1]?.runId ?? runId('none')
+    const saved: Saved = { links: [{ openedFrom, link: { kind: 'pull-request', address: pr(1) } }], records: [] }
+    const page = await resolveGoal(fullAsk(entries), { kind: 'run', runId: openedFrom }, saved)
+    expect(page).toMatchObject({ ok: true, value: { view: { status: 'not-shipped', pullRequests: [pr(1), pr(5)] } } })
+    expect((await listOf(entries, { saved })).rows.map((r) => [r.status, r.id])).toContainEqual(['not-shipped', `${pr(1)} ${pr(5)}`])
+  })
+
   it('puts refused work before older unknown work, and the longest wait first in each', async () => {
     const { rows } = await listOf([run(-9, [opened(4, 'aaaaaa4', -9)]), run(0, [opened(1, 'aaaaaa1', 0)]), run(1, [refused(1, 1)]), run(9, [opened(2, 'aaaaaa2', 9)]), run(10, [refused(2, 10)]), run(20, [opened(3, 'aaaaaa3', 20)])])
     expect(rows.map((r) => [r.status, r.id.split('/').at(-1)])).toEqual([['not-shipped', '1'], ['not-shipped', '2'], ['unknown', '4'], ['unknown', '3']])
