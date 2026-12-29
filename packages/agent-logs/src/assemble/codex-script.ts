@@ -47,7 +47,11 @@ const UNKNOWN = Symbol('not a literal')
 
 class Reader {
   i = 0
-  constructor(readonly text: string) {}
+  readonly text: string
+
+  constructor(text: string) {
+    this.text = text
+  }
 
   match(pattern: RegExp): string | null {
     pattern.lastIndex = this.i
