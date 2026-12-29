@@ -9,6 +9,8 @@ import { GalaxyField } from '../galaxy/galaxy-field'
 import type { ViewMeta } from '../galaxy/galaxy-scene'
 import { useRunTooltip } from '../galaxy/run-tooltip'
 import { Drawer } from '../project/drawer'
+import type { DrawerTab } from '../project/drawer'
+import type { GoalsPlace } from '../project/goals-tab'
 import type { RunsTablePlace } from '../project/runs-table'
 import { emptyRunsText } from '../project/totals-tab'
 import type { ProjectView, ProjectViewRequest, ReaderClient, TimeRangeKey } from '../reader/api'
@@ -26,6 +28,9 @@ interface ProjectProps {
   readonly onProject: (project: Project | null) => void
   /** The runs table's sort and scroll, which outlive this screen while a run is open. */
   readonly runsPlace: RefObject<RunsTablePlace | null>
+  /** The same for the list of goals, and for the tab they are on. */
+  readonly goalsPlace: RefObject<GoalsPlace | null>
+  readonly tabPlace: RefObject<DrawerTab>
 }
 
 interface Shown {
@@ -36,7 +41,7 @@ interface Shown {
   readonly meta: ViewMeta
 }
 
-export function ProjectScreen({ client, id, range, narrowing, filterBar, navigate, onProject, runsPlace }: ProjectProps) {
+export function ProjectScreen({ client, id, range, narrowing, filterBar, navigate, onProject, runsPlace, goalsPlace, tabPlace }: ProjectProps) {
   const [shown, setShown] = useState<Shown | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [bucketRuns, setBucketRuns] = useState<ReadonlySet<string> | null>(null)
@@ -137,6 +142,16 @@ export function ProjectScreen({ client, id, range, narrowing, filterBar, navigat
                 navigate({ screen: 'compare', projectId: id })
               }}
               runs={{ place: runsPlace, narrowing, onHoverRun: setHoveredRunId, onOpenRun: openRun }}
+              goals={{
+                client,
+                scope: current?.request ?? null,
+                narrowing,
+                place: goalsPlace,
+                onOpenGoal: ({ runId, goal }) => {
+                  navigate({ screen: 'delivery', runId, returnProjectId: id, fromList: true, ...(goal !== null && { goal }) })
+                },
+              }}
+              tabPlace={tabPlace}
               trends={{ client, scope: current?.request ?? null, onBucketRuns: setBucketRuns }}
             />
             {tooltip}

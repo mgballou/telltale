@@ -58,8 +58,8 @@ function writeLogs(profile: string, ...options: readonly string[]): void {
 }
 
 /** A saved source list, so the app reads these folders and looks for no others. */
-function prepare(profile: string): void {
-  writeLogs(profile)
+export function prepareWith(profile: string, ...options: readonly string[]): void {
+  writeLogs(profile, ...options)
   const source = (runner: 'claude' | 'codex') => ({
     id: '', rootPath: join(profile, 'logs', runner), runner: runner === 'claude' ? 'claude_code' : 'codex',
     label: 'Sample logs', host: { kind: 'windows' }, addedAt: Date.now(), lastScannedAt: null,
@@ -121,7 +121,7 @@ export function assertNothingMeasured(shown: readonly ShownFigure[]): void {
 export default defineCheck({
   description: 'Ask "Did it ship?" from the start screen over made-up logs and check all three answers',
   flags: ['--film'],
-  prepare,
+  prepare: (profile) => { prepareWith(profile) },
   async run(ctx: CheckContext) {
     const { page } = ctx
     const film = ctx.args.includes('--film')

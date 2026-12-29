@@ -26,6 +26,7 @@ export const CALL_NAMES: readonly CallName[] = [
   'getProjectView',
   'getProjectTrends',
   'getDeliveryView',
+  'getDeliveryList',
   'getRecordView',
   'getRecordSteps',
   'getStepDetail',

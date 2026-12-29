@@ -128,9 +128,9 @@ export function checkDeliveryViewRequest(params: unknown): Checked<DeliveryViewR
 
 /* -------------------------------------------------------------- the links -- */
 
-const marksIn = (entry: ScanIndexEntry): readonly DeliveryMark[] => entry.delivery?.marks ?? []
+export const marksIn = (entry: ScanIndexEntry): readonly DeliveryMark[] => entry.delivery?.marks ?? []
 
-const isWork = (m: DeliveryMark): m is Extract<DeliveryMark, { kind: 'opened' | 'committed' | 'pushed' }> =>
+export const isWork = (m: DeliveryMark): m is Extract<DeliveryMark, { kind: 'opened' | 'committed' | 'pushed' }> =>
   m.kind === 'opened' || m.kind === 'committed' || m.kind === 'pushed'
 
 /** The pull requests and commits of one goal. */
@@ -190,7 +190,7 @@ class Links {
 }
 
 /** The pull requests a run worked on; failing any, those it reviewed or merged; failing any, those it looked at. */
-function pullRequestsOf(entry: ScanIndexEntry): readonly string[] {
+export function pullRequestsOf(entry: ScanIndexEntry): readonly string[] {
   const of = (...kinds: readonly DeliveryMark['kind'][]): readonly string[] => [
     ...new Set(marksIn(entry).flatMap((m) => (kinds.includes(m.kind) && m.kind !== 'committed' && m.pullRequest !== null ? [m.pullRequest] : []))),
   ]
@@ -227,6 +227,17 @@ function linksOf(goal: DeliveryViewRequest['goal'], entries: ReadonlyMap<RunId, 
     for (const entry of entries.values()) for (const mark of marksIn(entry)) if (links.follow(mark)) grew = true
   }
   return links
+}
+
+/**
+ * The pull requests that the logs alone tie to this commit, by the rules of a goal's own page. A
+ * short id can stand for two commits, and a goal takes in only one of them. So the tie must hold
+ * from both ends: the commit's goal has the pull request, and the pull request's goal the commit.
+ */
+export function pullRequestsTiedTo(commit: string, entries: readonly ScanIndexEntry[]): readonly string[] {
+  const byId = new Map(entries.map((e) => [e.runId, e]))
+  const goalOf = (link: GoalLink): Links => linksOf({ asked: null, links: [link], records: [] }, byId, [])
+  return [...goalOf({ kind: 'commit', commit }).pullRequests].filter((address) => goalOf({ kind: 'pull-request', address }).has(commit))
 }
 
 /* ------------------------------------------------------------- the events -- */

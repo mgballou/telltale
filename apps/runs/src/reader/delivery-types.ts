@@ -1,7 +1,9 @@
-// The wire shapes of `getDeliveryView`: did the work a goal asked for ship? `delivery-view.ts`
-// holds the rules. No path or byte offset is in any of them.
+// The wire shapes of `getDeliveryView`, did the work a goal asked for ship?, and of
+// `getDeliveryList`, the same answer for each goal of a project. `delivery-view.ts` holds the rules. No path or byte offset is in any of them.
 
-import type { CostEstimate, Duration, Instant, ReviewAnswer, RunId } from 'agent-logs'
+import type { CostEstimate, Duration, Instant, ProjectId, ReviewAnswer, RunId } from 'agent-logs'
+
+import type { DateRangeValue, QueryScope, TimeRangeKey } from './api.js'
 
 /* ---- the request ---- */
 
@@ -33,6 +35,26 @@ export type GoalRecord =
       readonly result: 'worked' | 'failed'
       readonly commit: string | null              // the commit used, when known
     }
+
+/* ---- what the person recorded, as the app keeps it ---- */
+
+export interface SavedLink {
+  readonly openedFrom: string
+  readonly link: GoalLink
+}
+
+/** A use or a review. That a run did the work is not one: it names no commit. */
+export type Answer = Exclude<GoalRecord, { kind: 'attempt' }>
+
+export interface SavedAnswer {
+  readonly commit: string                         // the result it was given for
+  readonly record: Answer
+}
+
+export interface Saved {
+  readonly links: readonly SavedLink[]
+  readonly records: readonly SavedAnswer[]
+}
 
 /* ---- the answer ---- */
 
@@ -146,4 +168,37 @@ export interface DeliveryView {
   readonly runs: readonly DeliveryRun[]
   readonly totals: DeliveryTotals
   readonly gaps: readonly string[]                // links and records that could not be placed; any one makes the answer unknown
+}
+
+/* ---- the list ---- */
+
+export interface DeliveryListRequest extends QueryScope {
+  readonly projectId: ProjectId
+  readonly range: TimeRangeKey
+  readonly saved: Saved                           // what the person recorded by hand; the reader keeps none of it
+}
+
+/** One goal, in the words of its own "Did it ship?" page. */
+export interface DeliveryRow {
+  readonly id: string                             // its pull requests and commits; steady while they are
+  /** What the page opens on. `goal`, a pull request or a commit, is set when no run names this goal alone. */
+  readonly openFrom: { readonly runId: RunId; readonly goal: string | null }
+  readonly asked: DeliveryView['asked']
+  readonly status: DeliveryStatus
+  readonly why: string
+  readonly brokenHandoff: BrokenHandoff | null
+  readonly next: string
+  readonly attempts: number
+  readonly openWait: Figure<Duration>
+  readonly runCount: number                       // every run of the goal, in scope or not
+  readonly outOfScope: number                     // those the range or the filters leave out
+  readonly tokens: Figure<number>
+  readonly costEstimate: CostEstimate
+}
+
+export interface DeliveryList {
+  readonly window: DateRangeValue
+  readonly rows: readonly DeliveryRow[]           // not shipped, unknown, shipped; the longest wait first in each
+  readonly runsInScope: number
+  readonly hasHandoffs: boolean                   // false: no log of the project, in any range, shows a pull request or commit
 }
