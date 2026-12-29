@@ -37,7 +37,7 @@ made-up logs.
   time, `Est. $`, waits on you, and the mix of models and tools. You can switch to all projects
   there.
 
-<img src="docs/assets/record.png" alt="A run called Plan invoice PDFs, at an estimated $3.72: a timeline of 164 steps with two sub-agents and two waits, a table of steps with cost and tokens, and step 11, a git command, open with its output" />
+<img src="docs/assets/record.png" alt="A run called Plan invoice PDFs, at an estimated $3.72: a timeline of 164 steps with two sub-agents, two waits and a 17m 57s idle gap folded, a table of steps with cost and tokens, and step 11, a git command, open with its output" />
 
 A run with one step open.
 
@@ -62,7 +62,8 @@ that are running. Add any others on **Sources** with **Add folder**.
   asks your own Git which repository a run belongs to. It does not ask GitHub: "Did it ship?"
   knows only what the logs show and what you record.
 - **Dollar figures are estimates**, from list prices built into the app. They are not your bill.
-  When a log holds no usage, or the app has no price for a model, the cost shows as `—`, not `$0`.
+  When a log holds no usage, or the app has no price for a model, the cost shows as `—`, not `$0`,
+  and a total shows `+` and how many runs it leaves out.
 - **Agents delete old logs.** To hold on to them, turn on **Keep a copy in app storage** on
   Sources. It is off until you do.
 
@@ -71,12 +72,15 @@ that are running. Add any others on **Sources** with **Add folder**.
 1. Get `Telltale_0.1.0_x64-setup.exe` from
    [Releases](https://github.com/mgballou/telltale/releases). If no release is there yet,
    [build the file](apps/runs/README.md#build-the-installer).
-2. Open it. The file is not signed, so Windows may say "Windows protected your PC". Choose
-   **More info**, then **Run anyway**.
-3. Follow the steps. If your agents run in WSL, start WSL, then open **Telltale** from the Start
-   menu; it finds their logs.
-4. If your agents run on Windows itself, open **Sources**, choose **Add folder**, and pick each
-   folder you have, such as `C:\Users\<you>\.claude\projects`.
+2. If your agents run in WSL, open a WSL window now and leave it open. Telltale looks for their
+   logs once, the first time it opens, and only while WSL runs.
+3. Open the setup file. It is not signed, so Windows may say "Windows protected your PC". Choose
+   **More info**, then **Run anyway**, and follow the steps.
+4. Open **Telltale** from the Start menu, if the setup has not opened it already.
+5. For agents that run on Windows itself, or if WSL was not running at first launch, open
+   **Sources**, choose **Add folder**, and pick each folder you have, such as
+   `C:\Users\<you>\.claude\projects` or
+   `\\wsl.localhost\Ubuntu\home\<you>\.claude\projects`.
 
 It installs for you alone and asks for no admin rights. You need no Node.js, Rust or copy of this
 repository. If the PC lacks WebView2, the setup file downloads it from Microsoft.
