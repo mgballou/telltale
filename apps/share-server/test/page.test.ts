@@ -68,6 +68,25 @@ describe('the page', () => {
     expect(page).not.toMatch(/<rect [^>]*width="0%"/)
   })
 
+  it('says whose steps each timeline row holds, when there is more than one agent', () => {
+    const rowsOf = (page: string): string => textOf(/<ul class="rows"[^]*?<\/ul>/.exec(page)?.[0] ?? '')
+    expect(rowsOf(pageOf())).toMatch(/^ Main agent +Read 58 .* Sub-agents +Sub-agent 1 29 .* All agents +Failed 7 +Waiting 2 $/)
+    const alone = summary.steps.filter((step) => step.lane === 0)
+    expect(rowsOf(pageOf({ lanes: [], steps: alone }))).not.toContain('agents')
+  })
+
+  it('names the failed steps, and counts the ones it has no room for', () => {
+    const failedOf = (page: string): string => textOf(/<section id="failed">[^]*?<\/section>/.exec(page)?.[0] ?? '')
+    expect(failedOf(pageOf()).match(/Bash failed/g)).toHaveLength(7)
+    expect(pageOf()).toContain('<a href="#failed">')
+    const [step] = summary.steps
+    if (step === undefined) throw new Error('no step')
+    expect(failedOf(pageOf({ steps: Array.from({ length: 13 }, () => ({ ...step, failed: true })) }))).toContain('1 more failed step')
+    const none = pageOf({ steps: [step] })
+    expect(none).not.toContain('#failed')
+    expect(failedOf(none)).toBe('')
+  })
+
   it('escapes what is put in it', () => {
     expect(html`<p title="${'"x"'}">${'<b>&'}</p>`.markup).toBe('<p title="&quot;x&quot;">&lt;b&gt;&amp;</p>')
   })
@@ -87,16 +106,20 @@ describe('the axis', () => {
     expect(many.x(100_000)).toBeCloseTo(100, 5)
   })
 
-  it('labels round times that have room and are not inside a fold', () => {
+  it('labels the start, the end and round times that have room and are not inside a fold', () => {
     const axis = axisOf(summary.wallMs, summary.idleGaps)
     const ticks = ticksOf(summary.wallMs, axis)
-    expect(ticks.length).toBeGreaterThan(2)
-    for (const [i, at] of ticks.entries()) {
-      expect(axis.folds.some((fold) => at > fold.from && at < fold.to)).toBe(false)
-      if (i > 0) expect(axis.x(at) - axis.x(ticks[i - 1] ?? 0)).toBeGreaterThanOrEqual(18)
+    expect(ticks.length).toBeGreaterThan(4)
+    expect(ticks.at(-1)?.at).toBe(summary.wallMs)
+    for (const { at } of ticks) expect(axis.folds.some((fold) => at > fold.from && at < fold.to)).toBe(false)
+    for (const [room, shown] of [[8, ticks], [24, ticks.filter((tick) => tick.onPhone)]] as const) {
+      expect(shown.length).toBeGreaterThan(2)
+      for (const [i, { at }] of shown.entries()) {
+        if (i > 0) expect(axis.x(at) - axis.x(shown[i - 1]?.at ?? 0)).toBeGreaterThanOrEqual(room)
+      }
     }
-    expect(ticksOf(0, axisOf(0, []))).toEqual([0])
-    expect(ticksOf(3e11, axisOf(3e11, [])).length).toBeLessThan(8)
+    expect(ticksOf(0, axisOf(0, []))).toEqual([{ at: 0, onPhone: true }])
+    expect(ticksOf(3e11, axisOf(3e11, [])).length).toBeLessThan(12)
   })
 })
 

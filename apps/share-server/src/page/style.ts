@@ -44,6 +44,8 @@ section, details { margin-top: 2.5rem; min-width: 0; }
 .timeline { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 0.875rem; padding: 0.875rem; background: var(--panel); border-radius: 6px; }
 .rows { margin: 0; padding: 0; list-style: none; font-size: 0.8125rem; }
 .rows li { display: flex; justify-content: space-between; gap: 0.75rem; height: 26px; line-height: 26px; white-space: nowrap; }
+.rows .whose { align-items: flex-end; color: var(--dim); font-size: 0.75rem; line-height: 20px; }
+.rows .whose:first-child { align-items: center; }
 .rows span { color: var(--dim); font-variant-numeric: tabular-nums; }
 .timeline svg { display: block; overflow: visible; }
 .timeline text { fill: var(--dim); font-size: 0.75rem; }
@@ -61,6 +63,7 @@ section, details { margin-top: 2.5rem; min-width: 0; }
 .t-wait { fill: var(--panel); stroke: var(--text); }
 .t-lane { fill: var(--rule); stroke: var(--rule); }
 .bar rect { stroke: none; }
+
 .note { margin: 0.625rem 0 0; color: var(--dim); font-size: 0.8125rem; }
 
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 0 3rem; }
@@ -88,7 +91,8 @@ details table { margin-top: 0.75rem; }
   .facts div:first-child { grid-column: 1 / -1; }
   .timeline { padding: 0.75rem 0.625rem; gap: 0 0.625rem; }
   .rows li { gap: 0.5rem; }
-  .bar { display: none; }
+  .bar, .wide { display: none; }
+  .timeline g rect { stroke-width: 0.75; }
 }
 @media print { details { display: none; } }
 `

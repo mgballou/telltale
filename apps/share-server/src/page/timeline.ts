@@ -81,22 +81,33 @@ const TICKS = [
   SECOND, 5 * SECOND, 15 * SECOND, 30 * SECOND, MINUTE, 2 * MINUTE, 5 * MINUTE, 10 * MINUTE, 15 * MINUTE, 30 * MINUTE,
   HOUR, 2 * HOUR, 4 * HOUR, 8 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY, 30 * DAY, 365 * DAY,
 ]
-/** Room for `1h 20m` on a phone, in percent. */
-const TICK_ROOM = 18
+/** Room for `1h 20m`, in percent: on a wide page, and on a phone. */
+const TICK_ROOM = 8
+const PHONE_TICK_ROOM = 24
 
-/** Round times to label, far enough apart to read and none inside a fold. */
-export function ticksOf(wallMs: number, axis: Axis): number[] {
+export interface Tick {
+  readonly at: number
+  /** False where a phone has no room for it. */
+  readonly onPhone: boolean
+}
+
+/** The start, the end, and round times between them that have room and are not inside a fold. */
+export function ticksOf(wallMs: number, axis: Axis): Tick[] {
   const idle = axis.folds.reduce((sum, fold) => sum + fold.to - fold.from, 0)
-  const step = TICKS.find((size) => (wallMs - idle) / size <= 6) ?? 365 * DAY
-  const ticks: number[] = []
-  let last = -TICK_ROOM
-  for (let at = 0; at <= wallMs; at += step) {
+  const step = TICKS.find((size) => (wallMs - idle) / size <= 8) ?? 365 * DAY
+  const ticks: Tick[] = [{ at: 0, onPhone: true }]
+  let last = 0
+  let lastOnPhone = 0
+  for (let at = step; at < wallMs; at += step) {
     const x = axis.x(at)
     const folded = axis.folds.some((fold) => at > fold.from && at < fold.to)
-    if (folded || x - last < TICK_ROOM || x > 100 - TICK_ROOM / 2) continue
-    ticks.push(at)
+    if (folded || x - last < TICK_ROOM || x > 100 - TICK_ROOM) continue
+    const onPhone = x - lastOnPhone >= PHONE_TICK_ROOM && x <= 100 - PHONE_TICK_ROOM * 1.25
+    ticks.push({ at, onPhone })
     last = x
+    if (onPhone) lastOnPhone = x
   }
+  if (wallMs > 0) ticks.push({ at: wallMs, onPhone: true })
   return ticks
 }
 
@@ -108,7 +119,8 @@ const percent = (n: number): string => `${String(Math.round(n * 100) / 100)}%`
 interface Row {
   readonly name: string
   readonly note: string
-  readonly marks: Markup
+  /** Null for a heading: whose steps the rows below it hold. */
+  readonly marks: Markup | null
 }
 
 /** The words for a tool's kind. The app's `Other` holds MCP tools and the rest. */
@@ -143,14 +155,25 @@ export function timelineOf(summary: ShareSummary): Markup {
   const add = (name: string, note: string, draw: (row: number) => Markup): void => {
     rows.push({ name, note, marks: draw(rows.length) })
   }
+  // With one agent there is nobody to tell apart.
+  const heading = (name: string): void => {
+    if (lanes.length > 0) rows.push({ name, note: '', marks: null })
+  }
 
   const main = steps.filter((step) => step.lane === 0)
+  if (main.length > 0) heading(laneName(0))
   for (const [category, name] of CATEGORIES) {
     const own = main.filter((step) => step.category === category)
     if (own.length === 0) continue
     add(name, String(own.length), (row) => html`<g class="t-${category.toLowerCase()}">${own.map((s) => rect(s, row, titleOf(s)))}</g>`)
   }
+  heading('Sub-agents')
+  for (const [i, lane] of lanes.slice(0, MAX_LANES).entries()) {
+    const own = steps.filter((step) => step.lane === i + 1)
+    add(laneName(i + 1), String(own.length), (row) => html`<g class="t-lane">${rect(lane, row, `${laneName(i + 1)} ran for ${durationText(lane.ms)}`, 4)}</g><g class="t-agent">${own.map((s) => rect(s, row, titleOf(s), 10))}</g>`)
+  }
   const failed = steps.filter((step) => step.failed)
+  if (failed.length + waits.length > 0) heading('All agents')
   if (failed.length > 0) {
     // A failure is marked where the step ended, which is when it was known.
     const ends = failed.map((s) => ({ at: s.at + (s.ms ?? 0), ms: 0, title: titleOf(s) }))
@@ -159,34 +182,33 @@ export function timelineOf(summary: ShareSummary): Markup {
   if (waits.length > 0) {
     add('Waiting', String(waits.length), (row) => html`<g class="t-wait">${waits.map((w) => rect(w, row, `Waited ${durationText(w.ms)} for a person`))}</g>`)
   }
-  for (const [i, lane] of lanes.slice(0, MAX_LANES).entries()) {
-    const own = steps.filter((step) => step.lane === i + 1)
-    add(laneName(i + 1), String(own.length), (row) => html`<g class="t-lane">${rect(lane, row, `${laneName(i + 1)} ran for ${durationText(lane.ms)}`, 4)}</g><g class="t-agent">${own.map((s) => rect(s, row, titleOf(s), 10))}</g>`)
-  }
 
   const plot = rows.length * ROW
   const folds = axis.folds.map((fold) => {
     const from = axis.x(fold.from)
     return html`<rect class="fold" x="${percent(from)}" y="0" width="${percent(axis.x(fold.to) - from)}" height="${plot}"><title>Idle for ${durationText(fold.to - fold.from)}</title></rect>`
   })
-  const lines = rows.map((_, i) => html`<line class="rule" x1="0" x2="100%" y1="${i * ROW + ROW / 2}" y2="${i * ROW + ROW / 2}"/>`)
-  const ticks = ticksOf(wallMs, axis).map((at, i) => {
+  const lines = rows.map((row, i) =>
+    row.marks === null ? null : html`<line class="rule" x1="0" x2="100%" y1="${i * ROW + ROW / 2}" y2="${i * ROW + ROW / 2}"/>`,
+  )
+  const ticks = ticksOf(wallMs, axis).map(({ at, onPhone }) => {
     const x = percent(axis.x(at))
-    return html`<line class="tick" x1="${x}" x2="${x}" y1="0" y2="${plot + 5}"/><text x="${x}" y="${plot + 20}"${
-      i === 0 ? null : html` text-anchor="middle"`
-    }>${durationText(at)}</text>`
+    const anchor = at === 0 ? 'start' : at === wallMs ? 'end' : 'middle'
+    return html`<g${onPhone ? null : html` class="wide"`}><line class="tick" x1="${x}" x2="${x}" y1="0" y2="${plot + 5}"/><text x="${x}" y="${plot + 20}" text-anchor="${anchor}">${durationText(at)}</text></g>`
   })
 
   const label = `Timeline of ${countOf(steps.length, 'step')} over ${durationText(wallMs)}. The tables below hold the same facts.`
   const idle = axis.folds.reduce((sum, fold) => sum + fold.to - fold.from, 0)
   const hidden = lanes.length - MAX_LANES
   return html`<div class="timeline">
-<ul class="rows" aria-hidden="true">${rows.map((row) => html`<li>${row.name}<span>${row.note}</span></li>`)}</ul>
+<ul class="rows" aria-hidden="true">${rows.map(
+    (row) => html`<li${row.marks === null ? html` class="whose"` : null}>${row.name}<span>${row.note}</span></li>`,
+  )}</ul>
 <svg role="img" aria-label="${label}" width="100%" height="${plot + AXIS}">
 <defs><pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line class="hatch" x1="0" x2="0" y1="0" y2="6"/></pattern></defs>
 ${lines}${ticks}${folds}${rows.map((row) => row.marks)}</svg>
 </div>
-<p class="note">Each mark is a step, as wide as the time it took.${
+<p class="note">Each mark is a step, one use of a tool. It is as wide as the time it took, but never too thin to see.${
     axis.folds.length === 0 ? null : html` The hatched ${axis.folds.length === 1 ? 'band is' : 'bands are'} idle time, folded to save room: <span class="keep">${durationText(idle)}</span>.`
   }${hidden > 0 ? html` ${countOf(hidden, 'more sub-agent')} did not fit here. The table below has every one.` : null}</p>`
 }

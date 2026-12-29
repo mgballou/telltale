@@ -4,7 +4,7 @@ export interface Markup {
   readonly markup: string
 }
 
-type Part = string | number | Markup | readonly Markup[] | null
+type Part = string | number | Markup | readonly (Markup | null)[] | null
 
 const ESCAPES: Readonly<Record<string, string>> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
 
@@ -14,7 +14,7 @@ function written(part: Part): string {
   if (part === null) return ''
   if (typeof part === 'string') return escaped(part)
   if (typeof part === 'number') return String(part)
-  return 'markup' in part ? part.markup : part.map((p) => p.markup).join('')
+  return 'markup' in part ? part.markup : part.map((p) => p?.markup ?? '').join('')
 }
 
 /** `` html`<p>${text}</p>` ``: text is escaped, and other markup goes in as it is. */

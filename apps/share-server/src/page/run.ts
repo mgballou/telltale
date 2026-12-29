@@ -11,6 +11,8 @@ import { laneName, timelineOf } from './timeline.js'
 const RUNNERS: Readonly<Record<RunnerKind, string>> = { claude_code: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
 
 const LONGEST = 8
+/** Failed steps named in a table of their own. The list of every step marks the rest. */
+const FAILURES = 12
 /** Steps the page lists. The JSON has every one. */
 const LISTED = 500
 
@@ -41,11 +43,11 @@ function factsOf(summary: ShareSummary): Markup {
   const { steps, waits, lanes } = summary
   const failed = steps.filter((step) => step.failed).length
   const waited = waits.reduce((sum, wait) => sum + wait.ms, 0)
-  const facts: readonly (readonly [string, string, string])[] = [
+  const facts: readonly (readonly [Markup | string, string, string])[] = [
     ['Cost', costText(summary.cost), totalText(summary.tokens)],
     ['Active', durationText(summary.activeMs), `of ${durationText(summary.wallMs)}`],
     ['Waiting for a person', durationText(waited), countOf(waits.length, 'wait')],
-    ['Failed steps', countText(failed), `of ${countText(steps.length)}`],
+    [failed === 0 ? 'Failed steps' : html`<a href="#failed">Failed steps</a>`, countText(failed), `of ${countText(steps.length)}`],
     ['Sub-agents', countText(lanes.length), lanes.length === 0 ? 'one agent did it all' : 'beside the main agent'],
   ]
   return html`<dl class="facts">${facts.map(
@@ -126,6 +128,7 @@ function agentsOf({ lanes, steps }: ShareSummary): Markup | null {
 export function runPage({ summary, expiresAt, jsonUrl }: RunPage): string {
   const { steps, cost, models } = summary
   const runner = RUNNERS[summary.runner]
+  const failed = steps.filter((step) => step.failed)
   const longest = steps
     .filter((step) => step.ms !== null)
     .sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0) || a.at - b.at)
@@ -137,7 +140,7 @@ export function runPage({ summary, expiresAt, jsonUrl }: RunPage): string {
   return documentOf(
     `${runner} run, ${durationText(summary.wallMs)}`,
     html`<header>
-<p>One run, shared from Telltale</p>
+<p>One run of a coding agent, shared from Telltale</p>
 <p>This link ends ${time(expiresAt)}</p>
 </header>
 <main>
@@ -148,15 +151,16 @@ ${factsOf(summary)}
 <h2 id="timeline">Timeline</h2>
 ${steps.length === 0 ? html`<p>This run took no steps.</p>` : timelineOf(summary)}
 </section>
-${steps.length === 0 ? null : html`<div class="pair">
-<section>${toolsOf(steps)}</section>
-<section>${stepTable(html`<caption>Longest steps</caption>`, longest)}</section>
-</div>`}
 <div class="pair">
-<section>${tokensOf(summary)}</section>
+${steps.length === 0 ? null : html`<section>${toolsOf(steps)}</section>`}
+${failed.length === 0 ? null : html`<section id="failed">${stepTable(html`<caption>Failed steps</caption>`, failed.slice(0, FAILURES))}${
+    failed.length > FAILURES ? html`<p class="note">${countOf(failed.length - FAILURES, 'more failed step')} not shown here.</p>` : null
+  }</section>`}
+${longest.length === 0 ? null : html`<section>${stepTable(html`<caption>Longest steps</caption>`, longest)}</section>`}
 ${pauses === null ? null : html`<section>${pauses}</section>`}
-</div>
+<section>${tokensOf(summary)}</section>
 ${agents === null ? null : html`<section>${agents}</section>`}
+</div>
 ${steps.length === 0 ? null : html`<details>
 <summary>${steps.length > LISTED ? `The first ${countText(LISTED)} of ${countText(steps.length)} steps, in order` : `All ${countOf(steps.length, 'step')}, in order`}</summary>
 ${stepTable(null, steps.slice(0, LISTED))}

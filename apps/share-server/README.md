@@ -7,6 +7,8 @@ The summary holds numbers and listed words only. [`packages/run-share`](../../pa
 builds it and checks it, for the app and for this server. It has no field for a title, prompt,
 reply, command, output, path, project, branch, session id or link.
 
+![The page for a made-up run](docs/page-wide.png)
+
 ## Try it
 
 ```sh
