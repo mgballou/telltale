@@ -21,21 +21,43 @@
  * - 16 rollouts had no usage at all and none had only `token_count` usage;
  *   the fallback below is for older rollouts.
  *
+ * **What a script's `exec` shows.** Codex 0.167 and later send almost every call as one `exec`
+ * whose input is JavaScript, and write an `item_completed` record for each action the script
+ * took. The rule:
+ *
+ * - One step for each action recorded. Its command, folder, exit, files and output are the
+ *   record's.
+ * - Until a record comes, and for good in a log that keeps none, one step for each
+ *   `tools.<name>(...)` written in the script, from its literal arguments alone
+ *   (`codex-script.ts`), or one step for a script with none. The first record takes the place of
+ *   these, save those for a tool Codex keeps no record of, such as `write_stdin`.
+ * - Every step of a script carries the script's API call, so the call's tokens and cost split
+ *   evenly over them and still add up to the run's.
+ * - A record names its turn but not its `exec`, and can come after the script's output, as for a
+ *   long command that later scripts poll. It joins the last `exec` of its turn that began before
+ *   it and has its command written out, else the last that began before it.
+ * - A script that failed with no failed action gets one more step, which holds the error.
+ * - A record that shares a direct call's id is that call's own and adds no step.
+ *
+ * Only a script with one call, plainly written and sure to run, gives a delivery mark without a
+ * record: a link may be lost, never made up. An `exec` of plain shell text, as older versions
+ * send, stays one command.
+ *
  * Written new. Pure: no Node built-ins, no clock reads.
  */
 
 import type { CodexLogEvent, CodexRawTokenUsage } from '../events/codex.js'
 import { isRecord } from '../head.js'
 import type { TokenSums } from '../pricing.js'
-import type { AbsPath, Instant } from '../primitives.js'
-import { absPath, isAbsolutePath, joinPath } from '../primitives.js'
+import type { Instant } from '../primitives.js'
 import { isCodexTypedText, toolCategoryOf } from '../step-rules.js'
 import type { AssistantRecord } from '../transcript.js'
-import type { DiffStats, ToolCategory } from '../types/step.js'
+import { ExecSteps, actionTimes, emitAction, scriptFailed } from './codex-exec.js'
+import { argsOf, codexStepFacts, textAt } from './codex-facts.js'
+import { codexActionOf, partsText } from './codex-items.js'
+import { scriptOf } from './codex-script.js'
 import { codexDiffText } from './diff-text.js'
-import type { RunSink, SessionState, StepFacts } from './run-assembler.js'
-
-const SUMMARY_CHARS = 160
+import type { RunSink, SessionState } from './run-assembler.js'
 
 export function mergeCodexUsage(a: TokenSums, b: TokenSums): TokenSums {
   const write5m = Math.max(a.cacheWrite5mTokens, b.cacheWrite5mTokens)
@@ -58,13 +80,6 @@ export function mergeCodexUsage(a: TokenSums, b: TokenSums): TokenSums {
   }
 }
 
-const oneLine = (text: string): string => {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length > SUMMARY_CHARS ? `${flat.slice(0, SUMMARY_CHARS - 1)}…` : flat
-}
-
-const firstLine = (text: string): string => text.trimStart().split('\n')[0] ?? ''
-
 /**
  * Codex counts cached input inside `input_tokens`. The run keeps
  * them apart, so input here is the uncached, non-write share. Codex reports
@@ -79,122 +94,6 @@ export function codexTokenSums(raw: CodexRawTokenUsage): TokenSums {
     cacheWrite5mTokens: 0,
     cacheWrite1hTokens: 0,
     ...(raw.cacheWriteInputTokens > 0 ? { cacheWriteUnknownTokens: raw.cacheWriteInputTokens } : {}),
-  }
-}
-
-/* ---------------------------------------------------------------- facts -- */
-
-type Args = Readonly<Record<string, unknown>>
-
-/** A call's arguments as a record: JSON text is parsed, other text becomes `{ input }`. */
-function argsOf(raw: string | Args | null): Args {
-  if (raw === null) return {}
-  if (typeof raw !== 'string') return raw
-  try {
-    const parsed: unknown = JSON.parse(raw)
-    if (isRecord(parsed)) return parsed
-  } catch {
-    /* free text, as `exec` and `apply_patch` take */
-  }
-  return { input: raw }
-}
-
-const textAt = (args: Args, key: string): string | null => {
-  const v = args[key]
-  return typeof v === 'string' && v.length > 0 ? v : null
-}
-
-/** `cmd` or `command` as one line, whether a string or an argv list. */
-function commandOf(args: Args): string | null {
-  for (const key of ['cmd', 'command', 'input']) {
-    const v = args[key]
-    if (typeof v === 'string' && v.length > 0) return v
-    if (Array.isArray(v) && v.every((p) => typeof p === 'string')) return v.join(' ')
-  }
-  return null
-}
-
-const PATCH_FILE = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/
-
-/** The files and line counts of an `apply_patch` body. */
-function patchOf(patch: string, cwd: AbsPath | null): { readonly files: AbsPath[]; readonly diff: DiffStats } {
-  const files: AbsPath[] = []
-  let added = 0
-  let removed = 0
-  for (const line of patch.split('\n')) {
-    const file = PATCH_FILE.exec(line)?.[1]?.trim()
-    if (file !== undefined) {
-      if (isAbsolutePath(file)) files.push(absPath(file))
-      else if (cwd !== null) files.push(joinPath(cwd, file))
-    } else if (line.startsWith('+') && !line.startsWith('+++')) added += 1
-    else if (line.startsWith('-') && !line.startsWith('---')) removed += 1
-  }
-  return { files, diff: { added, removed } }
-}
-
-function pathsOf(args: Args, cwd: AbsPath | null): readonly AbsPath[] {
-  const found: AbsPath[] = []
-  for (const key of ['path', 'file_path']) {
-    const v = textAt(args, key)
-    if (v === null) continue
-    if (isAbsolutePath(v)) found.push(absPath(v))
-    else if (cwd !== null) found.push(joinPath(cwd, v))
-  }
-  return found
-}
-
-const baseName = (path: string): string => path.split(/[\\/]/).filter((p) => p.length > 0).at(-1) ?? path
-
-/** What a Codex tool call shows, read from its arguments alone. */
-export function codexStepFacts(
-  rawToolName: string,
-  category: ToolCategory,
-  args: Args,
-  cwd: AbsPath | null,
-): StepFacts {
-  const none = { command: null, diffStats: null, queryOrUrl: null, background: false }
-  switch (category) {
-    case 'Command': {
-      const command = commandOf(args) ?? ''
-      return { ...none, summary: oneLine(firstLine(command)), filesTouched: [], command }
-    }
-    case 'Edit': {
-      const patch = textAt(args, 'input') ?? textAt(args, 'patch')
-      if (patch !== null) {
-        const { files, diff } = patchOf(patch, cwd)
-        const names = files.map(baseName).join(', ')
-        return { ...none, summary: oneLine(`edit ${names}`), filesTouched: files, diffStats: diff }
-      }
-      const files = pathsOf(args, cwd)
-      return {
-        ...none,
-        summary: oneLine(`edit ${files.map(baseName).join(', ')}`),
-        filesTouched: files,
-        diffStats: { added: 0, removed: 0 },
-      }
-    }
-    case 'Read': {
-      const files = pathsOf(args, cwd)
-      const target = files[0] === undefined ? (textAt(args, 'pattern') ?? '') : baseName(files[0])
-      return { ...none, summary: oneLine(`${rawToolName} ${target}`), filesTouched: files }
-    }
-    case 'Web': {
-      const query = textAt(args, 'query') ?? textAt(args, 'url')
-      return { ...none, summary: oneLine(query === null ? 'web search' : `search ${query}`), filesTouched: [], queryOrUrl: query }
-    }
-    case 'Agent': {
-      const kind = textAt(args, 'agent_type') ?? 'agent'
-      const task = textAt(args, 'task_name')
-      return {
-        ...none,
-        summary: oneLine(task === null ? `start ${kind}` : `start ${kind}: ${task}`),
-        filesTouched: [],
-        /* spawn_agent returns at once; the parent waits later with `wait_agent` */
-        background: true,
-      }
-    }
-    case 'Other':
-      return { ...none, summary: oneLine(rawToolName), filesTouched: [] }
   }
 }
 
@@ -217,6 +116,10 @@ interface FileState {
   readonly held: HeldUsage[]
   lastTotal: number | null
   lines: number
+  turnId: string | null
+  readonly scripts: ExecSteps
+  /** Calls with a line of their own, and what a record said of each. */
+  readonly direct: Map<string, { readonly failed: boolean; readonly exitCode: number | null } | null>
 }
 
 const lastSegment = (path: string | null): string | null => {
@@ -228,6 +131,7 @@ const lastSegment = (path: string | null): string | null => {
 const outputText = (output: unknown): string | null => {
   if (output === null || output === undefined) return null
   if (typeof output === 'string') return output
+  if (Array.isArray(output) && output.every((part) => isRecord(part) && typeof part['type'] === 'string')) return partsText(output)
   try {
     return JSON.stringify(output)
   } catch {
@@ -235,10 +139,26 @@ const outputText = (output: unknown): string | null => {
   }
 }
 
+/** The exit a direct command's output opens with, above the line `Output:`. */
+function statedExit(output: string | null): number | null {
+  const head = output?.split(/^Output:/m, 1)[0] ?? ''
+  const found = head === output ? undefined : /^(?:Process exited with code|Exit code:) (-?\d+)/m.exec(head)?.[1]
+  if (found !== undefined) return Number(found)
+  if (output?.startsWith('{') !== true) return null
+  const code = argsOf(output)['metadata']
+  return isRecord(code) && typeof code['exit_code'] === 'number' ? code['exit_code'] : null
+}
+
 /** Feeds the Codex events of a run's files, one file at a time per session. */
 export class CodexFeed {
   readonly #files = new Map<SessionState, FileState>()
+  readonly #lone: boolean
   #copied = 0
+
+  /** `lone` reads single lines, for `readStepDetail`: a record needs no script to join. */
+  constructor(options: { readonly lone?: boolean } = {}) {
+    this.#lone = options.lone === true
+  }
 
   /** Fork lines passed over as the parent's history. */
   get copiedLines(): number {
@@ -259,6 +179,9 @@ export class CodexFeed {
         held: [],
         lastTotal: null,
         lines: 0,
+        turnId: null,
+        scripts: new ExecSteps(),
+        direct: new Map(),
       }
       this.#files.set(session, st)
     }
@@ -295,6 +218,7 @@ export class CodexFeed {
 
     switch (event.kind) {
       case 'turn_context':
+        st.turnId = event.turnId
         if (event.model !== null) st.model = event.model
         if (session.cwd === null && event.cwd !== null) session.cwd = event.cwd
         return
@@ -347,6 +271,15 @@ export class CodexFeed {
       case 'tool_call': {
         if (at === null) return
         const callId = event.callId ?? `${session.id}:call:${String(event.ordinal ?? st.lines)}`
+        const text = event.name === 'exec' && typeof event.arguments === 'string' ? event.arguments : null
+        const script = text === null ? null : scriptOf(text)
+        if (text !== null && script !== null) {
+          const exec = { callId, apiCallId: this.#openKey(session, st), at, turnId: st.turnId }
+          st.scripts.begin(sink, session, exec, text, script)
+          if (main) sink.mainActivity(at)
+          return
+        }
+        st.direct.set(callId, null)
         const category = toolCategoryOf('codex', event.name)
         const args = argsOf(event.arguments)
         const folder = category === 'Command' ? (textAt(args, 'workdir') ?? session.cwd) : null
@@ -360,6 +293,7 @@ export class CodexFeed {
           main,
           facts: codexStepFacts(event.name, category, args, session.cwd),
           ...(folder === null ? {} : { folder }),
+          ...(event.name === 'write_stdin' ? { shell: null } : {}),
           ...(spawnKey === null ? {} : { spawnKey }),
           ...(sink.wantsDiff === true && category === 'Edit' ? { diffText: codexDiffText(args) } : {}),
         })
@@ -372,14 +306,35 @@ export class CodexFeed {
       }
       case 'tool_output': {
         if (at === null || event.callId === null) return
+        if (main) sink.mainActivity(at)
+        const { callId } = event
+        const recorded = st.direct.get(callId)
+        const failed = event.isError || scriptFailed(event.output)
+        if (recorded === undefined && st.scripts.end(sink, session, callId, at, failed, () => outputText(event.output))) return
+        const output = sink.keep === 'full' || sink.wantsOutput?.(callId) === true ? outputText(event.output) : null
+        if (this.#lone && failed) st.scripts.failure(sink, session, { callId, apiCallId: this.#openKey(session, st) }, at, output)
         sink.toolResult(session, {
-          callId: event.callId,
+          callId,
           at,
-          isError: event.isError,
-          output: sink.keep === 'full' || sink.wantsOutput?.(event.callId) === true ? outputText(event.output) : null,
+          isError: event.isError || recorded?.failed === true,
+          exitCode: recorded?.exitCode ?? statedExit(output),
+          output,
           agentId: null,
         })
-        if (main) sink.mainActivity(at)
+        return
+      }
+      case 'item_completed': {
+        if (at === null) return
+        const action = codexActionOf(event.item, session.cwd)
+        if (action === null) return
+        if (action.id !== null && st.direct.has(action.id)) {
+          st.direct.set(action.id, { failed: action.failed, exitCode: action.exitCode })
+          return
+        }
+        const callId = action.id ?? `${session.id}:item:${String(event.ordinal ?? st.lines)}`
+        const times = actionTimes(event.turnId, event.startedAtMs, event.completedAtMs, at, action.ranMs)
+        if (this.#lone) emitAction(sink, session, action, callId, this.#openKey(session, st), times)
+        else if (st.scripts.action(sink, session, action, callId, times) && main) sink.mainActivity(at)
         return
       }
       case 'task_complete':
@@ -387,7 +342,8 @@ export class CodexFeed {
         if (event.limitExceeded) sink.limitHit(session, at)
         return
       case 'task_started':
-      case 'item_completed':
+        st.turnId = event.turnId
+        return
       case 'other':
         return
     }

@@ -68,6 +68,8 @@ export type AgyLogEvent =
       readonly error: string | null
       /** `status === 'ERROR'` or an `error` field. */
       readonly isError: boolean
+      /** A command's exit, on the records that carry one. */
+      readonly exitCode: number | null
       readonly media: readonly AgyMedia[]
     })
   | (AgyEventCommon & {
@@ -154,6 +156,7 @@ function eventOf(line: AgyLineParsed, tally?: EventTally): AgyLogEvent | null {
         text: line.content ?? '',
         error,
         isError: line.status === 'ERROR' || (error !== null && error.length > 0),
+        exitCode: line.exit_code ?? null,
         media: mediaOf(line, tally),
       }
     }

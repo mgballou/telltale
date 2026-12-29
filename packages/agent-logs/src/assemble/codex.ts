@@ -19,7 +19,8 @@ import type { AbsPath, Instant, SessionId, SourceId } from '../primitives.js'
 import type { RunAssemblerOptions, SessionFile } from './run-assembler.js'
 import { RunAssembler } from './run-assembler.js'
 
-export { codexStepFacts, codexTokenSums } from './codex-events.js'
+export { codexTokenSums } from './codex-events.js'
+export { codexStepFacts } from './codex-facts.js'
 
 /**
  * A Codex rollout's head and file record, or `null` when `path` is not named
