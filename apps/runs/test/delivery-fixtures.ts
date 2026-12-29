@@ -201,6 +201,29 @@ export const SAME_START = {
   others: [otherMaker.runId, otherLater.runId],
 }
 
+/* a commit tried in one project and merely checked out beside unrelated work in another */
+
+const SHARED_COMMIT = 'bcd123456'
+const localMaker = commits('841', '2026-11-10T09:00:00Z', 'Sort the shipment list.', SHARED_COMMIT, CWD)
+const foreignReviewer = claudeLog({
+  n: '842', start: '2026-11-10T10:00:00Z', prompt: 'Review the parts upload.', cwd: OTHER_CWD,
+  commands: [
+    [`git checkout ${SHARED_COMMIT}`, ''],
+    [`gh pr review ${address(241)} --request-changes --body "The upload loses parts."`, ''],
+  ],
+})
+const localUser = claudeLog({
+  n: '843', start: '2026-11-10T11:00:00Z', prompt: 'Open the sorted shipment list.',
+  commands: [[`git checkout ${SHARED_COMMIT}`, ''], ['./shipments --list', 'Lists shipments in order.']],
+})
+export const SHARED_CHECKOUT = {
+  logs: [localMaker, foreignReviewer, localUser],
+  project: { maker: 'projects', reviewer: 'tools' },
+  commit: SHARED_COMMIT,
+  refusal: address(241),
+  user: localUser.runId,
+}
+
 /* a pull request, and a run that goes on from its commit and names no pull request */
 
 const [firstMaker, laterMaker] = [

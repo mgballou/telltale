@@ -16,7 +16,7 @@ import type { DeliveryList, DeliveryListRequest, DeliveryRow, DeliveryView, Goal
 import { deliveryViewOf } from '../src/reader/delivery-view'
 import { AS_OF, app, closeApps } from './delivery-app'
 import type { MadeLog } from './delivery-fixtures'
-import { CORRECTED, LATER_COMMIT, REFUSED, RETRY_PR, SAME_START, UNKNOWN } from './delivery-fixtures'
+import { CORRECTED, LATER_COMMIT, REFUSED, RETRY_PR, SAME_START, SHARED_CHECKOUT, UNKNOWN } from './delivery-fixtures'
 import { BILLING, DAY, entry, HOUR, PROJECTS, WEB } from './project-fixtures'
 
 afterEach(closeApps)
@@ -105,6 +105,18 @@ describe('the list over the made-up logs', () => {
     ])
     const refusedIn = await expectSameAsPages(client, NOTHING_SAVED, SAME_START.project.refused)
     expect(refusedIn.rows.map((r) => [r.status, r.openFrom.runId, r.runCount])).toEqual([['not-shipped', SAME_START.refused, 2]])
+  })
+
+  it("keeps each project's whole list when a recorded use names a commit another project checked out", async () => {
+    const { logs, project, commit, refusal, user } = SHARED_CHECKOUT
+    const { client } = await app(logs)
+    const saved = { links: [], records: [answerFor(commit, { kind: 'use', runId: user, at: null, result: 'worked', commit })] } satisfies Saved
+    for (const [marks, status] of [[NOTHING_SAVED, 'unknown'], [saved, 'shipped']] as const) {
+      const maker = await expectSameAsPages(client, marks, project.maker)
+      const reviewer = await expectSameAsPages(client, marks, project.reviewer)
+      expect(maker.rows.map((r) => [r.id, r.status, r.outOfScope])).toEqual([[commit, status, 0]])
+      expect(reviewer.rows.map((r) => [r.id, r.status, r.outOfScope])).toEqual([[refusal, 'not-shipped', 0]])
+    }
   })
 
   it('lists a failed use of a commit made after the one a pull request holds', async () => {
@@ -196,6 +208,15 @@ describe('which goals are listed', () => {
     expect((await listOf(entries)).rows.map((r) => r.id)).toEqual([`aaaaaa1 aaaaaa2 ${pr(1)}`])
   })
 
+  it('lists genuinely shared work in both projects and counts the whole answer in each', async () => {
+    const commit = '123abcd123'
+    const entries = [run(0, [committed(commit, 0)]), run(1, [opened(1, commit, 1)], { projectId: BILLING }), run(2, [refused(1, 2)], { projectId: BILLING })]
+    for (const [projectId, outside] of [[WEB, 2], [BILLING, 1]] as const) {
+      const { rows } = await listOf(entries, { projectId })
+      expect(rows.map((r) => [r.id, r.status, r.runCount, r.outOfScope])).toEqual([[`${commit} ${pr(1)}`, 'not-shipped', 3, outside]])
+    }
+  })
+
   it("lists a project's own commit, not the refused one of another that starts with the same seven digits", async () => {
     const entries = [run(0, [opened(1, 'abcdeff1', 0)], { projectId: BILLING }), run(1, [refused(1, 1)], { projectId: BILLING }), run(2, [committed('abcdeff2', 2)])]
     expect((await listOf(entries)).rows.map((r) => [r.id, r.status, r.outOfScope])).toEqual([['abcdeff2', 'unknown', 0]])
@@ -259,6 +280,19 @@ describe('which goals are listed', () => {
     }
     // With nothing recorded on it, the later commit is a step toward the pull request.
     expect((await listOf(LATER)).rows.map((r) => r.id)).toEqual([`abcdeff1 ${pr(1)}`])
+  })
+
+  it('opens an abbreviated recorded result by the full spelling of the local work', async () => {
+    const entries = [
+      run(0, [opened(1, 'abcdeff1', 0)], { projectId: BILLING }),
+      run(1, [refused(1, 1)], { projectId: BILLING }),
+      run(1.5, [committed('abcdeff2', 1.5), committed('bbbbbbb2', 1.6), looked(9, 1.7)]),
+    ]
+    const { rows } = await listOf(entries, { saved: failedOn('abcdeff') })
+    expect(rows.map((r) => [r.id, r.status, r.openFrom.goal])).toEqual([
+      ['abcdeff2', 'not-shipped', 'abcdeff2'],
+      ['bbbbbbb2', 'unknown', 'bbbbbbb2'],
+    ])
   })
 
   it("lists a failed use by its commit when the run's own page is about another pull request", async () => {
@@ -370,6 +404,25 @@ describe.each(COMMITS)('over generated marks, %s', (_, commitOf) => {
         const goal = { asked: null, links: l, records: saved.records.map((r) => r.record) }
         expect(deliveryViewOf({ goal, asOf: AS_OF }, { entries: near.of(goal) }), `seed ${String(seed)}`).toStrictEqual(deliveryViewOf({ goal, asOf: AS_OF }, { entries }))
       }
+    }
+  })
+
+  it("keeps both projects' complete lists when one checks out the other's commits", async () => {
+    for (const seed of SEEDS) {
+      const { entries, saved } = made(seed, commitOf)
+      const commits = new Set([
+        ...saved.records.map(({ commit }) => commit),
+        ...entries.flatMap((entry) => entry.delivery?.marks.flatMap((mark) =>
+          mark.kind === 'pushed' ? [mark.from, mark.to] : 'commit' in mark ? [mark.commit] : []) ?? []),
+      ])
+      const lookups = [...commits].flatMap((commit): DeliveryMark[] =>
+        commit === null ? [] : [{ kind: 'looked', at: at(30), pullRequest: null, commit }])
+      const review = run(30, [...lookups, refused(90, 31)], { projectId: BILLING })
+      const together = [...entries, review]
+      const local = await listOf(entries, { saved })
+      expect((await listOf(together, { saved })).rows, `seed ${String(seed)} work project`).toStrictEqual(local.rows)
+      expect((await listOf(together, { saved, projectId: BILLING })).rows.map((row) => [row.id, row.status, row.outOfScope]),
+        `seed ${String(seed)} review project`).toEqual([[pr(90), 'not-shipped', 0]])
     }
   })
 

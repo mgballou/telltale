@@ -3,10 +3,8 @@
 // whose marks name it, and hands `deliveryViewOf` only those a goal can reach. It may hand over a
 // run too many, never one too few, so the answer is the same as over all runs.
 //
-// Commits are looked up by their first seven digits, which two commits can share. So a lookup only
-// finds candidates: what `namingCommit` and `pullRequestsWith` return has passed `sameCommit` too.
+// The first seven digits find commit candidates. `pullRequestsTiedTo` verifies the actual ties.
 
-import { sameCommit } from 'agent-logs'
 import type { DeliveryMark, RunId, ScanIndexEntry } from 'agent-logs'
 
 import type { DeliveryGoal } from './delivery-types'
@@ -56,11 +54,6 @@ export class DeliveryNear {
   /** The runs with a mark that names this pull request, in the index's order. */
   naming(address: string): readonly ScanIndexEntry[] {
     return this.#at((this.#touches.get(address) ?? []).map((t) => t.place))
-  }
-
-  /** The runs with a mark that names this commit, in the index's order. */
-  namingCommit(commit: string): readonly ScanIndexEntry[] {
-    return this.#at((this.#touches.get(commitKey(commit)) ?? []).filter(({ mark }) => commitsIn(mark).some((c) => sameCommit(c, commit))).map((t) => t.place))
   }
 
   /** Every run that can bear on this goal, in the index's order. */

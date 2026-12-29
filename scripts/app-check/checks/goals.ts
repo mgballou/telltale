@@ -2,6 +2,7 @@
 // `goals`: the Project drawer's "Did it ship?" tab over made-up logs, by mouse and by keys.
 //
 //   node scripts/app-check.mjs goals
+//   node scripts/app-check.mjs goals --record-use
 //
 // The profile holds 28 goals: two refused, six with no review, twenty approved or merged and never
 // used. The check opens the tab, finds the refused ones on top, opens each and reads the same answer
@@ -19,10 +20,43 @@ import { openProject } from './project-shell.ts'
 
 const TIMINGS = 5
 
+async function checkRecordedUse(ctx: CheckContext): Promise<void> {
+  const { page } = ctx
+  const list = page.getByRole('region', { name: 'Work by outcome' })
+  const rows = list.locator('tr[data-row-id]:not([data-row-id^="group "])')
+  const counts = page.getByTestId('goals-counts')
+  const answer = page.getByTestId('delivery-answer')
+
+  await ctx.step('record a use and return to the same project with only its own work', async () => {
+    await openProject(ctx, 'double-click')
+    await page.getByRole('tab', { name: 'Did it ship?', exact: true }).click()
+    await counts.filter({ hasText: '1 goal: 0 not shipped, 1 unknown, 0 shipped' }).waitFor()
+    const row = rows.filter({ hasText: 'Sort the shipment list.' })
+    const id = await row.getAttribute('data-row-id')
+    assert.equal(id, 'bcd123456')
+    await row.click()
+    await answer.filter({ hasText: 'Unknown' }).waitFor()
+    const where = page.getByRole('combobox', { name: /^Where/ })
+    const use = where.getByRole('option', { name: /Open the sorted shipment list/ })
+    await where.selectOption({ label: await use.innerText() })
+    await page.getByRole('button', { name: 'Record it', exact: true }).click()
+    await answer.filter({ hasText: 'Shipped' }).waitFor()
+    await page.keyboard.press('Escape')
+    await counts.filter({ hasText: '1 goal: 0 not shipped, 0 unknown, 1 shipped' }).waitFor()
+    const shipped = list.locator('tr[data-row-id="group shipped"]')
+    if (await shipped.getAttribute('aria-expanded') === 'false') await shipped.click()
+    await row.waitFor()
+    assert.deepEqual(await rows.evaluateAll((all) => all.map((el) => el.getAttribute('data-row-id'))), [id])
+    await ctx.screenshot('goals-recorded-use')
+  })
+}
+
 export default defineCheck({
   description: 'List a project\'s work by whether it shipped, open a refused goal and come back',
-  prepare: (profile) => { prepareWith(profile, '--list') },
+  flags: ['--record-use'],
+  prepare: (profile, args) => { prepareWith(profile, args.includes('--record-use') ? '--shared-checkout' : '--list') },
   async run(ctx: CheckContext) {
+    if (ctx.args.includes('--record-use')) return checkRecordedUse(ctx)
     const { page } = ctx
     const tab = page.getByRole('tab', { name: 'Did it ship?', exact: true })
     const list = page.getByRole('region', { name: 'Work by outcome' })

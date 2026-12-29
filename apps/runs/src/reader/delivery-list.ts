@@ -3,15 +3,14 @@
 // **One answer.** Each row is what `resolveGoal` says for `openFrom`, and the page a row opens asks
 // `resolveGoal` the same thing. Nothing here reads a mark to decide an answer.
 //
-// **Finding the goals.** A run in scope brings each pull request it worked on, reviewed or merged,
-// by name or through a commit that work ties to one. A run whose own work is tied to none brings
-// its commits as a goal, even when it also reviewed or looked at a pull request. A run a person
-// recorded or linked by hand brings the goal of that record. To only look brings nothing.
+// **Finding the goals.** Project runs in scope supply the work and marks that admit a goal.
+// A run brings each pull request it acted on or that its own work is tied to, or its standalone
+// commits. A manual link brings the page it was made from. A saved answer brings its exact
+// result when it names a run in scope or a run in scope handed that result over. A checkout
+// alone brings nothing. The shared history supplies evidence only after choosing what to open.
 //
-// **Nothing decided is left out.** A run that names no pull request can go on past the commit that a
-// pull request holds, and a link made by hand can join goals. So once those goals are listed, each
-// such run's own page is asked too, then each commit with an answer recorded on it. What they say is
-// listed where no row says it yet: work with no pull request, a refusal, or a recorded answer.
+// Run pages can show results that go beyond a pull request, even when one of their earlier
+// commits went into it. Keep their refusals and saved answers when no row shows them yet.
 //
 // **Range and filters.** They choose the goals, not what a goal counts. A goal is listed when any
 // of its runs is in scope, and its answer, attempts and cost still count every one of its runs:
@@ -53,8 +52,7 @@ function commitsOf(entry: ScanIndexEntry): readonly string[] {
 const byAddress = (address: string): Opener => ({ kind: 'pull-request', address })
 
 /** The goals `entry` has a part in by its own log. */
-function loggedOpeners(entry: ScanIndexEntry, near: DeliveryNear, isLinked: ReadonlySet<string>): readonly Opener[] {
-  const commits = commitsOf(entry)
+function loggedOpeners(entry: ScanIndexEntry, commits: readonly string[], near: DeliveryNear, linked: boolean): readonly Opener[] {
   const worked = new Set(marksIn(entry).flatMap((m) => (isWork(m) && m.kind !== 'committed' && m.pullRequest !== null ? [m.pullRequest] : [])))
   for (const commit of commits) for (const address of near.pullRequestsWith(commit)) worked.add(address)
   const named = pullRequestsOf(entry)
@@ -63,32 +61,49 @@ function loggedOpeners(entry: ScanIndexEntry, near: DeliveryNear, isLinked: Read
   if (last === undefined) return openers
   // Where its log also names a pull request, the run's own page is about that one, not its commits.
   // A link made by hand is kept with the run, so then that page is a goal as well.
-  if (isLinked.has(entry.runId) && named.some((address) => !worked.has(address))) openers.push({ kind: 'run', runId: entry.runId })
+  if (linked && named.some((address) => !worked.has(address))) openers.push({ kind: 'run', runId: entry.runId })
   // Commits beside a pull request of the run's own are taken as steps toward it, not as more goals.
   if (worked.size > 0) return openers
   return [...openers, named.length === 0 ? { kind: 'run', runId: entry.runId } : { kind: 'commit', commit: last }]
 }
 
-/**
- * Whether the run's own page can say more than the goals of its pull requests do: it has a link or
- * an answer made by hand, or its log shows commits and names no pull request.
- */
-const hasOwnPage = (entry: ScanIndexEntry, saved: Saved, isLinked: ReadonlySet<string>): boolean =>
-  isLinked.has(entry.runId) ||
-  saved.records.some(({ record }) => record.runId === entry.runId) ||
-  (pullRequestsOf(entry).length === 0 && commitsOf(entry).length > 0)
+type ProjectGoal = { readonly opener: Opener; readonly runId: RunId } & (
+  | { readonly via: 'log-or-link' | 'run-page' }
+  | { readonly via: 'saved-answer'; readonly answer: SavedAnswer }
+)
 
-/** The openers that bring in the goals `entry` has a part in. */
-function openersOf(entry: ScanIndexEntry, near: DeliveryNear, saved: Saved, isLinked: ReadonlySet<string>): readonly Opener[] {
-  const openers = [...loggedOpeners(entry, near, isLinked)]
-  if (openers.length === 0 && isLinked.has(entry.runId)) openers.push({ kind: 'run', runId: entry.runId })
-  for (const { commit, record } of saved.records) {
-    if (record.runId !== entry.runId) continue
-    const tied = near.pullRequestsWith(commit)
-    if (tied.length > 0) openers.push(...tied.map(byAddress))
-    else for (const maker of near.namingCommit(commit)) openers.push(...loggedOpeners(maker, near, isLinked))
+/** Choose what to open from the project's own visible work and manual marks. */
+function* projectGoals(shown: readonly ScanIndexEntry[], near: DeliveryNear, saved: Saved, linked: ReadonlySet<string>): Iterable<ProjectGoal> {
+  const local = shown.map((entry) => ({ entry, commits: commitsOf(entry), linked: linked.has(entry.runId) }))
+  for (const { entry, commits, linked } of local) {
+    const openers = loggedOpeners(entry, commits, near, linked)
+    const { runId } = entry
+    if (openers.length === 0 && linked) yield { opener: { kind: 'run', runId }, runId, via: 'log-or-link' }
+    for (const opener of openers) yield { opener, runId, via: 'log-or-link' }
   }
-  return openers
+
+  // A run that handed work over can show a result beyond an earlier commit that went into a PR.
+  // Prefer its page when it preserves an answer that the PR's page leaves out.
+  const own = local.filter(({ entry, commits, linked }) => linked || (commits.length > 0 && pullRequestsOf(entry).length === 0))
+  for (const { entry: { runId } } of [...own.filter(({ commits }) => commits.length > 0), ...own.filter(({ commits }) => commits.length === 0)]) {
+    yield { opener: { kind: 'run', runId }, runId, via: 'run-page' }
+  }
+
+  const runIds = new Set(shown.map((entry) => entry.runId))
+  for (const answer of saved.records) {
+    const { commit, record } = answer
+    const matches = local.flatMap(({ entry, commits }) =>
+      commits.filter((c) => sameCommit(c, commit)).map((c) => ({ runId: entry.runId, commit: c })))
+    const maker = matches.reduce<(typeof matches)[number] | undefined>((longest, match) =>
+      longest === undefined || match.commit.length > longest.commit.length ? match : longest, undefined)
+    // Resolve an abbreviated answer with the spelling of the work that admitted it.
+    // Where that spelling could name two local results, the record alone chooses neither.
+    if (maker !== undefined && matches.some((match) => !sameCommit(match.commit, maker.commit))) continue
+    const runId = maker?.runId ?? record.runId
+    if (runId === null || !runIds.has(runId)) continue
+    const result = maker !== undefined && maker.commit.length > commit.length ? maker.commit : commit
+    yield { opener: { kind: 'commit', commit: result }, runId, via: 'saved-answer', answer }
+  }
 }
 
 /**
@@ -230,39 +245,26 @@ export async function deliveryListOf(request: DeliveryListRequest, inputs: Proje
     done.add(linkText(from))
     const goal = await resolveGoal(ask, from, saved)
     if (!goal.ok) return goal.error
-    const hasPart = goal.value.view.runs.some((run) => run.roles.some((role) => role !== 'mention'))
-    if (hasPart && isNew(goal.value)) listed.add({ goal: goal.value, from, openFrom })
+    const hasEvidence = goal.value.view.runs.some((run) => run.roles.some((role) => role !== 'mention'))
+    if (hasEvidence && isNew(goal.value)) listed.add({ goal: goal.value, from, openFrom })
     return null
-  }
-
-  for (const entry of shown) {
-    for (const opener of openersOf(entry, near, saved, isLinked)) {
-      if (done.has(linkText(opener))) continue
-      done.add(linkText(opener))
-      const sole = opener.kind === 'run' ? opener.runId : opener.kind === 'commit' ? null : soleRunOf(opener.address, near, isLinked)
-      const error = sole === null
-        ? await list(opener, { runId: entry.runId, goal: linkText(opener) })
-        : await list({ kind: 'run', runId: sole }, { runId: sole, goal: null })
-      if (error !== null) return { ok: false, error }
-    }
   }
 
   const addsTo = (goal: Resolved): boolean =>
     goal.view.pullRequests.length === 0 || listed.lacksAnswerOf(goal) || (goal.view.status === 'not-shipped' && !listed.hasRefusal(goal.view))
-  // The run that made a commit says more about it than the one that tried it, so it goes first.
-  const own = shown.filter((entry) => hasOwnPage(entry, saved, isLinked))
-  for (const { runId } of [...own.filter((entry) => commitsOf(entry).length > 0), ...own.filter((entry) => commitsOf(entry).length === 0)]) {
-    if (done.has(runId)) continue
-    const error = await list({ kind: 'run', runId }, { runId, goal: null }, addsTo)
-    if (error !== null) return { ok: false, error }
-  }
-  for (const answer of saved.records) {
-    const { commit, record } = answer
-    if (listed.counts(answer) || done.has(commit)) continue
-    const maker = near.namingCommit(commit).find((entry) => inScope.has(entry.runId) && commitsOf(entry).some((c) => sameCommit(c, commit)))?.runId
-    const runId = maker ?? (record.runId !== null && inScope.has(record.runId) ? record.runId : undefined)
-    if (runId === undefined) continue
-    const error = await list({ kind: 'commit', commit }, { runId, goal: commit }, (goal) => listed.lacksAnswerOf(goal))
+
+  for (const candidate of projectGoals(shown, near, saved, isLinked)) {
+    const { opener, runId, via } = candidate
+    const name = linkText(opener)
+    if (done.has(name)) continue
+    if (via === 'saved-answer' && listed.counts(candidate.answer)) continue
+    const sole = opener.kind === 'run' ? opener.runId : opener.kind === 'pull-request' ? soleRunOf(opener.address, near, isLinked) : null
+    done.add(name)
+    const error = await list(
+      sole === null ? opener : { kind: 'run', runId: sole },
+      sole === null ? { runId, goal: name } : { runId: sole, goal: null },
+      via === 'run-page' ? addsTo : via === 'saved-answer' ? (goal) => listed.lacksAnswerOf(goal) : undefined,
+    )
     if (error !== null) return { ok: false, error }
   }
 

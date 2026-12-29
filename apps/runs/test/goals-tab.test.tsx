@@ -6,14 +6,13 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { App } from '../src/App'
-import { STORE_KEY } from '../src/delivery/goal-store'
 import { emptyText, sameGoalId, shortNext } from '../src/project/goals-tab'
 import type { ReaderClient } from '../src/reader/api'
 import type { DeliveryRow } from '../src/reader/delivery-types'
 import { hashOf, parseHash } from '../src/routes'
 import { AS_OF, app, closeApps } from './delivery-app'
 import type { MadeLog } from './delivery-fixtures'
-import { CORRECTED, LISTED, PAIR_PRS, REFUSED, UNKNOWN } from './delivery-fixtures'
+import { LISTED, PAIR_PRS, REFUSED, SHARED_CHECKOUT, UNKNOWN } from './delivery-fixtures'
 
 const store = new Map<string, string>()
 beforeEach(() => {
@@ -64,9 +63,9 @@ const listed = (): Promise<void> => waitFor(() => { expect(goals().length).toBeG
 const counts = (): string => screen.getByTestId('goals-counts').textContent
 const escape = (): void => { fireEvent.keyDown(document.body, { key: 'Escape' }) }
 
-async function openTab(client: ReaderClient, range = 'All'): Promise<void> {
+async function openTab(client: ReaderClient, range = 'All', project?: string): Promise<void> {
   const index = await client.getIndexView({ range: 'all', brush: null, asOf: AS_OF, timeZone: 'UTC', hiddenSourceLabels: [], filters: [] })
-  const id = index.ok ? index.value.projectGalaxies[0]?.project.id : undefined
+  const id = index.ok ? index.value.projectGalaxies.find((g) => project === undefined || g.project.name === project)?.project.id : undefined
   window.history.replaceState(null, '', `#/project/${encodeURIComponent(id ?? '')}`)
   render(<App reader={{ client, onNote: () => () => undefined }} />)
   fireEvent.mouseDown(screen.getByRole('tab', { name: range }))
@@ -78,7 +77,7 @@ it('opens on the refused work, with every other group counted and closed', async
   await openTab(client)
   await listed()
   expect(counts()).toBe(`28 goals: 2 not shipped, ${String(LISTED.approved + LISTED.unreviewed + 1)} unknown, 0 shipped`)
-  expect(groups()).toEqual(['✕Not shipped2', `?Unknown: no review answer${String(LISTED.unreviewed)}`, `?Unknown: no use recorded${String(LISTED.approved + 1)}`])
+  expect(groups()).toEqual(['✕Not shipped2', `?Unknown: no review answer${String(LISTED.unreviewed)}`, `?Unknown: no confirmed use${String(LISTED.approved + 1)}`])
   expect(goals().map((el) => el.textContent)).toEqual([
     // The one forgotten longest leads.
     expect.stringMatching(/^Add a retry to the upload step\.✕ Not shipped · no correctionNext: Correct attempt 1.*1Est\. \$[\d.]+\d+ tok$/),
@@ -139,13 +138,13 @@ it('keeps the group being read open, and the goal marked, when a refresh changes
   }
   await openTab(changing)
   await listed()
-  expect(groups()).toEqual(['✕Not shippednone', '?Unknown: no use recorded1'])
+  expect(groups()).toEqual(['✕Not shippednone', '?Unknown: no confirmed use1'])
   const id = goals()[0]?.dataset['rowId'] ?? ''
 
   // A refusal arrives. It is counted on top, and the open group stays open.
   change = (rows) => rows
   act(() => { for (const hear of told) hear({ kind: 'index-changed', indexVersion: 99, projectIds: 'all', runIds: 'all' }) })
-  await waitFor(() => { expect(groups()).toEqual(['✕Not shipped1', '?Unknown: no use recorded1']) })
+  await waitFor(() => { expect(groups()).toEqual(['✕Not shipped1', '?Unknown: no confirmed use1']) })
   expect(goals().map((el) => el.dataset['rowId'])).toEqual([id])
 
   // A push while its page is open gives the goal one more commit.
@@ -194,13 +193,24 @@ it('keeps the pull request or commit in the address, and drops one it cannot rea
   expect(parseHash('#/run/run-1')).toEqual({ screen: 'record', runId: 'run-1' })
 })
 
-it('reads Shipped once a use is recorded', async () => {
-  store.set(STORE_KEY, JSON.stringify({ links: [], records: [{ commit: '5d6e7f8', record: { kind: 'use', runId: CORRECTED.checker, at: null, result: 'worked', commit: '5d6e7f8' } }] }))
-  const { client } = await app([...REFUSED.logs, ...CORRECTED.logs])
-  await openTab(client)
+it('records a use and returns to the project with only its shipped goal', async () => {
+  vi.useRealTimers()
+  const { client } = await app(SHARED_CHECKOUT.logs)
+  await openTab(client, 'All', SHARED_CHECKOUT.project.maker)
   await listed()
+  expect(counts()).toBe('1 goal: 0 not shipped, 1 unknown, 0 shipped')
+  expect(goals().map((el) => el.dataset['rowId'])).toEqual([SHARED_CHECKOUT.commit])
+  fireEvent.click(row('Sort the shipment list.'))
+  await waitFor(() => { expect(screen.getByTestId('delivery-answer').textContent).toBe('?Unknown') })
+  fireEvent.change(screen.getByRole('combobox', { name: /^Where/ }), { target: { value: SHARED_CHECKOUT.user } })
+  fireEvent.click(screen.getByRole('button', { name: 'Record it' }))
+  await waitFor(() => { expect(screen.getByTestId('delivery-answer').textContent).toBe('✓Shipped') })
+  escape()
+  await waitFor(() => { expect(counts()).toBe('1 goal: 0 not shipped, 0 unknown, 1 shipped') })
+  const shipped = lines().find((el) => el.dataset['rowId'] === 'group shipped')
+  if (shipped?.getAttribute('aria-expanded') === 'false') fireEvent.click(shipped)
   expect(groups()).toEqual(['✕Not shippednone', '✓Shipped1'])
-  expect(goals()[0]?.textContent).toMatch(/✓ Shipped.*Nothing is left to do—2/)
+  expect(goals().map((el) => el.dataset['rowId'])).toEqual([SHARED_CHECKOUT.commit])
 })
 
 const NO_MARKS: readonly MadeLog[] = UNKNOWN.logs.slice(1)

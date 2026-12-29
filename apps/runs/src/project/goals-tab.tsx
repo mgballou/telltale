@@ -63,7 +63,7 @@ const GROUPS: readonly { readonly id: GroupId; readonly status: DeliveryRow['sta
   { id: 'unknown-review', status: 'unknown', text: 'Unknown: no review answer' },
   { id: 'unknown-correction', status: 'unknown', text: 'Unknown: no correction shown' },
   { id: 'unknown-attempt', status: 'unknown', text: 'Unknown: a link is missing' },
-  { id: 'unknown-use', status: 'unknown', text: 'Unknown: no use recorded' },
+  { id: 'unknown-use', status: 'unknown', text: 'Unknown: no confirmed use' },
   { id: 'shipped', status: 'shipped', text: 'Shipped' },
 ]
 
@@ -96,7 +96,7 @@ function shortMissing({ step, state }: NonNullable<DeliveryRow['brokenHandoff']>
     case 'correction':
       return 'no correction'
     case 'use':
-      return state === 'broken' ? 'no fix after a failed use' : 'no use recorded'
+      return state === 'broken' ? 'no fix after a failed use' : 'no confirmed use'
     case 'review':
       return 'no review answer'
     case 'attempt':
