@@ -77,7 +77,7 @@ that are running. Add any others on **Sources** with **Add folder**.
 3. Open the setup file. It is not signed, so Windows may say "Windows protected your PC". Choose
    **More info**, then **Run anyway**, and follow the steps.
 4. Open **Telltale** from the Start menu, if the setup has not opened it already.
-5. For agents that run on Windows itself, or if WSL was not running at first launch, open
+5. For agents that run on Windows itself, or if Telltale did not find your WSL logs, open
    **Sources**, choose **Add folder**, and pick each folder you have, such as
    `C:\Users\<you>\.claude\projects` or
    `\\wsl.localhost\Ubuntu\home\<you>\.claude\projects`.
