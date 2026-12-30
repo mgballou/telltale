@@ -133,12 +133,12 @@ export function runParts(run: RunTooltipData): readonly { readonly part: string;
 function CostLead({ cost, tokens, unmeasured = false }: { readonly cost: CostEstimate; readonly tokens: number; readonly unmeasured?: boolean }) {
   const t = costText(cost)
   return (
-    <div data-slot="tooltip-line-1" className="whitespace-nowrap">
+    <div data-slot="tooltip-line-1" className="[overflow-wrap:anywhere]">
       <span data-slot="tooltip-cost" className="text-[14px] font-medium text-rx-fg">
-        {t.lead}
+        <span className="whitespace-nowrap">{t.lead}</span>
         {t.note !== null ? <span className="text-data font-normal text-rx-dim">{` (${t.note})`}</span> : null}
       </span>{' '}
-      <span data-slot="tooltip-tokens" className="text-rx-dim">
+      <span data-slot="tooltip-tokens" className="whitespace-nowrap text-rx-dim">
         {unmeasured ? 'tokens unmeasured' : tokensText(tokens)}
       </span>
     </div>
@@ -175,7 +175,7 @@ export function TooltipCard({ content, maxWidthPx = 360, className }: { readonly
       className={cn('w-max rounded-md border border-rx-border bg-rx-panel px-2.5 py-1.5 font-mono text-data leading-[1.45] text-rx-fg', className)}
     >
       {typeof content === 'string' ? (
-        <span>{content}</span>
+        <span className="[overflow-wrap:anywhere]">{content}</span>
       ) : content.kind === 'run' ? (
         <>
           <CostLead cost={content.costEstimate} tokens={content.tokensTotal} unmeasured={content.tokensUnmeasured === true} />

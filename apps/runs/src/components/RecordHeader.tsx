@@ -58,11 +58,13 @@ export function headerFacts(p: RecordHeaderProps, timeZone?: string, now?: numbe
 export function RecordHeader(props: RecordHeaderProps) {
   const { title, tokensTotal, costEstimate, loading = false, onDelivery } = props
   const cost = costText(costEstimate)
-  const tip = useHoverTip(loading ? null : `price table ${costEstimate.priceTableVersion}`)
+  const reason = costEstimate.kind === 'unpriced' && cost.kind === 'none' ? cost.note : null
+  const priceTable = `price table ${costEstimate.priceTableVersion}`
+  const tip = useHoverTip(loading ? null : reason === null ? priceTable : `${priceTable} · ${reason}`)
   const shownTitle = title.trim() === '' ? UNTITLED : title
   const tokens = loading ? '—' : tokensText(tokensTotal)
   const lead = loading ? '—' : cost.lead
-  const note = loading ? null : cost.note
+  const note = loading ? null : reason === null ? cost.note : 'unpriced'
   const promoted = !loading && cost.kind === 'none'
 
   return (

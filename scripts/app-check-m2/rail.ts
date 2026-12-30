@@ -180,6 +180,7 @@ interface TipRead {
   readonly box: { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number } | null
   readonly line1: string
   readonly costFirst: boolean
+  readonly costLineFits: boolean
   readonly costPx: number
   readonly parts: readonly string[]
   readonly partText: Readonly<Record<string, string>>
@@ -190,9 +191,9 @@ function readTip(): TipRead {
   const tips = document.querySelectorAll('[role="tooltip"]')
   const tip = tips[0]
   const win = { width: window.innerWidth, height: window.innerHeight }
-  if (tip === undefined) return { count: 0, box: null, line1: '', costFirst: false, costPx: 0, parts: [], partText: {}, window: win }
+  if (tip === undefined) return { count: 0, box: null, line1: '', costFirst: false, costLineFits: false, costPx: 0, parts: [], partText: {}, window: win }
   const r = tip.getBoundingClientRect()
-  const line1 = tip.querySelector('[data-slot="tooltip-line-1"]')
+  const line1 = tip.querySelector<HTMLElement>('[data-slot="tooltip-line-1"]')
   const cost = tip.querySelector('[data-slot="tooltip-cost"]')
   const tokens = tip.querySelector('[data-slot="tooltip-tokens"]')
   const parts = [...tip.querySelectorAll<HTMLElement>('[data-part]')]
@@ -201,6 +202,7 @@ function readTip(): TipRead {
     count: tips.length,
     box: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
     line1: line1?.textContent ?? '',
+    costLineFits: line1 !== null && line1.scrollWidth <= line1.clientWidth,
     costFirst: cost !== null && tokens !== null && (cost.compareDocumentPosition(tokens) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
     costPx: cost === null ? 0 : parseFloat(getComputedStyle(cost).fontSize),
     parts: parts.map((p) => p.dataset['part'] ?? ''),
@@ -210,13 +212,14 @@ function readTip(): TipRead {
   }
 }
 
-const LINE_1 = /^Est\. (\$[\d,]+\.\d{2,3}\+?|<\$0\.001\+?|—)( \((\d+ unpriced|unmeasured|unpriced)\))? [\d.]+[KMB]? tok$/
+const LINE_1 = /^Est\. (?:— \(.+\)|(?:\$[\d,]+\.\d{2,3}|<\$0\.001)(?:\+ \(\d+ unpriced\))?) (?:[\d.]+[KMB]? tok|tokens unmeasured)$/
 const PARTS = ['title', 'project', 'model', 'date', 'wall', 'sub-agents', 'source']
 
 function checkTip(tip: TipRead): string[] {
   const out: string[] = []
   if (tip.count !== 1) return [`${String(tip.count)} tooltips`]
   if (!LINE_1.test(tip.line1)) out.push(`line 1 does not read est. $ then tokens (${tip.line1.replace(/[^$\d.,+()KMB —<]/g, '·')})`)
+  if (!tip.costLineFits) out.push('the cost and tokens overflow the card')
   if (!tip.costFirst) out.push('tokens come before est. $')
   if (Math.abs(tip.costPx - 14) > 0.5) out.push(`est. $ is ${String(tip.costPx)} px, not 14`)
   if (tip.parts.join(',') !== PARTS.join(',')) out.push(`line 2 parts are ${tip.parts.join(', ')}`)

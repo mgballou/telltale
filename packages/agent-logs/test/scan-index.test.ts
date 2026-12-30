@@ -937,11 +937,11 @@ describe('ScanIndex: a second scan', () => {
     expect(index.entry(CODEX_RUN)?.fileFingerprints).toHaveLength(3)
   })
 
-  it('starts over when the snapshot has another format', async () => {
+  it.each([13, SCAN_INDEX_FORMAT + 1])('starts over when the snapshot has format %i', async (format) => {
     const files = tree()
     const first = ScanIndex.fromSnapshot(null)
     await update(first, files, host())
-    const stale = { ...roundTrip(first.snapshot()), format: SCAN_INDEX_FORMAT + 1 }
+    const stale = { ...roundTrip(first.snapshot()), format }
 
     const second = ScanIndex.fromSnapshot(stale)
     expect(second.entries()).toEqual([])

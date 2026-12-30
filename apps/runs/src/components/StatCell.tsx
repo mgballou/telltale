@@ -21,6 +21,7 @@ export interface StatCellProps {
   readonly secondary?: string; // optional sub-text, shown on hover (e.g., every token)
   readonly status?: StatCellStatus;
   readonly unavailableReason?: string; // e.g., "api_billed" or CostEstimate.why
+  readonly inlineNote?: string; // optional shorter text beside the value
   readonly emphasize?: boolean; // optional subtle emphasis for leading Est. $ cell
 }
 
@@ -30,17 +31,17 @@ export function statTipText(secondary: string | undefined, unavailableReason: st
   return parts.length === 0 ? null : parts.join(' · ')
 }
 
-export function StatCell({ label, value, secondary, status = 'ok', unavailableReason, emphasize = false }: StatCellProps) {
+export function StatCell({ label, value, secondary, status = 'ok', unavailableReason, inlineNote = unavailableReason, emphasize = false }: StatCellProps) {
   const loading = status === 'loading'
   const shown = loading ? '—' : value
   const tip = useHoverTip(loading ? null : statTipText(secondary, unavailableReason))
   const zeroWaits = label === 'Waits' && /^0(\s|$)/.test(value)
-  const note = status === 'unmeasured' && unavailableReason !== undefined && unavailableReason !== '' ? unavailableReason : null
+  const note = status === 'unmeasured' && inlineNote !== undefined && inlineNote !== '' ? inlineNote : null
 
   return (
     <div
       role="group"
-      aria-label={`${label}: ${shown}${note === null ? '' : ` (${note})`}`}
+      aria-label={`${label}: ${shown}${note === null ? '' : ` (${unavailableReason ?? note})`}`}
       tabIndex={tip.card === null ? undefined : 0}
       data-testid="stat-cell"
       data-label={label}
