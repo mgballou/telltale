@@ -152,6 +152,54 @@ describe('a script the log keeps no record of', () => {
     expect(read(exec(1, 'c1', script), out(2, 'c1', 'Script completed', '')).marks).toEqual([])
   })
 
+  it('reads the exit a lone call’s script prints', () => {
+    const readOf = (script: string, printed: string, cmd = `gh pr merge ${PULL}`) =>
+      read(exec(1, 'c1', `const r = await tools.exec_command({ cmd: "${cmd}" }); ${script}`), out(2, 'c1', 'Script completed', printed))
+    const failed = { chunk_id: 'a1', exit_code: 1, output: 'not mergeable' }
+    for (const [script, printed] of [
+      ['text(JSON.stringify(r));', JSON.stringify(failed)],
+      ['text(r);', JSON.stringify(failed, null, 2)],
+      ['text("merge: " + JSON.stringify(r)); text(r.output);', `merge: ${JSON.stringify(failed)}\nnot mergeable`],
+      ['text({ exit_code: r.exit_code, said: r.output });', '{"exit_code":1,"said":"not mergeable"}'],
+      ['text(r);', '{"exit_code":1,"output":"cut sho'],
+    ] as const) {
+      const { shown, steps, marks } = readOf(script, printed)
+      expect(shown, script).toEqual([`✗ gh pr merge ${PULL}`])
+      expect(steps[0], script).toMatchObject({ exitCode: 1 })
+      expect(marks, script).toEqual([])
+    }
+    const merged = readOf('text(JSON.stringify(r));', '{"exit_code":0,"output":""}')
+    expect(merged.entry.delivery?.marks).toMatchObject([{ kind: 'merged', confirmed: true }])
+    // The file the command printed names an exit; the command's own is not shown.
+    expect(readOf('text(r.output);', '{"exit_code":1}', 'cat last-run.json').shown).toEqual(['✓ cat last-run.json'])
+  })
+
+  it('blames no command for a failed script that holds several', () => {
+    const script = 'await Promise.all([tools.exec_command({ cmd: "pnpm lint" }), tools.exec_command({ cmd: "pnpm test" })]);'
+    const { shown, steps } = read(exec(1, 'c1', script), usage(2, 'r1', 50), out(3, 'c1', 'Script failed', 'Script error:\nno'))
+    expect(shown).toEqual(['✓ pnpm lint', '✓ pnpm test', '✗ the script failed'])
+    expect(steps.reduce((sum, s) => sum + s.tokenShareTotal, 0)).toBe(150)
+  })
+
+  it('blames no poll for a failed script whose command has a record', () => {
+    const script = 'await tools.exec_command({ cmd: "pnpm test" }); await tools.write_stdin({ session_id: 7, chars: "" });'
+    const { steps } = read(exec(1, 'c1', script), item(2, ran('i1', 'pnpm test')), out(3, 'c1', 'Script failed', 'Script error:\nno'))
+    expect(steps.map((s) => [s.callId, s.isError])).toEqual([['c1:1', false], ['i1', false], ['c1:failed', true]])
+  })
+
+  it('takes a command its script ran again and again as failed when one run failed', () => {
+    const script = 'for (const n of [1, 2]) { const r = await tools.exec_command({ cmd: "pnpm test" }); text(JSON.stringify(r)); }'
+    const printed = '{"exit_code":0,"output":""}\n{"exit_code":2,"output":"FAIL"}'
+    expect(read(exec(1, 'c1', script), out(2, 'c1', 'Script completed', printed)).steps[0]).toMatchObject({ isError: true, exitCode: 2 })
+  })
+
+  it('takes back the failed script’s own step when a late record names the action that failed', () => {
+    const script = 'await Promise.all([tools.exec_command({ cmd: "pnpm lint" }), tools.exec_command({ cmd: "pnpm test" })]);'
+    const refused = { type: 'CommandExecution', id: 'i2', command: ['pnpm', 'test'], cwd: REPO, status: 'declined', exit_code: -1 }
+    const { shown } = read(exec(1, 'c1', script), out(3, 'c1', 'Script failed', 'Script error:\nno'), item(4, ran('i1', 'pnpm lint'), 1.5), item(5, refused, 1.6))
+    expect(shown).toEqual(['✓ pnpm lint', '✗ pnpm test'])
+  })
+
   it('reads a shell command that writes a script to a file as that command', () => {
     const shell = `cat > merge.mjs <<'EOF'\nconst a = 1;\nawait tools.exec_command({ cmd: "gh pr merge ${PULL}" });\nEOF`
     for (const text of [shell, `let n=1\n${shell}`, `# don't run it\nnode -e 'await tools.exec_command({ cmd: "gh pr merge ${PULL}" });'`]) {
@@ -219,6 +267,51 @@ describe('a script the log has records of', () => {
       item(6, ran('i2', 'pwd'), 4.5), out(7, 'c2', 'Script completed', ''), item(8, ran('i1', 'sleep 5 && ls'), 4.2),
     )
     expect(steps.map((s) => [s.callId, s.tokenShareTotal])).toEqual([['i1', 110], ['i2', 120]])
+  })
+
+  describe('stamped just before its script', () => {
+    const early = (id: string, cmd: string, startedAt: number, exit = 0): Row => item(6, ran(id, cmd, exit), startedAt)
+    const merge = `gh pr merge ${PULL}`
+
+    it('joins that script by its command, and shows a failure once', () => {
+      const { shown, steps, marks } = read(
+        exec(1, 'c1', 'await tools.exec_command({ cmd: "ls" });'), usage(2, 'r1', 10), item(2, ran('i1', 'ls'), 1.5), out(3, 'c1', 'Script completed', ''),
+        exec(5, 'c2', `await tools.exec_command({ cmd: "${merge}" });`), usage(5, 'r2', 20), early('i2', merge, 4.998, 1), out(7, 'c2', 'Script completed', ''),
+      )
+      expect(shown).toEqual(['✓ ls', `✗ ${merge}`])
+      expect(steps.map((s) => s.tokenShareTotal)).toEqual([110, 120])
+      expect(marks).toEqual([])
+    })
+
+    it('joins it when the command is held in a variable, for the script before had ended', () => {
+      for (const startedAt of [4.998, 3.5]) {
+        const { shown, steps } = read(
+          exec(1, 'c1', 'await tools.exec_command({ cmd: "ls" });'), usage(2, 'r1', 10), item(2, ran('i1', 'ls'), 1.5), out(3, 'c1', 'Script completed', ''),
+          exec(5, 'c2', 'await tools.exec_command({ cmd });'), usage(5, 'r2', 20), early('i2', 'pwd', startedAt, 1), out(7, 'c2', 'Script completed', ''),
+        )
+        expect(shown).toEqual(['✓ ls', '✗ pwd'])
+        expect(steps.map((s) => s.tokenShareTotal)).toEqual([110, 120])
+      }
+    })
+
+    it('joins the script with its command however late that was stamped', () => {
+      const { shown, steps, marks } = read(
+        exec(1, 'c1', 'await go();'), usage(2, 'r1', 10), item(2, ran('i1', 'ls'), 1.5), out(3, 'c1', 'Script running with cell ID 1', ''),
+        exec(5, 'c2', `await tools.exec_command({ cmd: "${merge}" });`), usage(5, 'r2', 20), early('i2', merge, 3.5, 1), out(7, 'c2', 'Script completed', ''),
+      )
+      expect(shown).toEqual(['✓ ls', `✗ ${merge}`])
+      expect(steps.map((s) => s.tokenShareTotal)).toEqual([110, 120])
+      expect(marks).toEqual([])
+    })
+
+    it('joins it while the script before still runs, but not to a script that only polls', () => {
+      const tokens = (second: string) => read(
+        exec(1, 'c1', 'await go();'), usage(2, 'r1', 10), item(2, ran('i1', 'ls'), 1.5), out(3, 'c1', 'Script running with cell ID 1', ''),
+        exec(5, 'c2', second), usage(5, 'r2', 20), early('i2', 'pwd', 4.998),
+      ).steps.find((s) => s.callId === 'i2')?.tokenShareTotal
+      expect(tokens('await tools.exec_command({ cmd });')).toBe(120)
+      expect(tokens('await tools.write_stdin({ session_id: 7, chars: "" });')).toBe(55)
+    })
   })
 
   it('shows a running script’s calls until its first record', () => {

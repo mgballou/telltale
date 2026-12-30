@@ -34,9 +34,14 @@
  * - Every step of a script carries the script's API call, so the call's tokens and cost split
  *   evenly over them and still add up to the run's.
  * - A record names its turn but not its `exec`, and can come after the script's output, as for a
- *   long command that later scripts poll. It joins the last `exec` of its turn that began before
- *   it and has its command written out, else the last that began before it.
- * - A script that failed with no failed action gets one more step, which holds the error.
+ *   long command that later scripts poll. It joins the last `exec` of its turn that has its
+ *   command written out and was running when it began, else the last with that command, else the
+ *   last that was running, else the last of its turn. A line's stamp is when Codex wrote it, so
+ *   an action can begin just before its script's; the script before, over by then, is not taken
+ *   for it.
+ * - With no record, a lone command takes the exit its script prints of it.
+ * - A script that failed with no failed action gets one more step, which holds the error. With no
+ *   record, a lone call takes the error itself; one of several is never blamed for it.
  * - A record that shares a direct call's id is that call's own and adds no step.
  *
  * Only a script with one call, plainly written and sure to run, gives a delivery mark without a
@@ -52,7 +57,7 @@ import type { TokenSums } from '../pricing.js'
 import type { Instant } from '../primitives.js'
 import { isCodexTypedText, toolCategoryOf } from '../step-rules.js'
 import type { AssistantRecord } from '../transcript.js'
-import { ExecSteps, actionTimes, emitAction, scriptFailed } from './codex-exec.js'
+import { ExecSteps, actionTimes, emitAction, scriptEnd } from './codex-exec.js'
 import { argsOf, codexStepFacts, textAt } from './codex-facts.js'
 import { codexActionOf, partsText } from './codex-items.js'
 import { scriptOf } from './codex-script.js'
@@ -309,10 +314,10 @@ export class CodexFeed {
         if (main) sink.mainActivity(at)
         const { callId } = event
         const recorded = st.direct.get(callId)
-        const failed = event.isError || scriptFailed(event.output)
-        if (recorded === undefined && st.scripts.end(sink, session, callId, at, failed, () => outputText(event.output))) return
+        const ended = event.isError ? 'failed' : scriptEnd(event.output)
+        if (recorded === undefined && st.scripts.end(sink, session, callId, at, ended, () => outputText(event.output))) return
         const output = sink.keep === 'full' || sink.wantsOutput?.(callId) === true ? outputText(event.output) : null
-        if (this.#lone && failed) st.scripts.failure(sink, session, { callId, apiCallId: this.#openKey(session, st) }, at, output)
+        if (this.#lone && ended === 'failed') st.scripts.failure(sink, session, { callId, apiCallId: this.#openKey(session, st) }, at, output)
         sink.toolResult(session, {
           callId,
           at,
