@@ -232,6 +232,18 @@ describe('StepDetail', () => {
   })
 })
 
+describe('a jump to a failure', () => {
+  it('puts its row in the middle, with the steps after it in sight', () => {
+    const long = viewOf({ rows: Array.from({ length: 60 }, (_, i) => stepRow(i + 1, i + 1, 'Read', { isError: i + 1 === 30 })) })
+    render(<StepTable client={null} view={long} controller={new RecordController()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Next failure (N)' }))
+    const top = document.querySelector('[data-slot="table-viewport"]')?.scrollTop ?? 0
+    const shown = (n: number): number => (n - 1) * ROW - top
+    expect(shown(30)).toBeGreaterThan(VIEW / 3)
+    expect(shown(30)).toBeLessThan((2 * VIEW) / 3)
+  })
+})
+
 describe('the Failed only switch', () => {
   it('keeps the selected step in sight when the switch goes on, and off again', async () => {
     const many = Array.from({ length: 60 }, (_, i) => stepRow(i + 1, i + 1, 'Read', { isError: i + 1 === 1 || i + 1 === 50 }))

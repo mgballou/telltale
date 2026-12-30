@@ -30,6 +30,7 @@ async function allShow(ctx: CheckContext, n: number): Promise<void> {
   const row = (await tableRows(ctx)).find((r) => r.selected)
   assert.equal(row?.cells[0], number(n), 'The table selected another row')
   assert.equal(row.tone, 'error')
+  assert.equal(await ctx.page.locator('[data-testid="step-table"] tr[aria-selected="true"] [role="img"][aria-label="failed"]').count(), 1, 'The selected row does not say it failed')
   assert.equal(await ctx.page.getByTestId('failure-place').textContent(), `${String(failed.indexOf(n as never) + 1)} of ${String(failed.length)}`)
 }
 
@@ -81,6 +82,13 @@ export default defineCheck({
         if (n === streakFrom) {
           assert.match((await page.getByTestId('detail-streak').textContent()) ?? '', new RegExp(`failed ${String(streak)} times in a row; this is 1 of ${String(streak)}`))
           assert.match((await tableRows(ctx)).find((r) => r.selected)?.cells[5] ?? '', new RegExp(`^failed ${String(streak)} times`))
+          // The rows after it say what the agent did next, so they must be in sight.
+          const below = await page.evaluate(() => {
+            const row = document.querySelector('[data-testid="step-table"] tr[aria-selected="true"]')
+            const viewport = row?.closest('[data-slot="table-viewport"]')
+            return row && viewport ? (viewport.getBoundingClientRect().bottom - row.getBoundingClientRect().bottom) / row.getBoundingClientRect().height : 0
+          })
+          assert.ok(below >= 2, `Only ${below.toFixed(1)} rows show under the failure`)
           await quiet(ctx)
           await ctx.screenshot('failures-in-a-row')
         }

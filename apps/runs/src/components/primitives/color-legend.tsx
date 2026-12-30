@@ -14,6 +14,15 @@ export interface ColorLegendItem {
   readonly swatch?: 'dot' | 'dash' | 'cross' | 'upright'
 }
 
+/** The cross of a failure, in the legend, the table and the river. With a `label` it is an image; without, decoration. */
+export function CrossMark({ color, label }: { readonly color: string; readonly label?: string }) {
+  return (
+    <svg {...(label === undefined ? { 'aria-hidden': true } : { role: 'img', 'aria-label': label })} width="8" height="8" viewBox="0 0 8 8" className="shrink-0">
+      <path d="M1 1l6 6M7 1l-6 6" stroke={color} strokeWidth="1.5" fill="none" />
+    </svg>
+  )
+}
+
 export interface ColorLegendProps {
   readonly items: readonly ColorLegendItem[]
   readonly swatchSizePx?: number
@@ -38,9 +47,7 @@ export function ColorLegend({ items, swatchSizePx = 7, ariaLabel, className }: C
           {item.swatch === 'dash' ? (
             <span aria-hidden="true" className="inline-block" style={{ width: DASH_WIDTH_PX, height: 0, borderTop: `2px dashed ${item.color}` }} />
           ) : item.swatch === 'cross' ? (
-            <svg aria-hidden="true" width="8" height="8" viewBox="0 0 8 8">
-              <path d="M1 1l6 6M7 1l-6 6" stroke={item.color} strokeWidth="1.5" fill="none" />
-            </svg>
+            <CrossMark color={item.color} />
           ) : item.swatch === 'upright' ? (
             <span aria-hidden="true" className="inline-block" style={{ width: 0, height: 11, borderLeft: `1px dashed ${item.color}` }} />
           ) : (

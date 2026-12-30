@@ -31,7 +31,7 @@ export function failurePlace(failed: readonly FailedStep[], selection: Selection
 
 export function selectFailure(controller: RecordController, failure: FailedStep | null | undefined, root: SessionId): void {
   if (failure === null || failure === undefined) return
-  controller.select(momentOf({ ...failure, agent: failure.sessionId === root ? null : failure.sessionId }), 'keys')
+  controller.select(momentOf({ ...failure, agent: failure.sessionId === root ? null : failure.sessionId }), 'failures')
 }
 
 export function goToFailure(controller: RecordController, view: RecordView, dir: -1 | 1): void {
@@ -62,8 +62,10 @@ export function useFailureKeys(controller: RecordController, view: RecordView | 
   }, [controller, view])
 }
 
-/** `failed 6 times`, for the first of a command's failures in a row; null for the rest. */
+/** For a command's failures in a row: `failed 6 times` on the first, then `2 of 6` and on. Null for a lone failure. */
 export function streakText(failure: FailedStep | undefined): string | null {
   const streak = failure?.streak ?? null
-  return streak?.nth === 1 ? `failed ${streak.of.toLocaleString('en-US')} times` : null
+  if (streak === null) return null
+  const of = streak.of.toLocaleString('en-US')
+  return streak.nth === 1 ? `failed ${of} times` : `${streak.nth.toLocaleString('en-US')} of ${of}`
 }

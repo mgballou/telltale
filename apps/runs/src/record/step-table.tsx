@@ -8,6 +8,7 @@ import type { ReactNode } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { Checkbox } from '@/components/primitives/checkbox'
+import { CrossMark } from '@/components/primitives/color-legend'
 import { Table } from '@/components/table/table'
 import type { TableColumn } from '@/components/table/table'
 import { durationText } from '@/lib/time-format'
@@ -41,7 +42,26 @@ function columnsFor(view: RecordView, names: ReadonlyMap<string, string>): Table
   const time = new Intl.DateTimeFormat('en-US', { ...(days ? { month: 'short', day: 'numeric' } : {}), hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
   const text = (item: Item, step: (s: Extract<Item, { kind: 'step' }>['step']) => ReactNode, wait: ReactNode): ReactNode => (item.kind === 'step' ? step(item.step) : item.kind === 'wait' ? wait : '')
   return [
-    { id: 'sequence', header: '#', align: 'right', width: '64px', renderCell: (i) => text(i, (s) => s.sequenceIndex.toLocaleString('en-US'), '—') },
+    {
+      id: 'sequence',
+      header: '#',
+      align: 'right',
+      width: '64px',
+      renderCell: (i) =>
+        text(
+          i,
+          (s) =>
+            s.isError ? (
+              <span className="flex items-center justify-between">
+                <CrossMark color="var(--rx-bad)" label="failed" />
+                {s.sequenceIndex.toLocaleString('en-US')}
+              </span>
+            ) : (
+              s.sequenceIndex.toLocaleString('en-US')
+            ),
+          '—',
+        ),
+    },
     {
       id: 'time',
       header: 'time',
@@ -109,10 +129,10 @@ function FailureBar({ view, controller, only, onOnly }: Omit<StepTableProps, 'cl
       <span className="ml-auto inline-flex shrink-0 items-center gap-[6px]">
         {place === null ? null : <span className="tabular-nums text-rx-dim" data-testid="failure-place">{`${place.toLocaleString('en-US')} of ${count}`}</span>}
         <Button size="sm" ariaLabel="Previous failure (P)" disabled={failureFrom(steps, selection, -1) === null} onClick={() => { goToFailure(controller, view, -1); }}>
-          ↑ P
+          Previous (P)
         </Button>
         <Button size="sm" ariaLabel="Next failure (N)" disabled={failureFrom(steps, selection, 1) === null} onClick={() => { goToFailure(controller, view, 1); }}>
-          ↓ N
+          Next (N)
         </Button>
       </span>
     </div>
@@ -173,7 +193,7 @@ export function StepTable({ client, view, controller }: StepTableProps) {
         fixedRows
         rowTone={(i) => (i.kind === 'wait' ? 'wait' : i.kind === 'step' && i.step.isError ? 'error' : 'default')}
         selectedRowId={selection?.id ?? null}
-        scrollTo={selection === null || index === null ? null : { index, key: `${shownOnly ? 'failed ' : ''}${selection.id}` }}
+        scrollTo={selection === null || index === null ? null : { index, key: `${shownOnly ? 'failed ' : ''}${selection.id}`, align: controller.selectedBy === 'failures' ? 'center' : 'auto' }}
         emptyMessage="No tool calls recorded in this run"
         loading={pager === null}
         error={pager?.error ?? null}

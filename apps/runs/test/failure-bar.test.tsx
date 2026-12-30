@@ -116,9 +116,20 @@ describe('the bar over the table', () => {
     expect(rowIds()).toHaveLength(6)
   })
 
-  it('says once that a command failed several times in a row', () => {
+  it('says on each row where it stands in a command’s failures in a row', () => {
     render(<StepTable client={null} view={VIEW} controller={new RecordController()} />)
-    expect(screen.getAllByTestId('streak').map((e) => e.textContent)).toEqual(['failed 2 times · '])
+    expect(screen.getAllByTestId('streak').map((e) => e.textContent)).toEqual(['failed 2 times · ', '2 of 2 · '])
+  })
+
+  it('marks a failed row by a named shape, selected or not', () => {
+    const c = new RecordController()
+    render(<StepTable client={null} view={VIEW} controller={c} />)
+    const marked = (): (string | undefined)[] => screen.getAllByRole('img', { name: 'failed', hidden: true }).map((m) => m.closest('tr')?.dataset['rowId'])
+    expect(marked()).toEqual(['s-2', 's-3', 's-5'])
+    act(() => {
+      c.select({ kind: 'step', id: 's-3', at: at(3), sequenceIndex: 3 }, 'table')
+    })
+    expect(marked()).toEqual(['s-2', 's-3', 's-5'])
   })
 })
 

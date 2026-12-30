@@ -578,15 +578,22 @@ export class RiverScene {
       ctx.fillStyle = p.dim
       ctx.fillText(f.laneNote, f.left, f.axisY - (f.failures.length === 0 ? 6 : CROSS_RISE_PX + CROSS_HALF_PX + (CROSSES_MOST - 1) * CROSS_STEP_PX + 4))
     }
-    this.paintFailures(ctx, f)
     this.paintLimitStops(ctx, f)
     this.paintPlayhead(ctx, f)
+    // Last, so a line at the same time never runs through a cross.
+    this.paintFailures(ctx, f)
   }
 
   /** A cross for each failure, stacked where they crowd, so a cluster shows by its height. The count says how many past the most. */
   private paintFailures(ctx: CanvasRenderingContext2D, f: RiverFrame): void {
     if (f.failures.length === 0) return
     const y = f.axisY - CROSS_RISE_PX
+    const reach = CROSS_HALF_PX + 2
+    ctx.fillStyle = this.options.palette.field
+    for (const m of f.failures) {
+      const up = (Math.min(m.count, CROSSES_MOST) - 1) * CROSS_STEP_PX
+      ctx.fillRect(m.x - reach, y - up - reach, 2 * reach, up + 2 * reach)
+    }
     ctx.strokeStyle = this.options.palette.bad
     ctx.lineWidth = RING_WIDTH_PX
     ctx.beginPath()

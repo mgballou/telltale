@@ -36,7 +36,7 @@ describe('failuresOf', () => {
   it('joins a command’s failures in a row, over other steps between, until it passes', () => {
     const f = failuresOf([run(1, 'make check', true), step(2, 'Edit'), run(3, 'make check', true), run(4, 'make check', false), run(5, 'make check', true), run(6, 'make', true)])
     expect(f.steps.map((s) => s.streak)).toEqual([{ nth: 1, of: 2 }, { nth: 2, of: 2 }, null, null])
-    expect(f.steps.map((s) => streakText(s))).toEqual(['failed 2 times', null, null, null])
+    expect(f.steps.map((s) => streakText(s))).toEqual(['failed 2 times', '2 of 2', null, null])
   })
 
   it('keeps one session’s streak out of another’s, and ends one at a run with no result', () => {
