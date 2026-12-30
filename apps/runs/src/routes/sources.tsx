@@ -20,6 +20,9 @@ import { StoragePanel } from '@/components/storage/StoragePanel'
 import { APP_NAME } from '../app-name'
 import type { ApiError, ReaderClient, ReaderEvent, SourcesView } from '../reader/api'
 import { normalizedRoot } from '../reader/sources/id'
+import { SharingPanel } from '../share/sharing-panel'
+import type { ShareHost } from '../share/share-host'
+import { nativeShareHost } from '../share/share-host'
 
 export const SOURCES_SUBTITLE = `${APP_NAME} reads session logs where they live. Add any folder: this machine, a synced drive, a VM mount, a teammate’s export.`
 /** No plan-window clause. */
@@ -143,9 +146,13 @@ export interface SourcesScreenProps {
   readonly pickFolder?: () => Promise<string | null>
   /** The clock for "last scan". */
   readonly clock?: () => number
+  /** Opened from a run's Share button: show the Sharing panel. */
+  readonly showSharing?: boolean
+  /** The saved address and shared runs. Tests pass their own; the app uses Rust. */
+  readonly shareHost?: ShareHost
 }
 
-export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = Date.now }: SourcesScreenProps) {
+export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = Date.now, showSharing = false, shareHost = nativeShareHost }: SourcesScreenProps) {
   const [view, setView] = useState<SourcesView | null>(null)
   const [scan, setScan] = useState<LiveScan>(IDLE)
   const [editingId, setEditingId] = useState<SourceId | null>(null)
@@ -358,6 +365,9 @@ export function SourcesScreen({ client, pickFolder = pickFolderNative, clock = D
           refresh()
         }}
       />
+
+      {/* Once the table above is in, so the panel does not move after it is shown. */}
+      <SharingPanel host={shareHost} clock={clock} focus={showSharing && view !== null} />
 
       <footer className="mt-auto flex flex-wrap items-center gap-x-3 px-1 pt-10 font-sans text-body text-rx-dim">
         <span data-testid="sources-footer">{SOURCES_FOOTER}</span>

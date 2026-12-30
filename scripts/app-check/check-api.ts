@@ -18,6 +18,8 @@ export interface CheckContext {
   readonly timeoutSeconds: number
   /** The check's own options, each one of `Check.flags`. */
   readonly args: readonly string[]
+  /** Address of the server the host started for this check (`companion.ts`), or null. */
+  readonly serverUrl: string | null
   /** Run a named step. A throw fails the check and names this step. */
   step<T>(name: string, fn: () => Promise<T>): Promise<T>
   /** Save a PNG of the window into the output folder; returns the file name. */

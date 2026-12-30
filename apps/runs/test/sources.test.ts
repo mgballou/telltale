@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { absPath, copyPlanOf, CopyStore, instant, runId, scanIndexSnapshotOf } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, FileStat, SourceId, StorageDisk } from 'agent-logs'
 import { nodeStorageDisk } from 'agent-logs/node'
+import { canonicalOf, readShareSummary } from 'run-share'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { ReaderClient, ReaderEvent, SourcesView } from '../src/reader/api'
@@ -2034,6 +2035,31 @@ describe('getRecordView', () => {
     rmSync(row.rootFilePath)
     expect(await h.client.getRecordView({ runId: row.runId })).toMatchObject({ ok: false, error: { kind: 'log-file-missing', runId: row.runId, path: row.rootFilePath, row } })
     expect(await h.client.getRecordView({ runId: runId('claude_code:00000000-0000-4000-8000-00000000ffff') })).toMatchObject({ ok: false, error: { kind: 'not-found', what: 'run' } })
+  })
+})
+
+describe('getShareSummary', () => {
+  it('gives the body of every fixture run, with all its steps and none of its text', async () => {
+    const { defaults } = home()
+    const disk: Disk = { config: new Uint8Array(0), snapshot: new Uint8Array(0) }
+    const h = launch(services(defaults, disk))
+    await h.next('scan-finished', 0)
+    await h.service.idle()
+    const index = await h.client.getIndexView({ range: 'all', brush: null, asOf: instant(Date.parse('2026-12-03T12:00:00Z')), timeZone: 'UTC', hiddenSourceLabels: [], filters: [] })
+    if (!index.ok) throw new Error(JSON.stringify(index.error))
+    const rows = index.value.projectGalaxies.flatMap((g) => g.runs.map((r) => r.row))
+    expect(rows.length).toBeGreaterThanOrEqual(3)
+    for (const row of rows) {
+      const reply = await h.client.getShareSummary({ runId: row.runId })
+      if (!reply.ok) throw new Error(`${row.runId}: ${JSON.stringify(reply.error)}`)
+      const { body } = reply.value
+      const read = readShareSummary(JSON.parse(body))
+      if (!read.ok) throw new Error(JSON.stringify(read.refusal))
+      expect(canonicalOf(read.summary)).toBe(body)
+      expect(read.summary.steps).toHaveLength(row.stepCount)
+      for (const text of [row.title, row.projectName, row.rootFilePath, row.runId.split(':')[1] ?? '', '/home/']) if (text !== '') expect(body).not.toContain(text)
+    }
+    expect(await h.client.getShareSummary({ runId: runId('claude_code:00000000-0000-4000-8000-00000000ffff') })).toMatchObject({ ok: false, error: { kind: 'not-found' } })
   })
 })
 

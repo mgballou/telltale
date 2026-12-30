@@ -1,5 +1,6 @@
 mod host;
 mod reader;
+mod share;
 mod sources;
 mod storage;
 mod wsl_reader;
@@ -147,6 +148,11 @@ pub fn run() {
             reader::reader_read_batch,
             reader::reader_snapshot_read,
             reader::reader_snapshot_write,
+            share::share_state,
+            share::share_set_address,
+            share::share_send,
+            share::share_delete,
+            share::share_open,
             storage::storage_root,
             storage::storage_entry,
             storage::storage_names,

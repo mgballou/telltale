@@ -42,6 +42,15 @@ the start of the webview, into a folder with a space in its name. The check does
 
 The app must exist. Use `--build` (runs `apps/runs/scripts/win.py build`), or `pnpm --filter runs build:win`. The default is the debug build. If `RUNS_CARGO_TARGET_DIR` names a build folder (a Windows path), the check builds into it and launches from it.
 
+## Check sharing
+
+`node scripts/app-check.mjs share` shares a made-up run and takes it back. The host builds
+`apps/share-server`, starts it in WSL on a free port with a Postgres of its own, and stops both
+after (`companion.ts`). The app sends through a small proxy inside the check, which keeps the exact
+bytes. The check compares them with the text in the preview, looks for the secrets planted in the
+logs, opens the link in a headless Edge with its own profile, deletes the run in the app and opens
+the link again. It never presses Open, which would put a tab in your own browser.
+
 ## Lock
 
 The check takes `~/projects/.worktrees/.locks/browser.lock` and waits up to `--lock-timeout` seconds (default 120). If another agent holds it longer, the check fails with step `shared lock`. `--no-lock` skips it. Do not wrap `--build` in another `flock` on the same file: `win.py` takes it itself.

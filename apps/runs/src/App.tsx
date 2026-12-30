@@ -160,7 +160,7 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
     case 'type-sheet':
       return <TypeSheet />
     case 'sources':
-      return <SourcesScreen client={reader?.client ?? null} />
+      return <SourcesScreen client={reader?.client ?? null} showSharing={route.panel === 'sharing'} />
     case 'readouts':
       return <Readouts profile={profile} reader={reader} />
     case 'canvas-bench':
@@ -189,7 +189,7 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
         />
       )
     case 'record':
-      return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} onDelivery={() => { navigate({ screen: 'delivery', runId: route.runId, ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
+      return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} onSharing={() => { navigate({ screen: 'sources', panel: 'sharing' }) }} onDelivery={() => { navigate({ screen: 'delivery', runId: route.runId, ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
     case 'delivery':
       return <DeliveryScreen key={`${route.runId} ${route.goal ?? ''}`} client={reader?.client ?? null} runId={route.runId} goal={route.goal ?? null} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId, ...goalPageOf(route), ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
     case 'project':
