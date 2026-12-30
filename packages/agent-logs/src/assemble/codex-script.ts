@@ -24,7 +24,8 @@ export interface ScriptCall {
   readonly text: string
   /**
    * True when the script runs it once if it ends well: it stands outside every block, function
-   * and condition, with no `exit`, `throw` or `return` before it.
+   * and condition, with no `exit`, `throw` or `return` before it. False too when the reader may
+   * have misread the text before it.
    */
   readonly certain: boolean
 }
@@ -33,8 +34,11 @@ export interface Script {
   readonly calls: readonly ScriptCall[]
 }
 
-/** How a script with no readable call opens. Text that opens another way is a shell command. */
-const OPENS_LIKE_SCRIPT = /^\s*(?:\/\/|\/\*|(?:const|let|var)\s+[\w$[{]|await\s|text\(|async\s)/
+/**
+ * How a script opens. Text that opens another way is a shell command, or, when a call can be
+ * read in it, a script none of whose calls is `certain`.
+ */
+const OPENS_LIKE_SCRIPT = /^\s*(?:\/\/|\/\*|(?:const|let|var)\s+[\w$[{]|await\s|text\(|async\s|tools\s*(?:\[|\.\s*\w+\s*\()|[\w$]+\s*=\s*await\s|(?:if|for|while)\s*\([^\n]*\)\s*\{|try\s*\{\s)/
 
 const WORD = /[A-Za-z_$][\w$]*/y
 const NUMBER = /-?(?:0[xX][\da-fA-F]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![\w$])/y
@@ -42,11 +46,22 @@ const ESCAPES: Readonly<Record<string, string>> = { n: '\n', t: '\t', r: '\r', b
 const LEAVES: ReadonlySet<string> = new Set(['exit', 'throw', 'return', 'break', 'continue'])
 const DEEPEST = 50
 
+const PATTERN = /\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\/[a-z]*/y
+/** What comes before a `/` that opens a pattern. After a value, a `/` divides. */
+const BEFORE_PATTERN = /^(?:|[(,=:[!&|?{;<>+*%~^/-]|return|typeof|case|in|delete|void|throw|new|instanceof|else|do|await)$/
+/** What can come before either: `if (x) /a/` and `(x) / a`. */
+const BEFORE_EITHER = /^(?:[)}]|\+\+|--|of|yield)$/
+
 /** A value the reader could not take as a literal. */
 const UNKNOWN = Symbol('not a literal')
 
 class Reader {
   i = 0
+  /** The last word or character read that is not a space or a comment; `name` for a property's. */
+  last = ''
+  /** The text so far has two readings, or none, so what follows may not be what it seems. */
+  unsure = false
+  #nested = 0
   readonly text: string
 
   constructor(text: string) {
@@ -104,9 +119,18 @@ class Reader {
       } else if (quote === '`' && this.text.startsWith('${', this.i)) {
         literal = false
         this.i += 2
-        this.skip('}')
+        this.#nested += 1
+        if (this.#nested > DEEPEST) {
+          this.unsure = true
+          this.i = this.text.length
+        } else {
+          this.skip('}')
+        }
+        this.#nested -= 1
         this.i += 1
       } else {
+        // JavaScript ends a quoted string on its own line.
+        if (c === '\n' && quote !== '`') this.unsure = true
         this.i += 1
       }
     }
@@ -128,16 +152,43 @@ class Reader {
   /** Steps past one string, comment, regular expression or word, or one character. */
   token(): void {
     const c = this.text.charAt(this.i)
-    if (c === '"' || c === "'" || c === '`') this.string()
-    else if (c === '/' && /^\/[/*]/.test(this.text.slice(this.i, this.i + 2))) this.space()
-    else if (c === '/' && /(?:^|[(,=:[!&|?{};\n])\s*$/.test(this.text.slice(Math.max(0, this.i - 20), this.i))) {
-      if (this.match(/\/(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])+\/[a-z]*/y) === null) this.i += 1
-    } else if (this.match(WORD) === null) this.i += 1
+    if (c === '"' || c === "'" || c === '`') {
+      this.string()
+      this.last = c
+    } else if (c === '/' && /^\/[/*]/.test(this.text.slice(this.i, this.i + 2))) {
+      this.space()
+    } else if (c === '/') {
+      this.#slash()
+    } else {
+      const word = this.match(WORD)
+      if (word !== null) {
+        this.last = this.last === '.' ? 'name' : word
+        return
+      }
+      this.i += 1
+      if (/\s/.test(c)) return
+      this.last = (c === '+' || c === '-') && this.last === c ? c + c : c
+    }
+  }
+
+  /** At a `/` that opens no comment: past the pattern it opens, or past it alone when it divides. */
+  #slash(): void {
+    const start = this.i
+    if (BEFORE_PATTERN.test(this.last)) {
+      this.last = 'pattern'
+      if (this.match(PATTERN) !== null) return
+      this.unsure = true
+    } else {
+      if (BEFORE_EITHER.test(this.last) && this.match(PATTERN) !== null) this.unsure = true
+      this.last = '/'
+    }
+    this.i = start + 1
   }
 
   /** Steps to the first of `ends` outside every bracket, string and comment. */
   skip(ends: string): void {
     let depth = 0
+    this.last = ''
     while (this.i < this.text.length) {
       const c = this.text.charAt(this.i)
       if (depth === 0 && ends.includes(c)) return
@@ -246,23 +297,33 @@ class Reader {
 }
 
 const CALL = /tools\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*(?:"([^"\\]+)"|'([^'\\]+)')\s*\])\s*\(/y
-/** What may stand before a call that runs whenever the script reaches it: `const r = await`, `text((await`. */
-const PLAIN_START = /(?:^|[;}]|[^=!<>|&?+*/%-]=)\s*(?:text\s*\(\s*)?(?:\(\s*)*(?:await\s+)?$/
+/**
+ * All that may stand between a statement's start and a call that runs whenever the script reaches
+ * the statement: `const r = await`, `const { output } = await`, `r = await`, `text((await`.
+ */
+const PLAIN_START =
+  /^\s*(?:(?:(?:(?:const|let|var)\s+)?[\w$]+(?:\s*\.\s*[\w$]+)*|(?:const|let|var)\s*(?:\{[^=]*\}|\[[^=]*\]))\s*=\s*)?(?:text\s*\(\s*)?(?:\(\s*)*(?:await\s+)?$/
+const PLAIN_CHARS = 200
+/** A shell here-document's opening, as no script has outside a string. */
+const HEREDOC = /<<-?[ \t]*(?:(["'])([\w.-]+)\1|\\?([A-Za-z_]\w*))/y
 
 /** The calls written out in an `exec` input, or `null` when it is a shell command, as older versions send. */
 export function scriptOf(text: string): Script | null {
-  if (!text.includes('tools') && !OPENS_LIKE_SCRIPT.test(text)) return null
+  const opens = OPENS_LIKE_SCRIPT.test(text)
+  if ((!opens && !text.includes('tools')) || /^\s*#/.test(text)) return null
   const reader = new Reader(text)
   const calls: ScriptCall[] = []
-  let depth = 0
+  /** Open `[` and `{`, and open `(`. */
+  let blocks = 0
+  let parens = 0
   let left = false
-  /** The end of the last thing read that is not a space or a comment, for `PLAIN_START`. */
-  let before = ''
+  /** The statement so far, comments left out and long words cut, for `PLAIN_START`. */
+  let statement = ''
   while (reader.i < text.length) {
     const start = reader.i
     reader.space()
     if (reader.i > start) {
-      before += ' '
+      statement += ' '
       continue
     }
     CALL.lastIndex = start
@@ -270,21 +331,49 @@ export function scriptOf(text: string): Script | null {
     if (call !== null) {
       reader.i += call[0].length
       const { args, whole } = reader.callArgs()
+      reader.last = ')'
       calls.push({
         name: call[1] ?? call[2] ?? call[3] ?? '',
         args,
         whole,
         text: text.slice(start, reader.i),
-        certain: depth === 0 && !left && PLAIN_START.test(before),
+        certain: opens && blocks === 0 && !left && !reader.unsure && statement.length < PLAIN_CHARS && PLAIN_START.test(statement),
       })
-    } else {
-      const c = text.charAt(start)
-      if (c === '[' || c === '{') depth += 1
-      else if (c === ']' || c === '}') depth -= 1
-      reader.token()
-      if (LEAVES.has(text.slice(start, reader.i))) left = true
+      statement += 'tools()'
+      continue
     }
-    before = (before + text.slice(Math.max(start, reader.i - 20), reader.i)).slice(-40)
+    const c = text.charAt(start)
+    if (c === '<' && opensHeredoc(text, start)) return null
+    const property = reader.last === '.'
+    reader.token()
+    const word = text.slice(start, reader.i)
+    if (LEAVES.has(word)) left = true
+    if (c === '[' || c === '{') blocks += 1
+    else if (c === ']' || c === '}') blocks -= 1
+    else if (c === '(') parens += 1
+    else if (c === ')') parens -= 1
+    const outside = blocks === 0 && parens === 0
+    if (outside && c === ';') {
+      statement = ''
+    } else if (outside && (word === 'const' || word === 'let') && !property) {
+      // These open a statement, and none may stand behind a bare `if (x)`.
+      statement = word
+    } else if (outside && c === '}') {
+      // A block's end ends the statement, unless what follows goes on with it, as in `const { a } = b`.
+      reader.space()
+      statement = /[\w$]/.test(text.charAt(reader.i)) ? '' : `${statement}} `
+    } else if (statement.length < PLAIN_CHARS) {
+      statement += word.slice(0, 20)
+    }
   }
-  return calls.length > 0 || OPENS_LIKE_SCRIPT.test(text) ? { calls } : null
+  return calls.length > 0 || opens ? { calls } : null
+}
+
+/** Whether the `<` at `at` opens a here-document that a later line closes. */
+function opensHeredoc(text: string, at: number): boolean {
+  HEREDOC.lastIndex = at
+  const found = HEREDOC.exec(text)
+  if (found === null) return false
+  const end = found[2] ?? found[3] ?? ''
+  return text.slice(HEREDOC.lastIndex).split('\n').slice(1).some((line) => line.trim() === end)
 }

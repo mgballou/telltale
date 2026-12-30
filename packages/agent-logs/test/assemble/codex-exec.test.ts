@@ -5,6 +5,8 @@ import { RunAssembler } from '../../src/assemble/run-assembler.js'
 import { scriptOf } from '../../src/assemble/codex-script.js'
 import { parseClaudeLine } from '../../src/events/claude.js'
 import { parseCodexLine } from '../../src/events/codex.js'
+import { readClaudeHead } from '../../src/claude-head.js'
+import { readCodexHead } from '../../src/codex-head.js'
 import { exitFailed } from '../../src/exit-rule.js'
 import { absPath, instant, projectId, sessionId, sourceId } from '../../src/primitives.js'
 
@@ -105,10 +107,67 @@ describe('a script the log keeps no record of', () => {
     expect(marksOf(`${call};`, 'Script failed')).toEqual([])
   })
 
+  it('takes no mark from a call behind a condition, however its result is kept', () => {
+    const marksOf = (script: string) => read(exec(1, 'c1', script), out(2, 'c1', 'Script completed', '')).marks
+    const call = `await tools.exec_command({ cmd: "gh pr merge ${PULL}" })`
+    for (const script of [
+      `let r; if (ok) r = ${call};`,
+      `let r;\nif (ok)\n  r = ${call};`,
+      `let r; if (dry) { text("dry"); } else r = ${call};`,
+      `let r; for (const x of []) r = ${call};`,
+      `let r; for (let i = 0; i < 0; r = ${call}) {}`,
+      `let r; ok || (r = ${call});`,
+      `let r; const go = async () => { return 1 }, stop = ok && (r = ${call});`,
+      `if (ok) var { output } = ${call};`,
+      `const box = {}; if (ok) box.let = ${call};`,
+      `const f = ok && async function () {} (${call});`,
+    ]) {
+      expect(marksOf(script), script).toEqual([])
+    }
+    for (const script of [
+      `let r;\nr = ${call};`,
+      `const { output } = ${call};\ntext(output);`,
+      `const dir = "/tmp"\nconst r = ${call}`,
+      `if (dry) { text("dry"); }\nconst r = ${call};`,
+      `tools.exec_command({ cmd: "gh pr merge ${PULL}" });`,
+    ]) {
+      expect(marksOf(script), script).toEqual(['merged'])
+    }
+  })
+
+  it('takes no mark from a call it can only see by misreading a pattern', () => {
+    const quoted = `"; await tools.exec_command({ cmd: 'gh pr merge ${PULL}' }); "`
+    for (const script of [
+      `const has = (x) => /"/.test(x); const note = ${quoted};`,
+      `const has = (x) => { return /"/.test(x) }; const note = ${quoted};`,
+      `const n = 1; if (n) /"/.test(n); const note = ${quoted};`,
+      `const f = (x) => { if (x) /}/.test(x); await tools.exec_command({ cmd: "gh pr merge ${PULL}" }); };`,
+    ]) {
+      expect(read(exec(1, 'c1', script), out(2, 'c1', 'Script completed', '')).marks, script).toEqual([])
+    }
+  })
+
+  it('takes no mark from a call whose arguments it cannot all read', () => {
+    const script = `await tools.exec_command({ cmd: "gh pr merge ${PULL}", workdir: dir });`
+    expect(read(exec(1, 'c1', script), out(2, 'c1', 'Script completed', '')).marks).toEqual([])
+  })
+
+  it('reads a shell command that writes a script to a file as that command', () => {
+    const shell = `cat > merge.mjs <<'EOF'\nconst a = 1;\nawait tools.exec_command({ cmd: "gh pr merge ${PULL}" });\nEOF`
+    for (const text of [shell, `let n=1\n${shell}`, `# don't run it\nnode -e 'await tools.exec_command({ cmd: "gh pr merge ${PULL}" });'`]) {
+      const { shown, marks } = read(exec(1, 'c1', text), out(2, 'c1', 'Exit code: 0', ''))
+      expect(shown).toEqual([`✓ ${text}`])
+      expect(marks).toEqual([])
+    }
+  })
+
   it('still reads plain shell text as one command, with its marks', () => {
     const { shown, marks } = read(exec(1, 'c1', `git status\ngh pr merge ${PULL}`), out(2, 'c1', 'Exit code: 0', ''))
     expect(shown).toEqual([`✓ git status\ngh pr merge ${PULL}`])
     expect(marks).toEqual(['merged'])
+    for (const shell of ['for f in *.{a,b}; do ls "$f"; done', 'if (cd src); then ls; fi', 'tools.sh check', 'try {a,b}']) {
+      expect(scriptOf(shell), shell).toBeNull()
+    }
   })
 })
 
@@ -235,7 +294,8 @@ describe('scriptOf', () => {
   })
 
   it('ends on text cut short or nested past reading', () => {
-    for (const text of ['await tools.x({ a: "', 'await tools.x({ a: [', 'await tools.x(', `await tools.x({ a: ${'['.repeat(20_000)}`]) {
+    const templates = `await tools.x({ a: ${'`${'.repeat(20_000)}`
+    for (const text of ['await tools.x({ a: "', 'await tools.x({ a: [', 'await tools.x(', `await tools.x({ a: ${'['.repeat(20_000)}`, templates]) {
       expect(scriptOf(text)?.calls).toHaveLength(1)
     }
   })
@@ -262,7 +322,12 @@ describe('record types these versions added', () => {
   it('are known', () => {
     const codex = JSON.stringify({ timestamp: '2026-12-04T10:00:00Z', type: 'event_msg', payload: { type: 'raw_response_completed', response_id: 'r1' } })
     expect(parseCodexLine(codex, 1).kind).toBe('record')
-    for (const type of ['api-request-route', 'call-started']) expect(parseClaudeLine(JSON.stringify({ type }), 1).kind).toBe('record')
+    expect(readCodexHead([codex], { session: ID }).tally.unknownTypes).toEqual(new Map())
+    for (const type of ['api-request-route', 'call-started']) {
+      const line = JSON.stringify({ type })
+      expect(parseClaudeLine(line, 1).kind).toBe('record')
+      expect(readClaudeHead([line], { kind: 'session', session: ID }).tally.unknownTypes, type).toEqual(new Map())
+    }
   })
 })
 
