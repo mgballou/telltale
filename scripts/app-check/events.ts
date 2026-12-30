@@ -22,6 +22,8 @@ export interface Job {
   readonly checkArgs?: readonly string[]
   /** The Windows session the app starts in, for failure messages. */
   readonly session?: number
+  /** Address of the server the host started for this check (`companion.ts`). */
+  readonly serverUrl?: string | undefined
 }
 
 export type DriverEvent =

@@ -8,6 +8,8 @@ import { createInterface } from 'node:readline'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+import { companionFor } from './companion.ts'
+import type { Companion } from './companion.ts'
 import { UsageError, USAGE, parseArgs } from './args.ts'
 import type { Options } from './args.ts'
 import { isFrameManifest, parseEvent } from './events.ts'
@@ -258,6 +260,13 @@ export async function main(argv: readonly string[], desktopDeps: DesktopDeps = w
     : toWindowsPath(options.profile)
   if (options.profile !== null) assertDisposableProfile(toWslPath(profile))
   const outWin = toWindowsPath(outDir)
+  let companion: Companion | null
+  try {
+    companion = await companionFor(check, REPO_ROOT)
+  } catch (err) {
+    console.error(`FAILED at step "start the server": ${err instanceof Error ? err.message : String(err)}`)
+    return 1
+  }
   const job: Job = {
     check,
     exe,
@@ -270,6 +279,7 @@ export async function main(argv: readonly string[], desktopDeps: DesktopDeps = w
     playwrightDir,
     checkArgs: options.checkArgs,
     session: desktop.session,
+    serverUrl: companion?.url,
   }
   const jobFile = join(outDir, 'job.json')
   writeFileSync(jobFile, JSON.stringify(job, null, 2))
@@ -279,6 +289,7 @@ export async function main(argv: readonly string[], desktopDeps: DesktopDeps = w
   console.log(`  app      ${exe} (built ${exeStat.mtime.toISOString()})`)
   console.log(`  profile  ${profile}`)
   console.log(`  output   ${outDir}`)
+  if (companion !== null) console.log(`  server   ${companion.url}`)
 
   let failedStep: { name: string; error: string } | null = null
   let appPid: number | null = null
@@ -311,6 +322,7 @@ export async function main(argv: readonly string[], desktopDeps: DesktopDeps = w
   )
   const onSignal = (): void => {
     if (appPid !== null) killApp(appPid)
+    void companion?.stop()
     process.exit(130)
   }
   process.once('SIGINT', onSignal)
@@ -330,6 +342,7 @@ export async function main(argv: readonly string[], desktopDeps: DesktopDeps = w
     clearTimeout(killTimer)
     process.removeListener('SIGINT', onSignal)
     process.removeListener('SIGTERM', onSignal)
+    await companion?.stop()
   }
   // A driver that reported done has stopped the app itself, and Windows may reuse the pid.
   if (result.code !== 0 && (done as boolean | null) === null && appPid !== null) killApp(appPid)

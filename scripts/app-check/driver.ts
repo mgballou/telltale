@@ -281,6 +281,7 @@ async function main(): Promise<number> {
         pid,
         timeoutSeconds: job.timeoutSeconds,
         args,
+        serverUrl: job.serverUrl ?? null,
         step,
         screenshot: shoot,
         timing: (name, ms) => {

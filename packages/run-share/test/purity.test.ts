@@ -7,7 +7,9 @@ import { describe, expect, it } from 'vitest'
 /** The app runs this package in a webview, so it may not reach for Node, a clock or chance. */
 
 const SRC = resolve(import.meta.dirname, '../src')
-const FILES = readdirSync(SRC).map((name) => ({ name, text: readFileSync(join(SRC, name), 'utf8') }))
+const FILES = readdirSync(SRC, { recursive: true, encoding: 'utf8' })
+  .filter((name) => name.endsWith('.ts'))
+  .map((name) => ({ name, text: readFileSync(join(SRC, name), 'utf8') }))
 
 const bundle = (contents: string) =>
   build({
@@ -17,6 +19,10 @@ const bundle = (contents: string) =>
 describe('run-share is pure', () => {
   it('bundles for a browser', async () => {
     expect((await bundle("export * from './index.js'")).errors).toEqual([])
+  })
+
+  it('bundles the page for a browser', async () => {
+    expect((await bundle("export * from './page/index.js'")).errors).toEqual([])
   })
 
   it('would refuse a Node built-in', async () => {
