@@ -27,18 +27,20 @@ interface MadeRun {
   readonly commands: readonly (readonly [command: string, output: string])[]
   /** False writes a log that holds no token usage. */
   readonly usage?: boolean
+  /** The folder it worked in, when that is another project's. */
+  readonly cwd?: string
 }
 
 const linesOf = (records: readonly object[]): string => `${records.map((r) => JSON.stringify(r)).join('\n')}\n`
 
-function claudeLog({ n, start, prompt, commands, usage = true }: MadeRun): MadeLog {
+function claudeLog({ n, start, prompt, commands, usage = true, cwd = CWD }: MadeRun): MadeLog {
   const session = `00000000-0000-4000-8000-000000000${n}`
   const t0 = Date.parse(start)
   let line = 0
   const record = (seconds: number, type: 'user' | 'assistant', message: object): object => {
     line += 1
     return {
-      parentUuid: null, isSidechain: false, userType: 'external', cwd: CWD, sessionId: session, version: '2.9.0', gitBranch: 'work', entrypoint: 'cli',
+      parentUuid: null, isSidechain: false, userType: 'external', cwd, sessionId: session, version: '2.9.0', gitBranch: 'work', entrypoint: 'cli',
       uuid: `00000000-0000-4000-9${n}-${String(line).padStart(12, '0')}`, timestamp: new Date(t0 + seconds * 1000).toISOString(), type,
       ...(type === 'assistant' ? { requestId: `req_${n}_${String(line)}` } : {}),
       message,
@@ -56,7 +58,7 @@ function claudeLog({ n, start, prompt, commands, usage = true }: MadeRun): MadeL
     records.push(record(60 * i + 20, 'user', { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: output, is_error: false }] }))
   }
   records.push(says(60 * commands.length, { type: 'text', text: 'Done.' }, 'end_turn'))
-  return { runner: 'claude', path: `-home-dev-projects-example-app/${session}.jsonl`, text: linesOf(records), runId: runId(`claude_code:${session}`) }
+  return { runner: 'claude', path: `${cwd.replaceAll('/', '-')}/${session}.jsonl`, text: linesOf(records), runId: runId(`claude_code:${session}`) }
 }
 
 function codexLog({ n, start, prompt, commands }: MadeRun): MadeLog {
@@ -141,6 +143,94 @@ export function proposedFix(push: string, output: string): MadeLog {
     ],
   })
 }
+
+/* a project's worth of goals, for the list: many approved and never tried, a few refused */
+
+const PLAIN = [
+  'Sort the invoice table by due date.', 'Show the total in the invoice footer.', 'Cache the exchange rates for an hour.', 'Trim spaces from imported names.',
+  'Add a dark theme to the settings page.', 'Log out idle sessions after a day.', 'Group the report by region.', 'Warn before a file is replaced.',
+  'Load the map tiles as they scroll in.', 'Keep the filter when the page reloads.', 'Print the order number on the label.', 'Round the tax to the cent.',
+  'Send one mail for each batch.', 'Check the address before it is saved.', 'Name the backup after its date.', 'Skip empty rows in the import.',
+  'Show who changed a price.', 'Add a search box to the archive.', 'Retry the webhook once.', 'Fold long comments.',
+  'Show the time zone beside each time.', 'Read the port from the config file.', 'Close the menu on Escape.', 'Mark a paid order as paid.',
+] as const
+const address = (n: number): string => `https://github.com/example-org/example-app/pull/${String(n)}`
+const startOf = (day: number, hour: number): string => `2026-11-${String(day).padStart(2, '0')}T${String(hour).padStart(2, '0')}:00:00Z`
+const make = (n: number, day: number, prompt: string, pulls: readonly number[]): MadeLog => claudeLog({
+  n: String(n), start: startOf(day, 9), prompt,
+  commands: pulls.flatMap((pull) => [
+    [`git commit -am "Work on ${String(pull)}"`, `[work ${`c0de${String(pull)}`.padEnd(7, '0')}] Work on ${String(pull)}\n 1 file changed`],
+    ['gh pr create --fill', address(pull)],
+  ] as const),
+})
+const review = (n: number, day: number, pull: number, answer: '--approve' | '--request-changes'): MadeLog => claudeLog({
+  n: String(n), start: startOf(day, 15), prompt: 'Review the open pull request.', commands: [[`gh pr review ${address(pull)} ${answer} --body "Read it all."`, '']],
+})
+
+/** One run opened both and one reviewed both, so only their addresses tell them apart. The second was refused. */
+export const PAIR_PRS = [address(181), address(182)] as const
+export const LISTED = {
+  logs: [
+    ...PLAIN.flatMap((prompt, i) => [make(720 + i, 1 + (i % 25), prompt, [120 + i]), ...(i % 6 === 5 ? [] : [review(760 + i, 1 + (i % 25), 120 + i, '--approve')])]),
+    make(800, 26, 'Split the upload page and the download page.', [181, 182]),
+    claudeLog({
+      n: '801', start: startOf(26, 15), prompt: 'Review both open pull requests.',
+      commands: [[`gh pr review ${address(181)} --comment --body "Read it all."`, ''], [`gh pr review ${address(182)} --request-changes --body "The link is wrong."`, '']],
+    }),
+  ],
+  /** Four of the plain ones have no review, and the first of the pair has only a comment. */
+  unreviewed: 5,
+  approved: 20,
+}
+
+/* two projects whose commits share their first seven digits, and a refusal of the first one's */
+
+const OTHER_CWD = '/home/dev/tools/parts-app'
+const commits = (n: string, start: string, prompt: string, id: string, cwd: string, more: MadeRun['commands'] = []): MadeLog =>
+  claudeLog({ n, start, prompt, cwd, commands: [[`git commit -am "${prompt}"`, `[work ${id}] ${prompt}\n 1 file changed`], ...more] })
+const [refusedMaker, refusedReview, otherMaker, otherLater] = [
+  commits('821', '2026-11-10T09:00:00Z', 'Sign the export file.', 'abcdeff1', CWD, [['gh pr create --fill', address(191)]]),
+  review(822, 10, 191, '--request-changes'),
+  commits('823', '2026-11-11T09:00:00Z', 'Sort the parts list.', 'abcdeff2', OTHER_CWD),
+  commits('824', '2026-11-11T12:00:00Z', 'Fold the parts list.', 'abcdeff3', OTHER_CWD),
+]
+export const SAME_START = {
+  logs: [refusedMaker, refusedReview, otherMaker, otherLater],
+  project: { refused: 'projects', other: 'tools' },
+  refused: refusedMaker.runId,
+  others: [otherMaker.runId, otherLater.runId],
+}
+
+/* a commit tried in one project and merely checked out beside unrelated work in another */
+
+const SHARED_COMMIT = 'bcd123456'
+const localMaker = commits('841', '2026-11-10T09:00:00Z', 'Sort the shipment list.', SHARED_COMMIT, CWD)
+const foreignReviewer = claudeLog({
+  n: '842', start: '2026-11-10T10:00:00Z', prompt: 'Review the parts upload.', cwd: OTHER_CWD,
+  commands: [
+    [`git checkout ${SHARED_COMMIT}`, ''],
+    [`gh pr review ${address(241)} --request-changes --body "The upload loses parts."`, ''],
+  ],
+})
+const localUser = claudeLog({
+  n: '843', start: '2026-11-10T11:00:00Z', prompt: 'Open the sorted shipment list.',
+  commands: [[`git checkout ${SHARED_COMMIT}`, ''], ['./shipments --list', 'Lists shipments in order.']],
+})
+export const SHARED_CHECKOUT = {
+  logs: [localMaker, foreignReviewer, localUser],
+  project: { maker: 'projects', reviewer: 'tools' },
+  commit: SHARED_COMMIT,
+  refusal: address(241),
+  user: localUser.runId,
+}
+
+/* a pull request, and a run that goes on from its commit and names no pull request */
+
+const [firstMaker, laterMaker] = [
+  commits('831', '2026-11-10T09:00:00Z', 'Sign the export file.', 'abcdeff1', CWD, [['gh pr create --fill', address(191)]]),
+  commits('832', '2026-11-11T09:00:00Z', 'Sign the import file too.', 'abcdeff1', CWD, [['git commit -am "Sign the import"', '[work bbbbbbb2] Sign the import\n 1 file changed']]),
+]
+export const LATER_COMMIT = { logs: [firstMaker, laterMaker], opener: firstMaker.runId, later: laterMaker.runId, commit: 'bbbbbbb2', usedAt: '2026-11-12T09:00:00Z' }
 
 /* (c) usage and links are missing */
 

@@ -57,6 +57,7 @@ class StepProbe implements RunSink {
   readonly mainActivity = ignore
   readonly mainText = ignore
   readonly limitHit = ignore
+  readonly dropCall = ignore
   readonly toolCall = (...args: [SessionState, ToolCallInput]): void => {
     this.calls.push(args[1])
   }
@@ -97,7 +98,7 @@ async function lineAt(files: FileAccess, range: LineRange): Promise<string> {
 export async function readStepDetail(files: FileAccess, source: StepSource): Promise<StepDetailText | null> {
   const probe = new StepProbe()
   const state = newSessionState(source.session, source.session.head.lineage.kind !== 'sub-agent', null, null, 0)
-  const feeds = { codex: new CodexFeed(), agy: new AgyFeed() }
+  const feeds = { codex: new CodexFeed({ lone: true }), agy: new AgyFeed() }
   feedLine(probe, source, state, await lineAt(files, source.call), feeds)
   const call = probe.calls.find((c) => c.callId === source.callId)
   if (call === undefined) return null

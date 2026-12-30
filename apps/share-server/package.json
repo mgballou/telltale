@@ -1,0 +1,30 @@
+{
+  "name": "share-server",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "files": [
+    "dist",
+    "migrations"
+  ],
+  "scripts": {
+    "build": "pnpm --filter agent-logs build && pnpm --filter run-share build && tsc -p tsconfig.build.json",
+    "dev": "pnpm build && node --experimental-strip-types dev/dev.ts",
+    "lint": "eslint --config ../../eslint.config.js --max-warnings 0 .",
+    "start": "node dist/main.js",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.build.json && tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "2.2.0",
+    "hono": "5.0.6",
+    "postgres": "4.4.0",
+    "run-share": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.5.1",
+    "embedded-postgres": "18.7.0-beta.19",
+    "typescript": "~6.0.3",
+    "vitest": "^5.0.0"
+  }
+}

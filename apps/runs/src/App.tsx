@@ -7,8 +7,10 @@ import { APP_NAME } from './app-name'
 import { FilterBar } from './components/filter-bar'
 import type { CompareView, IndexView } from './reader/api'
 import type { StartedReader } from './reader/start-reader'
+import type { DrawerTab } from './project/drawer'
+import type { GoalsPlace } from './project/goals-tab'
 import type { RunsTablePlace } from './project/runs-table'
-import { useRoute } from './routes'
+import { goalPageOf, useRoute } from './routes'
 import type { Navigate, RecordNames, Route } from './routes'
 import { CompareScreen } from './routes/compare-screen'
 import { DeliveryScreen } from './routes/delivery-screen'
@@ -116,6 +118,8 @@ interface ScreenProps {
   readonly reader: StartedReader | null
   readonly onProject: (project: Project | null) => void
   readonly runsPlace: RefObject<RunsTablePlace | null>
+  readonly goalsPlace: RefObject<GoalsPlace | null>
+  readonly tabPlace: RefObject<DrawerTab>
   readonly onCompareProject: (project: CompareView['scopeProject']) => void
   readonly onRecordNames: (names: RecordNames | null) => void
   readonly chips: readonly FilterChip[]
@@ -131,7 +135,7 @@ const NO_CHIPS: readonly FilterChip[] = []
 const NO_HIDDEN: readonly string[] = []
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
-function Screen({ route, navigate, range, profile, reader, onProject, runsPlace, onCompareProject, onRecordNames, chips, onChips, hiddenSources, onHiddenSources, sourceLabels, search, onView }: ScreenProps) {
+function Screen({ route, navigate, range, profile, reader, onProject, runsPlace, goalsPlace, tabPlace, onCompareProject, onRecordNames, chips, onChips, hiddenSources, onHiddenSources, sourceLabels, search, onView }: ScreenProps) {
   const filters = useMemo(() => filtersOf(chips), [chips])
   const barChips = useMemo(() => chips.map((c) => ({ id: c.id, label: c.label, title: c.filter.value })), [chips])
   const narrowing = useMemo(() => ({ filters, hiddenSourceLabels: hiddenSources }), [filters, hiddenSources])
@@ -187,9 +191,9 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
     case 'record':
       return <RecordScreen client={reader?.client ?? null} runId={route.runId} onCrumbs={onRecordNames} onDelivery={() => { navigate({ screen: 'delivery', runId: route.runId, ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
     case 'delivery':
-      return <DeliveryScreen key={route.runId} client={reader?.client ?? null} runId={route.runId} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId, ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
+      return <DeliveryScreen key={`${route.runId} ${route.goal ?? ''}`} client={reader?.client ?? null} runId={route.runId} goal={route.goal ?? null} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId, ...goalPageOf(route), ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
     case 'project':
-      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onProject} runsPlace={runsPlace} />
+      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onProject} runsPlace={runsPlace} goalsPlace={goalsPlace} tabPlace={tabPlace} />
     case 'compare':
       return <CompareScreen client={reader?.client ?? null} route={route} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onCompareProject} />
   }
@@ -207,8 +211,15 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   // Project unmounts while a run is open. Its runs table finds its sort and scroll here on the way
   // back; any other screen forgets them, so the next visit opens newest first.
   const runsPlace = useRef<RunsTablePlace | null>(null)
+  const goalsPlace = useRef<GoalsPlace | null>(null)
+  const tabPlace = useRef<DrawerTab>('totals')
   useEffect(() => {
     if (route.screen !== 'project' && route.screen !== 'record') runsPlace.current = null
+    // The list of goals keeps its place through a goal's page too.
+    if (route.screen !== 'project' && route.screen !== 'record' && route.screen !== 'delivery') {
+      goalsPlace.current = null
+      tabPlace.current = 'totals'
+    }
   }, [route.screen])
   const onRecordNames = useCallback((names: RecordNames | null) => {
     setRecordNames(names)
@@ -284,7 +295,7 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
       sources={sources}
       range={range}
       onRangeChange={setRange}
-      projectName={route.screen === 'project' && project?.id === route.projectId ? project.name : undefined}
+      projectName={(route.screen === 'project' && project?.id === route.projectId) || (route.screen === 'delivery' && project?.id === route.returnProjectId) ? project?.name : undefined}
       recordProjectId={route.screen === 'record' ? route.returnProjectId ?? null : null}
       compareProject={compareProject}
       recordNames={recordNames}
@@ -298,6 +309,8 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         reader={reader}
         onProject={setProject}
         runsPlace={runsPlace}
+        goalsPlace={goalsPlace}
+        tabPlace={tabPlace}
         onCompareProject={setScopeProject}
         onRecordNames={onRecordNames}
         chips={chips}

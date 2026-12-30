@@ -17,6 +17,9 @@
  * - **A sub-agent joins its spawn by id:** `invoke_subagent`'s result names
  *   the child's conversation id (11 of 11 on this PC, 30 Nov 2026).
  *
+ * - **A command's failure is its exit.** A `GENERIC` line can say `DONE` and carry an
+ *   `exit_code`; `exit-rule.ts` says which exits are failures.
+ *
  * On this PC on 30 Nov 2026 (106 transcripts from the last 30 days), 9,431 * of 9,438 calls paired; 5 were open at a file's end and 2 when a new
  * prompt came. No line of another type ever fell between a call and its
  * result.
@@ -201,6 +204,7 @@ export class AgyFeed {
           callId,
           at,
           isError: event.kind === 'error_message' || event.isError,
+          exitCode: event.kind === 'generic' ? event.exitCode : null,
           output: sink.keep === 'full' || sink.wantsOutput?.(callId) === true ? text : null,
           agentId: call?.rawToolName === 'invoke_subagent' ? childOf(text) : null,
         })

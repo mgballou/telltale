@@ -53,6 +53,7 @@ const CODEX_TOOLS: ReadonlyMap<string, ToolCategory> = new Map([
   ['web_search_call', 'Web'],
   ['web_search', 'Web'],
   ['web_fetch', 'Web'],
+  ['web__run', 'Web'],
   ['spawn_agent', 'Agent'],
 ])
 

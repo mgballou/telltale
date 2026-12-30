@@ -87,6 +87,7 @@ const TYPES: ReadonlyMap<string, ReadonlySet<string> | null> = new Map([
     'event_msg',
     new Set([
       'item_completed',
+      'raw_response_completed',
       'task_complete',
       'task_started',
       'thread_settings_applied',

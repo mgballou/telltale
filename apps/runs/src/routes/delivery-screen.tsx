@@ -10,7 +10,7 @@ import { SIGN } from '../delivery/chain'
 import type { Tone } from '../delivery/chain'
 import { ChainList, TONE_CLASS } from '../delivery/chain-list'
 import { totalsText } from '../delivery/figures'
-import { loadSaved, noAnswerWhy, storeSaved } from '../delivery/goal-store'
+import { loadSaved, nextText, storeSaved } from '../delivery/goal-store'
 import type { Saved } from '../delivery/goal-store'
 import { RecordForm } from '../delivery/record-form'
 import { useDelivery } from '../delivery/use-delivery'
@@ -37,7 +37,7 @@ function Answer({ view }: { readonly view: DeliveryView }) {
         <p data-testid="delivery-why" className="mt-1 text-body text-rx-fg [overflow-wrap:anywhere]">{view.why}.</p>
       </div>
       <p data-testid="delivery-next" className="mt-3 text-brand text-rx-fg">
-        <span className="font-normal text-rx-dim">Next: </span>{(view.next.kind === 'use' || view.next.kind === 'review' ? noAnswerWhy(view) : null) ?? view.next.text}
+        <span className="font-normal text-rx-dim">Next: </span>{nextText(view)}
       </p>
       <p data-testid="delivery-asked" className="mt-3 line-clamp-3 text-body text-rx-dim [overflow-wrap:anywhere]" title={asked.kind === 'unknown' ? undefined : asked.text}>
         {asked.kind === 'unknown' ? `What was asked is unknown: ${asked.why}.` : <>Asked: <span className="text-rx-fg">{asked.text}</span></>}
@@ -66,15 +66,17 @@ function Totals({ totals }: { readonly totals: DeliveryTotals }) {
 export interface DeliveryScreenProps {
   readonly client: ReaderClient | null
   readonly runId: string
+  /** The pull request that names the goal, when the run worked on several. */
+  readonly goal?: string | null
   readonly onOpenRun: (runId: RunId) => void
 }
 
-export function DeliveryScreen({ client, runId, onOpenRun }: DeliveryScreenProps) {
+export function DeliveryScreen({ client, runId, goal = null, onOpenRun }: DeliveryScreenProps) {
   const [saved, setSaved] = useState(loadSaved)
   const [unsaved, setUnsaved] = useState(false)
   // Once used, the form stays open: closing it as the answer changes would drop the keyboard's place.
   const [used, setUsed] = useState(false)
-  const state = useDelivery(client, runId, saved)
+  const state = useDelivery(client, runId, goal, saved)
   const view = state.kind === 'view' ? state.view : null
 
   const save = (next: Saved): void => {
@@ -107,6 +109,7 @@ export function DeliveryScreen({ client, runId, onOpenRun }: DeliveryScreenProps
                 links={state.kind === 'view' ? state.links : []}
                 records={state.kind === 'view' ? state.records : []}
                 uncounted={state.kind === 'view' ? state.uncounted : new Set()}
+                canLink={goal === null}
                 onLink={(link) => { save({ ...saved, links: [...saved.links, { openedFrom: runId, link }] }) }}
                 onRecord={(answer) => {
                   // The same answer again takes the earlier one's place, and counts as the latest.
