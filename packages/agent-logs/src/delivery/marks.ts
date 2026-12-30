@@ -105,11 +105,12 @@ function unwrapped(output: string): { readonly text: string; readonly code: numb
 
 /**
  * Claude Code marks a non-zero exit as an error. Codex and Antigravity do not, so their exit
- * is known only where the result states it.
+ * is known only where the log gives it, apart (`exitCode`) or in the result's text.
  */
-function resultOf(runner: RunnerKind, isError: boolean, output: string | null): Result {
+function resultOf(runner: RunnerKind, isError: boolean, output: string | null, exitCode: number | null): Result {
   const { text, code } = unwrapped(output ?? '')
   if (isError) return { exit: 'failed', text }
+  if (exitCode !== null) return { exit: exitCode === 0 ? 'zero' : 'failed', text }
   if (runner === 'claude_code') return { exit: text.startsWith('Command running in background') ? 'unknown' : 'zero', text }
   const stated = code ?? /^(?:Process exited with code|Exit code:) (-?\d+)/m.exec(text)?.[1]
   return { exit: stated === undefined ? 'unknown' : Number(stated) === 0 ? 'zero' : 'failed', text }
@@ -311,9 +312,13 @@ interface PendingCall {
   readonly commands: readonly ShellCommand[]
 }
 
+const lookedAt = (mark: Extract<DeliveryMark, { kind: 'looked' }>): string => `${mark.pullRequest ?? ''} ${mark.commit ?? ''}`
+
 /** Reads the marks of one run as its events arrive. */
 export class DeliveryTrace {
   readonly #marks: DeliveryMark[] = []
+  /** The marks each call left, for `drop`. */
+  readonly #left = new Map<string, DeliveryMark[]>()
   readonly #looked = new Set<string>()
   readonly #pending = new Map<string, PendingCall>()
   readonly #sessions = new Map<string, Folders>()
@@ -334,7 +339,8 @@ export class DeliveryTrace {
     return this.#pending.has(callId)
   }
 
-  result(callId: string, isError: boolean, output: string | null, at: Instant): void {
+  /** `exitCode` is the command's own, when the log gives it apart from the output. */
+  result(callId: string, isError: boolean, output: string | null, at: Instant, exitCode: number | null = null): void {
     const call = this.#pending.get(callId)
     if (call === undefined) return
     this.#pending.delete(callId)
@@ -343,14 +349,25 @@ export class DeliveryTrace {
       folders = new Map()
       this.#sessions.set(call.session, folders)
     }
-    for (const mark of marksOf(call.commands, resultOf(this.#runner, isError, output), at, folders, call.folder)) {
+    for (const mark of marksOf(call.commands, resultOf(this.#runner, isError, output, exitCode), at, folders, call.folder)) {
       if (mark.kind === 'looked') {
-        const key = `${mark.pullRequest ?? ''} ${mark.commit ?? ''}`
+        const key = lookedAt(mark)
         if (this.#looked.has(key)) continue
         this.#looked.add(key)
       }
       this.#marks.push(mark)
+      this.#left.set(callId, [...(this.#left.get(callId) ?? []), mark])
     }
+  }
+
+  /** Takes back a call and any marks it left: a better record of it has come. */
+  drop(callId: string): void {
+    this.#pending.delete(callId)
+    for (const mark of this.#left.get(callId) ?? []) {
+      this.#marks.splice(this.#marks.lastIndexOf(mark), 1)
+      if (mark.kind === 'looked') this.#looked.delete(lookedAt(mark))
+    }
+    this.#left.delete(callId)
   }
 
   /** The root's turn ended at `at`, or with `null` it goes on. */

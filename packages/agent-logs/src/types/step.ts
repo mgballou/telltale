@@ -39,7 +39,14 @@ export interface StepBase {
 /** One tool call joined to its result, discriminated by `category`. */
 export type Step =
   | (StepBase & { readonly category: 'Read' })
-  | (StepBase & { readonly category: 'Command'; readonly command: string })
+  | (StepBase & {
+      readonly category: 'Command'
+      readonly command: string
+      /** Where it started, when the log says. */
+      readonly folder?: string
+      /** Its exit, when the log gives the number. */
+      readonly exitCode?: number
+    })
   | (StepBase & {
       readonly category: 'Edit'
       readonly diffStats: DiffStats

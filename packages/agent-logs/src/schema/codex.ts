@@ -19,6 +19,7 @@ export const CODEX_TOP_KEYS: ReadonlySet<string> = new Set([
 /** Known `event_msg` payload subtypes. */
 export const CODEX_EVENT_MSG_TYPES: ReadonlySet<string> = new Set([
   'item_completed',
+  'raw_response_completed',
   'task_complete',
   'task_started',
   'thread_settings_applied',
@@ -252,8 +253,10 @@ export const CodexEventTaskCompletePayloadSchema = z.looseObject({
 export const CodexEventItemCompletedPayloadSchema = z.looseObject({
   type: z.literal('item_completed'),
   turn_id: z.string().nullish(),
+  thread_id: z.string().nullish(),
   started_at_ms: z.number().nullish(),
   completed_at_ms: z.number().nullish(),
+  content_token_count: z.number().nullish(),
   item: z.unknown().optional(),
 })
 

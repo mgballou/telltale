@@ -62,6 +62,7 @@ describe('toolCategoryOf', () => {
     ['codex', 'web_search_call', 'Web'],
     ['codex', 'web_search', 'Web'],
     ['codex', 'web_fetch', 'Web'],
+    ['codex', 'web__run', 'Web'],
     ['codex', 'spawn_agent', 'Agent'],
     ['codex', 'mcp_tool_call', 'Other'],
     ['codex', 'wait', 'Other'],
