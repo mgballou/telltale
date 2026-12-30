@@ -66,6 +66,10 @@ const GLYPH_RISE_PX = 20
 const GLYPH_REACH_PX = 8
 /** Two counts closer than this read as one number. */
 const GLYPH_COUNT_GAP_PX = 14
+/** Failures, or limit stops, closer than this share one mark. */
+export const MARK_JOIN_PX = 12
+/** A limit stop's words sit on this line, under the playhead's. */
+const LIMIT_TEXT_PX = LEGEND_BAND_PX + 20
 
 /** Which hours of a grouped run are open: those in `hours`, or every one. */
 export interface Fold {
@@ -142,6 +146,10 @@ export interface RiverData {
   readonly groups?: readonly RiverGroup[]
   readonly waits: readonly RiverSpan[]
   readonly idleGaps: readonly RiverGap[]
+  /** When each failed step started, in time order, read or not. */
+  readonly failures?: readonly number[]
+  /** When the runner stopped at a limit, in time order. */
+  readonly limitStops?: readonly number[]
 }
 
 /** Each sub-agent's name: its type when the log gives one, else a letter in start order. */
@@ -344,6 +352,21 @@ export interface Tick {
   readonly labelX: number
 }
 
+/** Failures at one place: crosses stacked over the axis. */
+export interface FailureMark {
+  readonly x: number
+  readonly count: number
+  /** The left edge of the count, or null for one failure or where it has no room. */
+  readonly labelX: number | null
+}
+
+export interface LimitMark {
+  readonly x: number
+  readonly count: number
+  /** Its words, or null where they would sit on the last ones. */
+  readonly label: { readonly text: string; readonly x: number; readonly y: number } | null
+}
+
 export interface RiverFrame {
   readonly width: number
   readonly height: number
@@ -368,6 +391,8 @@ export interface RiverFrame {
   readonly laneNote: string | null
   /** The hours drawn as one mark each. */
   readonly glyphs: readonly GlyphMark[]
+  readonly failures: readonly FailureMark[]
+  readonly limitStops: readonly LimitMark[]
   /** The median on-screen width of the sub-agents in view; null with none in view. */
   readonly pxPerSubAgent: number | null
 }
@@ -505,6 +530,19 @@ export function subAgentPx(layout: RiverLayout, view: ViewSpan): number | null {
   return widths[Math.floor(widths.length / 2)] ?? null
 }
 
+/** Times in view, those within `MARK_JOIN_PX` of a mark's first one joined to it. */
+function joined(times: readonly number[], x: (time: number) => number, left: number, right: number): { readonly x: number; readonly count: number }[] {
+  const out: { x: number; count: number }[] = []
+  for (const t of times) {
+    const at = x(t)
+    if (at < left - 0.5 || at > right + 0.5) continue
+    const last = out.at(-1)
+    if (last !== undefined && at - last.x < MARK_JOIN_PX) last.count += 1
+    else out.push({ x: at, count: 1 })
+  }
+  return out
+}
+
 export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly width: number; readonly height: number }, options: FrameOptions): RiverFrame {
   const { plotWidth } = layout
   const left = PLOT_INSET_PX
@@ -639,6 +677,23 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
   }
   const laneNote = layout.lanesAtPeak > LANES_SHOWN ? `${String(layout.lanesAtPeak)} lanes on one side at peak; lanes past ${String(LANES_SHOWN)} are drawn faint on the outer lane` : null
 
+  const xOfTime = (t: number): number => x(uOf(layout.axis, t))
+  const crosses = joined(layout.data.failures ?? [], xOfTime, left, right)
+  const failures = crosses.map((m, i): FailureMark => {
+    const labelX = m.x + 6
+    const room = (crosses[i + 1]?.x ?? size.width) - 6
+    return { ...m, labelX: m.count > 1 && labelX + options.measure(String(m.count)) <= room ? labelX : null }
+  })
+  let limitEnd = Number.NEGATIVE_INFINITY
+  const limitStops = joined(layout.data.limitStops ?? [], xOfTime, left, right).map((m): LimitMark => {
+    const text = m.count === 1 ? 'limit stop' : `${String(m.count)} limit stops`
+    const w = options.measure(text)
+    const lx = m.x + 5 + w > size.width - 2 ? m.x - 5 - w : m.x + 5
+    if (lx < limitEnd + LABEL_GAP_PX) return { ...m, label: null }
+    limitEnd = lx + w
+    return { ...m, label: { text, x: lx, y: LIMIT_TEXT_PX } }
+  })
+
   const dots: DotMark[] = []
   const steps = layout.data.steps
   for (let i = 0; i < steps.length; i += 1) {
@@ -670,6 +725,8 @@ export function riverFrame(layout: RiverLayout, view: ViewSpan, size: { readonly
     laneLabels,
     laneNote,
     glyphs,
+    failures,
+    limitStops,
     pxPerSubAgent,
   }
 }

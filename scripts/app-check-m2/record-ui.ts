@@ -105,6 +105,8 @@ export interface RiverState {
   readonly playing: boolean
   readonly glyphs: readonly { readonly x: number; readonly y: number; readonly count: number }[]
   readonly pxPerSubAgent: number | null
+  readonly failures: readonly { readonly x: number; readonly count: number }[]
+  readonly limitStops: readonly { readonly x: number; readonly count: number; readonly label: string | null }[]
 }
 
 export interface Page {

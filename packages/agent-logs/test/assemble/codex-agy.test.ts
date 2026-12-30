@@ -342,6 +342,7 @@ describe('assembleCodexRun', () => {
 
   it('assembles a run that ended on a usage-limit hit', () => {
     expect(assembler.diagnostics.limitHits).toBe(1)
+    expect(record.limitStops).toEqual({ stops: [{ sessionId: D1, at: codexAt('10:25:43.000'), kind: 'usage_limit' }], unknown: null })
     const last = record.steps.find((s) => s.callId === 'call-d1-6')
     expect(last?.endedAt).toBeNull()
     expect(assembler.diagnostics.unansweredCalls).toBe(1)
@@ -538,6 +539,12 @@ describe('assembleAgyRun', () => {
     expect(summary.tokensTotal).toBe(record.run.tokensTotal)
     expect(summary.activeDuration).toBe(record.run.activeDuration)
     expect(summary.costEstimate).toEqual(record.run.costEstimate)
+  })
+})
+
+describe('limit stops in an agy run', () => {
+  it('reads as unknown, since its logs do not state one', async () => {
+    expect((await agyRun('full')).finish().limitStops).toEqual({ stops: [], unknown: 'Antigravity logs do not state limit stops' })
   })
 })
 

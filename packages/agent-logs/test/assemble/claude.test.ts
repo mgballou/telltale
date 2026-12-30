@@ -469,3 +469,42 @@ describe('the run fixtures carry nothing of a real machine or session', () => {
     expect(leaksIn(readFileSync(file, 'utf8'), { username: userInfo().username, home: homedir() })).toEqual([])
   })
 })
+
+describe('limit stops in a Claude Code run', () => {
+  const errorLine = (time: string, more: Record<string, unknown>): string =>
+    JSON.stringify({
+      type: 'assistant',
+      uuid: `00000000-0000-4000-8000-${time.replaceAll(':', '').padStart(12, '0')}`,
+      sessionId: SID,
+      timestamp: `2026-11-20T${time}.000Z`,
+      isApiErrorMessage: true,
+      message: { id: `made-up-${time}`, type: 'message', role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'made-up words about a limit' }] },
+      ...more,
+    })
+  async function limitsWith(lines: readonly string[]) {
+    const { root } = await load()
+    const assembler = new RunAssembler(root, OPTIONS('full'))
+    await feed(assembler, root)
+    for (const [i, line] of lines.entries()) {
+      const outcome = parseClaudeLine(line, 1000 + i)
+      if (outcome.kind !== 'record') throw new Error('the made-up line did not parse')
+      assembler.addEvent(root.head.sessionId, outcome.event)
+    }
+    return assembler.finish().limitStops
+  }
+
+  it('takes an API error marked rate_limit, and no other kind', async () => {
+    expect(await limitsWith([errorLine('09:41:03', { error: 'rate_limit' }), errorLine('09:41:04', { error: 'server_error' })])).toEqual({
+      stops: [{ sessionId: sessionId(SID), at: at('09:41:03'), kind: 'rate_limit' }],
+      unknown: null,
+    })
+  })
+
+  it('has none, and knows it, when the log holds no API error', async () => {
+    expect(await limitsWith([])).toEqual({ stops: [], unknown: null })
+  })
+
+  it('reads as unknown when an API error gives no kind, whatever its words say', async () => {
+    expect(await limitsWith([errorLine('09:41:03', {})])).toEqual({ stops: [], unknown: 'The log holds an API error with no reason' })
+  })
+})

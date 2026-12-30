@@ -6,6 +6,8 @@
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 
+import { Button } from '@/components/primitives/button'
+import { Checkbox } from '@/components/primitives/checkbox'
 import { Table } from '@/components/table/table'
 import type { TableColumn } from '@/components/table/table'
 import { durationText } from '@/lib/time-format'
@@ -15,6 +17,7 @@ import type { ReaderClient, RecordRow, RecordView } from '../reader/api'
 import { agentNames } from '../river/model'
 import { momentOf } from './controller'
 import type { RecordController } from './controller'
+import { failureFrom, failurePlace, goToFailure, streakText } from './failures'
 import { rowIndexOf, RowPager } from './row-pager'
 import { useSelection } from './use-selection'
 
@@ -33,6 +36,7 @@ const CATEGORY_LABEL = { Read: 'Read', Command: 'Command', Edit: 'Edit', Web: 'W
 
 function columnsFor(view: RecordView, names: ReadonlyMap<string, string>): TableColumn<Item>[] {
   const root = view.run.rootSession.id
+  const failed = new Map(view.failures.steps.map((f) => [f.id, f]))
   const days = new Date(view.run.startedAt).toDateString() !== new Date(view.run.endedAt).toDateString()
   const time = new Intl.DateTimeFormat('en-US', { ...(days ? { month: 'short', day: 'numeric' } : {}), hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
   const text = (item: Item, step: (s: Extract<Item, { kind: 'step' }>['step']) => ReactNode, wait: ReactNode): ReactNode => (item.kind === 'step' ? step(item.step) : item.kind === 'wait' ? wait : '')
@@ -76,6 +80,7 @@ function columnsFor(view: RecordView, names: ReadonlyMap<string, string>): Table
         ) : (
           <span className="block max-w-[32vw] truncate">
             {i.step.sessionId === root ? null : <span className="text-rx-dim">{`${names.get(i.step.sessionId) ?? 'sub-agent'} · `}</span>}
+            {i.step.isError && streakText(failed.get(i.step.id)) !== null ? <span data-testid="streak" className="text-bad">{`${streakText(failed.get(i.step.id)) ?? ''} · `}</span> : null}
             {i.step.summary}
           </span>
         ),
@@ -91,15 +96,43 @@ export interface StepTableProps {
   readonly controller: RecordController
 }
 
+/** The bar over the table of a run with failures: how many, the switch, and the way through them. */
+function FailureBar({ view, controller, only, onOnly }: Omit<StepTableProps, 'client'> & { readonly only: boolean; readonly onOnly: (only: boolean) => void }) {
+  const selection = useSelection(controller, PLAY_EVERY_MS)
+  const { steps } = view.failures
+  const place = failurePlace(steps, selection)
+  const count = steps.length.toLocaleString('en-US')
+  return (
+    <div className="flex shrink-0 items-center gap-[12px] border-b border-rx-border px-[10px] py-[3px] font-mono text-data text-rx-fg" data-testid="failure-bar">
+      <Checkbox id="failed-only" checked={only} label="Failed only" onCheckedChange={onOnly} />
+      <span className="truncate text-rx-dim" data-testid="failure-count">{`${count} of ${view.run.stepCount.toLocaleString('en-US')} steps failed`}</span>
+      <span className="ml-auto inline-flex shrink-0 items-center gap-[6px]">
+        {place === null ? null : <span className="tabular-nums text-rx-dim" data-testid="failure-place">{`${place.toLocaleString('en-US')} of ${count}`}</span>}
+        <Button size="sm" ariaLabel="Previous failure (P)" disabled={failureFrom(steps, selection, -1) === null} onClick={() => { goToFailure(controller, view, -1); }}>
+          ↑ P
+        </Button>
+        <Button size="sm" ariaLabel="Next failure (N)" disabled={failureFrom(steps, selection, 1) === null} onClick={() => { goToFailure(controller, view, 1); }}>
+          ↓ N
+        </Button>
+      </span>
+    </div>
+  )
+}
+
 export function StepTable({ client, view, controller }: StepTableProps) {
   const [pager, setPager] = useState<RowPager | null>(null)
+  const anyFailed = view.failures.steps.length > 0
+  // The switch belongs to the run it was set on.
+  const [onlyIn, setOnlyIn] = useState<string | null>(null)
+  const only = anyFailed && onlyIn === view.run.id
   useEffect(() => {
-    const next = new RowPager(client, view)
+    const next = new RowPager(client, view, only)
+    if (only) next.ensure(1)
     setPager(next)
     return () => {
       next.destroy()
     }
-  }, [client, view])
+  }, [client, view, only])
 
   const version = useSyncExternalStore(pager?.subscribe ?? none, () => pager?.version ?? 0)
   const items = useMemo<Item[]>(
@@ -110,10 +143,16 @@ export function StepTable({ client, view, controller }: StepTableProps) {
   const columns = useMemo(() => columnsFor(view, agentNames(view.subAgents)), [view])
 
   const selection = useSelection(controller, PLAY_EVERY_MS)
-  const index = selection === null || pager === null ? null : rowIndexOf(selection, view.waits, pager.rows)
+  // The pager says which rows are shown: it follows the switch by one render.
+  const shownOnly = pager?.failedOnly ?? false
+  // Among the failed steps alone, a step that did not fail has no row.
+  const place = shownOnly ? failurePlace(view.failures.steps, selection) : null
+  const index = selection === null || pager === null ? null : shownOnly ? (place === null ? null : place - 1) : rowIndexOf(selection, view.waits, pager.rows)
   useEffect(() => {
     if (selection === null || pager === null) return
-    if (index === null) pager.ensureThrough(selection.at)
+    if (index === null) {
+      if (!pager.failedOnly) pager.ensureThrough(selection.at)
+    }
     else if (index >= pager.rows.length) pager.ensure(index + 1)
   }, [pager, selection, index])
 
@@ -123,7 +162,9 @@ export function StepTable({ client, view, controller }: StepTableProps) {
   }
 
   return (
-    <div className="h-full w-full" data-testid="step-table" data-total={pager?.total ?? 0} data-loaded={pager?.rows.length ?? 0}>
+    <div className="flex h-full w-full flex-col" data-testid="step-table" data-total={pager?.total ?? 0} data-loaded={pager?.rows.length ?? 0} data-failed-only={shownOnly}>
+      {anyFailed ? <FailureBar view={view} controller={controller} only={only} onOnly={(on) => { setOnlyIn(on ? view.run.id : null); }} /> : null}
+      <div className="min-h-0 flex-1">
       <Table<Item>
         columns={columns}
         rows={items}
@@ -132,7 +173,7 @@ export function StepTable({ client, view, controller }: StepTableProps) {
         fixedRows
         rowTone={(i) => (i.kind === 'wait' ? 'wait' : i.kind === 'step' && i.step.isError ? 'error' : 'default')}
         selectedRowId={selection?.id ?? null}
-        scrollTo={selection === null || index === null ? null : { index, key: selection.id }}
+        scrollTo={selection === null || index === null ? null : { index, key: `${shownOnly ? 'failed ' : ''}${selection.id}` }}
         emptyMessage="No tool calls recorded in this run"
         loading={pager === null}
         error={pager?.error ?? null}
@@ -140,6 +181,7 @@ export function StepTable({ client, view, controller }: StepTableProps) {
         onRowSelect={select}
         onLastVisible={(last) => pager?.ensure(Math.min(pager.total, last + 1 + AHEAD_ROWS))}
       />
+      </div>
     </div>
   )
 }

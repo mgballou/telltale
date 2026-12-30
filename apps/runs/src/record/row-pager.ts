@@ -20,6 +20,8 @@ export class RowPager {
   version = 0
 
   private cursor: StepCursor | null
+  /** The failed steps alone start with no page: the first ask has no cursor. */
+  private started: boolean
   private wanted = 0
   private through = Number.NEGATIVE_INFINITY
   private busy = false
@@ -29,10 +31,12 @@ export class RowPager {
   constructor(
     private readonly client: ReaderClient | null,
     private readonly view: RecordView,
+    readonly failedOnly = false,
   ) {
-    this.rows = view.firstPage.rows
-    this.total = view.firstPage.totalInWindow
-    this.cursor = view.firstPage.nextCursor
+    this.started = !failedOnly
+    this.rows = failedOnly ? [] : view.firstPage.rows
+    this.total = failedOnly ? view.failures.steps.length : view.firstPage.totalInWindow
+    this.cursor = failedOnly ? null : view.firstPage.nextCursor
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -65,7 +69,7 @@ export class RowPager {
   }
 
   private needsMore(): boolean {
-    if (this.cursor === null || this.error !== null) return false
+    if (this.error !== null || (this.started && this.cursor === null)) return false
     const last = this.rows.at(-1)
     return this.rows.length < this.wanted || last === undefined || startOf(last) <= this.through
   }
@@ -75,8 +79,9 @@ export class RowPager {
     this.busy = true
     const { signal } = this.abort
     while (this.needsMore() && !this.destroyed()) {
-      const reply = await this.client.getRecordSteps({ runId: this.view.run.id, window: null, sessionIds: null, cursor: this.cursor, limit: PAGE_ROWS }, { signal })
+      const reply = await this.client.getRecordSteps({ runId: this.view.run.id, window: null, sessionIds: null, cursor: this.cursor, limit: PAGE_ROWS, ...(this.failedOnly ? { failedOnly: true } : {}) }, { signal })
       if (this.destroyed()) break
+      this.started = true
       if (reply.ok) {
         this.rows = [...this.rows, ...reply.value.rows]
         this.cursor = reply.value.nextCursor

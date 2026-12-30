@@ -27,6 +27,7 @@ import { costText, tokensExact, tokensShort, tokensText } from '@/lib/usage-form
 import type { ApiError, IndexRow, ReaderClient, RecordView } from '../reader/api'
 import { playbackModeFor } from '../reader/record-view'
 import { RecordController } from '../record/controller'
+import { selectFailure, useFailureKeys } from '../record/failures'
 import { PlaybackControls } from '../record/playback-controls'
 import { StepDetail } from '../record/step-detail'
 import { StepTable } from '../record/step-table'
@@ -150,6 +151,25 @@ export function stripItems(f: RecordFigures): StatCellProps[] {
   ]
 }
 
+/** The strip's last cells: failures and limit stops, where the run has some or its log cannot say. */
+export function troubleItems(view: Pick<RecordView, 'failures' | 'limitStops' | 'run'>, onFirst: () => void): StatCellProps[] {
+  const { failures, limitStops, run } = view
+  const failed = failures.steps.length
+  const items: StatCellProps[] = []
+  const noResult = failures.withoutResult === 0 ? null : `${countText(failures.withoutResult)} ${failures.withoutResult === 1 ? 'step has' : 'steps have'} no result in the log`
+  if (failed > 0) {
+    const kinds = Object.entries(failures.byCategory).flatMap(([c, n]) => (n === 0 ? [] : [`${countText(n)} ${c === 'Agent' ? 'Sub-agent' : c}`]))
+    items.push({ label: 'Failed', value: `${countText(failed)} failed`, secondary: [...kinds, ...(noResult === null ? [] : [noResult])].join(' · '), onPress: onFirst })
+  } else if (run.stepCount > 0 && failures.withoutResult === run.stepCount) {
+    items.push({ label: 'Failed', value: '—', status: 'unavailable', unavailableReason: 'no step has a result in the log' })
+  }
+  if (limitStops.stops.length > 0) {
+    items.push({ label: 'Limit stops', value: countText(limitStops.stops.length), ...(limitStops.unknown === null ? {} : { unavailableReason: `there may be more: ${limitStops.unknown}` }) })
+  } else if (limitStops.unknown !== null) {
+    items.push({ label: 'Limit stops', value: '—', status: 'unavailable', unavailableReason: limitStops.unknown })
+  }
+  return items
+}
 
 /** Header props while Loading: never seen, since `loading` blanks every figure. */
 const LOADING_HEADER: Omit<RecordHeaderProps, 'loading'> = {
@@ -259,6 +279,8 @@ function markOf(runId: string, state: RecordState): Record<string, unknown> | nu
         projectName: state.view.project.name,
         run: without(state.view.run, ['rootSession', 'filesTouched']),
         statsStrip: state.view.statsStrip,
+        failedSteps: state.view.failures.steps.length,
+        limitStops: state.view.limitStops,
       }
     case 'missing':
       return { runId, state: 'missing', row: without(state.row, ['rootFilePath']) }
@@ -298,6 +320,14 @@ export function RecordScreen({ client, runId, onCrumbs, onDelivery }: RecordScre
   const [controller] = useState(() => new RecordController())
   const view = state.kind === 'view' ? state.view : null
   const figures = state.kind === 'view' ? figuresOfView(state.view) : state.kind === 'missing' ? figuresOfRow(state.row) : null
+
+  useFailureKeys(controller, view)
+  const trouble =
+    view === null
+      ? []
+      : troubleItems(view, () => {
+          selectFailure(controller, view.failures.steps[0], view.run.rootSession.id)
+        })
 
   const crumbProject = figures?.projectName ?? null
   const crumbProjectId = figures?.projectId ?? null
@@ -368,7 +398,7 @@ export function RecordScreen({ client, runId, onCrumbs, onDelivery }: RecordScre
       </section>
 
       <div className="mx-[10px]">
-        <StatStrip layout="spaced" items={figures !== null ? stripItems(figures) : state.kind === 'error' ? [] : LOADING_ITEMS} loading={loading} />
+        <StatStrip layout="spaced" items={figures !== null ? [...stripItems(figures), ...trouble] : state.kind === 'error' ? [] : LOADING_ITEMS} loading={loading} />
       </div>
 
       {/* The lower split: the step table and the step detail. */}

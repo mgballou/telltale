@@ -232,6 +232,36 @@ describe('StepDetail', () => {
   })
 })
 
+describe('the Failed only switch', () => {
+  it('keeps the selected step in sight when the switch goes on, and off again', async () => {
+    const many = Array.from({ length: 60 }, (_, i) => stepRow(i + 1, i + 1, 'Read', { isError: i + 1 === 1 || i + 1 === 50 }))
+    const long = viewOf({ rows: many })
+    const { client } = scripted({ pages: () => ({ ok: true, value: { runId: long.run.id, window: null, rows: many.filter((r) => r.kind === 'step' && r.step.isError), totalInWindow: 2, nextCursor: null }, meta: META }) })
+    const c = new RecordController()
+    render(<StepTable client={client} view={long} controller={c} />)
+    act(() => {
+      c.select({ kind: 'step', id: 's-50', at: at(50), sequenceIndex: 50 }, 'keys')
+    })
+    // The table checks a scroll again over the next frames; let it finish.
+    await act(async () => {
+      for (let i = 0; i < 10; i += 1) await new Promise((done) => requestAnimationFrame(done))
+    })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Failed only' }))
+    await flush()
+    expect([...document.querySelectorAll<HTMLElement>('tr[data-row-id]')].map((r) => r.dataset['rowId'])).toEqual(['s-1', 's-50'])
+    // Two rows need no scrolling, so a browser puts the viewport back at its top; jsdom does not.
+    const viewport = document.querySelector('[data-slot="table-viewport"]')
+    if (viewport === null) throw new Error('no viewport')
+    act(() => {
+      viewport.scrollTop = 0
+      viewport.dispatchEvent(new Event('scroll'))
+    })
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Failed only' }))
+    await flush()
+    expect(row('s-50').getAttribute('aria-selected')).toBe('true')
+  })
+})
+
 describe('diffLines', () => {
   it('numbers a patch from its hunk headers, and keeps context', () => {
     expect(diffLines('*** Update File: a.ts\n@@ -10,2 +12,2 @@\n same\n-old\n+new').map((l) => [l.kind, l.no, l.text])).toEqual([

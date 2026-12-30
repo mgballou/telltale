@@ -179,6 +179,7 @@ export function madeUpRun(say: Say = (field) => `Example ${field}`, names: Priva
       id: say('gap id'), runId: run, startedAt: instant(at(34.6)), endedAt: instant(at(52.9)),
       duration: duration(Math.round(18.3 * 60_000)), includesWait: false,
     }],
+    limitStops: { stops: [{ sessionId: root, at: instant(at(40)), kind: 'rate_limit' }], unknown: say('limit note') },
   }
 }
 
