@@ -24,8 +24,8 @@ made-up logs.
 ## What you can do today
 
 - **Find a run.** Hover a dot to see its title, estimated cost and tokens. Press `Ctrl+K` (the
-  app's label says `⌘K`) to search runs, files and tools in the days you chose. Drag across the
-  strip at the bottom to choose other days.
+  app's label says `⌘K`) to search runs, files and tools within the date range in the top bar.
+  Drag across the strip at the bottom to narrow the Index and its totals.
 - **Open a project.** Double-click its circle. See its totals, a table of its runs you can sort,
   and charts by day or week.
 - **Read a run step by step.** Click a run in a project. The timeline marks each step, each
@@ -44,8 +44,8 @@ A run with one step open.
 <img src="docs/assets/delivery.png" alt="The Did it ship? page reads Not shipped: attempt 1 was handed over, a review asked for changes, and no correction followed" />
 
 "Did it ship?" on a change that a review refused and nobody fixed. Telltale reads the `git` and
-`gh` commands your agents ran, so it misses a merge you made in the browser. A merged change
-shows **Unknown** until you record that someone used it and it worked.
+`gh` commands your agents ran, so it misses a merge you made in the browser. A merge alone
+leaves the outcome **Unknown**. Record whether someone used the change and how it went.
 
 ## What it reads
 
