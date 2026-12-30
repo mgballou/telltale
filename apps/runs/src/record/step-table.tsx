@@ -46,7 +46,7 @@ function columnsFor(view: RecordView, names: ReadonlyMap<string, string>): Table
       id: 'sequence',
       header: '#',
       align: 'right',
-      width: '64px',
+      width: '76px',
       renderCell: (i) =>
         text(
           i,

@@ -308,7 +308,7 @@ async function run(ctx: CheckContext): Promise<void> {
     const { mark, ms } = await openRiver(ctx, median.runId)
     const p = await page(ctx)
     ctx.info('median by steps', `${median.runId}: river ${p.status}; legend ${p.legend.join(' · ')}`)
-    if (!/^Read\|Command\|Edit\|Web\|Sub-agent start\|Wait(\|Failed)?(\|Limit stop)?$/.test(p.legend.join('|'))) throw new Error('The legend reads otherwise')
+    if (!/^Read\|Command\|Edit\|Web\|Sub-agent start\|Other\|Wait(\|Failed)?(\|Limit stop)?$/.test(p.legend.join('|'))) throw new Error('The legend reads otherwise')
     return checkFrame(ctx, 'median', mark, ms)
   })
 
