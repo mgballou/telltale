@@ -1334,7 +1334,7 @@ describe('ScanIndex: a session with no usage counts as unpriced', () => {
     await update(index, files, host())
     const saved = roundTrip(index.snapshot())
     expect(saved.format).toBe(SCAN_INDEX_FORMAT)
-    expect(SCAN_INDEX_FORMAT).toBe(13)
+    expect(SCAN_INDEX_FORMAT).toBe(14)
 
     const loaded = ScanIndex.fromSnapshot(saved)
     expect(loaded.entries()).toEqual(index.entries())

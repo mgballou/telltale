@@ -21,6 +21,7 @@
 
 import { DeliveryTrace } from '../delivery/marks.js'
 import { RunAssemblyError } from '../errors.js'
+import { exitFailed } from '../exit-rule.js'
 import type { AgyLogEvent } from '../events/agy.js'
 import type { ClaudeLogEvent } from '../events/claude.js'
 import type { CodexLogEvent } from '../events/codex.js'
@@ -137,6 +138,13 @@ export interface ToolCallInput {
   readonly facts: StepFacts
   /** The folder a command starts in, when its arguments name one. */
   readonly folder?: string
+  /**
+   * The shell command to look for delivery marks in, when it is not `facts.command`; `null` when
+   * the log does not show one that surely ran.
+   */
+  readonly shell?: string | null
+  /** True when `dropCall` may take the call back. */
+  readonly provisional?: boolean
   /** For a spawn step, the key its sub-agent's `spawnKey` matches. */
   readonly spawnKey?: string
   /** An edit's change as diff text, set only when the sink `wantsDiff` (a step's detail). */
@@ -146,7 +154,10 @@ export interface ToolCallInput {
 export interface ToolResultInput {
   readonly callId: string
   readonly at: Instant
+  /** The runner says the call failed. A command's exit is apart, in `exitCode`. */
   readonly isError: boolean
+  /** A command's exit, when the log gives the number; `exitFailed` decides whether it is a failure. */
+  readonly exitCode?: number | null
   readonly output: string | null
   /** The sub-agent a spawn's result names, when it names one. */
   readonly agentId: SessionId | null
@@ -165,6 +176,8 @@ export interface RunSink {
   apiCall(session: SessionState, record: AssistantRecord, at: Instant | null): void
   toolCall(session: SessionState, call: ToolCallInput): void
   toolResult(session: SessionState, result: ToolResultInput): void
+  /** Takes back a `provisional` call, answered or not: the log's own record of what it did replaces it. */
+  dropCall(session: SessionState, callId: string): void
   /** A prompt a person typed, in the root session. */
   typedTurn(session: SessionState, id: string, at: Instant, text: string): void
   /** An assistant record or tool result on the root's main stream. */
@@ -205,6 +218,10 @@ interface StepDraft {
   readonly facts: StepFacts | null
   readonly background: boolean
   readonly spawnKey: string | null
+  readonly folder: string | null
+  /** Kept until the result comes, for `exitFailed`. */
+  command: string | null
+  exitCode: number | null
   endedAt: number | null
   isError: boolean
   outputPreview: string | null
@@ -378,6 +395,13 @@ export function newSessionState(
   }
 }
 
+/** Adds `by` to `key`'s count, and forgets a key at zero. */
+function count<K>(counts: Map<K, number>, key: K, by: number): void {
+  const n = (counts.get(key) ?? 0) + by
+  if (n > 0) counts.set(key, n)
+  else counts.delete(key)
+}
+
 /* ------------------------------------------------------------- assembler -- */
 
 export class RunAssembler implements RunSink {
@@ -391,13 +415,15 @@ export class RunAssembler implements RunSink {
   readonly #calls = new Map<string, CallMeta>()
   readonly #seenToolCalls = new Set<string>()
   readonly #pending = new Map<string, StepDraft>()
+  readonly #provisional = new Map<string, { readonly draft: StepDraft; readonly files: readonly AbsPath[] }>()
   readonly #steps: StepDraft[] = []
   readonly #spawns: StepDraft[] = []
   readonly #spans = new ActivitySpans()
   readonly #turns: TurnDraft[] = []
   readonly #toolCounts = emptyToolCounts()
-  readonly #files = new Set<AbsPath>()
-  readonly #tools = new Set<string>()
+  /** How many calls touched each file, and used each tool: a dropped call takes its own back. */
+  readonly #files = new Map<AbsPath, number>()
+  readonly #tools = new Map<string, number>()
   readonly #delivery: DeliveryTrace
   #stepCount = 0
   #duplicateToolCalls = 0
@@ -521,10 +547,11 @@ export class RunAssembler implements RunSink {
     this.#stepCount += 1
     session.stepCount += 1
     this.#toolCounts[call.category] += 1
-    this.#tools.add(call.rawToolName)
-    for (const file of call.facts.filesTouched) this.#files.add(file)
+    count(this.#tools, call.rawToolName, 1)
+    for (const file of call.facts.filesTouched) count(this.#files, file, 1)
 
-    if (call.facts.command !== null) this.#delivery.call(session.id, call.callId, call.facts.command, call.at, call.folder ?? null)
+    const shell = call.shell === undefined ? call.facts.command : call.shell
+    if (shell !== null) this.#delivery.call(session.id, call.callId, shell, call.at, call.folder ?? null)
 
     const draft: StepDraft = {
       callId: call.callId,
@@ -538,6 +565,9 @@ export class RunAssembler implements RunSink {
       facts: this.keep === 'full' ? call.facts : null,
       background: call.facts.background,
       spawnKey: call.spawnKey ?? null,
+      folder: call.folder ?? null,
+      command: call.facts.command,
+      exitCode: null,
       endedAt: null,
       isError: false,
       outputPreview: null,
@@ -547,6 +577,7 @@ export class RunAssembler implements RunSink {
     }
     this.#arrival += 1
     this.#pending.set(call.callId, draft)
+    if (call.provisional === true) this.#provisional.set(call.callId, { draft, files: call.facts.filesTouched })
     if (this.keep === 'full') this.#steps.push(draft)
     if (call.category === 'Agent') this.#spawns.push(draft)
   }
@@ -563,15 +594,39 @@ export class RunAssembler implements RunSink {
       return
     }
     this.#pending.delete(result.callId)
-    this.#delivery.result(result.callId, result.isError, result.output, result.at)
+    const exitCode = draft.category === 'Command' ? (result.exitCode ?? null) : null
+    this.#delivery.result(result.callId, result.isError, result.output, result.at, exitCode)
     draft.endedAt = result.at
-    draft.isError = result.isError
+    draft.exitCode = exitCode
+    draft.isError = result.isError || (exitCode !== null && exitFailed(draft.command ?? '', exitCode))
+    draft.command = null
     draft.agentId = result.agentId
     draft.resultAt = this.#where
     if (this.keep === 'full' && result.output !== null) {
       draft.outputPreview = result.output.slice(0, OUTPUT_CHARS)
     }
     this.#spans.add(draft.startedAt, Math.max(draft.startedAt, result.at))
+  }
+
+  dropCall(session: SessionState, callId: string): void {
+    const held = this.#provisional.get(callId)
+    if (held === undefined) return
+    const { draft, files } = held
+    this.#provisional.delete(callId)
+    this.#seenToolCalls.delete(callId)
+    this.#pending.delete(callId)
+    this.#delivery.drop(callId)
+    const meta = this.#calls.get(draft.apiCallId)
+    if (meta !== undefined) meta.toolCalls -= 1
+    this.#stepCount -= 1
+    session.stepCount -= 1
+    this.#toolCounts[draft.category] -= 1
+    count(this.#tools, draft.rawToolName, -1)
+    for (const file of files) count(this.#files, file, -1)
+    for (const list of [this.#steps, this.#spawns]) {
+      const at = list.lastIndexOf(draft)
+      if (at !== -1) list.splice(at, 1)
+    }
   }
 
   typedTurn(session: SessionState, id: string, at: Instant, text: string): void {
@@ -781,7 +836,7 @@ export class RunAssembler implements RunSink {
       tokensTotal: run.tokensTotal,
       costEstimate: run.costEstimate,
       filesTouched: run.filesTouched,
-      toolsUsed: [...this.#tools].sort(),
+      toolsUsed: [...this.#tools.keys()].sort(),
       delivery: this.#delivery.delivery(),
     }
   }
@@ -1032,7 +1087,7 @@ export class RunAssembler implements RunSink {
       /* Sum of every session's own cost, so N in `$X+ (N unpriced)` counts sessions. */
       costEstimate: sumCostEstimates([...this.#sessions.values()].map((s) => this.#costOf(settled.totals.get(s)))),
       toolCounts: { ...this.#toolCounts },
-      filesTouched: [...this.#files].sort(),
+      filesTouched: [...this.#files.keys()].sort(),
     }
   }
 
@@ -1143,7 +1198,13 @@ export class RunAssembler implements RunSink {
       }
       switch (draft.category) {
         case 'Command':
-          return { ...base, category: 'Command', command: facts?.command ?? '' }
+          return {
+            ...base,
+            category: 'Command',
+            command: facts?.command ?? '',
+            ...(draft.folder === null ? {} : { folder: draft.folder }),
+            ...(draft.exitCode === null ? {} : { exitCode: draft.exitCode }),
+          }
         case 'Edit':
           return { ...base, category: 'Edit', diffStats: facts?.diffStats ?? { added: 0, removed: 0 } }
         case 'Web':

@@ -127,9 +127,11 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 10: delivery marks are rebuilt to discard push ranges from shared shell output.
  * - 11: delivery marks are rebuilt to keep merges that redirect input or name their method with `-m`.
  * - 12: git-less folders group under their parent, so previous project mappings must be rebuilt.
- * - 13: model sums are replaced with pricing buckets that retain per-call billing facts.
+ * - 13: Codex steps come from its records of what a script did, and exit codes mark failures, so
+ *   steps, files touched and delivery marks are read again.
+ * - 14: model sums are replaced with pricing buckets that retain per-call billing facts.
  */
-export const SCAN_INDEX_FORMAT = 13
+export const SCAN_INDEX_FORMAT = 14
 const MODEL_TOTALS_FORMAT = 12
 const readableFormat = (format: number): boolean =>
   format === SCAN_INDEX_FORMAT || format === MODEL_TOTALS_FORMAT

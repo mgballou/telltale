@@ -5,4 +5,11 @@ packages:
   - apps/*
 
 allowBuilds:
+  # The Postgres that share-server's tests and dev command start. Its install step only links
+  # the libraries inside the package.
+  '@embedded-postgres/darwin-arm64': true
+  '@embedded-postgres/darwin-x64': true
+  '@embedded-postgres/linux-arm64': true
+  '@embedded-postgres/linux-x64': true
+  '@embedded-postgres/windows-x64': true
   esbuild: true

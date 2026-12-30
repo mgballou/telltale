@@ -33,6 +33,7 @@ export const AGY_LINE_KEYS: ReadonlySet<string> = new Set([
   'thinking',
   'media',
   'error',
+  'exit_code',
 ])
 
 export const AgyToolCallSchema = z.looseObject({
@@ -69,6 +70,7 @@ export const AgyLineSchema = z.looseObject({
   thinking: z.string().nullish(),
   media: z.array(AgyMediaSchema).nullish(),
   error: z.string().nullish(),
+  exit_code: z.number().nullish(),
 })
 
 export type AgyLineParsed = z.infer<typeof AgyLineSchema>

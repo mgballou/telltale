@@ -49,6 +49,8 @@ export default tseslint.config(
         project: [
           resolve(import.meta.dirname, 'packages/agent-logs/tsconfig.node.json'),
           resolve(import.meta.dirname, 'apps/runs/tsconfig.node.json'),
+          resolve(import.meta.dirname, 'packages/run-share/tsconfig.node.json'),
+          resolve(import.meta.dirname, 'apps/share-server/tsconfig.json'),
         ],
         tsconfigRootDir: import.meta.dirname,
       },

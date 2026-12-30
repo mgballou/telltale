@@ -5,6 +5,7 @@
  */
 
 import { isRecord } from '../head.js'
+import type { DiffStats } from '../types/step.js'
 
 type Input = Readonly<Record<string, unknown>>
 
@@ -54,4 +55,39 @@ export function agyDiffText(rawToolName: string, args: Input): string | null {
   if (rawToolName === 'edit_file') return replaced(file, textAt(args, 'Target'), textAt(args, 'Replacement'))
   if (rawToolName === 'write_file') return replaced(file, null, textAt(args, 'Content'))
   return null
+}
+
+/**
+ * The change a Codex `FileChange` record tells of, by file: the files, moved ones under both
+ * names, the lines added and removed, and the change as patch text.
+ */
+export function changesDiffText(changes: Input): { readonly files: readonly string[]; readonly diffStats: DiffStats; readonly text: () => string } {
+  const files: string[] = []
+  const parts: (readonly string[])[] = []
+  let added = 0
+  let removed = 0
+  for (const [file, change] of Object.entries(changes)) {
+    if (!isRecord(change)) continue
+    const to = textAt(change, 'move_path')
+    files.push(file, ...(to === null ? [] : [to]))
+    const lines = (textAt(change, 'content') ?? textAt(change, 'unified_diff') ?? '').replace(/\n$/, '')
+    const kind = change['type']
+    if (kind === 'update') {
+      let inHunk = false
+      for (const line of lines.split('\n')) {
+        // Before the first hunk, `---` and `+++` name the file.
+        if (line.startsWith('@@')) inHunk = true
+        else if (inHunk && line.startsWith('+')) added += 1
+        else if (inHunk && line.startsWith('-')) removed += 1
+      }
+      parts.push([`*** Update File: ${file}`, ...(to === null ? [] : [`*** Move to: ${to}`]), ...(lines === '' ? [] : [lines])])
+    } else {
+      const mark = kind === 'delete' ? '-' : '+'
+      const body = marked(mark, lines)
+      if (mark === '+') added += body.length
+      else removed += body.length
+      parts.push([`*** ${kind === 'delete' ? 'Delete' : 'Add'} File: ${file}`, ...body])
+    }
+  }
+  return { files, diffStats: { added, removed }, text: () => parts.flat().join('\n') }
 }

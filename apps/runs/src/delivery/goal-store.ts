@@ -12,30 +12,14 @@
 import { commitId, instant, sameCommit } from 'agent-logs'
 import type { RunId } from 'agent-logs'
 
-import type { DeliveryView, GoalLink, GoalRecord } from '../reader/delivery-types'
+import type { Answer, DeliveryView, GoalLink, Saved, SavedAnswer } from '../reader/delivery-types'
 import { checkDeliveryViewRequest } from '../reader/delivery-view'
 import { isObject } from '../reader/wire'
 
+export type { Answer, Saved, SavedAnswer, SavedLink } from '../reader/delivery-types'
+
 /** What ties a goal's runs together, as `getDeliveryView` found it. */
 export type GoalKeys = Pick<DeliveryView, 'pullRequests' | 'commits'>
-
-export interface SavedLink {
-  readonly openedFrom: string
-  readonly link: GoalLink
-}
-
-/** A use or a review. That a run did the work is not one: it names no commit. */
-export type Answer = Exclude<GoalRecord, { kind: 'attempt' }>
-
-export interface SavedAnswer {
-  readonly commit: string                         // the result it was given for
-  readonly record: Answer
-}
-
-export interface Saved {
-  readonly links: readonly SavedLink[]
-  readonly records: readonly SavedAnswer[]
-}
 
 export const STORE_KEY = 'telltale:goals'
 export const NOTHING_SAVED: Saved = { links: [], records: [] }
@@ -57,6 +41,11 @@ export function readSaved(text: string | null): Saved {
   } catch {
     return NOTHING_SAVED
   }
+  return checkSaved(raw)
+}
+
+/** The records that pass the reader's check; one bad entry drops alone. */
+export function checkSaved(raw: unknown): Saved {
   if (!isObject(raw)) return NOTHING_SAVED
   const items = (value: unknown) => (Array.isArray(value) ? value.filter(isObject) : [])
   return {
@@ -144,6 +133,10 @@ export function noAnswerWhy({ attempts }: DeliveryView): string | null {
   const name = `attempt ${String(last.number)}`
   return `No log shows the commit of ${name}, so an answer recorded here could later count for another result. Hand ${name} over again in a run whose log shows the commit.`
 }
+
+/** What to do next, as the page and the list both word it. */
+export const nextText = (view: DeliveryView): string =>
+  (view.next.kind === 'use' || view.next.kind === 'review' ? noAnswerWhy(view) : null) ?? view.next.text
 
 /** The view when something recorded could turn its answer either way: no answer, and why. */
 export function unsureOf(view: DeliveryView, step: 'attempt' | 'review' | 'use', why: string, next: string): DeliveryView {
