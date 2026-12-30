@@ -32,6 +32,9 @@ import { PlaybackControls } from '../record/playback-controls'
 import { StepDetail } from '../record/step-detail'
 import { StepTable } from '../record/step-table'
 import { River } from '../river/river'
+import { ShareDialog } from '../share/share-dialog'
+import type { ShareHost } from '../share/share-host'
+import { nativeShareHost } from '../share/share-host'
 import type { RecordNames } from './index'
 
 export type RecordState =
@@ -310,15 +313,21 @@ export interface RecordScreenProps {
   readonly onCrumbs: (crumbs: RecordNames | null) => void
   /** Opens whether the work this run belongs to shipped. */
   readonly onDelivery?: () => void
+  /** Opens the Sharing panel, where the server's address is set. */
+  readonly onSharing?: () => void
+  /** Sends a shared run. Tests pass their own; the app uses Rust. */
+  readonly shareHost?: ShareHost
 }
 
 const PANEL = 'min-h-0 min-w-0 rounded-md border border-rx-border'
 
-export function RecordScreen({ client, runId, onCrumbs, onDelivery }: RecordScreenProps) {
+export function RecordScreen({ client, runId, onCrumbs, onDelivery, onSharing, shareHost = nativeShareHost }: RecordScreenProps) {
   const state = useRecordView(client, runId)
   // The one selection, playhead and view that the river and its controls share.
   const [controller] = useState(() => new RecordController())
   const view = state.kind === 'view' ? state.view : null
+  // The run whose Share dialog is open: another run never opens under it.
+  const [sharing, setSharing] = useState<string | null>(null)
   const figures = state.kind === 'view' ? figuresOfView(state.view) : state.kind === 'missing' ? figuresOfRow(state.row) : null
 
   useFailureKeys(controller, view)
@@ -358,7 +367,7 @@ export function RecordScreen({ client, runId, onCrumbs, onDelivery }: RecordScre
           </div>
         </header>
       ) : (
-        <RecordHeader {...(figures?.header ?? LOADING_HEADER)} loading={loading} {...(onDelivery === undefined ? {} : { onDelivery })} />
+        <RecordHeader {...(figures?.header ?? LOADING_HEADER)} loading={loading} {...(onDelivery === undefined ? {} : { onDelivery })} {...(view === null || onSharing === undefined ? {} : { onShare: () => { setSharing(runId) } })} />
       )}
 
       {/* The river band: the river and its playback controls. */}
@@ -410,6 +419,9 @@ export function RecordScreen({ client, runId, onCrumbs, onDelivery }: RecordScre
           {view === null ? null : <StepDetail client={client} view={view} controller={controller} />}
         </div>
       </div>
+      {sharing === runId && view !== null && client !== null && onSharing !== undefined ? (
+        <ShareDialog client={client} host={shareHost} view={view} onClose={() => { setSharing(null) }} onOpenSources={onSharing} />
+      ) : null}
     </div>
   )
 }

@@ -6,7 +6,8 @@
 // Before launch it copies the fixture logs into the scratch profile and saves a source list that
 // names only those folders, so the app looks for no other logs on this PC. The webview writes a
 // net log from its start. The check also watches the TCP connections of the app's processes for
-// 90 s, long enough for the webview's delayed tasks to run.
+// 90 s, long enough for the webview's delayed tasks to run. Before that it presses Share on a run,
+// with no server set.
 
 import { spawnSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -24,6 +25,8 @@ const FOLDERS = [
   { runner: 'claude_code', fixture: 'claude', path: join('.claude', 'projects') },
   { runner: 'codex', fixture: 'codex', path: join('.codex', 'sessions') },
 ] as const
+/** A run the fixture logs hold. */
+const MADE_UP_RUN = 'claude_code:00000000-0000-4000-8000-000000000101'
 /** The webview's own updater first runs a minute after it starts. */
 const WATCH_SECONDS = 90
 /** The space in the folder's name makes every run prove that the path reaches the webview whole. */
@@ -71,6 +74,16 @@ export default defineCheck({
       if (!screen.state?.dots) throw new Error('No runs were drawn')
       ctx.info('runs drawn', String(screen.state.dots))
       await ctx.screenshot('installed-index')
+    })
+    await ctx.step('with no server set, Share only explains itself', async () => {
+      await page.evaluate((hash) => { location.hash = hash }, `#/run/${encodeURIComponent(MADE_UP_RUN)}`)
+      await page.getByRole('button', { name: 'Share', exact: true }).click()
+      ctx.info('Share says', await page.getByTestId('share-off').textContent() ?? '')
+      await ctx.screenshot('installed-share-off')
+      await page.getByRole('button', { name: 'Open Sources', exact: true }).click()
+      await page.locator('[data-testid="sharing-panel"][data-state="off"]').waitFor()
+      const address = await page.getByRole('textbox', { name: 'Server address' }).inputValue()
+      if (address !== '') throw new Error(`The app filled in a server address: ${address}`)
     })
     await ctx.step('both made-up folders are read, and no other', async () => {
       await openSources(ctx)

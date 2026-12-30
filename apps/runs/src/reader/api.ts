@@ -43,6 +43,7 @@ export interface ReaderCalls {
   getRecordView:    { params: RecordViewRequest;    result: RecordView }
   getRecordSteps:   { params: RecordStepsRequest;   result: StepPage }
   getStepDetail:    { params: StepDetailRequest;    result: Step }
+  getShareSummary:  { params: RecordViewRequest;    result: ShareBody }
   getCompareView:   { params: CompareViewRequest;   result: CompareView }
   getSourcesView:   { params: NoParams;             result: SourcesView }
   addSource:        { params: AddSourceRequest;     result: AddSourceResult }
@@ -254,6 +255,9 @@ export interface TrendSlice {                    // one figure per chart
   readonly activeDuration: Duration
 }
 export interface RecordViewRequest { readonly runId: RunId }
+
+/** A run as it would be shared: the request's body, to show and to send as it is. */
+export interface ShareBody { readonly body: string }
 
 export interface RecordView {                    // steps come in StepPage
   readonly run: Run

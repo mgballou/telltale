@@ -23,7 +23,15 @@ import {
 } from '../src/components/SourcesTable'
 import type { ReaderClient, ReaderEvent, Reply, ReplyMeta, RescanRequest, ScanId, ScanStatus, SourcesView } from '../src/reader/api'
 import { sourceOfFolder } from '../src/reader/sources'
-import { errorText, SOURCES_FOOTER, SourcesScreen } from '../src/routes/sources'
+import { errorText, SOURCES_FOOTER, SourcesScreen as Screen } from '../src/routes/sources'
+import type { SourcesScreenProps } from '../src/routes/sources'
+import type { ShareHost } from '../src/share/share-host'
+import { nativeShareHost } from '../src/share/share-host'
+
+const SHARING_OFF: ShareHost = { ...nativeShareHost, state: () => Promise.resolve({ ok: true, value: { address: null, runs: [] } }) }
+
+/** The screen with sharing off. `share.test.tsx` covers the Sharing panel. */
+const SourcesScreen = (props: SourcesScreenProps) => <Screen shareHost={SHARING_OFF} {...props} />
 
 const APP = resolve(import.meta.dirname, '..')
 
@@ -204,6 +212,7 @@ function scriptedClient(sources: readonly Source[]): Scripted {
       getRecordView: unbuilt,
       getRecordSteps: unbuilt,
       getStepDetail: unbuilt,
+      getShareSummary: unbuilt,
       getCompareView: unbuilt,
       cancelScan: unbuilt,
       previewStoragePolicy: (params) => {

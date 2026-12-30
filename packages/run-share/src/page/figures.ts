@@ -1,9 +1,9 @@
 /**
  * How figures read. Money, tokens and lengths of time read as they do in the app, and a
- * test holds these to the app's own functions; the server cannot import an app.
+ * test holds these to the app's own functions; this package cannot import an app.
  */
 
-import type { SharedCost, SharedTokens } from 'run-share'
+import type { SharedCost, SharedTokens } from '../format.js'
 
 const US = 'en-US'
 

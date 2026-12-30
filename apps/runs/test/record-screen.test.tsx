@@ -277,6 +277,7 @@ function scripted(answer: () => Reply<RecordView>) {
     getDeliveryView: unbuilt,
     getRecordSteps: unbuilt,
     getStepDetail: unbuilt,
+    getShareSummary: unbuilt,
     getCompareView: unbuilt,
     getSourcesView: unbuilt,
     addSource: unbuilt,

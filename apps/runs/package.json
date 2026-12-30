@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
-    "build": "pnpm --filter agent-logs build && node scripts/build-wsl-reader.mjs && vite build",
+    "build": "pnpm --filter agent-logs build && pnpm --filter run-share build && node scripts/build-wsl-reader.mjs && vite build",
     "build:win": "python3 scripts/win.py build",
     "build:installer": "python3 scripts/win.py installer",
     "run:win": "python3 scripts/win.py run",
@@ -14,7 +14,7 @@
     "check:rust": "python3 scripts/win.py check",
     "clean:win": "python3 scripts/win.py clean",
     "lint": "eslint --config ../../eslint.config.js --max-warnings 0 .",
-    "typecheck": "pnpm --filter agent-logs build && tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
+    "typecheck": "pnpm --filter agent-logs build && pnpm --filter run-share build && tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
     "test": "vitest run",
     "build:wsl-reader": "pnpm --filter agent-logs build && node scripts/build-wsl-reader.mjs"
   },
@@ -32,6 +32,7 @@
     "react": "^19.3.1",
     "react-day-picker": "^9.14.0",
     "react-dom": "^19.3.1",
+    "run-share": "workspace:*",
     "tailwind-merge": "3.5.0"
   },
   "devDependencies": {

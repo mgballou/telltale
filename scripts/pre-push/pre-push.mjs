@@ -52,7 +52,7 @@ const RUST_ONLY = /\.rs$|(^|\/)Cargo\.(toml|lock)$/
  * `src/`; every other package imports `dist/`, so a changed source file is also given to
  * Vitest as the file it builds to.
  */
-const BUILT = [{ dir: 'packages/agent-logs', src: 'src/', out: 'dist/' }]
+const BUILT = ['packages/agent-logs', 'packages/run-share'].map((dir) => ({ dir, src: 'src/', out: 'dist/' }))
 
 /** The built file a source file becomes, or null. */
 export function builtPath(path) {
