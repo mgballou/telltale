@@ -30,6 +30,7 @@ export const CALL_NAMES: readonly CallName[] = [
   'getRecordView',
   'getRecordSteps',
   'getStepDetail',
+  'getShareSummary',
   'getCompareView',
   'getSourcesView',
   'addSource',

@@ -1,14 +1,13 @@
 /** The page a link opens: what one run did, for someone who was not there. */
 
-import type { RunnerKind, SharedCost, SharedStep, ShareSummary } from 'run-share'
-
+import type { SharedCost, SharedStep, ShareSummary } from '../format.js'
 import { documentOf } from './document.js'
 import { costText, countOf, countText, dayText, durationText, momentText, stepText, totalText } from './figures.js'
 import type { Markup } from './html.js'
 import { html } from './html.js'
 import { laneName, timelineOf } from './timeline.js'
 
-const RUNNERS: Readonly<Record<RunnerKind, string>> = { claude_code: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
+const RUNNERS: Readonly<Record<ShareSummary['runner'], string>> = { claude_code: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
 
 const LONGEST = 8
 /** Failed steps named in a table of their own. The list of every step marks the rest. */
@@ -18,8 +17,10 @@ const LISTED = 500
 
 export interface RunPage {
   readonly summary: ShareSummary
-  readonly expiresAt: Date
-  readonly jsonUrl: string
+  /** Null before the run is sent: the server sets the date. */
+  readonly expiresAt: Date | null
+  /** Null before the run is sent, when there is no JSON to link to. */
+  readonly jsonUrl: string | null
 }
 
 const time = (at: number | Date): Markup => html`<time datetime="${new Date(at).toISOString()}">${momentText(at)}</time>`
@@ -125,6 +126,9 @@ function agentsOf({ lanes, steps }: ShareSummary): Markup | null {
 </table>`
 }
 
+/** `This link ends <date>`, or who sets the date while there is none. */
+const endOf = (expiresAt: Date | null): Markup => (expiresAt === null ? html`on a date the server sets` : time(expiresAt))
+
 export function runPage({ summary, expiresAt, jsonUrl }: RunPage): string {
   const { steps, cost, models } = summary
   const runner = RUNNERS[summary.runner]
@@ -141,7 +145,7 @@ export function runPage({ summary, expiresAt, jsonUrl }: RunPage): string {
     `${runner} run, ${durationText(summary.wallMs)}`,
     html`<header>
 <p>One run of a coding agent, shared from Telltale</p>
-<p>This link ends ${time(expiresAt)}</p>
+<p>This link ends ${endOf(expiresAt)}</p>
 </header>
 <main>
 <h1>${runner} ran for <span class="keep">${durationText(summary.wallMs)}</span> and took <span class="keep">${countOf(steps.length, 'step')}</span></h1>
@@ -169,7 +173,7 @@ ${stepTable(null, steps.slice(0, LISTED))}
 <h2 id="left-out-title">What was left out</h2>
 <p>These never left the sender’s machine: the title, prompts and replies, commands and their output, code, file paths, the names of the project, folder and branch, session ids and links. An MCP tool shows as “MCP tool”, and any other tool or model that is not a public name shows as “Other”.</p>
 <p>The cost is an estimate from list prices${pricesAsOf === null ? null : ` read on ${dayText(pricesAsOf)}`}, not a bill.${unpricedText(cost)} Times under “Started at” count from the start of the run.</p>
-<p>This link ends ${time(expiresAt)}, or sooner if its sender deletes it. Until then the same facts are here <a href="${jsonUrl}">as JSON</a>.</p>
+<p>This link ends ${endOf(expiresAt)}, or sooner if its sender deletes it. Until then the same facts are here ${jsonUrl === null ? 'as JSON' : html`<a href="${jsonUrl}">as JSON</a>`}.</p>
 </section>
 </main>`,
   )

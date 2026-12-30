@@ -49,7 +49,7 @@ export type Route =
   | ({ readonly screen: 'record'; readonly runId: string; readonly returnProjectId?: string; readonly returnDeliveryId?: string } & GoalPage)
   | ({ readonly screen: 'delivery'; readonly runId: string; readonly returnProjectId?: string } & GoalPage)
   | { readonly screen: 'compare'; readonly projectId?: string; readonly periods?: Periods }
-  | { readonly screen: 'sources' }
+  | { readonly screen: 'sources'; readonly panel?: 'sharing' }
   | { readonly screen: 'gallery' }
   | { readonly screen: 'type-sheet' }
   | { readonly screen: 'readouts' }
@@ -95,7 +95,7 @@ export function parseHash(hash: string): Route {
     case '':
       return parts.length === 2 ? { screen: 'index' } : START_ROUTE
     case 'sources':
-      return id === '' ? { screen: 'sources' } : START_ROUTE
+      return id === '' ? { screen: 'sources' } : id === 'sharing' ? { screen: 'sources', panel: 'sharing' } : START_ROUTE
     case 'project': {
       const projectId = segment(id)
       return projectId === null ? START_ROUTE : { screen: 'project', projectId }
@@ -128,7 +128,7 @@ export function hashOf(route: Route): string {
     case 'compare':
       return '#/compare' + (route.projectId ? '/' + encodeURIComponent(route.projectId) : '') + periodQuery(route.periods)
     case 'sources':
-      return '#/sources'
+      return route.panel === undefined ? '#/sources' : `#/sources/${route.panel}`
     case 'gallery':
       return GALLERY_ROUTE
     case 'type-sheet':

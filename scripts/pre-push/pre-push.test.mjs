@@ -43,8 +43,9 @@ test('a core source file reaches its own tests, the app through its build, and t
   assert.equal(got.rust, false)
 })
 
-test('builtPath maps core sources only', () => {
+test('builtPath maps the sources of built packages only', () => {
   assert.equal(builtPath('packages/agent-logs/src/node/index.ts'), 'packages/agent-logs/dist/node/index.js')
+  assert.equal(builtPath('packages/run-share/src/page/run.ts'), 'packages/run-share/dist/page/run.js')
   assert.equal(builtPath('packages/agent-logs/src/types.d.ts'), null)
   assert.equal(builtPath('packages/agent-logs/test/pricing.test.ts'), null)
   assert.equal(builtPath('apps/runs/src/main.tsx'), null)

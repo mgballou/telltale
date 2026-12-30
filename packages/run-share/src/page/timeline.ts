@@ -6,7 +6,7 @@
  * place says what it is and its color only repeats that.
  */
 
-import type { SharedSpan, SharedStep, ShareSummary } from 'run-share'
+import type { SharedSpan, SharedStep, ShareSummary } from '../format.js'
 
 import { countOf, durationText, stepText } from './figures.js'
 import type { Markup } from './html.js'

@@ -31,6 +31,7 @@ export interface RecordHeaderProps {
   readonly costEstimate: Run['costEstimate'];
   readonly loading?: boolean;
   readonly onDelivery?: () => void; // opens "Did it ship?" for this run's goal
+  readonly onShare?: () => void; // opens the share preview; nothing is sent before its own Send
 }
 
 export const RUNNER_TEXT: Readonly<Record<Run['runner'], string>> = { claude_code: 'Claude Code', codex: 'Codex', agy: 'Antigravity' }
@@ -56,7 +57,7 @@ export function headerFacts(p: RecordHeaderProps, timeZone?: string, now?: numbe
 }
 
 export function RecordHeader(props: RecordHeaderProps) {
-  const { title, tokensTotal, costEstimate, loading = false, onDelivery } = props
+  const { title, tokensTotal, costEstimate, loading = false, onDelivery, onShare } = props
   const cost = costText(costEstimate)
   const reason = costEstimate.kind === 'unpriced' && cost.kind === 'none' ? cost.note : null
   const priceTable = `price table ${costEstimate.priceTableVersion}`
@@ -96,6 +97,7 @@ export function RecordHeader(props: RecordHeaderProps) {
             ))}
           </div>
           {onDelivery === undefined ? null : <Button size="sm" onClick={onDelivery}>Did it ship?</Button>}
+          {onShare === undefined ? null : <Button size="sm" onClick={onShare}>Share</Button>}
         </div>
       </div>
       <div
