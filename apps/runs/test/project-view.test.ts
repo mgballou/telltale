@@ -41,6 +41,10 @@ it('shows the scanned price of mixed calls in the record, project and Compare', 
   await index.update(files, host, sources, { now, mode: 'full' })
   const [run] = index.entries()
   if (run === undefined) throw new Error('fixture did not scan')
+  const { costBreakdown, ...savedBeforeBreakdowns } = run
+  const reloaded = ScanIndex.fromSnapshot({ ...index.snapshot(), entries: [savedBeforeBreakdowns] })
+  expect(costBreakdown).toBeDefined()
+  expect(reloaded.entry(run.runId)?.costBreakdown).toEqual(costBreakdown)
   const inputs = { entries: index.entries(), projects: index.projects() }
   const project = projectViewOf(request({ projectId: run.projectId, asOf: now }), inputs)
   const compare = compareViewOf({
@@ -57,6 +61,10 @@ it('shows the scanned price of mixed calls in the record, project and Compare', 
   expect(compare.ok && compare.value.summaryB.costEstimate).toEqual(run.costEstimate)
   expect(opened.record.run.costEstimate).toEqual(run.costEstimate)
   expect(opened.record.run.rootSession.ownCostEstimate).toEqual(run.costEstimate)
+  expect(project.ok && project.value.costBreakdown?.byKind).toEqual(expect.arrayContaining([
+    expect.objectContaining({ key: 'webSearch', dollars: 0.02, tokens: 0 }),
+  ]))
+  expect(opened.record.costBreakdown?.byKind.find((part) => part.key === 'webSearch')?.dollars).toBe(0.02)
   const stepPrices = [0.00645, 0.0322505, 0.034, 0.034, 0.012]
   expect(opened.record.steps).toHaveLength(stepPrices.length)
   opened.record.steps.forEach(({ costShare }, i) => {
@@ -71,6 +79,27 @@ describe('getProjectView: totals', () => {
     entry('2026-10-30T10:00:00Z', { tokensTotal: 100, costEstimate: priced(0.1), primaryModel: 'claude-opus-5' }),
     entry('2026-09-01T10:00:00Z'), // outside 30d
   ]
+
+  it('sums cost parts only for runs in range that pass the current filters', () => {
+    const row = (at: string, sourceLabel: string, dollars: number) => entry(at, {
+      sourceLabel,
+      tokensTotal: 100,
+      costEstimate: priced(dollars),
+      costBreakdown: {
+        byKind: [{ key: 'input', dollars, tokens: 100, unpriced: false }],
+        byModel: [{ key: 'claude-opus-5', dollars, tokens: 100, unpriced: false }],
+      },
+    })
+    const runsWithCosts = [
+      row('2026-11-21T10:00:00Z', 'Example A', 1),
+      row('2026-11-21T09:00:00Z', 'Example B', 2),
+      row('2026-10-01T10:00:00Z', 'Example A', 4),
+    ]
+    const scoped = view(runsWithCosts, { range: '7d', hiddenSourceLabels: ['Example B'] })
+    expect(scoped.costBreakdown).toEqual(runsWithCosts[0]?.costBreakdown)
+    expect(scoped.totals.costEstimate).toEqual(priced(1))
+    expect(scoped.runs.map((run) => run.visible)).toEqual([true, false])
+  })
 
   it('matches the Index for a project that holds every run', () => {
     for (const range of ['24h', '7d', '30d', 'all'] as const) {

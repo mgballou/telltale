@@ -6,6 +6,7 @@ import { StatStrip } from '@/components/StatStrip'
 import { countText, durationText } from '@/lib/time-format'
 import { costText, tokensExact, tokensShort } from '@/lib/usage-format'
 import type { ProjectView } from '../reader/api'
+import { ProjectCosts } from './cost-panel'
 import { RunsTable } from './runs-table'
 import type { RunsTableProps } from './runs-table'
 
@@ -56,6 +57,7 @@ export function TotalsTab({ view, runs }: { readonly view: ProjectView | null; r
       <div className="[&_[data-testid=stat-cell]]:min-w-0 [&_[data-testid=stat-cell]]:bg-rx-panel [&_[data-testid=stat-cell]]:px-2">
         <StatStrip layout="joined" loading={view === null} items={cells(view)} />
       </div>
+      {view === null ? null : <ProjectCosts view={view} onOpenRun={runs.onOpenRun} />}
       <StackedBar title="BY MODEL" segments={models} loading={view === null} emptyMessage={view === null ? '' : emptyRunsText(view)} />
       <StackedBar title="BY TOOL" segments={tools} loading={view === null} emptyMessage="No steps recorded" />
       <RunsTable view={view} {...runs} />

@@ -26,7 +26,8 @@ import { costText, tokensExact, tokensShort, tokensText } from '@/lib/usage-form
 
 import type { ApiError, IndexRow, ReaderClient, RecordView } from '../reader/api'
 import { playbackModeFor } from '../reader/record-view'
-import { RecordController } from '../record/controller'
+import { momentOf, RecordController } from '../record/controller'
+import { RecordCostPanel } from '../record/cost-panel'
 import { selectFailure, useFailureKeys } from '../record/failures'
 import { PlaybackControls } from '../record/playback-controls'
 import { StepDetail } from '../record/step-detail'
@@ -328,6 +329,8 @@ export function RecordScreen({ client, runId, onCrumbs, onDelivery, onSharing, s
   const [controller] = useState(() => new RecordController())
   const view = state.kind === 'view' ? state.view : null
   // The run whose Share dialog is open: another run never opens under it.
+  const costToggle = useRef<HTMLButtonElement>(null)
+  const [costRun, setCostRun] = useState<string | null>(null)
   const [sharing, setSharing] = useState<string | null>(null)
   const figures = state.kind === 'view' ? figuresOfView(state.view) : state.kind === 'missing' ? figuresOfRow(state.row) : null
 
@@ -416,8 +419,25 @@ export function RecordScreen({ client, runId, onCrumbs, onDelivery, onSharing, s
         <section aria-label="Steps" data-testid="record-steps-slot" className={`${PANEL} min-h-0 overflow-hidden`}>
           {view === null ? null : <StepTable client={client} view={view} controller={controller} />}
         </section>
-        <div data-testid="record-detail-slot" className={`${PANEL} min-h-0 overflow-hidden`}>
-          {view === null ? null : <StepDetail client={client} view={view} controller={controller} />}
+        <div data-testid="record-detail-slot" className={`${PANEL} flex min-h-0 flex-col overflow-hidden`}>
+          {view?.costs === undefined ? null : (
+            <button
+              type="button"
+              ref={costToggle}
+              aria-expanded={costRun === runId}
+              className="self-start px-3 py-1 font-mono text-data text-rx-dim hover:text-rx-fg"
+              onClick={() => { setCostRun(costRun === runId ? null : runId) }}
+            >{costRun === runId ? 'Close cost breakdown' : 'Cost breakdown'}</button>
+          )}
+          <div className="min-h-0 flex-1">
+            {view === null ? null : costRun === runId && view.costs !== undefined ? (
+              <RecordCostPanel view={view} costs={view.costs} onSelect={(step) => {
+                controller.select(momentOf({ ...step, agent: step.sessionId === view.run.rootSession.id ? null : step.sessionId }), 'costs')
+                setCostRun(null)
+                costToggle.current?.focus()
+              }} />
+            ) : <StepDetail client={client} view={view} controller={controller} />}
+          </div>
         </div>
       </div>
       {sharing === runId && view !== null && client !== null && onSharing !== undefined ? (

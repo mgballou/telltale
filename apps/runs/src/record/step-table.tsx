@@ -145,6 +145,9 @@ export function StepTable({ client, view, controller }: StepTableProps) {
   // The switch belongs to the run it was set on.
   const [onlyIn, setOnlyIn] = useState<string | null>(null)
   const only = anyFailed && onlyIn === view.run.id
+  useEffect(() => controller.subscribe(({ what, source }) => {
+    if (what === 'selection' && source === 'costs') setOnlyIn(null)
+  }), [controller])
   useEffect(() => {
     const next = new RowPager(client, view, only)
     if (only) next.ensure(1)

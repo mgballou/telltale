@@ -5,6 +5,7 @@
 import type {
   AbsPath,
   Brand,
+  CostBreakdown,
   CostEstimate,
   Duration,
   FileAccessError,
@@ -28,6 +29,7 @@ import type {
   SubAgentGroup,
   ToolCategory,
   Turn,
+  UsageMeasurement,
   Wait,
 } from 'agent-logs'
 
@@ -116,7 +118,7 @@ export interface IndexFilter {
  *  and per-tool lists, which would make a 10,000-run reply tens of megabytes, and
  *  without the per-session tokens only a reprice reads. Carry the unmeasured reason
  *  so the galaxy can distinguish missing tokens from a measured zero. */
-export type IndexRow = Omit<ScanIndexEntry, 'fileFingerprints' | 'filesTouched' | 'toolsUsed' | 'tokens' | 'models' | 'tokensBySession'> & {
+export type IndexRow = Omit<ScanIndexEntry, 'fileFingerprints' | 'filesTouched' | 'toolsUsed' | 'tokens' | 'models' | 'tokensBySession' | 'costBreakdown'> & {
   readonly unmeasuredTokens?: Extract<ScanIndexEntry['tokens'], { kind: 'unmeasured' }>
 }
 
@@ -211,6 +213,7 @@ export interface ProjectView {                   // `trends` has its own call
   readonly range: TimeRangeKey
   readonly window: DateRangeValue
   readonly totals: ProjectTotals
+  readonly costBreakdown?: CostBreakdown
   readonly byModel: readonly ModelShare[]
   readonly byTool: readonly ToolShare[]
   readonly runs: readonly GalaxyRun[]            // newest first; the table shows visible rows and sorts them itself
@@ -269,9 +272,30 @@ export interface RecordView {                    // steps come in StepPage
   readonly idleGaps: readonly IdleGap[]
   readonly turns: readonly Turn[]
   readonly statsStrip: RecordStats
+  readonly costs?: RecordCosts
   readonly failures: RecordFailures
   readonly limitStops: LimitStops                // from the runner's own error word; `unknown` when a log cannot say
   readonly firstPage: StepPage                   // the whole run when it has <= 1,000 steps
+}
+
+export interface UsageCost {
+  readonly cost: CostEstimate
+  readonly tokens: UsageMeasurement
+}
+
+export interface CostlyStep extends UsageCost {
+  readonly id: StepId
+  readonly sessionId: SessionId
+  readonly startedAt: Instant
+  readonly sequenceIndex: number
+  readonly rawToolName: string
+}
+
+export interface RecordCosts {
+  readonly breakdown: CostBreakdown
+  readonly steps: readonly CostlyStep[]
+  readonly otherSteps?: UsageCost
+  readonly withoutSteps?: UsageCost
 }
 
 export interface RecordStats {                   // the Record page's stats strip

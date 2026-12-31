@@ -29,8 +29,8 @@ import type { TokenSums } from '../pricing.js'
 import { NO_USAGE, PRICES_VERSION, plusUsage, promptTokensOf } from '../pricing.js'
 import type { AbsPath, Duration, Instant, RunId, SessionId, StepId } from '../primitives.js'
 import { dollars, duration, instant, runId, stepId } from '../primitives.js'
-import type { ModelCostPart } from '../rollups.js'
-import { costEstimateOf, sumCostEstimates } from '../rollups.js'
+import type { CostBreakdown, ModelCostPart, PricedCostPart } from '../rollups.js'
+import { costBreakdownOf, costEstimateFromParts, priceCostPart, sumCostEstimates } from '../rollups.js'
 import type { RunnerKind } from '../runner.js'
 import { idleThreshold, shareCallTokens } from '../step-rules.js'
 import type { AssistantRecord } from '../transcript.js'
@@ -95,6 +95,8 @@ export interface RunRecord {
   readonly waits: readonly Wait[]
   readonly idleGaps: readonly IdleGap[]
   readonly limitStops: LimitStops
+  readonly costBreakdown?: CostBreakdown
+  readonly costWithoutSteps?: { readonly cost: CostEstimate; readonly tokens: UsageMeasurement }
 }
 
 /**
@@ -313,7 +315,8 @@ interface Settled {
   readonly totals: ReadonlyMap<SessionState, SessionTotals>
   readonly runTotals: SessionTotals
   readonly tokensByModel: readonly ModelTokens[]
-  readonly primaryModels: ReadonlyMap<SessionState, string>
+  readonly costs: ReadonlyMap<SessionState, readonly PricedCostPart[]>
+  readonly callCosts: ReadonlyMap<string, PricedCostPart>
 }
 
 const SPAWN_MATCH_MS = 60_000
@@ -809,6 +812,13 @@ export class RunAssembler implements RunSink {
     if (this.keep === 'summary') throw RunAssemblyError.summaryOnly()
     const settled = this.#settle()
     const steps = this.#buildSteps(settled)
+    const withoutSteps: PricedCostPart[] = []
+    let tokensWithoutSteps = NO_USAGE
+    for (const [callId, part] of settled.callCosts) {
+      if ((this.#calls.get(callId)?.toolCalls ?? 0) > 0) continue
+      withoutSteps.push(part)
+      tokensWithoutSteps = plusUsage(tokensWithoutSteps, part.tokens)
+    }
     const run = this.#buildRun(settled)
     const subAgents = this.#buildSubAgents(settled)
     const turns = this.#turns.map(
@@ -831,6 +841,11 @@ export class RunAssembler implements RunSink {
       waits: this.#buildWaits(settled),
       idleGaps: this.#buildIdleGaps(settled),
       limitStops: this.#limits(),
+      costBreakdown: costBreakdownOf([...settled.costs.values()].flat()),
+      ...(withoutSteps.length === 0 ? {} : { costWithoutSteps: {
+        cost: costEstimateFromParts(withoutSteps),
+        tokens: measured(tokensWithoutSteps, withoutSteps.length),
+      } }),
     }
   }
 
@@ -865,6 +880,7 @@ export class RunAssembler implements RunSink {
       tokensBySession: [...this.#sessions.values()].map((s) => [...(settled.totals.get(s)?.parts.values() ?? [])]),
       tokensTotal: run.tokensTotal,
       costEstimate: run.costEstimate,
+      costBreakdown: costBreakdownOf([...settled.costs.values()].flat()),
       filesTouched: run.filesTouched,
       toolsUsed: [...this.#tools.keys()].sort(),
       delivery: this.#delivery.delivery(),
@@ -941,6 +957,8 @@ export class RunAssembler implements RunSink {
     const runTotals = emptyTotals()
     const byModel = new Map<string, TokenSums>()
     const primary = this.#primaryModels()
+    const costs = new Map<SessionState, PricedCostPart[]>()
+    const callCosts = new Map<string, PricedCostPart>()
     for (const entry of this.#ledger.entries()) {
       const call = { ...entry, model: this.#modelOf(entry, primary) }
       const meta = this.#calls.get(call.callId)
@@ -951,6 +969,13 @@ export class RunAssembler implements RunSink {
         totals.set(owner, t)
       }
       addPricingPart(t, call.model, call.usage, meta?.at ?? null)
+      if (this.keep === 'full') {
+        const part = priceCostPart({ model: call.model, tokens: call.usage, ...(meta?.at == null ? {} : { at: instant(meta.at) }) })
+        callCosts.set(call.callId, part)
+        const sessionCosts = costs.get(owner) ?? []
+        sessionCosts.push(part)
+        costs.set(owner, sessionCosts)
+      }
       for (const target of [t, runTotals]) {
         target.tokens = plusUsage(target.tokens, call.usage)
         target.calls += 1
@@ -958,6 +983,10 @@ export class RunAssembler implements RunSink {
         target.modelTokens.set(call.model, (target.modelTokens.get(call.model) ?? 0) + totalOf(call.usage))
       }
       byModel.set(call.model, plusUsage(byModel.get(call.model) ?? NO_USAGE, call.usage))
+    }
+
+    if (this.keep === 'summary') {
+      for (const [session, total] of totals) costs.set(session, [...total.parts.values()].map(priceCostPart))
     }
 
     this.#settled = {
@@ -975,7 +1004,8 @@ export class RunAssembler implements RunSink {
       tokensByModel: [...byModel.entries()]
         .map(([model, tokens]) => ({ model, tokens }))
         .sort((a, b) => totalOf(b.tokens) - totalOf(a.tokens) || a.model.localeCompare(b.model)),
-      primaryModels: primary,
+      costs,
+      callCosts,
     }
     return this.#settled
   }
@@ -1057,10 +1087,6 @@ export class RunAssembler implements RunSink {
     return { subAgents, unmatchedSpawns: this.#spawns.length - claimed.size, spawnTarget: claimed }
   }
 
-  #costOf(t: SessionTotals | undefined): CostEstimate {
-    return costEstimateOf([...(t?.parts.values() ?? [])])
-  }
-
   #buildSession(s: SessionState, settled: Settled): Session {
     const t = settled.totals.get(s)
     const models = modelCountsOf(t)
@@ -1080,7 +1106,7 @@ export class RunAssembler implements RunSink {
       models,
       primaryModel: models[0]?.model ?? 'unknown',
       ownTokens: measured(t?.tokens ?? NO_USAGE, t?.calls ?? 0),
-      ownCostEstimate: this.#costOf(t),
+      ownCostEstimate: costEstimateFromParts(settled.costs.get(s) ?? []),
       isCompactCount: s.compactCount,
       syntheticRowCount: s.syntheticRows,
       entrypoint: s.entrypoint,
@@ -1115,7 +1141,7 @@ export class RunAssembler implements RunSink {
       tokens: measured(settled.runTotals.tokens, settled.runTotals.calls),
       tokensTotal: totalOf(settled.runTotals.tokens),
       /* Sum of every session's own cost, so N in `$X+ (N unpriced)` counts sessions. */
-      costEstimate: sumCostEstimates([...this.#sessions.values()].map((s) => this.#costOf(settled.totals.get(s)))),
+      costEstimate: sumCostEstimates([...this.#sessions.values()].map((s) => costEstimateFromParts(settled.costs.get(s) ?? []))),
       toolCounts: { ...this.#toolCounts },
       filesTouched: [...this.#files.keys()].sort(),
     }
@@ -1138,7 +1164,7 @@ export class RunAssembler implements RunSink {
         blocking: this.#isBlocking(s),
         lane: lanes[i] ?? 0,
         tokens: measured(t?.tokens ?? NO_USAGE, t?.calls ?? 0),
-        costEstimate: this.#costOf(t),
+        costEstimate: costEstimateFromParts(settled.costs.get(s.state) ?? []),
       }
     })
   }
@@ -1165,7 +1191,7 @@ export class RunAssembler implements RunSink {
   }
 
   #buildSteps(settled: Settled): readonly Step[] {
-    const shares = new Map<string, readonly TokenSums[]>()
+    const shares = new Map<string, { readonly tokens: readonly TokenSums[]; readonly cost: CostEstimate }>()
     const nextIndex = new Map<string, number>()
     const shareOf = (draft: StepDraft): { readonly share: TokenSums | null; readonly cost: CostEstimate } => {
       const call = this.#ledger.call(draft.apiCallId)
@@ -1180,19 +1206,15 @@ export class RunAssembler implements RunSink {
       }
       let split = shares.get(draft.apiCallId)
       if (split === undefined) {
-        split = shareCallTokens(call.usage, meta.toolCalls)
+        const part = settled.callCosts.get(draft.apiCallId)
+        const priced = costEstimateFromParts(part === undefined ? [] : [part])
+        split = {
+          tokens: shareCallTokens(call.usage, meta.toolCalls),
+          cost: priced.kind === 'priced' ? { ...priced, dollars: dollars(priced.dollars / meta.toolCalls) } : priced,
+        }
         shares.set(draft.apiCallId, split)
       }
-      const model = this.#modelOf(call, settled.primaryModels)
-      const priced = costEstimateOf([{
-        model,
-        tokens: call.usage,
-        ...(meta.at === null ? {} : { at: instant(meta.at) }),
-      }])
-      const cost: CostEstimate = priced.kind === 'priced'
-        ? { ...priced, dollars: dollars(priced.dollars / meta.toolCalls) }
-        : priced
-      return { share: split[j] ?? NO_USAGE, cost }
+      return { share: split.tokens[j] ?? NO_USAGE, cost: split.cost }
     }
 
     /* shares go out in arrival order within a call, so the split never depends on timestamps */
@@ -1202,7 +1224,7 @@ export class RunAssembler implements RunSink {
 
     const ordered = [...this.#steps].sort((a, b) => a.startedAt - b.startedAt || a.arrival - b.arrival)
     return ordered.map((draft, i): Step => {
-      const p = priced.get(draft) ?? { share: null, cost: costEstimateOf([]) }
+      const p = priced.get(draft) ?? { share: null, cost: costEstimateFromParts([]) }
       const facts = draft.facts
       const base: StepBase = {
         id: this.#stepIdOf(draft),

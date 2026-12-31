@@ -6,8 +6,14 @@ import { strict as assert } from 'node:assert'
 /** The drawer's text without the names from the logs. Runs in the page, so it uses nothing outside itself. */
 function appText(drawer: Element): string {
   const copy = drawer.cloneNode(true) as Element
-  // The Trends legend, the BY MODEL bar's segments, and the rows of the runs table.
-  for (const names of copy.querySelectorAll('[data-testid="color-legend"], [aria-label="BY MODEL"] [role="list"], tbody')) names.remove()
+  const logNames = [
+    '[data-testid="color-legend"]',
+    '[aria-label="BY MODEL"] [role="list"]',
+    'tbody',
+    '[aria-label="Costliest runs"] button [data-slot="cost-label"]',
+    '[aria-label="Cost by model"] [data-slot="cost-label"]',
+  ]
+  for (const names of copy.querySelectorAll(logNames.join(', '))) names.remove()
   return copy.textContent
 }
 
