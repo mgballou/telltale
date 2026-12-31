@@ -148,7 +148,7 @@ function nodeServices(
     },
     gitCommonDirs: (cwds: readonly AbsPath[]) => Promise.resolve(cwds.map((c) => (c.startsWith(REPO) ? absPath(`${REPO}/.git`) : null))),
     agySummaries: () => Promise.resolve(AGY_ROWS),
-    readSnapshot: () => Promise.resolve(snapshot.bytes),
+    readSnapshot: () => Promise.resolve(snapshot.bytes.slice()),
     writeSnapshot: async (bytes) => {
       if (options.writeDelayMs !== undefined) await sleep(options.writeDelayMs)
       snapshot.bytes = new Uint8Array(bytes)
