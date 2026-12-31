@@ -887,16 +887,20 @@ export class ScanIndex {
   projects(): readonly Project[] {
     const runs = new Map<ProjectId, number>()
     for (const e of this.#entries.values()) runs.set(e.projectId, (runs.get(e.projectId) ?? 0) + 1)
+    // A live view publishes centers before the scan ends. Absent projects
+    // still keep their slots until the scan can settle them.
+    if ([...runs.keys()].some((id) => !this.#layout.has(id))) this.#place(false)
     const out: Project[] = []
-    for (const p of this.#projects.values()) {
-      const count = runs.get(p.id) ?? 0
-      if (count === 0) continue
+    for (const [id, galaxyCenter] of this.#layout) {
+      const p = this.#projects.get(id)
+      const count = runs.get(id)
+      if (p === undefined || count === undefined) continue
       out.push({
-        id: p.id,
+        id,
         name: p.name,
         repoRoot: p.repoRoot,
         worktreePaths: [...p.cwds].sort(),
-        galaxyCenter: this.#layout.get(p.id) ?? { x: 0, y: 0 },
+        galaxyCenter,
         galaxyRadius: galaxyRadius(count),
       })
     }
@@ -1221,8 +1225,7 @@ export class ScanIndex {
     } catch (thrown) {
       if (options.signal?.aborted === true) this.#forgetUnfinished()
       refreshProjects()
-      // A project first seen before the scan stopped keeps its runs, so it needs its center now,
-      // not at the next scan: `projects()` would put it at the origin until then.
+      // Place the last projects before saving a partial scan.
       this.#place(false)
       throw thrown
     }
