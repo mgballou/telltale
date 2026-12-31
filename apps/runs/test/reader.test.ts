@@ -382,6 +382,73 @@ describe('the reader', () => {
     expect(await centers(reopened)).toMatchObject(shown)
   })
 
+  it('publishes a saved partial Index while one source keeps adding projects during writes', async () => {
+    const { root } = corpus()
+    const folder = { path: join(root, 'projects'), runner: 'codex' } as const
+    const day = join(folder.path, '2026', '11', '20')
+    mkdirSync(day, { recursive: true })
+    const fixture = readFileSync(join(FIXTURES, 'codex', '2026', '11', '20', `rollout-2026-11-20T10-00-00-${CODEX_ROOT_ID}.jsonl`), 'utf8')
+    const largeRun = fixture.replace('Add a retry to the fetch helper.', 'x'.repeat(96_000))
+    const total = 400
+    for (let i = 0; i < total; i += 1) {
+      const id = `00000000-0000-4000-8000-${(0x1000 + i).toString(16).padStart(12, '0')}`
+      const log = largeRun.replaceAll(CODEX_ROOT_ID, id).replaceAll(REPO, `/home/dev/project-${String(i)}/worktree`)
+      writeFileSync(join(day, `rollout-2026-11-20T10-00-00-${id}.jsonl`), log)
+    }
+
+    const snapshot = { bytes: new Uint8Array(0) }
+    // A write can outlast one refresh, even before the scan reaches its final save.
+    const services = nodeServices([folder], snapshot, { readDelayMs: 100, writeDelayMs: INDEX_CHANGED_GAP_MS + 200 })
+    let arrivalsDuringWrite = false
+    const h = start({
+      ...services,
+      async writeSnapshot(bytes) {
+        const runsAtStart = h.service.runCount
+        await services.writeSnapshot(bytes)
+        if (runsAtStart > 0 && h.service.runCount > runsAtStart) arrivalsDuringWrite = true
+      },
+    })
+    const request = {
+      range: 'all', brush: null, asOf: instant(Date.now()), timeZone: 'UTC', hiddenSourceLabels: [], filters: [],
+    } as const
+    let inFlight: AbortController | undefined
+    const ask = () => {
+      inFlight?.abort()
+      const controller = new AbortController()
+      inFlight = controller
+      return h.client.getIndexView(request, { signal: controller.signal }).then((reply) => {
+        if (controller.signal.aborted) return
+        return { reply, runs: h.service.runCount, bytes: snapshot.bytes }
+      })
+    }
+    const replies = [ask()]
+    const stop = h.client.subscribe((event) => {
+      if (event.kind === 'index-changed' || event.kind === 'scan-finished') replies.push(ask())
+    })
+    try {
+      await h.next('scan-finished')
+      const counts: number[] = []
+      let partialDuringScan = false
+      for (const result of await Promise.all(replies)) {
+        if (result === undefined) continue
+        const { reply, runs, bytes } = result
+        if (!reply.ok) throw new Error(JSON.stringify(reply.error))
+        const galaxies = reply.value.projectGalaxies
+        counts.push(galaxies.length)
+        if (galaxies.length > 0 && galaxies.length < total && runs < total) partialDuringScan = true
+        const saved = bytes.length === 0 ? null : scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(bytes)))
+        const centers = new Map((saved?.layout ?? []).map(({ projectId, x, y }) => [projectId, { x, y }]))
+        for (const { project } of galaxies) expect(centers.get(project.id)).toEqual(project.galaxyCenter)
+      }
+      expect(arrivalsDuringWrite).toBe(true)
+      expect(partialDuringScan, `Index replies showed ${counts.join(', ')} projects`).toBe(true)
+      expect(counts.at(-1)).toBe(total)
+    } finally {
+      stop()
+      inFlight?.abort()
+    }
+  })
+
   it('loads the snapshot on relaunch, and a launch rescan with nothing new reads nothing and changes nothing', async () => {
     const { folders } = corpus()
     const snapshot = { bytes: new Uint8Array(0) }

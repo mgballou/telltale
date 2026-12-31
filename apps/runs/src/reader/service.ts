@@ -68,6 +68,7 @@ import { checkDeliveryListRequest, deliveryListOf } from './delivery-list'
 import { DeliveryNear } from './delivery-near'
 import { checkDeliveryViewRequest, deliveryViewOf } from './delivery-view'
 import { checkIndexViewRequest, indexRowOf, indexViewKey, indexViewOf } from './index-view'
+import type { IndexInputs } from './index-view'
 import { checkProjectTrendsRequest, projectTrendsOf } from './project-trends'
 import { checkProjectViewRequest, projectViewOf } from './project-view'
 import { checkRecordStepsRequest, checkStepDetailRequest, filterKeyOf, hashOf, pageOf, readCursor, rowsIn, stepDetailOf } from './record-steps'
@@ -276,7 +277,7 @@ interface RunningScan {
 }
 
 type Answer<N extends CallName> =
-  | { readonly ok: true; readonly value: ReaderCalls[N]['result'] }
+  | { readonly ok: true; readonly value: ReaderCalls[N]['result']; readonly indexVersion?: number }
   | { readonly ok: false; readonly error: ApiError }
 
 const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.message : String(thrown))
@@ -407,6 +408,8 @@ export class ReaderService {
   #dirty = false
   /** The latest batch of centers successfully written to the profile. */
   #savedLayoutVersion = 0
+  /** Refreshes can join a pending write and use the same saved batch. */
+  #layoutCheckpoint: Promise<{ readonly inputs: IndexInputs; readonly indexVersion: number } | null> | null = null
   /** When the last `index-changed` went out, on `ports.clock`. */
   #lastChange = Number.NEGATIVE_INFINITY
   /** When the last `scan-progress` went out, on `ports.clock`. */
@@ -929,7 +932,7 @@ export class ReaderService {
       const answer = await this.#answer(call, params)
       if (!answer.ok) return fail(answer.error)
       const meta: ReplyMeta = {
-        indexVersion: this.#version,
+        indexVersion: answer.indexVersion ?? this.#version,
         scanning: this.#scan !== null,
         elapsed: duration(ms(this.ports.clock() - start)),
       }
@@ -1049,33 +1052,29 @@ export class ReaderService {
       case 'getIndexView': {
         const request = checkIndexViewRequest(params)
         if (!request.ok) return request
-        for (;;) {
-          // A reply holds until the index changes; then every cached one goes.
-          if (this.#viewsAt !== this.#version) {
-            this.#views.clear()
-            this.#viewsAt = this.#version
-          }
-          // The reply's source groups show each source's label and status, and those change without
-          // a new index version (adding an empty folder, a scan starting), so they are in the key.
-          const sources = this.#view()
-          const key = `${indexViewKey(request.value)}\n${sources.map((x) => `${x.id}:${x.label}:${x.status}`).join(',')}`
-          const cached = this.#views.get(key)
-          if (cached !== undefined) return { ok: true, value: cached }
-          const projects = this.#index.projects()
-          // A window may close as soon as it draws these centers. Checkpoint only when
-          // the Index would publish new ones. Read the view after the write, because
-          // another batch may land while the store is writing.
-          if (this.#index.layoutVersion !== this.#savedLayoutVersion) {
-            const saved = await this.#serial(async () => this.#index.layoutVersion === this.#savedLayoutVersion || this.#save())
-            if (!saved) return { ok: false, error: { kind: 'internal', why: 'Could not save the Index layout' } }
-            continue
-          }
-          const view = indexViewOf(request.value, { entries: this.#index.entries(), projects, sources })
-          if (!view.ok) return view
-          if (this.#views.size >= INDEX_VIEWS_KEPT) this.#views.delete(this.#views.keys().next().value ?? key)
-          this.#views.set(key, view.value)
-          return view
+        // A reply holds until the index changes; then every cached one goes.
+        if (this.#viewsAt !== this.#version) {
+          this.#views.clear()
+          this.#viewsAt = this.#version
         }
+        // The reply's source groups show each source's label and status, and those change without
+        // a new index version (adding an empty folder, a scan starting), so they are in the key.
+        const sources = this.#view()
+        const key = `${indexViewKey(request.value)}\n${sources.map((x) => `${x.id}:${x.label}:${x.status}`).join(',')}`
+        const cached = this.#views.get(key)
+        if (cached !== undefined) return { ok: true, value: cached }
+        const projects = this.#layoutCheckpoint === null ? this.#index.projects() : null
+        if (projects === null || this.#index.layoutVersion !== this.#savedLayoutVersion) {
+          const batch = await this.#checkpointLayout()
+          if (batch === null) return { ok: false, error: { kind: 'internal', why: 'Could not save the Index layout' } }
+          const view = indexViewOf(request.value, batch.inputs)
+          return view.ok ? { ...view, indexVersion: batch.indexVersion } : view
+        }
+        const view = indexViewOf(request.value, { entries: this.#index.entries(), projects, sources })
+        if (!view.ok) return view
+        if (this.#views.size >= INDEX_VIEWS_KEPT) this.#views.delete(this.#views.keys().next().value ?? key)
+        this.#views.set(key, view.value)
+        return view
       }
       case 'getCompareView': {
         const request = checkCompareViewRequest(params)
@@ -1686,6 +1685,20 @@ export class ReaderService {
       parseMs: ms(clock() - t1),
       runs: this.#index.entries().length,
       repriced: this.#index.repricedOnLoad,
+    })
+  }
+
+  #checkpointLayout(): Promise<{ readonly inputs: IndexInputs; readonly indexVersion: number } | null> {
+    return this.#layoutCheckpoint ??= this.#serial(async () => {
+      // Capture the inputs beside the snapshot so a write publishes exactly this batch,
+      // even if more projects arrive before it completes.
+      const projects = this.#index.projects()
+      const inputs = { entries: this.#index.entries(), projects, sources: this.#view() }
+      const indexVersion = this.#version
+      if (this.#index.layoutVersion !== this.#savedLayoutVersion && !(await this.#save())) return null
+      return { inputs, indexVersion }
+    }).finally(() => {
+      this.#layoutCheckpoint = null
     })
   }
 
