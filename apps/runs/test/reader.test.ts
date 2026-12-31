@@ -191,6 +191,7 @@ interface Harness {
   /** Every message the window received from the worker, as it arrived. */
   readonly wire: unknown[]
   readonly window: Port
+  close(): void
   next(kind: ReaderEvent['kind'], after?: number): Promise<Seen>
 }
 
@@ -198,10 +199,11 @@ function start(services: ReaderHostServices): Harness {
   const { port1, port2 } = new MessageChannel()
   const workerSide = port1 as unknown as Port
   const windowSide = port2 as unknown as Port
-  cleanups.push(() => {
+  const close = (): void => {
     port1.close()
     port2.close()
-  })
+  }
+  cleanups.push(close)
   const notes: ReaderNote[] = []
   const seen: Seen[] = []
   const wire: unknown[] = []
@@ -225,6 +227,7 @@ function start(services: ReaderHostServices): Harness {
     notes,
     wire,
     window: windowSide,
+    close,
     async next(kind, after = 0) {
       for (;;) {
         const found = seen.slice(after).find((s) => s.event.kind === kind)
@@ -328,6 +331,56 @@ describe('the reader', () => {
     const versions = changes.map((s) => (s.event.kind === 'index-changed' ? s.event.indexVersion : 0))
     expect(versions).toEqual([...versions].sort((a, b) => a - b))
   }, 20_000)
+
+  it('reopens the centers shown by the Index when the window closes during the first scan', async () => {
+    const { folders, root } = corpus()
+    const snapshot = { bytes: new Uint8Array(0) }
+    const config = { bytes: new Uint8Array(0) }
+    const services = nodeServices(folders, snapshot, { config, writeDelayMs: 80 })
+    const claude = join(root, 'claude')
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const first = start({
+      ...services,
+      read: (path, offset, length) => path.startsWith(claude)
+        ? services.read(path, offset, length)
+        : gate.then(() => services.read(path, offset, length)),
+    })
+    const request = {
+      range: 'all', brush: null, asOf: instant(0), timeZone: 'UTC', hiddenSourceLabels: [], filters: [],
+    } as const
+    const centers = async (h: Harness): Promise<Record<string, { x: number; y: number }>> => {
+      const reply = await h.client.getIndexView(request)
+      if (!reply.ok) throw new Error(JSON.stringify(reply.error))
+      return Object.fromEntries(reply.value.projectGalaxies.map(({ project }) => [project.id, project.galaxyCenter]))
+    }
+
+    let shown: Awaited<ReturnType<typeof centers>>
+    let atClose: { snapshot: Uint8Array; config: Uint8Array }
+    try {
+      await first.next('index-changed')
+      shown = await centers(first)
+      expect(Object.keys(shown).length).toBeGreaterThan(0)
+      expect(finished(first)).toEqual([])
+      expect(first.service.runCount).toBeLessThan(3 + EXTRA_RUNS)
+      // A real close discards the worker. Keep only the bytes already written
+      // before letting this in-process worker finish for test cleanup.
+      atClose = { snapshot: snapshot.bytes.slice(), config: config.bytes.slice() }
+    } finally {
+      release()
+      await first.service.idle()
+      first.close()
+    }
+
+    const saved = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(atClose.snapshot) || 'null'))
+    const savedCenters = Object.fromEntries((saved?.layout ?? []).map(({ projectId, x, y }) => [projectId, { x, y }]))
+    expect(savedCenters).toEqual(shown)
+    const reopened = start(nodeServices(folders, { bytes: atClose.snapshot }, { config: { bytes: atClose.config } }))
+    expect(await centers(reopened)).toMatchObject(shown)
+    await reopened.next('scan-finished')
+    expect(reopened.service.runCount).toBe(3 + EXTRA_RUNS)
+    expect(await centers(reopened)).toMatchObject(shown)
+  })
 
   it('loads the snapshot on relaunch, and a launch rescan with nothing new reads nothing and changes nothing', async () => {
     const { folders } = corpus()

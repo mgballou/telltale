@@ -1690,12 +1690,13 @@ describe('ScanIndex: galaxy layout', () => {
     cwd: string,
     session = '00000000-0000-4000-8000-0000000009f1',
     at = '2026-11-21T09:00:00.000Z',
+    root = CLAUDE_ROOT,
   ): void => {
     const line = claudeLine(session, '00000000-0000-4000-8000-0000000009f2', at).replace(
       JSON.stringify(REPO),
       JSON.stringify(cwd),
     )
-    files.put(absPath(`${CLAUDE_ROOT}/${cwd.replaceAll('/', '-')}/${session}.jsonl`), line, later(5000))
+    files.put(absPath(`${root}/${cwd.replaceAll('/', '-')}/${session}.jsonl`), line, later(5000))
   }
 
   const newCodexProjectRun = async (files: MemoryFileAccess, cwd: string, session: string): Promise<void> => {
@@ -1822,6 +1823,39 @@ describe('ScanIndex: galaxy layout', () => {
       for (const b of projects.slice(i + 1)) {
         if (Math.hypot(a.galaxyCenter.x - b.galaxyCenter.x, a.galaxyCenter.y - b.galaxyCenter.y) <= a.galaxyRadius + b.galaxyRadius) {
           throw new Error(`${a.name} and ${b.name} overlap`)
+        }
+      }
+    }
+  })
+
+  it('keeps growing hulls apart at the centers shown during the first scan', async () => {
+    const count = 400
+    const files = shuffledProjects(count)
+    const growing = '/home/dev/projects/fixture-0'
+    const late = source('late', 'claude_code', absPath('/home/dev/late'))
+    for (let i = 0; i < 100; i += 1) {
+      const session = `00000000-0000-4000-8000-${(0x1000 + i).toString(16).padStart(12, '0')}`
+      newProjectRun(files, growing, session, '2026-11-22T09:00:00.000Z', late.rootPath)
+    }
+    const index = ScanIndex.fromSnapshot(null)
+    const frames: ReturnType<ScanIndex['projects']>[] = []
+    await index.update(files, host(), [...CLAUDE, late], {
+      now: T0, mode: 'full', verifyCopyContents: false, clock: () => performance.now(),
+      onProgress: ({ sourceId, runsIndexed }) => {
+        if (sourceId === late.id || runsIndexed === count || (frames.length === 0 && runsIndexed > 0)) frames.push(index.projects())
+      },
+    })
+
+    expect(frames.some((frame) => frame.length === count && frame.every((project) => project.galaxyRadius === 9.5))).toBe(true)
+    expect(index.entries()).toHaveLength(count + 100)
+    const final = centers(index)
+    expect(Object.keys(final)).toHaveLength(count)
+    for (const frame of [...frames, index.projects()]) {
+      for (const [i, a] of frame.entries()) {
+        expect(a.galaxyCenter).toEqual(final[a.id])
+        for (const b of frame.slice(i + 1)) {
+          const distance = Math.hypot(a.galaxyCenter.x - b.galaxyCenter.x, a.galaxyCenter.y - b.galaxyCenter.y)
+          if (distance <= 1.08 * (a.galaxyRadius + b.galaxyRadius)) throw new Error(`${a.name} and ${b.name} overlap`)
         }
       }
     }

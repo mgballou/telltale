@@ -73,7 +73,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 
 import type { GalaxySlot } from './galaxy-layout.js'
-import { galaxyRadius, placeGalaxies, runsOfRadius } from './galaxy-layout.js'
+import { fitGalaxyRadii, galaxyRadius, placeGalaxies, runsOfRadius } from './galaxy-layout.js'
 import type { AgyHistory, AgySummaryRow } from './agy-head.js'
 import { agyFoldersOf, agyHistoryFolders, agyLogPathOf, agyRootOf, agySummariesById, readAgyHead } from './agy-head.js'
 import { agyRunOf, agySessionFile } from './assemble/agy.js'
@@ -837,6 +837,7 @@ export class ScanIndex {
   readonly #guessedProject = new Map<AbsPath, ProjectId>()
   /** Centers in use: one per project here, and those of absent projects not yet proved gone. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
+  #layoutVersion = 0
   /** Sources whose last scan did not end, or missed something, so a run missing from them may still exist. */
   readonly #unfinished = new Set<SourceId>()
   /** Runs per project when every source was last finished, or more if more were seen since. */
@@ -883,8 +884,18 @@ export class ScanIndex {
     return this.#entries.get(id) ?? null
   }
 
-  /** Projects that hold at least one run. */
+  /** Advances whenever projects receive new centers. */
+  get layoutVersion(): number {
+    return this.#layoutVersion
+  }
+
+  /** Projects that hold at least one run, with their drawn radius. */
   projects(): readonly Project[] {
+    return fitGalaxyRadii(this.#projects())
+  }
+
+  /** Natural radii also preserve the run counts needed when older snapshots migrate. */
+  #projects(): readonly Project[] {
     const runs = new Map<ProjectId, number>()
     for (const e of this.#entries.values()) runs.set(e.projectId, (runs.get(e.projectId) ?? 0) + 1)
     // A live view publishes centers before the scan ends. Absent projects
@@ -1018,7 +1029,7 @@ export class ScanIndex {
       format: SCAN_INDEX_FORMAT,
       pricesVersion: PRICES_VERSION,
       files: [...this.#files.values()].map((s) => s.log),
-      projects: this.projects(),
+      projects: this.#projects(),
       entries,
       waiting,
       ...(pendingGitCwds.size === 0 ? {} : { pendingGitCwds: [...pendingGitCwds].sort() }),
@@ -1085,6 +1096,7 @@ export class ScanIndex {
     if (fresh.length === 0) return
     const placed = [...this.#layout].map(([id, slot]) => ({ slot, runs: this.#layoutRuns.get(id) ?? 0 }))
     for (const [id, slot] of placeGalaxies(placed, fresh)) this.#layout.set(id, slot)
+    this.#layoutVersion += 1
   }
 
   /**

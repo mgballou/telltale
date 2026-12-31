@@ -5,7 +5,8 @@
 //
 // The index loads from the snapshot before any call is answered. It is saved after a
 // scan that changed it, including one that was cancelled, since "the index keeps
-// whatever it finished" (`cancelScan`).
+// whatever it finished" (`cancelScan`). The Index also saves newly assigned centers
+// before it publishes them, so closing the window mid-scan keeps their positions.
 //
 // The sources: the saved config (`sources/config.ts`), the three default roots (in WSL, or in
 // a Mac's home folder) on a fresh profile, and `getSourcesView`, `addSource`, `relabelSource` and
@@ -404,6 +405,8 @@ export class ReaderService {
   #added = new Set<SourceId>()
   /** The index changed since the snapshot was written (a repricing on load, say). */
   #dirty = false
+  /** The latest batch of centers successfully written to the profile. */
+  #savedLayoutVersion = 0
   /** When the last `index-changed` went out, on `ports.clock`. */
   #lastChange = Number.NEGATIVE_INFINITY
   /** When the last `scan-progress` went out, on `ports.clock`. */
@@ -1046,22 +1049,35 @@ export class ReaderService {
       case 'getIndexView': {
         const request = checkIndexViewRequest(params)
         if (!request.ok) return request
-        // A reply holds until the index changes; then every cached one goes.
-        if (this.#viewsAt !== this.#version) {
-          this.#views.clear()
-          this.#viewsAt = this.#version
+        let canCheckpoint = true
+        for (;;) {
+          // A reply holds until the index changes; then every cached one goes.
+          if (this.#viewsAt !== this.#version) {
+            this.#views.clear()
+            this.#viewsAt = this.#version
+          }
+          // The reply's source groups show each source's label and status, and those change without
+          // a new index version (adding an empty folder, a scan starting), so they are in the key.
+          const sources = this.#view()
+          const key = `${indexViewKey(request.value)}\n${sources.map((x) => `${x.id}:${x.label}:${x.status}`).join(',')}`
+          const cached = this.#views.get(key)
+          if (cached !== undefined) return { ok: true, value: cached }
+          const projects = this.#index.projects()
+          // A window may close as soon as it draws these centers. Checkpoint only when
+          // the Index would publish new ones. Read the view after the write, because
+          // another batch may land while the store is writing.
+          if (canCheckpoint && this.#index.layoutVersion !== this.#savedLayoutVersion) {
+            canCheckpoint = await this.#serial(async () => this.#index.layoutVersion === this.#savedLayoutVersion || this.#save())
+            continue
+          }
+          const view = indexViewOf(request.value, { entries: this.#index.entries(), projects, sources })
+          if (!view.ok) return view
+          if (canCheckpoint) {
+            if (this.#views.size >= INDEX_VIEWS_KEPT) this.#views.delete(this.#views.keys().next().value ?? key)
+            this.#views.set(key, view.value)
+          }
+          return view
         }
-        // The reply's source groups show each source's label and status, and those change without
-        // a new index version (adding an empty folder, a scan starting), so they are in the key.
-        const sources = this.#view()
-        const key = `${indexViewKey(request.value)}\n${sources.map((x) => `${x.id}:${x.label}:${x.status}`).join(',')}`
-        const cached = this.#views.get(key)
-        if (cached !== undefined) return { ok: true, value: cached }
-        const view = indexViewOf(request.value, { entries: this.#index.entries(), projects: this.#index.projects(), sources })
-        if (!view.ok) return view
-        if (this.#views.size >= INDEX_VIEWS_KEPT) this.#views.delete(this.#views.keys().next().value ?? key)
-        this.#views.set(key, view.value)
-        return view
       }
       case 'getCompareView': {
         const request = checkCompareViewRequest(params)
@@ -1675,19 +1691,24 @@ export class ReaderService {
     })
   }
 
-  async #save(): Promise<void> {
+  async #save(): Promise<boolean> {
     const { clock, store, note } = this.ports
     const t0 = clock()
     try {
+      const version = this.#version
       const snapshot = this.#index.snapshot()
+      const layoutVersion = this.#index.layoutVersion
       const bytes = new TextEncoder().encode(JSON.stringify(snapshot))
       // The store may hand the buffer over to another thread, which empties `bytes` here.
       const size = bytes.length
       await store.write(bytes)
-      this.#dirty = false
+      this.#savedLayoutVersion = layoutVersion
+      if (this.#version === version) this.#dirty = false
       note({ kind: 'snapshot-saved', bytes: size, ms: ms(clock() - t0), runs: snapshot.entries.length })
+      return true
     } catch (thrown) {
       note({ kind: 'snapshot-failed', why: `write: ${reasonOf(thrown)}` })
+      return false
     }
   }
 }

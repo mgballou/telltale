@@ -12,14 +12,14 @@
 //   `max(0.9, r * s^0.55 * 1.25)` px. An unmeasured run draws at the minimum.
 // - Brightness `1 - 0.62 * ageNorm`: the newest runs, at the core, are brightest.
 
-import { modelFamilyOf } from 'agent-logs'
+import { GALAXY_HULL_PAD, modelFamilyOf } from 'agent-logs'
 
 import type { CompareRow, IndexRow, ProjectGalaxy } from '../reader/api'
 
 /** The golden angle in radians, to five places. */
 export const GOLDEN_ANGLE = 2.39996
 /** A hull is drawn this much wider than the galaxy's radius. */
-export const HULL_PAD = 1.08
+export const HULL_PAD = GALAXY_HULL_PAD
 /** Dot radius grows with zoom to this power (`--rx-dot-zoom-exp`). */
 export const DOT_ZOOM_EXP = 0.55
 /** Sub-agent satellites drawn around one run, at most. */
