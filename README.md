@@ -7,7 +7,11 @@
 <p><strong>See what your coding agents did, and about what each run cost.</strong></p>
 
 <p>Telltale is a desktop app that reads the logs Claude Code, Codex and Antigravity<br />
-already write on your own machine. It needs no account and no server.</p>
+already write on your own machine. Reviewing local logs needs no account or server.</p>
+
+<p>Optional sharing uses a server you set under <strong>Sources</strong>.
+<strong>Send</strong> contacts that server, and <strong>Delete</strong> contacts the server that
+hosts the shared run.</p>
 
 <p><a href="#install-on-windows">Install on Windows</a> · <a href="#on-a-mac">On a Mac</a> · <a href="#what-it-reads">What it reads</a> · <a href="#build-and-check">Build it</a></p>
 

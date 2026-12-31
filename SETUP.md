@@ -58,8 +58,9 @@ To open the last build again without rebuilding, add `--no-build`:
 pnpm --filter runs run:win --detach --no-build
 ```
 
-The app window should be titled **Telltale**. The app reads local logs and connects to no
-server.
+The app window should be titled **Telltale**. You can read local logs without a server.
+To enable optional sharing, set a server address under **Sources**. **Send** contacts that
+server, and **Delete** contacts the server that hosts the shared run.
 
 ## 5. Run Rust checks when changing the host app
 
