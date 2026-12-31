@@ -177,6 +177,9 @@ export default defineCheck({
     cpSync(FIXTURES, fixtureRoot(profile), { recursive: true })
   },
   async run(ctx) {
+    await ctx.step('Git is on the PATH', () => ctx.barePath
+      ? Promise.reject(new Error('Run without --bare-path: the app frees no slot while Git cannot answer for a folder'))
+      : Promise.resolve())
     let postAddLiveCenters: Map<string, Center> | undefined
     await ctx.step('the app is up on Sources', () => openPage(ctx))
     // Let the launch rescan end, so the click below starts a scan of its own.

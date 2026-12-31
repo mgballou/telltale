@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 
 import { SNAPSHOT } from '../../app-check-m1/scan.ts'
-import { rescanAfterRemoval } from '../../app-check-m2/layout.ts'
+import layout, { rescanAfterRemoval } from '../../app-check-m2/layout.ts'
 import type { CheckContext } from '../check-api.ts'
 
 it.each(['done', 'cancelled'])('checks the saved layout after its own full rescan (%s)', async (outcome) => {
@@ -46,4 +46,9 @@ it.each(['done', 'cancelled'])('checks the saved layout after its own full resca
   } finally {
     rmSync(profile, { recursive: true, force: true })
   }
+})
+
+it('asks for Git on the PATH, since a slot stays until Git has answered for every folder', async () => {
+  const context = { barePath: true, step: <T>(_name: string, fn: () => Promise<T>): Promise<T> => fn() }
+  await expect(layout.run(context as unknown as CheckContext)).rejects.toThrow('without --bare-path')
 })

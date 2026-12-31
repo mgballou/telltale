@@ -247,6 +247,8 @@ function errorKind(error: unknown): string {
 
 /** The field at rest: no scan, the last view drawn whole, and no new frame mark for a second and a half. */
 export async function settled(ctx: CheckContext, seconds: number): Promise<Screen> {
+  // A check can connect while the page still loads; a read then dies with the page it replaces.
+  await ctx.page.waitForLoadState('load')
   let lastCount = -1
   let quietSince = Date.now()
   return until(ctx, 'settled field (scan done, every dot drawn)', seconds, async () => {
@@ -314,6 +316,10 @@ async function run(ctx: CheckContext): Promise<void> {
     return
   }
 
+  // The spec dataset's runs fall between Oct 23 and Nov 21 2026, so the 30 days the app opens on
+  // may hold none of them. `All` holds all 1,070 on any date.
+  if (spec) await ctx.step('pick All, which holds every corpus run', () => pickRange(ctx, 'All'))
+
   // With a corpus the launch is a first scan: watch the field until the scan ends.
   let scanningSeen = false
   let fillCounts: number[] = []
@@ -354,7 +360,7 @@ async function run(ctx: CheckContext): Promise<void> {
     })
   }
 
-  const rest = await ctx.step('the field settles on 30d with one dot per run in range', async () => {
+  const rest = await ctx.step(`the field settles on ${spec ? 'All' : '30d'} with one dot per run in range`, async () => {
     const s = await settled(ctx, ctx.timeoutSeconds)
     const st = s.state
     if (st === null) throw new Error('The field wrote no state')
@@ -380,20 +386,6 @@ async function run(ctx: CheckContext): Promise<void> {
     ctx.timing('launch to first full frame', Math.round(launchToPaint + (full.at - paintAt)))
     ctx.info('frames', `${String(frames.length)} views drawn; the full one was view ${String(frames.indexOf(full) + 1)} (${full.detail['scanning'] === true ? 'during' : 'after'} the launch scan)`)
   })
-
-  // Spec dataset: its runs fall between Oct 23 and Nov 21 2026, so `All` shows all 1,070.
-  if (spec) {
-    await ctx.step('pick All, which holds every corpus run', async () => {
-      const before = (await marks(ctx, 'runs:index-frame')).length
-      await pickRange(ctx, 'All')
-      const s = await until(ctx, 'the All view', 30, async () => {
-        const frames = await marksFrom(ctx, 'runs:index-frame', before)
-        const now = await screenNow(ctx)
-        return frames.some((m) => m.detail['range'] === 'all') && now.state !== null && now.state.dots === now.state.expected ? now : undefined
-      })
-      ctx.info('All', `${String(s.state?.projects ?? 0)} projects, ${String(s.state?.dots ?? 0)} dots drawn, ${String(s.state?.expected ?? 0)} expected`)
-    })
-  }
 
   await ctx.step('screenshot of the full view', async () => {
     await ctx.screenshot(spec ? 'index-spec' : corpus ? 'index-corpus' : 'index')

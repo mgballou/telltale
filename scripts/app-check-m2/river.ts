@@ -45,6 +45,13 @@ import { MANIFEST, ROOT_OF } from './corpus.ts'
 import type { Row } from './record.ts'
 import { rowsOf } from './record.ts'
 
+export function assertRiverLegend(legend: readonly string[]): void {
+  const labels = legend.join('|')
+  if (!/^Read\|Command\|Edit\|Web\|Sub-agent start\|Other\|Wait(\|Failed)?(\|Limit stop)?$/.test(labels)) {
+    throw new Error(`The legend reads ${labels}`)
+  }
+}
+
 const BREAK_PX = 26
 const UNMEASURED_PX = 2.5
 /** Two x positions this close are the same place. */
@@ -308,7 +315,7 @@ async function run(ctx: CheckContext): Promise<void> {
     const { mark, ms } = await openRiver(ctx, median.runId)
     const p = await page(ctx)
     ctx.info('median by steps', `${median.runId}: river ${p.status}; legend ${p.legend.join(' · ')}`)
-    if (!/^Read\|Command\|Edit\|Web\|Sub-agent start\|Other\|Wait(\|Failed)?(\|Limit stop)?$/.test(p.legend.join('|'))) throw new Error('The legend reads otherwise')
+    assertRiverLegend(p.legend)
     return checkFrame(ctx, 'median', mark, ms)
   })
 

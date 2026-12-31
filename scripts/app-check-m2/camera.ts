@@ -26,7 +26,7 @@ import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import { isRecord, marksFrom, num, seedWarmProfile, sleep, str } from '../app-check-m1/scan.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
-import { canvasBox, settled, until } from './index.ts'
+import { canvasBox, pickRange, settled, until } from './index.ts'
 import type { CanvasBox } from './index.ts'
 
 const SNAP_MS = 300
@@ -407,6 +407,8 @@ async function run(ctx: CheckContext): Promise<void> {
   await ctx.step('the app opens on the Index and settles', async () => {
     await ctx.page.waitForLoadState('load')
     await ctx.page.locator('[data-testid="app-shell"][data-screen="index"]').waitFor({ timeout: ctx.timeoutSeconds * 1000 })
+    // The spec dataset's runs may all be older than the 30 days the app opens on.
+    if (spec) await pickRange(ctx, 'All')
     await settled(ctx, ctx.timeoutSeconds)
   })
 

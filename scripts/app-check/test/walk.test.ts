@@ -34,7 +34,7 @@ interface Found {
   readonly or: (other: Found) => Found
   readonly first: () => Found
   readonly nth: () => Found
-  readonly locator: (selector: string) => Found
+  readonly locator: () => Found
   readonly getByTestId: (id: string) => Found
   readonly getByRole: (role: string) => Found
   readonly getByLabel: () => Found
@@ -45,10 +45,6 @@ interface Found {
 
 /** A page where everything is there and every action works, but for what `delivery` leaves out. */
 function fakePage(delivery: Delivery) {
-  const counts: Readonly<Record<string, number>> = {
-    'td[data-polarity]': 5,
-    '[data-testid="galaxy-field"][data-mode="compareSnapshot"]': 2,
-  }
   const found = (count: number, text = ''): Found => ({
     count: () => Promise.resolve(count),
     waitFor: (options) => count > 0 || options?.state === 'detached' ? Promise.resolve() : Promise.reject(new Error('Timeout: nothing matched')),
@@ -60,11 +56,11 @@ function fakePage(delivery: Delivery) {
     },
     first: () => found(count, text),
     nth: () => found(count, text),
-    locator: (selector) => found(counts[selector] ?? 1),
+    locator: () => found(1),
     getByTestId: (id) => {
       if (id === 'delivery-why') return found(delivery === 'error' ? 0 : 1)
       if (id === 'delivery-answer') return found(delivery === 'error' ? 0 : 1, `?\n${delivery}`)
-      return found(id === 'sparkline' ? 5 : 1)
+      return found(1)
     },
     getByRole: (role) => role === 'alert' ? found(delivery === 'error' ? 1 : 0, REFUSED) : found(1),
     getByLabel: () => found(1),
@@ -77,8 +73,10 @@ function fakePage(delivery: Delivery) {
     on: () => undefined,
     keyboard: { press: () => Promise.resolve() },
     screenshot: () => Promise.resolve(),
-    // A clipping measure takes an argument; the hash and the overflow reads take none.
-    evaluate: (_: unknown, arg?: unknown) => Promise.resolve(arg === undefined ? 0 : { cells: 1, cut: 0, first: '' }),
+    // Compare is read by its heading, a clipping measure by an object; the hash and the overflow take no argument.
+    evaluate: (_: unknown, arg?: unknown) => Promise.resolve(
+      arg === undefined ? 0 : typeof arg === 'string' ? { cells: 5, galaxies: 2, sparklines: 5, headed: true } : { cells: 1, cut: 0, first: '' },
+    ),
   }
 }
 
