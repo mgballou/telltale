@@ -1690,12 +1690,13 @@ describe('ScanIndex: galaxy layout', () => {
     cwd: string,
     session = '00000000-0000-4000-8000-0000000009f1',
     at = '2026-11-21T09:00:00.000Z',
+    root = CLAUDE_ROOT,
   ): void => {
     const line = claudeLine(session, '00000000-0000-4000-8000-0000000009f2', at).replace(
       JSON.stringify(REPO),
       JSON.stringify(cwd),
     )
-    files.put(absPath(`${CLAUDE_ROOT}/${cwd.replaceAll('/', '-')}/${session}.jsonl`), line, later(5000))
+    files.put(absPath(`${root}/${cwd.replaceAll('/', '-')}/${session}.jsonl`), line, later(5000))
   }
 
   const newCodexProjectRun = async (files: MemoryFileAccess, cwd: string, session: string): Promise<void> => {
@@ -1769,6 +1770,121 @@ describe('ScanIndex: galaxy layout', () => {
     }
     await expect(index.update(stopping, host(), sources, { now: T0, mode: 'full', verifyCopyContents: false, signal: stop.signal })).rejects.toThrow()
   }
+
+  function shuffledProjects(count: number): MemoryFileAccess {
+    const files = memoryFileAccess(T0)
+    const order = Array.from({ length: count }, (_, i) => i)
+    let seed = 12345
+    for (let i = order.length - 1; i > 0; i -= 1) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      const j = Math.floor((seed / 2 ** 32) * (i + 1))
+      const pick = order.splice(j, 1)
+      order.splice(i, 0, ...pick)
+    }
+    for (const i of order) {
+      const session = `00000000-0000-4000-8000-${i.toString(16).padStart(12, '0')}`
+      newProjectRun(files, `/home/dev/projects/fixture-${String(i)}`, session, new Date(T0 + i * 1000).toISOString())
+    }
+    return files
+  }
+
+  it.each([1, 2, 50, 400])('places %i shuffled projects while the first scan runs', async (count) => {
+    const index = ScanIndex.fromSnapshot(null)
+    const frames: ReturnType<ScanIndex['projects']>[] = []
+    let tick = 0
+    let firstSlots = 0
+    await index.update(shuffledProjects(count), host(), CLAUDE, {
+      now: T0, mode: 'full', verifyCopyContents: false,
+      clock: () => (tick += 1000),
+      onProgress: ({ runsIndexed }) => {
+        if (runsIndexed <= (frames.at(-1)?.length ?? 0)) return
+        frames.push(index.projects())
+        if (frames.length === 1) firstSlots = index.snapshot().layout?.length ?? 0
+      },
+    })
+
+    const final = centers(index)
+    expect(frames.at(-1)).toHaveLength(count)
+    if (count === 1) {
+      expect(firstSlots).toBe(1)
+      expect(frames[0]?.[0]?.galaxyCenter).toEqual(ORIGIN)
+    } else {
+      if (count > 2) expect(frames[0]?.length).toBeLessThan(count)
+      for (const frame of frames) {
+        const slots = frame.map(({ galaxyCenter }) => JSON.stringify(galaxyCenter))
+        expect(new Set(slots).size).toBe(frame.length)
+      }
+    }
+    for (const frame of frames) {
+      for (const { id, galaxyCenter } of frame) expect(galaxyCenter).toEqual(final[id])
+    }
+    const projects = index.projects()
+    for (const [i, a] of projects.entries()) {
+      for (const b of projects.slice(i + 1)) {
+        if (Math.hypot(a.galaxyCenter.x - b.galaxyCenter.x, a.galaxyCenter.y - b.galaxyCenter.y) <= a.galaxyRadius + b.galaxyRadius) {
+          throw new Error(`${a.name} and ${b.name} overlap`)
+        }
+      }
+    }
+  })
+
+  it('keeps growing hulls apart at the centers shown during the first scan', async () => {
+    const count = 400
+    const files = shuffledProjects(count)
+    const growing = '/home/dev/projects/fixture-0'
+    const late = source('late', 'claude_code', absPath('/home/dev/late'))
+    for (let i = 0; i < 100; i += 1) {
+      const session = `00000000-0000-4000-8000-${(0x1000 + i).toString(16).padStart(12, '0')}`
+      newProjectRun(files, growing, session, '2026-11-22T09:00:00.000Z', late.rootPath)
+    }
+    const index = ScanIndex.fromSnapshot(null)
+    const frames: ReturnType<ScanIndex['projects']>[] = []
+    await index.update(files, host(), [...CLAUDE, late], {
+      now: T0, mode: 'full', verifyCopyContents: false, clock: () => performance.now(),
+      onProgress: ({ sourceId, runsIndexed }) => {
+        if (sourceId === late.id || runsIndexed === count || (frames.length === 0 && runsIndexed > 0)) frames.push(index.projects())
+      },
+    })
+
+    expect(frames.some((frame) => frame.length === count && frame.every((project) => project.galaxyRadius === 9.5))).toBe(true)
+    expect(index.entries()).toHaveLength(count + 100)
+    const final = centers(index)
+    expect(Object.keys(final)).toHaveLength(count)
+    for (const frame of [...frames, index.projects()]) {
+      for (const [i, a] of frame.entries()) {
+        expect(a.galaxyCenter).toEqual(final[a.id])
+        for (const b of frame.slice(i + 1)) {
+          const distance = Math.hypot(a.galaxyCenter.x - b.galaxyCenter.x, a.galaxyCenter.y - b.galaxyCenter.y)
+          if (distance <= 1.08 * (a.galaxyRadius + b.galaxyRadius)) throw new Error(`${a.name} and ${b.name} overlap`)
+        }
+      }
+    }
+  })
+
+  it('keeps the centers shown before a stop when the first scan starts again', async () => {
+    const files = shuffledProjects(50)
+    const index = ScanIndex.fromSnapshot(null)
+    const stop = new AbortController()
+    let shown: ReturnType<typeof centers> = {}
+    let tick = 0
+    await expect(index.update(files, host(), CLAUDE, {
+      now: T0, mode: 'full', verifyCopyContents: false, signal: stop.signal,
+      clock: () => (tick += 1000),
+      onProgress: ({ runsIndexed }) => {
+        if (runsIndexed < 2 || stop.signal.aborted) return
+        shown = centers(index)
+        stop.abort()
+      },
+    })).rejects.toThrow()
+    expect(Object.keys(shown).length).toBeGreaterThanOrEqual(2)
+    expect(Object.keys(shown).length).toBeLessThan(50)
+    expect(centers(index)).toMatchObject(shown)
+
+    const restarted = ScanIndex.fromSnapshot(roundTrip(index.snapshot()))
+    await restarted.update(files, host(), CLAUDE, { now: T0, mode: 'incremental', verifyCopyContents: false })
+    expect(restarted.projects()).toHaveLength(50)
+    expect(centers(restarted)).toMatchObject(shown)
+  })
 
   it('gives each project a center once, and a saved snapshot gives the same centers back', async () => {
     const files = tree()
