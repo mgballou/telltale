@@ -357,3 +357,30 @@ describe('steps from the reader’s rows', () => {
     expect(steps[1]?.row.summary).toBe('read a file')
   })
 })
+
+describe('failures and limit stops on the river', () => {
+  const base = shortRun()
+
+  it('draws nothing for a run with neither', () => {
+    const f = frameOf(base)
+    expect([f.failures, f.limitStops]).toEqual([[], []])
+  })
+
+  it('joins failures that fall together into one mark with their count, and keeps one apart', () => {
+    const f = frameOf({ ...base, failures: [at(21, 45), at(21, 45, 5), at(21, 45, 9), at(22, 45)] })
+    expect(f.failures.map((m) => m.count)).toEqual([3, 1])
+    expect(f.failures[0]?.labelX).not.toBeNull()
+    expect(f.failures[1]?.labelX).toBeNull()
+  })
+
+  it('parts a cluster as the view zooms in, and leaves out what is off the plot', () => {
+    const data = { ...base, failures: [at(21, 45), at(21, 45, 20), at(22, 45)] }
+    expect(frameOf(data).failures.map((m) => m.count)).toEqual([2, 1])
+    expect(frameOf(data, { startU: 0.05, endU: 0.15 }).failures.map((m) => m.count)).toEqual([1, 1])
+  })
+
+  it('labels a limit stop, counts those that fall together, and never sets one label on another', () => {
+    const f = frameOf({ ...base, limitStops: [at(21, 45), at(21, 45, 5), at(21, 47), at(22, 45)] })
+    expect(f.limitStops.map((m) => m.label?.text ?? null)).toEqual(['2 limit stops', null, 'limit stop'])
+  })
+})

@@ -994,11 +994,11 @@ export class ReaderService {
       case 'getRecordSteps': {
         const request = checkRecordStepsRequest(params)
         if (!request.ok) return request
-        const { runId, window, sessionIds, cursor, limit } = request.value
+        const { runId, window, sessionIds, cursor, limit, failedOnly = false } = request.value
         const kept = this.#records.get(runId)
         if (kept === undefined) return { ok: false, error: { kind: 'not-found', what: 'run', id: runId } }
         const stamp = this.#stampOf(runId)
-        const filter: RowFilter = { window, sessionIds }
+        const filter: RowFilter = { window, sessionIds, failedOnly }
         const filterKey = filterKeyOf(filter)
         let offset = 0
         if (cursor !== null) {

@@ -22,6 +22,8 @@ export interface StatCellProps {
   readonly status?: StatCellStatus;
   readonly unavailableReason?: string; // e.g., "api_billed" or CostEstimate.why
   readonly inlineNote?: string; // optional shorter text beside the value
+  /** Makes the cell a button. */
+  readonly onPress?: () => void;
   readonly emphasize?: boolean; // optional subtle emphasis for leading Est. $ cell
 }
 
@@ -31,16 +33,18 @@ export function statTipText(secondary: string | undefined, unavailableReason: st
   return parts.length === 0 ? null : parts.join(' · ')
 }
 
-export function StatCell({ label, value, secondary, status = 'ok', unavailableReason, inlineNote = unavailableReason, emphasize = false }: StatCellProps) {
+export function StatCell({ label, value, secondary, status = 'ok', unavailableReason, inlineNote = unavailableReason, onPress, emphasize = false }: StatCellProps) {
   const loading = status === 'loading'
   const shown = loading ? '—' : value
   const tip = useHoverTip(loading ? null : statTipText(secondary, unavailableReason))
   const zeroWaits = label === 'Waits' && /^0(\s|$)/.test(value)
   const note = status === 'unmeasured' && inlineNote !== undefined && inlineNote !== '' ? inlineNote : null
 
+  const Cell = onPress === undefined ? 'div' : 'button'
+
   return (
-    <div
-      role="group"
+    <Cell
+      {...(onPress === undefined ? { role: 'group' } : { type: 'button' as const, onClick: onPress })}
       aria-label={`${label}: ${shown}${note === null ? '' : ` (${unavailableReason ?? note})`}`}
       tabIndex={tip.card === null ? undefined : 0}
       data-testid="stat-cell"
@@ -49,7 +53,10 @@ export function StatCell({ label, value, secondary, status = 'ok', unavailableRe
       className={cn(
         'min-w-[96px] flex-[1_0_auto] rounded-md border bg-rx-bar px-[12px] py-[8px] font-mono',
         emphasize ? 'border-rx-border-strong' : 'border-rx-border',
-        tip.card !== null && 'focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-1 focus-visible:outline-rx-focus',
+        onPress !== undefined && 'flex cursor-default flex-col justify-start text-left hover:border-rx-border-strong hover:bg-rx-hover',
+        (tip.card !== null || onPress !== undefined) && 'focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-rx-focus',
+        // A pressed cell keeps the focus, and the strip clips a ring drawn outside it.
+        onPress !== undefined ? 'focus-visible:-outline-offset-2' : tip.card !== null && 'focus-visible:outline-offset-1',
       )}
       {...tip.bind}
     >
@@ -73,6 +80,6 @@ export function StatCell({ label, value, secondary, status = 'ok', unavailableRe
         ) : null}
       </div>
       {tip.card}
-    </div>
+    </Cell>
   )
 }

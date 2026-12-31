@@ -20,7 +20,7 @@ import { tOf, uOf } from '../river/axis'
 import { PLOT_INSET_PX } from '../river/model'
 import type { RiverData } from '../river/model'
 import { readRiverPalette } from '../river/river-scene'
-import { RIVER_LEGEND } from '../river/river'
+import { riverLegend } from '../river/river'
 import { clockText } from './clock'
 import type { RecordController } from './controller'
 import { drawMinimap } from './minimap'
@@ -294,7 +294,7 @@ export function PlaybackControls({ controller, mode, startedAt, wallDuration, st
       <div className="flex items-center gap-[10px] px-[10px]">
         {buttons}
         {grouping ? <GroupChip controller={controller} /> : null}
-        <ColorLegend items={RIVER_LEGEND} ariaLabel="River legend" className="min-w-0 flex-1" />
+        <ColorLegend items={riverLegend(data)} ariaLabel="River legend" className="min-w-0 flex-1" />
         {readout}
       </div>
       <div className="flex flex-col">

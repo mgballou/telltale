@@ -301,7 +301,7 @@ async function hoverChecks(ctx: CheckContext, spec: boolean): Promise<void> {
 
   await ctx.step('a wheel, Esc and F hide the tooltip, through the whole ease; the next move brings it back', async () => {
     const at = { x: box.left + lone.x, y: box.top + lone.y }
-    /** Counts cards in every frame for `ms` from the key's keydown: the most seen at once, and how many frames looked. */
+    /** Counts cards in every frame the Index shows for `ms` from the key's keydown: the most seen at once, and how many frames looked. */
     const watchKey = async (name: string, ms: number): Promise<{ readonly most: number; readonly frames: number }> => {
       await ctx.page.evaluate((wait) => {
         const w = window as unknown as { __tipWatch?: { most: number; frames: number } }
@@ -312,8 +312,10 @@ async function hoverChecks(ctx: CheckContext, spec: boolean): Promise<void> {
           () => {
             const t0 = performance.now()
             const tick = (): void => {
-              seen.frames += 1
-              seen.most = Math.max(seen.most, document.querySelectorAll('[role="tooltip"]').length)
+              if (document.querySelector('[data-testid="screen-index"]') !== null) {
+                seen.frames += 1
+                seen.most = Math.max(seen.most, document.querySelectorAll('[role="tooltip"]').length)
+              }
               if (performance.now() - t0 < wait) requestAnimationFrame(tick)
             }
             requestAnimationFrame(tick)
@@ -348,18 +350,18 @@ async function hoverChecks(ctx: CheckContext, spec: boolean): Promise<void> {
     const zoomAfter = (await screenNow(ctx)).state?.zoom ?? 0
     if (Math.abs(zoomAfter - 1) > 0.005) throw new Error(`Esc left the field at zoom ${zoomAfter.toFixed(2)}x, not the full view`)
     const afterEsc = await comesBack('Esc', 0)
-    // F snaps to the project nearest the center; it hides the card the same way.
+    // F opens the project nearest the center; it hides the Index's card on the way there.
     if ((await tooltips(ctx)) !== 1) throw new Error('No card to hide before F')
     const f = await watchKey('f', 450)
     if (f.most !== 0) throw new Error(`During F's ease, ${String(f.most)} cards showed`)
-    const zoomF = (await screenNow(ctx)).state?.zoom ?? 0
-    const afterF = await comesBack('F', 1)
+    await ctx.page.getByTestId('screen-project').waitFor({ timeout: 10_000 })
     ctx.info(
       'hide',
-      `wheel: 0 cards, then a move: ${afterWheel}; Esc (zoom ${zoomBefore.toFixed(2)}x → ${zoomAfter.toFixed(2)}x): 0 cards in ${String(esc.frames)} frames, then a move: ${afterEsc}; F (→ ${zoomF.toFixed(2)}x): 0 cards in ${String(f.frames)} frames, then a move: ${afterF}`,
+      `wheel: 0 cards, then a move: ${afterWheel}; Esc (zoom ${zoomBefore.toFixed(2)}x → ${zoomAfter.toFixed(2)}x): 0 cards in ${String(esc.frames)} frames, then a move: ${afterEsc}; F: 0 cards in ${String(f.frames)} Index frames, and the project opened`,
     )
     await ctx.page.keyboard.press('Escape')
-    await sleep(450)
+    await ctx.page.getByTestId('screen-index').waitFor({ timeout: 10_000 })
+    await settled(ctx, ctx.timeoutSeconds)
     await ctx.page.mouse.move(box.left + 4, box.top + box.height / 2)
     await sleep(300)
   })

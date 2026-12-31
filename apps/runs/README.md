@@ -85,6 +85,3 @@ pnpm --filter runs build:wsl-reader
 
 For checks against the running app, screenshots and recordings, see
 [`scripts/app-check/README.md`](../../scripts/app-check/README.md).
-
-This workspace builds the desktop app and its local reader components. Server behavior is
-not defined here.

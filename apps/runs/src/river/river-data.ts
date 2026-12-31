@@ -47,6 +47,8 @@ export function riverDataOf(view: RecordView, steps: readonly ReaderStep[]): Riv
     end: view.run.endedAt,
     mode: view.playbackMode,
     steps,
+    failures: view.failures.steps.map((f) => f.startedAt),
+    limitStops: view.limitStops.stops.flatMap((s) => (s.at === null ? [] : [s.at])),
     waits: view.waits.map((w) => ({ id: w.id, startedAt: w.startedAt, endedAt: w.endedAt })),
     idleGaps: view.idleGaps.map((g) => ({ id: g.id, startedAt: g.startedAt, endedAt: g.endedAt, includesWait: g.includesWait })),
     ...(view.subAgentGroups.length === 0

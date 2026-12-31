@@ -68,6 +68,22 @@ export interface SessionFile {
   readonly file: LogFile
 }
 
+/** One time the runner stopped at a limit, in the log's own word for it. */
+export interface LimitStop {
+  readonly sessionId: SessionId
+  /** Null when the line has no time. */
+  readonly at: Instant | null
+  /** Codex: a turn that ended `usage_limit_exceeded`. Claude Code: an API error marked `rate_limit`. */
+  readonly kind: 'usage_limit' | 'rate_limit'
+}
+
+export interface LimitStops {
+  /** In time order. */
+  readonly stops: readonly LimitStop[]
+  /** Why the run may hold stops the log does not state; null when the log would state each one. */
+  readonly unknown: string | null
+}
+
 export interface RunRecord {
   readonly run: Run
   readonly subAgents: readonly SubAgent[]
@@ -78,6 +94,7 @@ export interface RunRecord {
   readonly steps: readonly Step[]
   readonly waits: readonly Wait[]
   readonly idleGaps: readonly IdleGap[]
+  readonly limitStops: LimitStops
 }
 
 /**
@@ -184,8 +201,8 @@ export interface RunSink {
   mainActivity(at: Instant): void
   /** Assistant text on the root's main stream, the candidate reply of the current turn. */
   mainText(text: string): void
-  /** A turn the runner ended because the plan's usage limit was reached. */
-  limitHit(session: SessionState, at: Instant | null): void
+  /** The runner stopped at a limit; a null `kind` is an error that may be one, with no word for what it was. */
+  limitHit(session: SessionState, at: Instant | null, kind: LimitStop['kind'] | null): void
 }
 
 /** The events a run's adapters accept: one union per runner. */
@@ -432,7 +449,8 @@ export class RunAssembler implements RunSink {
   #arrival = 0
   #lastMain: number | null = null
   #lastMainText: string | null = null
-  #limitHits = 0
+  readonly #limitStops: LimitStop[] = []
+  #unnamedErrors = 0
   #codex: CodexFeed | null = null
   #agy: AgyFeed | null = null
   #settled: Settled | null = null
@@ -655,8 +673,19 @@ export class RunAssembler implements RunSink {
     if (this.keep === 'full' && text.trim().length > 0) this.#lastMainText = text
   }
 
-  limitHit(): void {
-    this.#limitHits += 1
+  limitHit(session: SessionState, at: Instant | null, kind: LimitStop['kind'] | null): void {
+    if (kind === null) this.#unnamedErrors += 1
+    else this.#limitStops.push({ sessionId: session.id, at, kind })
+  }
+
+  #limits(): LimitStops {
+    const unknown =
+      this.runner === 'agy'
+        ? 'Antigravity logs do not state limit stops'
+        : this.#unnamedErrors > 0
+          ? 'The log holds an API error with no reason'
+          : null
+    return { stops: [...this.#limitStops].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)), unknown }
   }
 
   #closeTurn(): void {
@@ -677,7 +706,7 @@ export class RunAssembler implements RunSink {
     readonly orphanResults: number
     /** Calls no result ever answered; their steps end `null`. */
     readonly unansweredCalls: number
-    /** Turns the runner ended at the plan's usage limit. */
+    /** Times the runner stopped at a limit. */
     readonly limitHits: number
     /** Codex fork lines passed over as the parent's copied history. */
     readonly copiedHistoryLines: number
@@ -691,7 +720,7 @@ export class RunAssembler implements RunSink {
       repeatedResults: this.#repeatedResults,
       orphanResults: this.#orphanResults,
       unansweredCalls: this.#pending.size,
-      limitHits: this.#limitHits,
+      limitHits: this.#limitStops.length,
       copiedHistoryLines: this.#codex?.copiedLines ?? 0,
       unjoinedCalls: this.#agy?.unjoinedCalls ?? 0,
       apiCalls: this.#ledger.calls,
@@ -801,6 +830,7 @@ export class RunAssembler implements RunSink {
       steps,
       waits: this.#buildWaits(settled),
       idleGaps: this.#buildIdleGaps(settled),
+      limitStops: this.#limits(),
     }
   }
 

@@ -12,6 +12,7 @@
 import { strict as assert } from 'node:assert'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 import appPackage from '../../../apps/runs/package.json' with { type: 'json' }
 import { pickAndAdd } from '../../app-check-m1/sources-edit.ts'
@@ -134,13 +135,29 @@ async function atIndex(ctx: CheckContext): Promise<void> {
   await ctx.page.getByTestId('screen-index').waitFor()
 }
 
-async function compareDrawn(ctx: CheckContext): Promise<void> {
+/**
+ * Waits for Compare to finish drawing. Switching scope shows the old figures for one render, then
+ * none, then the new ones, so the counts and `heading` are read together until they all hold.
+ */
+export async function compareDrawn(ctx: CheckContext, heading = ''): Promise<void> {
   const { page } = ctx
-  await page.getByTestId('screen-compare').waitFor()
-  await page.locator('td[data-polarity]').first().waitFor()
-  assert.equal(await page.locator('td[data-polarity]').count(), 5)
-  assert.equal(await page.locator('[data-testid="galaxy-field"][data-mode="compareSnapshot"]').count(), 2)
-  assert.equal(await page.getByTestId('sparkline').count(), 5)
+  const want = { cells: 5, galaxies: 2, sparklines: 5, headed: true }
+  const read = (): Promise<typeof want> => page.evaluate((start) => {
+    const count = (selector: string): number => document.querySelectorAll(`[data-testid="screen-compare"] ${selector}`).length
+    return {
+      cells: count('td[data-polarity]'),
+      galaxies: count('[data-testid="galaxy-field"][data-mode="compareSnapshot"]'),
+      sparklines: count('[data-testid="sparkline"]'),
+      headed: document.querySelector('[data-testid="screen-compare"] h1')?.textContent.startsWith(start) ?? false,
+    }
+  }, heading)
+  const until = Date.now() + 30_000
+  let seen = await read()
+  while (!isDeepStrictEqual(seen, want) && Date.now() < until) {
+    await page.waitForTimeout(50)
+    seen = await read()
+  }
+  assert.ok(isDeepStrictEqual(seen, want), `Compare drew ${JSON.stringify(seen)}, expected ${JSON.stringify(want)}`)
   for (const title of ['MODEL MIX', 'TOOL MIX']) await page.getByRole('region', { name: title }).waitFor()
 }
 
@@ -271,7 +288,7 @@ export default defineCheck({
       await timed(ctx, 'Compare all projects', async () => {
         await page.getByRole('button', { name: 'Compare all projects' }).click()
         await page.getByRole('button', { name: 'Compare all projects' }).waitFor({ state: 'detached' })
-        await compareDrawn(ctx)
+        await compareDrawn(ctx, 'All projects')
       })
       assert.ok(!(await hash(ctx)).startsWith('#/compare/'), 'Compare still names one project')
       await shot(ctx, '10-compare-all')

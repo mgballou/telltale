@@ -41,6 +41,15 @@ export const RIVER_LEGEND: readonly ColorLegendItem[] = [
   { id: 'Wait', label: 'Wait', color: 'var(--rx-wait)', swatch: 'dash' },
 ]
 
+/** The legend for what this run's river draws: failures and limit stops only where it has some. */
+export function riverLegend(data: Pick<RiverData, 'failures' | 'limitStops'> | null): readonly ColorLegendItem[] {
+  return [
+    ...RIVER_LEGEND,
+    ...((data?.failures?.length ?? 0) === 0 ? [] : [{ id: 'Failed', label: 'Failed', color: 'var(--rx-bad)', swatch: 'cross' } as const]),
+    ...((data?.limitStops?.length ?? 0) === 0 ? [] : [{ id: 'LimitStop', label: 'Limit stop', color: 'var(--rx-fg)', swatch: 'upright' } as const]),
+  ]
+}
+
 export interface RiverProps {
   readonly client: ReaderClient | null
   /** The run's `getRecordView` reply; null while it is out or when it failed. */
@@ -166,7 +175,7 @@ export function River({ client, view, runId, error = null, controller, footer, l
     <div className="flex h-full w-full flex-col">
       <div ref={boxRef} className="relative min-h-0 w-full flex-1 overflow-hidden" data-testid="river" data-status={status}>
       <canvas ref={canvasRef} className="block h-full w-full touch-none outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-rx-focus" role="application" aria-label="Run timeline" tabIndex={0} data-testid="river-canvas" />
-      {legend ? <ColorLegend items={RIVER_LEGEND} ariaLabel="River legend" className="pointer-events-none absolute top-[8px] right-[14px] justify-end" /> : null}
+      {legend ? <ColorLegend items={riverLegend(load.data)} ariaLabel="River legend" className="pointer-events-none absolute top-[8px] right-[14px] justify-end" /> : null}
       {strip !== null ? (
         // The run's own failure is the header's alert; a page the river could not read is the river's.
         <div role={error === null ? 'alert' : undefined} data-testid="river-error" className="absolute inset-x-0 top-0 border-b border-bad bg-[rgba(248,113,113,0.12)] px-[var(--rx-space-md)] py-[3px] font-mono text-data text-bad">
