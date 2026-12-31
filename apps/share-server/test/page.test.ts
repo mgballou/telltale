@@ -5,10 +5,10 @@ import { describe, expect, it } from 'vitest'
 import { madeUpRun, STARTED_AT } from '../../../packages/run-share/test/made-up-run.js'
 import { durationText as appDuration } from '../../runs/src/lib/time-format.js'
 import { dollarsText as appDollars, tokensText as appTokens } from '../../runs/src/lib/usage-format.js'
-import { dollarsText, durationText, tokensText } from '../src/page/figures.js'
-import { html } from '../src/page/html.js'
-import { runPage } from '../src/page/run.js'
-import { axisOf, ticksOf } from '../src/page/timeline.js'
+import { dollarsText, durationText, tokensText } from '../../../packages/run-share/src/page/figures.js'
+import { html } from '../../../packages/run-share/src/page/html.js'
+import { runPage } from '../../../packages/run-share/src/page/run.js'
+import { axisOf, ticksOf } from '../../../packages/run-share/src/page/timeline.js'
 
 const summary = shareSummaryOf(madeUpRun())
 const pageOf = (change: Partial<ShareSummary> = {}): string =>

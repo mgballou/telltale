@@ -20,6 +20,7 @@
 
 import { absPath, copyPlanOf, duration, FileAccessError, instant, readStepDetail, ScanIndex, scanIndexSnapshotOf, StorageError, StorageGuardError, withStoredCopies } from 'agent-logs'
 import type { AbsPath, CopyStore, FileAccess, Project, RunId, RunRecord, ScanHost, ScanIndexSnapshot, ScanProgress, ScanUpdate, Source, SourceId, Step, StepId, StepSource, StorageHome, StoragePolicy, StoredCopies } from 'agent-logs'
+import { canonicalOf, shareSummaryOf } from 'run-share'
 
 import type {
   ApiError,
@@ -979,14 +980,25 @@ export class ReaderService {
         if ('missing' in opened) return { ok: false, error: { kind: 'log-file-missing', runId, path: opened.missing, row: indexRowOf(entry) } }
         return { ok: true, value: recordViewOf(opened.record, opened.project, opened.rows, opened.stamp) }
       }
+      case 'getShareSummary': {
+        const request = checkRecordViewRequest(params)
+        if (!request.ok) return request
+        const { runId } = request.value
+        const entry = this.#index.entry(runId)
+        const opened = entry === null ? null : await this.#openRecord(runId)
+        if (entry === null || opened === null) return { ok: false, error: { kind: 'not-found', what: 'run', id: runId } }
+        if ('missing' in opened) return { ok: false, error: { kind: 'log-file-missing', runId, path: opened.missing, row: indexRowOf(entry) } }
+        // Every step is here, and the page holds only the first pages of them.
+        return { ok: true, value: { body: canonicalOf(shareSummaryOf(opened.record)) } }
+      }
       case 'getRecordSteps': {
         const request = checkRecordStepsRequest(params)
         if (!request.ok) return request
-        const { runId, window, sessionIds, cursor, limit } = request.value
+        const { runId, window, sessionIds, cursor, limit, failedOnly = false } = request.value
         const kept = this.#records.get(runId)
         if (kept === undefined) return { ok: false, error: { kind: 'not-found', what: 'run', id: runId } }
         const stamp = this.#stampOf(runId)
-        const filter: RowFilter = { window, sessionIds }
+        const filter: RowFilter = { window, sessionIds, failedOnly }
         const filterKey = filterKeyOf(filter)
         let offset = 0
         if (cursor !== null) {

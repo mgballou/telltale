@@ -344,7 +344,7 @@ export class CodexFeed {
       }
       case 'task_complete':
         if (main && at !== null) sink.mainActivity(at)
-        if (event.limitExceeded) sink.limitHit(session, at)
+        if (event.limitExceeded) sink.limitHit(session, at, 'usage_limit')
         return
       case 'task_started':
         st.turnId = event.turnId

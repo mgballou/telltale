@@ -145,6 +145,7 @@ function scriptedClient(): Scripted {
       getRecordView: unbuilt,
       getRecordSteps: unbuilt,
       getStepDetail: unbuilt,
+      getShareSummary: unbuilt,
       getCompareView: unbuilt,
       addSource: unbuilt,
       relabelSource: unbuilt,

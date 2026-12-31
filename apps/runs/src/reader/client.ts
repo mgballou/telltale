@@ -66,6 +66,7 @@ export function readerClient(transport: Transport): ReaderClient {
     getRecordView: (params, options) => request('getRecordView', params, options),
     getRecordSteps: (params, options) => request('getRecordSteps', params, options),
     getStepDetail: (params, options) => request('getStepDetail', params, options),
+    getShareSummary: (params, options) => request('getShareSummary', params, options),
     getCompareView: (params, options) => request('getCompareView', params, options),
     getSourcesView: (params, options) => request('getSourcesView', params, options),
     addSource: (params, options) => request('addSource', params, options),

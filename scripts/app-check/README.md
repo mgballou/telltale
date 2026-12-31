@@ -6,6 +6,7 @@ Drives the built Windows Telltale app from WSL.
 node scripts/app-check.mjs smoke                 # launch, read, screenshot, print time to first paint, close
 node scripts/app-check.mjs smoke --record 5      # also save a 5 s MP4 of the window
 node scripts/app-check.mjs gallery               # every primitive state, screenshots and keyboard checks
+node scripts/app-check.mjs failures --timeout 120  # a made-up run of 2,500 steps: its seven failures by strip, key, button and switch
 node scripts/app-check.mjs canvas-bench          # RendererCore on generated dots: bench, idle frames, resizes, 0 x 0
 node scripts/app-check.mjs installed --exe <installed runs.exe> --bare-path --timeout 40  # an installed app, made-up logs, no network
 node scripts/app-check.mjs --list                # the checks
@@ -41,6 +42,15 @@ outside address or name lookup. The watch starts after the window is up; the net
 the start of the webview, into a folder with a space in its name. The check does not see a lookup or UDP packet from `runs.exe` itself.
 
 The app must exist. Use `--build` (runs `apps/runs/scripts/win.py build`), or `pnpm --filter runs build:win`. The default is the debug build. If `RUNS_CARGO_TARGET_DIR` names a build folder (a Windows path), the check builds into it and launches from it.
+
+## Check sharing
+
+`node scripts/app-check.mjs share` shares a made-up run and takes it back. The host builds
+`apps/share-server`, starts it in WSL on a free port with a Postgres of its own, and stops both
+after (`companion.ts`). The app sends through a small proxy inside the check, which keeps the exact
+bytes. The check compares them with the text in the preview, looks for the secrets planted in the
+logs, opens the link in a headless Edge with its own profile, deletes the run in the app and opens
+the link again. It never presses Open, which would put a tab in your own browser.
 
 ## Lock
 

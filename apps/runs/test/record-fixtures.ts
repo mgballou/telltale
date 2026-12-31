@@ -3,6 +3,7 @@
 import { dollars, duration, instant, PRICES_VERSION, runId, sessionId, stepId } from 'agent-logs'
 import type { Run, Session, Step, SubAgent, ToolCategory, Turn, Wait } from 'agent-logs'
 
+import { failuresOf } from '../src/reader/record-failures'
 import type { ReaderClient, RecordRow, RecordStepsRequest, RecordView, Reply, StepDetailRequest, StepPage, StepRow } from '../src/reader/api'
 
 export const MIN = 60_000
@@ -54,6 +55,8 @@ export interface ViewParts {
   readonly waits?: readonly Wait[]
   readonly turns?: readonly Turn[]
   readonly wallMinutes?: number
+  /** Every step of the run, when `rows` is only its first page. */
+  readonly failed?: readonly Step[]
 }
 
 export function viewOf(p: ViewParts): RecordView {
@@ -67,6 +70,8 @@ export function viewOf(p: ViewParts): RecordView {
     subAgentGroups: [],
     waits,
     idleGaps: [],
+    failures: failuresOf(p.failed ?? p.rows.flatMap((r) => (r.kind === 'step' ? [r.step as Step] : []))),
+    limitStops: { stops: [], unknown: null },
     turns: p.turns ?? [],
     firstPage: { runId: run.id, window: null, rows: p.rows, totalInWindow: p.total ?? p.rows.length, nextCursor: p.nextCursor ?? null },
   } as unknown as RecordView

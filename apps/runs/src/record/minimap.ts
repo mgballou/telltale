@@ -11,6 +11,7 @@ import type { RiverPalette } from '../river/river-scene'
 
 const SPECK_PX = 1.3
 const LANE_STEP_PX = 3
+const FAILURE_TICK_PX = 5
 
 export function drawMinimap(ctx: CanvasRenderingContext2D, width: number, height: number, data: RiverData, axis: SqueezedAxis, palette: RiverPalette): void {
   const y0 = Math.round(height / 2)
@@ -54,4 +55,13 @@ export function drawMinimap(ctx: CanvasRenderingContext2D, width: number, height
     buckets.add(s.category === 'Agent' && agent !== null ? palette.tools.Other : palette.tools[s.category], 1, x(s.startedAt), y0 + lane * LANE_STEP_PX, SPECK_PX)
   }
   buckets.fill(ctx)
+
+  // Failures along the foot of the map, so a cluster shows wherever the river is looking.
+  ctx.strokeStyle = palette.bad
+  ctx.beginPath()
+  for (const t of data.failures ?? []) {
+    ctx.moveTo(x(t), height - FAILURE_TICK_PX)
+    ctx.lineTo(x(t), height)
+  }
+  ctx.stroke()
 }

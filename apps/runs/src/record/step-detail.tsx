@@ -11,7 +11,7 @@ import type { ReactNode } from 'react'
 import { durationText } from '@/lib/time-format'
 import { costText } from '@/lib/usage-format'
 
-import type { ReaderClient, RecordView } from '../reader/api'
+import type { FailedStep, ReaderClient, RecordView } from '../reader/api'
 import { agentNames } from '../river/model'
 import type { RecordController } from './controller'
 import { diffLines } from './diff-lines'
@@ -63,7 +63,8 @@ function Output({ step }: { readonly step: Step }) {
   return (
     <div className={`${BOX} overflow-x-auto`} data-testid="detail-output" data-lines={lines.length}>
       {lines.slice(0, MAX_LINES).map((line, i) => {
-        const fail = /\bFAIL(ED)?\b/.test(line) || (step.isError && /error|fail/i.test(line))
+        // The log's own result says whether the step failed; the words only pick the lines to point at.
+        const fail = step.isError && /error|fail/i.test(line)
         return (
           <div key={i} data-line="" data-fail={fail || undefined} className={`min-h-[1.4em] whitespace-pre ${fail ? 'text-bad' : ''}`}>
             {line}
@@ -106,7 +107,7 @@ function Files({ step }: { readonly step: Step }) {
 
 const seconds = (ms: number): string => (ms < 60_000 ? `${(ms / 1000).toFixed(1)}s` : durationText(ms))
 
-function StepBody({ step, lane }: { readonly step: Step; readonly lane: string | null }) {
+function StepBody({ step, lane, streak }: { readonly step: Step; readonly lane: string | null; readonly streak: FailedStep['streak'] }) {
   const parts = [`Step ${step.sequenceIndex.toLocaleString('en-US')}`, step.category === 'Agent' ? 'Sub-agent' : step.category]
   if (step.duration !== null) parts.push(seconds(step.duration))
   parts.push(costText(step.costShare).lead, step.tokenShare.kind === 'measured' ? `${step.tokenShareTotal.toLocaleString('en-US')} tok` : 'tokens unmeasured')
@@ -122,6 +123,11 @@ function StepBody({ step, lane }: { readonly step: Step; readonly lane: string |
           </span>
         )}
         {step.isError ? <span className="rounded-sm border border-bad px-[6px] text-micro text-bad">ERROR</span> : null}
+        {streak === null ? null : (
+          <span className="text-rx-dim" data-testid="detail-streak">
+            {`this command failed ${streak.of.toLocaleString('en-US')} times in a row; this is ${streak.nth.toLocaleString('en-US')} of ${streak.of.toLocaleString('en-US')}`}
+          </span>
+        )}
       </div>
       {step.category === 'Command' ? (
         <div className={`${BOX} whitespace-pre-wrap break-all`} data-testid="detail-command">
@@ -188,7 +194,7 @@ export function StepDetail({ client, view, controller }: StepDetailProps) {
     )
   } else {
     kind = step.category
-    body = <StepBody step={step} lane={lane} />
+    body = <StepBody step={step} lane={lane} streak={view.failures.steps.find((f) => f.id === step.id)?.streak ?? null} />
   }
 
   return (

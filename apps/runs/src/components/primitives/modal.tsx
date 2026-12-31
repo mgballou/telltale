@@ -19,7 +19,7 @@ export interface ModalProps {
   readonly open: boolean;
   readonly title: string;
   readonly description?: string;
-  readonly width?: 'sm' | 'md' | 'lg'; // 400px | 540px | 640px
+  readonly width?: 'sm' | 'md' | 'lg' | 'full'; // 400px | 540px | 640px | most of the window, in both directions
   readonly closeOnBackdrop?: boolean; // default true
   readonly onOpenChange: (open: boolean) => void;
   readonly children: ReactNode;
@@ -31,6 +31,7 @@ const WIDTH: Record<NonNullable<ModalProps['width']>, string> = {
   sm: 'w-[400px]',
   md: 'w-[540px]',
   lg: 'w-[640px]',
+  full: 'h-[calc(100vh-48px)] max-h-none w-[1400px]',
 }
 
 export function Modal({

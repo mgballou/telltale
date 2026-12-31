@@ -200,6 +200,8 @@ function viewOf(o: ViewOptions = {}): RecordView {
     subAgents: o.subAgents ?? [],
     subAgentGroups: o.groups ?? [],
     waits: rows.flatMap((r) => (r.kind === 'wait' ? [r.wait] : [])),
+    failures: { byCategory: { Read: 0, Command: 0, Edit: 0, Web: 0, Agent: 0, Other: 0 }, steps: [], withoutResult: 0 },
+    limitStops: { stops: [], unknown: null },
     idleGaps: o.rows === undefined ? [{ id: 'g-1', runId: run.id, startedAt: instant(T0 + 42 * MIN), endedAt: instant(T0 + 60 * MIN), duration: duration(18 * MIN), includesWait: false }] : [],
     firstPage: { runId: run.id, window: null, rows, totalInWindow: o.totalInWindow ?? rows.length, nextCursor: o.nextCursor ?? null },
   } as unknown as RecordView

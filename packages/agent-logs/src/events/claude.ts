@@ -68,6 +68,8 @@ export type ClaudeLogEvent =
       readonly model: string | null
       readonly isSynthetic: boolean
       readonly isApiErrorMessage: boolean
+      /** The runner's own word for an API error, such as `rate_limit`; null when it gave none. */
+      readonly apiErrorKind: string | null
       readonly stopReason: string | null
       readonly usage: TokenSums | null
       readonly assistantRecord: AssistantRecord | null
@@ -270,6 +272,7 @@ export function parseClaudeLine(
         model,
         isSynthetic: model === SYNTHETIC_MODEL,
         isApiErrorMessage: data.isApiErrorMessage === true,
+        apiErrorKind: typeof record['error'] === 'string' ? nonEmpty(record['error']) : null,
         stopReason: nonEmpty(data.message.stop_reason),
         usage,
         assistantRecord: assistantRecordOf(record),

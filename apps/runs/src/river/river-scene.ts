@@ -46,6 +46,14 @@ const ZIG_INSET_PX = 3
 const ZIG_STROKES = 4
 const TICK_PX = 5
 const TICK_TEXT_PX = 17
+/** A failure's cross: its middle this far above the axis, and this far each way. */
+const CROSS_RISE_PX = 7
+const CROSS_HALF_PX = 3
+/** Failures at one place stack their crosses this far apart, up to the most. */
+const CROSS_STEP_PX = 7
+const CROSSES_MOST = 5
+/** A limit stop's upright: short dashes, unlike a wait's. */
+const LIMIT_DASH: readonly [number, number] = [2, 3]
 /** A press that moves less than this is a click, not a drag. */
 const CLICK_SLOP_PX = 3
 /** How fast the wheel zooms: a factor of e per this many wheel units. */
@@ -64,6 +72,7 @@ export interface RiverPalette {
   readonly field: string
   readonly tools: Readonly<Record<ToolCategory, string>>
   readonly wait: string
+  readonly bad: string
   readonly dim: string
   readonly axis: string
   readonly ring: string
@@ -93,6 +102,7 @@ export function readRiverPalette(root: Element | null): RiverPalette {
       Other: read('--rx-tool-other'),
     },
     wait: read('--rx-wait'),
+    bad: read('--rx-bad'),
     dim: read('--rx-fg-dim'),
     axis: read('--rx-border-strong'),
     ring: read('--rx-focus-ring'),
@@ -140,6 +150,9 @@ export interface RiverState {
   readonly playing: boolean
   /** The hours drawn as one mark each, with each mark's place and count. */
   readonly glyphs: readonly { readonly x: number; readonly y: number; readonly count: number }[]
+  /** Failures and limit stops in view, by mark. */
+  readonly failures: readonly { readonly x: number; readonly count: number }[]
+  readonly limitStops: readonly { readonly x: number; readonly count: number; readonly label: string | null }[]
   readonly pxPerSubAgent: number | null
   /** What the last frame's script took to lay out and paint, in ms. */
   readonly drawMs: number
@@ -280,6 +293,8 @@ export class RiverScene {
       playheadX: f === null ? null : this.playheadX(f),
       playing: this.options.controller.playing,
       glyphs: (f?.glyphs ?? []).map((g) => ({ x: round(g.x, 2), y: round(g.y, 2), count: g.count })),
+      failures: (f?.failures ?? []).map((m) => ({ x: round(m.x, 2), count: m.count })),
+      limitStops: (f?.limitStops ?? []).map((m) => ({ x: round(m.x, 2), count: m.count, label: m.label?.text ?? null })),
       pxPerSubAgent: f?.pxPerSubAgent == null ? null : round(f.pxPerSubAgent, 3),
       drawMs: round(this.drawMs, 2),
       frames: this.frames,
@@ -561,9 +576,61 @@ export class RiverScene {
     for (const l of f.laneLabels) ctx.fillText(l.text, l.x, l.y)
     if (f.laneNote !== null) {
       ctx.fillStyle = p.dim
-      ctx.fillText(f.laneNote, f.left, f.axisY - 6)
+      ctx.fillText(f.laneNote, f.left, f.axisY - (f.failures.length === 0 ? 6 : CROSS_RISE_PX + CROSS_HALF_PX + (CROSSES_MOST - 1) * CROSS_STEP_PX + 4))
     }
+    this.paintLimitStops(ctx, f)
     this.paintPlayhead(ctx, f)
+    // Last, so a line at the same time never runs through a cross.
+    this.paintFailures(ctx, f)
+  }
+
+  /** A cross for each failure, stacked where they crowd, so a cluster shows by its height. The count says how many past the most. */
+  private paintFailures(ctx: CanvasRenderingContext2D, f: RiverFrame): void {
+    if (f.failures.length === 0) return
+    const y = f.axisY - CROSS_RISE_PX
+    const reach = CROSS_HALF_PX + 2
+    ctx.fillStyle = this.options.palette.field
+    for (const m of f.failures) {
+      const up = (Math.min(m.count, CROSSES_MOST) - 1) * CROSS_STEP_PX
+      ctx.fillRect(m.x - reach, y - up - reach, 2 * reach, up + 2 * reach)
+    }
+    ctx.strokeStyle = this.options.palette.bad
+    ctx.lineWidth = RING_WIDTH_PX
+    ctx.beginPath()
+    for (const m of f.failures) {
+      for (let i = 0; i < Math.min(m.count, CROSSES_MOST); i += 1) {
+        const cy = y - i * CROSS_STEP_PX
+        ctx.moveTo(m.x - CROSS_HALF_PX, cy - CROSS_HALF_PX)
+        ctx.lineTo(m.x + CROSS_HALF_PX, cy + CROSS_HALF_PX)
+        ctx.moveTo(m.x + CROSS_HALF_PX, cy - CROSS_HALF_PX)
+        ctx.lineTo(m.x - CROSS_HALF_PX, cy + CROSS_HALF_PX)
+      }
+    }
+    ctx.stroke()
+    ctx.fillStyle = this.options.palette.fg
+    for (const m of f.failures) if (m.labelX !== null) ctx.fillText(String(m.count), m.labelX, y + 4)
+  }
+
+  private paintLimitStops(ctx: CanvasRenderingContext2D, f: RiverFrame): void {
+    if (f.limitStops.length === 0) return
+    const p = this.options.palette
+    ctx.strokeStyle = p.fg
+    ctx.lineWidth = 1
+    ctx.setLineDash(LIMIT_DASH)
+    ctx.beginPath()
+    for (const m of f.limitStops) {
+      ctx.moveTo(Math.round(m.x) + 0.5, LEGEND_BAND_PX + 8)
+      ctx.lineTo(Math.round(m.x) + 0.5, f.axisY)
+    }
+    ctx.stroke()
+    ctx.setLineDash([])
+    for (const m of f.limitStops) {
+      if (m.label === null) continue
+      ctx.fillStyle = p.field
+      ctx.fillRect(m.label.x - 2, m.label.y - 10, this.measure(m.label.text) + 4, 13)
+      ctx.fillStyle = p.fg
+      ctx.fillText(m.label.text, m.label.x, m.label.y)
+    }
   }
 
   /** A thin box around the selected wait's gap, or around the break that holds it. */

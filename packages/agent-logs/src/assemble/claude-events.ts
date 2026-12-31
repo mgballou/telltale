@@ -140,6 +140,11 @@ export function feedClaudeEvent(sink: RunSink, session: SessionState, event: Cla
   switch (event.kind) {
     case 'assistant': {
       if (main && at !== null) sink.mainActivity(at)
+      if (event.isApiErrorMessage) {
+        // The words of the message are never read: an error with no kind leaves the question open.
+        if (event.apiErrorKind === null) sink.limitHit(session, at, null)
+        else if (event.apiErrorKind === 'rate_limit') sink.limitHit(session, at, 'rate_limit')
+      }
       if (event.isSynthetic) {
         session.syntheticRows += 1
         return

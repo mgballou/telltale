@@ -12,6 +12,7 @@ import { brand, instant, runId as runIdOf, sessionId as sessionIdOf, stepId as s
 
 import type { DateRangeValue, RecordRow, RecordStepsRequest, StepCursor, StepDetailRequest, StepPage } from './api'
 import { isTime } from './index-view'
+import { failedRowsOf } from './record-failures'
 import type { Checked } from './wire'
 import { brandOf, invalid, isObject } from './wire'
 
@@ -31,16 +32,17 @@ export function hashOf(text: string): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36)
 }
 
-/** The window and sessions a page is of. */
+/** The window and sessions a page is of, and whether it holds the failed steps alone. */
 export interface RowFilter {
   readonly window: DateRangeValue | null
   readonly sessionIds: readonly SessionId[] | null
+  readonly failedOnly?: boolean
 }
 
 export const WHOLE_RUN: RowFilter = { window: null, sessionIds: null }
 
 export const filterKeyOf = (f: RowFilter): string =>
-  hashOf(`${f.window === null ? '*' : `${String(f.window.start)}-${String(f.window.end)}`}|${f.sessionIds === null ? '*' : [...f.sessionIds].sort().join(',')}`)
+  hashOf(`${f.window === null ? '*' : `${String(f.window.start)}-${String(f.window.end)}`}|${f.sessionIds === null ? '*' : [...f.sessionIds].sort().join(',')}${f.failedOnly === true ? '|failed' : ''}`)
 
 export const cursorOf = (offset: number, stamp: string, filter: RowFilter): StepCursor =>
   brand<string, 'StepCursor'>(`${String(offset)}.${hashOf(stamp)}.${filterKeyOf(filter)}`)
@@ -60,7 +62,7 @@ export function readCursor(cursor: string): ReadCursor | null {
 
 export function checkRecordStepsRequest(params: unknown): Checked<RecordStepsRequest> {
   if (!isObject(params)) return { ok: false, error: invalid('params', 'Expected an object') }
-  const { runId, window, sessionIds, cursor, limit } = params
+  const { runId, window, sessionIds, cursor, limit, failedOnly } = params
   if (typeof runId !== 'string' || runId.length === 0) return { ok: false, error: invalid('runId', 'Expected a run id') }
   if (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > STEPS_LIMIT_MAX) {
     return { ok: false, error: invalid('limit', `Expected a whole number from 1 to ${String(STEPS_LIMIT_MAX)}`) }
@@ -71,6 +73,7 @@ export function checkRecordStepsRequest(params: unknown): Checked<RecordStepsReq
   if (sessionIds !== null && (!Array.isArray(sessionIds) || !sessionIds.every((s): s is string => typeof s === 'string' && s.length > 0))) {
     return { ok: false, error: invalid('sessionIds', 'Expected null or a list of session ids') }
   }
+  if (failedOnly !== undefined && typeof failedOnly !== 'boolean') return { ok: false, error: invalid('failedOnly', 'Expected true or false') }
   if (cursor !== null && (typeof cursor !== 'string' || readCursor(cursor) === null)) {
     return { ok: false, error: invalid('cursor', 'Expected null or a cursor from an earlier page') }
   }
@@ -80,6 +83,7 @@ export function checkRecordStepsRequest(params: unknown): Checked<RecordStepsReq
     sessionIds: sessionIds === null ? null : sessionIds.map((s) => sessionIdOf(s)),
     cursor: cursor === null ? null : brand<string, 'StepCursor'>(cursor),
     limit,
+    ...(failedOnly === undefined ? {} : { failedOnly }),
   }))
 }
 
@@ -97,6 +101,7 @@ export function checkStepDetailRequest(params: unknown): Checked<StepDetailReque
  * the root is named.
  */
 export function rowsIn(rows: readonly RecordRow[], filter: RowFilter, rootSession: SessionId): readonly RecordRow[] {
+  if (filter.failedOnly === true) return rowsIn(failedRowsOf(rows), { ...filter, failedOnly: false }, rootSession)
   if (filter.window === null && filter.sessionIds === null) return rows
   const sessions = filter.sessionIds === null ? null : new Set<string>(filter.sessionIds)
   const { window } = filter
