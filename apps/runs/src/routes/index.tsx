@@ -286,7 +286,7 @@ export function ComingScreen({ screen, children }: { readonly screen: (typeof SC
       <div className="max-w-[560px] rounded-md border border-rx-border bg-rx-panel px-5 py-4">
         <h1 className="font-sans text-body font-semibold text-rx-fg">{coming.title}</h1>
         <p className="mt-1 font-sans text-body text-rx-dim">{coming.body}</p>
-        <p className="mt-2 font-mono text-micro text-rx-muted">Not built yet.</p>
+        <p className="mt-2 font-mono text-micro text-rx-dim">Not built yet.</p>
         {children}
       </div>
     </div>

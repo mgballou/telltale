@@ -85,13 +85,13 @@ export function forcedStates(): ForcedState[] {
   return out
 }
 
-/** Every Tab stop in the gallery, in document order. Disabled and loading controls are skipped,
+/** Every Tab stop in the gallery, in document order. Disabled controls are skipped,
  * and a tab list is one stop (its selected tab), as WAI-ARIA asks. */
 export function expectedTabOrder(): string[] {
   const order: string[] = ['kb-press']
   for (const row of BUTTON_ROWS) {
     for (const state of BUTTON_STATES) {
-      if (state === 'disabled' || state === 'loading') continue
+      if (state === 'disabled') continue
       order.push(buttonId(row.id, state))
     }
   }

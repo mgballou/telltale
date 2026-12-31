@@ -1,12 +1,13 @@
 // `TopBar`. Bespoke: shadcn has no desktop
 // shell header. One 44 px row: window inset, `Runs`, a divider, the breadcrumb (and `Esc` on
-// Project), the centered `⌘K` search trigger, the range tabs and `Sources (n)`.
+// Project), the centered search trigger with its keys, the range tabs and `Sources (n)`.
 
 import { Fragment } from 'react'
 
 import { Button } from '@/components/primitives/button'
 import { KeyHint } from '@/components/primitives/key-hint'
 import { Tabs } from '@/components/primitives/tabs'
+import { searchKeys } from '@/lib/platform'
 import { cn } from '@/lib/utils'
 
 import type { SourceDot } from './source-status'
@@ -47,7 +48,7 @@ export const RANGE_ITEMS: readonly { readonly value: TimeRangeKey; readonly labe
 ]
 
 /** The trigger's hover text: what it searches, and its keys. */
-export const SEARCH_TITLE = 'Search runs, files and tools (⌘K or Ctrl+K)'
+export const searchTitle = (): string => `Search runs, files and tools (${searchKeys()})`
 
 const DOT_CLASS: Record<Exclude<SourceDot, null>, string> = {
   scanning: 'bg-rx-dim',
@@ -146,7 +147,7 @@ export function TopBar({
 
       <button
         type="button"
-        title={SEARCH_TITLE}
+        title={searchTitle()}
         aria-label="Search runs, files, tools"
         data-testid="topbar-search"
         className={cn(
@@ -156,7 +157,7 @@ export function TopBar({
         )}
         onClick={onOpenSearch}
       >
-        <KeyHint keys="⌘K" />
+        <KeyHint keys={searchKeys()} />
         <span className="truncate">Search runs, files, tools</span>
       </button>
 

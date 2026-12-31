@@ -96,6 +96,15 @@ describe('Button', () => {
     expect(onClick).not.toHaveBeenCalled()
   })
 
+  it('keeps focus on a button that starts to load', () => {
+    const { rerender } = render(<Button onClick={vi.fn()}>Rescan all</Button>)
+    const button = screen.getByRole('button')
+    button.focus()
+    rerender(<Button loading onClick={vi.fn()}>Rescan all</Button>)
+    expect(document.activeElement).toBe(button)
+    expect(button.getAttribute('aria-disabled')).toBe('true')
+  })
+
   it('shows only the spinner on a loading icon button', () => {
     render(
       <Button variant="icon" ariaLabel="Pause" loading onClick={vi.fn()}>

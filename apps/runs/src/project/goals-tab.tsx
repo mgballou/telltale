@@ -198,6 +198,7 @@ function LoadedGoals({ list, scope, narrowing, place, onOpenGoal }: Omit<GoalsTa
   return (
     <Table
       columns={COLUMNS}
+      focusKey="goals"
       rows={lines}
       getRowId={lineId}
       selectedRowId={leftId}

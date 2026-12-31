@@ -369,7 +369,7 @@ async function run(ctx: CheckContext): Promise<void> {
     if (st.expected === 0) throw new Error('The range holds no runs')
     if (Math.abs(st.zoom - 1) > 1e-6) throw new Error(`The field rests at zoom ${st.zoom.toFixed(3)}, not the full view`)
     ctx.info('drawn', `${String(st.projects)} projects, ${String(st.dots)} dots drawn, ${String(st.expected)} expected (${String(st.visibleExpected)} visible), ${String(st.labels)} label tabs, field ${String(st.width)}×${String(st.height)}`)
-    if (s.hint !== 'scroll to zoom · F snap · ⌘K search') throw new Error(`The hint reads ${JSON.stringify(s.hint)}`)
+    if (s.hint !== 'scroll to zoom · F snap · Ctrl+K search') throw new Error(`The hint reads ${JSON.stringify(s.hint)}`)
     return s
   })
   const expected = rest.state?.expected ?? 0

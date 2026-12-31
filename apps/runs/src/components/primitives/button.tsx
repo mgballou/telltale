@@ -18,6 +18,8 @@ export interface ButtonProps {
   readonly active?: boolean; // e.g., active Sources route or active play state
   readonly ariaLabel?: string;
   readonly leadingIcon?: string;
+  /** Names the button, so the shell can give it focus again on the way back to its screen. */
+  readonly focusKey?: string;
   readonly trailingCount?: number; // e.g., SourcesView.sourceLabelCount -> "Sources (4)"
   readonly onClick: () => void;
   readonly children?: ReactNode;
@@ -73,10 +75,10 @@ export function Button({
   ariaLabel,
   leadingIcon,
   trailingCount,
+  focusKey,
   onClick,
   children,
 }: ButtonProps) {
-  const inert = disabled || loading
   // An icon button has room for one glyph, so while loading the spinner takes the glyph's place.
   let lead: ReactNode = null
   if (loading) lead = <Spinner />
@@ -91,10 +93,13 @@ export function Button({
       data-active={active}
       data-disabled={disabled}
       className={cn(buttonVariants({ variant, size }))}
-      disabled={inert}
+      data-focus-key={focusKey}
+      disabled={disabled}
+      // Not `disabled` while loading: that would take focus from the button the person just pressed.
+      aria-disabled={loading || undefined}
       aria-busy={loading || undefined}
       aria-label={ariaLabel}
-      onClick={onClick}
+      onClick={loading ? undefined : onClick}
     >
       {lead}
       {loading && variant === 'icon' ? null : children}

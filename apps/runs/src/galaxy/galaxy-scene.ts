@@ -14,10 +14,16 @@
 // brackets and tells React only when the badge's project or zoom figure changes. Each camera move
 // ends with a `runs:camera-move` mark: how it began, its project, its frame times and draw times.
 // The rules themselves are in ./snap.ts.
+//
+// The canvas takes focus. Arrows then go from project to project on the Index, and from run to run
+// in Project, by place on screen (./travel.ts); Home goes to the first and End to the last; Enter
+// does what a click or double-click would. The keys and the pointer share the ring and the tooltip:
+// the last one used has them.
 
 import {
   ArcBuckets,
   CanvasSurface,
+  FADE_MS,
   HitGrid,
   alphaStepIndex,
   cameraAt,
@@ -28,7 +34,9 @@ import {
   projection,
   restingFade,
   retarget,
+  SNAP_MS,
   stepFade,
+  toScreen,
   toWorld,
   zoomAt,
 } from '../canvas'
@@ -37,8 +45,11 @@ import type { ProjectGalaxy } from '../reader/api'
 import { ALL_TOKENS } from '../tokens/tokens'
 import { SWATCH_TOKEN, modelSwatchOf } from '../tokens/model-swatch'
 import type { ModelSwatch } from '../tokens/model-swatch'
+import { reducedMotion } from '../lib/platform'
 import { brightnessOf, dotRadiusPx, fitAllCamera, labelText, layoutGalaxies, placeLabels, satellitesOf } from './layout'
 import type { FieldGalaxy, FieldView, GalaxyDot, GalaxyLayout, GalaxyRow, LabelBox } from './layout'
+import { isArrow, nextStop } from './travel'
+import type { Arrow, Stop } from './travel'
 import { BRACKET_PAD, fSnapTarget, galaxyRadiusOf, hudShows, hullUnder, isAt, maxScaleFor, snapCamera, zoomText } from './snap'
 
 /** Sub-agent rings draw past this zoom over the full view (`--rx-ring-zoom-min`). */
@@ -66,6 +77,12 @@ const SATELLITE_PX = 1.8
 const FULL_TURN = Math.PI * 2
 /** The satellite stroke: a hollow gray ring, not a model color. */
 const RING_STROKE = 'rgba(170, 176, 188, 0.55)'
+/** The keys' ring around a project: this wide, this far out from its hull, and never tighter than the third. */
+const KEY_RING_PX = 2
+const KEY_RING_GAP_PX = 4
+const KEY_RING_MIN_PX = 10
+/** The keys bring a project or run into view when it is nearer the field's edge than this. */
+const KEY_EDGE_PX = 24
 
 export interface GalaxyPalette {
   readonly grid: string
@@ -133,6 +150,8 @@ export interface GalaxyFieldState {
   /** Shown runs on screen that have sub-agents, rings or not. */
   readonly subAgentRunsOnScreen: number
   readonly hovered: string | null
+  /** The project or run the arrow keys are on, while the canvas has the keys. */
+  readonly cursor: string | null
   /** White hover rings drawn: 0 or 1. */
   readonly hoverRings: number
   /** Scale over the full view's scale. */
@@ -175,9 +194,9 @@ export interface SnapHudView {
 }
 
 /** What began a camera move. */
-export type CameraVia = 'wheel' | 'drag' | 'f' | 'dblclick' | 'esc'
+export type CameraVia = 'wheel' | 'drag' | 'f' | 'dblclick' | 'esc' | 'enter' | 'arrow'
 
-const EASED: ReadonlySet<CameraVia> = new Set(['f', 'dblclick', 'esc'])
+const EASED: ReadonlySet<CameraVia> = new Set(['f', 'dblclick', 'esc', 'enter', 'arrow'])
 
 interface CameraMove {
   readonly via: CameraVia
@@ -188,13 +207,25 @@ interface CameraMove {
   readonly drawMs: number[]
 }
 
+/** What put the ring on a run. */
+export type HoverVia = 'pointer' | 'key'
+
+/** What the arrow keys are on: a project on the Index, a run in Project. */
+export type KeyTarget =
+  | { readonly kind: 'project'; readonly id: string; readonly galaxy: FieldGalaxy }
+  | { readonly kind: 'run'; readonly id: string; readonly row: GalaxyRow }
+
 export interface GalaxySceneOptions {
   readonly projectMode?: boolean
   /** A picture of the full view: no zoom, pan, snap, click or key. A dot under the pointer still says which run it is. */
   readonly still?: boolean
   readonly palette: GalaxyPalette
   /** The hovered run changed; `anchor` is in window coordinates. */
-  readonly onHoverRun?: (run: GalaxyRow | null, anchor: { readonly x: number; readonly y: number } | null) => void
+  readonly onHoverRun?: (run: GalaxyRow | null, anchor: { readonly x: number; readonly y: number } | null, via: HoverVia) => void
+  /** The project or run the keys start on: where the person was when they left this screen. */
+  readonly startAt?: string | null
+  /** The keys moved to another project or run, or its figures changed; null when the canvas lost the keys. */
+  readonly onKeyTarget?: (target: KeyTarget | null) => void
   /** Project mode opens Record; the Index passes none, so a click opens nothing. */
   readonly onClickRun?: (run: GalaxyRow) => void
   /** F or double-click picked a project. The camera snaps either way; the Project screen will open here. */
@@ -205,6 +236,9 @@ export interface GalaxySceneOptions {
   readonly placeSnapBadge?: (x: number, y: number) => void
   readonly onState?: (state: GalaxyFieldState) => void
 }
+
+/** The box of a tab that is not drawn. */
+const OFF_FIELD: LabelBox = { x: -1e9, y: -1e9, w: 0, h: 0 }
 
 const round2 = (n: number): number => Math.round(n * 100) / 100
 
@@ -241,8 +275,14 @@ export class GalaxyScene {
   private hover: GalaxyDot | null = null
   /** The pointer's last place over the canvas, in canvas px, so hover can be found again after the camera moves. */
   private pointer: { readonly x: number; readonly y: number } | null = null
+  /** The canvas has the keys: it took focus from one, or an arrow was the last thing used. */
+  private keyed = false
+  /** The project or run the keys are on, or were last on. */
+  private cursorId: string | null
+  /** The pointer's last place in the window. A page that changes under a still pointer sends a move with no movement. */
+  private pointerClient: { readonly x: number; readonly y: number } | null = null
   private press: { readonly x: number; readonly y: number; readonly camera: Camera2D; moved: boolean } | null = null
-  private counts: Omit<GalaxyFieldState, 'width' | 'height' | 'galaxies' | 'hovered' | 'zoom' | 'maxZoom' | 'camera' | 'hud' | 'frames' | 'expected' | 'visibleExpected' | 'searchActive'> = {
+  private counts: Omit<GalaxyFieldState, 'width' | 'height' | 'galaxies' | 'hovered' | 'cursor' | 'zoom' | 'maxZoom' | 'camera' | 'hud' | 'frames' | 'expected' | 'visibleExpected' | 'searchActive'> = {
     projects: 0,
     labels: 0,
     dots: 0,
@@ -266,6 +306,7 @@ export class GalaxyScene {
   constructor(canvas: HTMLCanvasElement, options: GalaxySceneOptions) {
     this.canvas = canvas
     this.options = options
+    this.cursorId = options.startAt ?? null
     this.listen()
     // Last: the surface measures and may draw inside its constructor.
     this.surface = new CanvasSurface(canvas, {
@@ -328,8 +369,24 @@ export class GalaxyScene {
     this.grid.rebuild(this.layout.dots, (dot) => dot)
     if (refit) this.fitted = true
     this.refit()
-    this.findHoverAgain()
+    if (this.keyed) this.pointAgain()
+    else this.findHoverAgain()
     this.surface.wake()
+  }
+
+  /** Puts the keys' ring on this project or run, as the list behind the canvas does when it takes focus. */
+  pointTo(id: string): void {
+    const i = this.stops().findIndex((stop) => stop.id === id)
+    if (i >= 0) this.point(i)
+  }
+
+  /** Takes the keys' ring and tooltip off. The place is kept for the next arrow. */
+  releaseKeys(): void {
+    if (!this.keyed) return
+    this.keyed = false
+    this.setHover(null)
+    this.surface.wake()
+    this.options.onKeyTarget?.(null)
   }
 
   /**
@@ -363,6 +420,7 @@ export class GalaxyScene {
       expected: this.layout.dots.length,
       visibleExpected,
       hovered: this.hover?.row.runId ?? null,
+      cursor: this.keyed ? this.cursorId : null,
       zoom: this.zoom(),
       maxZoom: this.fitScale > 0 ? this.maxScale / this.fitScale : 0,
       camera: { x: this.camera.x, y: this.camera.y, s: this.camera.s },
@@ -398,7 +456,8 @@ export class GalaxyScene {
   /** Starts a 300 ms ease to `target`, as a new camera move. */
   private fly(target: Camera2D, via: CameraVia, projectId: string | null): void {
     const startMs = performance.now()
-    const animation = flyTo(this.camera, target, startMs)
+    // With reduced motion the ease is already over when it starts, so its first frame lands it.
+    const animation = flyTo(this.camera, target, reducedMotion() ? startMs - SNAP_MS : startMs)
     if (animation === null) return
     this.endMove(true)
     this.animation = animation
@@ -490,7 +549,8 @@ export class GalaxyScene {
     this.refit()
     // The surface draws right after this, inside the same call; publish once it has.
     queueMicrotask(() => {
-      this.findHoverAgain()
+      if (this.keyed) this.pointAgain()
+      else this.findHoverAgain()
       this.publish()
     })
   }
@@ -517,10 +577,11 @@ export class GalaxyScene {
       moved = true
     }
     let fading = false
+    const fadeMs = reducedMotion() ? 0 : FADE_MS
     for (const fade of this.fades.values()) {
-      if (stepFade(fade, nowMs)) fading = true
+      if (stepFade(fade, nowMs, fadeMs)) fading = true
     }
-    if (stepFade(this.searchFade, nowMs)) fading = true
+    if (stepFade(this.searchFade, nowMs, fadeMs)) fading = true
     const drawStart = performance.now()
     this.draw(ctx, width, height)
     const move = this.move
@@ -560,7 +621,8 @@ export class GalaxyScene {
     // Hover is a React concern: tell it after the frame, never inside one.
     if (moved) {
       queueMicrotask(() => {
-        this.findHoverAgain()
+        if (!this.keyed) this.findHoverAgain()
+        else if (this.animation === null) this.tellHover('key')
       })
     }
     if (!moving) {
@@ -689,6 +751,8 @@ export class GalaxyScene {
     // Label tabs: biggest galaxies first; a tab that would cover another, or sit on a galaxy too
     // small to read, is left out.
     ctx.font = `12px ${palette.fontMono}`
+    // The keys' project comes before all of them, however small it is.
+    const cursor = this.options.projectMode || !this.keyed ? -1 : hulls.findIndex((hull) => hull.id === this.cursorId)
     const boxes: LabelBox[] = []
     const texts: string[] = []
     const stems: { x: number; top: number }[] = []
@@ -704,10 +768,14 @@ export class GalaxyScene {
       const top = oy + (hull.cy - hull.r) * s
       texts.push(text)
       stems.push({ x, top })
-      const labelled = !this.options.projectMode && onScreen[i] === true && hull.r * s >= LABEL_MIN_HULL_PX
-      boxes.push(labelled ? { x: x - w / 2, y: top - TAB_STEM_PX - TAB_HEIGHT_PX, w, h: TAB_HEIGHT_PX } : { x: -1e9, y: -1e9, w: 0, h: 0 })
+      const labelled = !this.options.projectMode && onScreen[i] === true && (hull.r * s >= LABEL_MIN_HULL_PX || i === cursor)
+      boxes.push(labelled ? { x: x - w / 2, y: top - TAB_STEM_PX - TAB_HEIGHT_PX, w, h: TAB_HEIGHT_PX } : OFF_FIELD)
     }
-    const shown = placeLabels(boxes, width, height)
+    const order = [...boxes.keys()]
+    if (cursor > 0) order.unshift(...order.splice(cursor, 1))
+    const placed = placeLabels(order.map((i) => boxes[i] ?? OFF_FIELD), width, height)
+    const shown: boolean[] = []
+    for (const [at, i] of order.entries()) shown[i] = placed[at] === true
     let labels = 0
     ctx.lineWidth = 1
     for (const [i, box] of boxes.entries()) {
@@ -718,7 +786,7 @@ export class GalaxyScene {
       labels += 1
       const bx = Math.round(box.x) + 0.5
       const by = Math.round(box.y) + 0.5
-      ctx.strokeStyle = palette.borderStrong
+      ctx.strokeStyle = i === cursor ? palette.focus : palette.borderStrong
       ctx.beginPath()
       ctx.moveTo(Math.round(stem.x) + 0.5, by + TAB_HEIGHT_PX)
       ctx.lineTo(Math.round(stem.x) + 0.5, stem.top)
@@ -730,6 +798,21 @@ export class GalaxyScene {
       ctx.stroke()
       ctx.fillStyle = palette.fg
       ctx.fillText(text, bx + 7, by + 14)
+    }
+
+    // The keys' project: one solid white ring outside its dashed hull.
+    const pointed = hulls[cursor]
+    if (pointed !== undefined) {
+      const x = ox + pointed.cx * s
+      const y = oy + pointed.cy * s
+      const r = Math.max(KEY_RING_MIN_PX, pointed.r * s + KEY_RING_GAP_PX)
+      ctx.strokeStyle = palette.focus
+      ctx.lineWidth = KEY_RING_PX
+      ctx.beginPath()
+      ctx.moveTo(x + r, y)
+      ctx.arc(x, y, r, 0, FULL_TURN)
+      ctx.stroke()
+      ctx.lineWidth = 1
     }
 
     // Search matches: a white ring each, dotR + 3, 1.5 px, faded in with the gray.
@@ -849,15 +932,93 @@ export class GalaxyScene {
     this.hover = dot
     // The frame this wakes publishes the new state once it has drawn the ring.
     this.surface.wake()
-    if (this.options.onHoverRun !== undefined) {
-      if (dot === null) {
-        this.options.onHoverRun(null, null)
-      } else {
-        const rect = this.canvas.getBoundingClientRect()
-        const { s, ox, oy } = projection(this.camera, this.viewport)
-        this.options.onHoverRun(dot.row, { x: rect.left + ox + dot.x * s, y: rect.top + oy + dot.y * s })
-      }
+    this.tellHover('pointer')
+  }
+
+  private tellHover(via: HoverVia): void {
+    if (this.options.onHoverRun === undefined) return
+    if (this.hover === null) {
+      this.options.onHoverRun(null, null, via)
+      return
     }
+    const rect = this.canvas.getBoundingClientRect()
+    const at = toScreen(this.camera, this.viewport, this.hover.x, this.hover.y)
+    this.options.onHoverRun(this.hover.row, { x: rect.left + at.x, y: rect.top + at.y }, via)
+  }
+
+  /** Where the arrow keys can stop: every project on the Index, every run on show in Project. */
+  private stops(): readonly Stop[] {
+    if (this.options.projectMode !== true) return this.layout.hulls.map((hull) => ({ id: hull.id, x: hull.cx, y: hull.cy }))
+    return this.layout.dots.filter((dot) => dot.visible).map((dot) => ({ id: dot.row.runId, x: dot.x, y: dot.y }))
+  }
+
+  /** Where the keys begin: the newest run, or the project F would pick. */
+  private firstStop(): number {
+    return this.options.projectMode === true ? 0 : (fSnapTarget(this.layout.hulls, this.camera.x, this.camera.y) ?? 0)
+  }
+
+  /** Moves the keys' ring one stop. The first arrow after the pointer only shows where the keys are. False with nothing to go to. */
+  private travel(key: Arrow | 'Home' | 'End'): boolean {
+    const stops = this.stops()
+    if (stops.length === 0) return false
+    const from = stops.findIndex((stop) => stop.id === this.cursorId)
+    if (key === 'Home') this.point(0)
+    else if (key === 'End') this.point(stops.length - 1)
+    else if (from < 0) this.point(this.firstStop())
+    else this.point(this.keyed ? (nextStop(stops, from, key) ?? from) : from)
+    return true
+  }
+
+  /** Puts the keys on stop `i`, brings it into view, and gives it the ring and the tooltip. */
+  private point(i: number): void {
+    const stop = this.stops()[i]
+    if (stop === undefined) return
+    this.keyed = true
+    this.pointer = null
+    this.cursorId = stop.id
+    this.bringIntoView(stop)
+    this.hover = this.options.projectMode === true ? (this.layout.dots.find((dot) => dot.row.runId === stop.id) ?? null) : null
+    this.surface.wake()
+    // While the camera moves the card would trail its dot: the frame that lands shows it.
+    if (this.animation === null) this.tellHover('key')
+    else this.options.onHoverRun?.(null, null, 'key')
+    const galaxy = this.galaxies.find((g) => g.project.id === stop.id)
+    if (this.hover !== null) this.options.onKeyTarget?.({ kind: 'run', id: stop.id, row: this.hover.row })
+    else if (galaxy !== undefined) this.options.onKeyTarget?.({ kind: 'project', id: stop.id, galaxy })
+  }
+
+  /** The same stop after a new view or a resize; the first one when it is gone. An empty view keeps the place for the next. */
+  private pointAgain(): void {
+    const stops = this.stops()
+    if (stops.length === 0) {
+      this.setHover(null)
+      this.options.onKeyTarget?.(null)
+      return
+    }
+    const at = stops.findIndex((stop) => stop.id === this.cursorId)
+    this.point(at < 0 ? this.firstStop() : at)
+  }
+
+  /** Pans to a stop off the field, or too near its edge. The scale stays. */
+  private bringIntoView(stop: Stop): void {
+    if (this.fitted) return
+    const { width, height } = this.viewport
+    const at = toScreen(this.animation?.to ?? this.camera, this.viewport, stop.x, stop.y)
+    if (at.x >= KEY_EDGE_PX && at.y >= KEY_EDGE_PX && at.x <= width - KEY_EDGE_PX && at.y <= height - KEY_EDGE_PX) return
+    this.fitted = false
+    this.fly({ x: stop.x, y: stop.y, s: this.camera.s }, 'arrow', null)
+  }
+
+  /** Enter: opens the project or the run the keys are on, as a double-click or a click does. */
+  private openPointed(): boolean {
+    if (!this.keyed) return false
+    if (this.options.projectMode === true) {
+      if (this.hover === null) return false
+      this.options.onClickRun?.(this.hover.row)
+      return true
+    }
+    const i = this.layout.hulls.findIndex((hull) => hull.id === this.cursorId)
+    return i >= 0 && this.snapTo(i, 'enter')
   }
 
   private listen(): void {
@@ -872,7 +1033,7 @@ export class GalaxyScene {
     on('pointerleave', () => {
       if (this.press !== null) return
       this.pointer = null
-      this.setHover(null)
+      if (!this.keyed) this.setHover(null)
     })
     if (this.options.still) {
       on('pointermove', (event) => {
@@ -887,6 +1048,7 @@ export class GalaxyScene {
       (event) => {
         // A trackpad pinch arrives as a wheel with ctrlKey; either way it zooms the field, not the page.
         event.preventDefault()
+        this.releaseKeys()
         if (this.fitScale <= 0 || this.layout.dots.length === 0) return
         this.stopAnimation()
         this.track('wheel')
@@ -901,6 +1063,7 @@ export class GalaxyScene {
     )
     on('pointerdown', (event) => {
       if (event.button !== 0) return
+      this.releaseKeys()
       this.press = { x: event.clientX, y: event.clientY, camera: { ...this.camera }, moved: false }
       canvas.setPointerCapture(event.pointerId)
     })
@@ -937,8 +1100,31 @@ export class GalaxyScene {
         this.surface.wake()
         return
       }
+      const still = this.pointerClient === null || (this.pointerClient.x === event.clientX && this.pointerClient.y === event.clientY)
+      this.pointerClient = { x: event.clientX, y: event.clientY }
+      // The page moved under a pointer nobody touched: the keys keep the ring.
+      if (this.keyed && still) return
+      this.releaseKeys()
       this.pointer = { x: event.offsetX, y: event.offsetY }
       this.setHover(this.hitAt(event.offsetX, event.offsetY))
+    })
+    // Focus from the keyboard shows where the keys are; focus from a press does not.
+    on('focus', () => {
+      if (!canvas.matches(':focus-visible')) return
+      this.keyed = true
+      this.pointAgain()
+    })
+    on('blur', () => {
+      this.releaseKeys()
+    })
+    // Tab is never taken, so it always leaves the canvas.
+    on('keydown', (event) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+      let taken = false
+      if (isArrow(event.key) || event.key === 'Home' || event.key === 'End') taken = this.travel(event.key)
+      // Not a held Enter: the one that opened a project would go on to open a run in it.
+      else if (event.key === 'Enter' && !event.repeat) taken = this.openPointed()
+      if (taken) event.preventDefault()
     })
     // In Project the shell owns Escape, even after a zoom or pan.
     if (this.options.projectMode) return

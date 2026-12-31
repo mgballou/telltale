@@ -9,6 +9,8 @@
 // Each change is flushed at once, from a microtask after the event that caused it, so the card
 // is in the DOM before the next frame paints. The microtask keeps `flushSync` out of React's own
 // effects: a new view can move the hover from inside one.
+//
+// The arrow keys give the same card, at the dot in place of the pointer, whatever the pointer last did.
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
@@ -17,6 +19,7 @@ import { flushSync } from 'react-dom'
 import { Tooltip } from '@/components/primitives/tooltip'
 import type { RunTooltipData } from '@/components/primitives/tooltip'
 
+import type { HoverVia } from './galaxy-scene'
 import type { GalaxyRow } from './layout'
 
 export const runTooltipOf = (row: GalaxyRow): RunTooltipData => ({
@@ -44,7 +47,7 @@ type Anchor = { readonly x: number; readonly y: number } | null
 
 export interface RunTooltip {
   /** For `GalaxyField`'s `onHoverRun`. */
-  readonly onHoverRun: (run: GalaxyRow | null, dotAnchor: Anchor) => void
+  readonly onHoverRun: (run: GalaxyRow | null, dotAnchor: Anchor, via?: HoverVia) => void
   readonly tooltip: ReactElement
 }
 
@@ -65,9 +68,13 @@ export function useRunTooltip(): RunTooltip {
   }, [])
 
   const onHoverRun = useCallback(
-    (run: GalaxyRow | null, dotAnchor: Anchor) => {
+    (run: GalaxyRow | null, dotAnchor: Anchor, via: HoverVia = 'pointer') => {
       if (run === null || dotAnchor === null) {
         commit(null)
+        return
+      }
+      if (via === 'key') {
+        commit({ row: run, anchor: dotAnchor, hidden: false })
         return
       }
       const hidden = suppressedRef.current

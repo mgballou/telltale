@@ -382,7 +382,7 @@ it('says so when the recent runs cannot be read, and tries again when the index 
   await statRuns(runs.all)
   reads.refused = true
   await openPalette(user)
-  expect((await screen.findByTestId('search-palette-error')).textContent).toBe('Could not read the recent runs (internal).')
+  expect((await screen.findByTestId('search-palette-error')).textContent).toBe('Your recent runs did not load. Type to search, or close this and open it again. (Error: internal)')
   expect(recentIds()).toEqual([])
   reads.refused = false
   changeIndex()

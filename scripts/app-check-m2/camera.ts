@@ -34,7 +34,7 @@ const SNAP_FIT_MULT = 2.5
 const HUD_ZOOM_MIN = 1.6
 const HUD_SNAP_TOLERANCE = 0.08
 const HUD_PICK_PX = 8
-const HINT = 'scroll to zoom · F snap · ⌘K search'
+const HINT = 'scroll to zoom · F snap · Ctrl+K search'
 /** One wheel notch, as a mouse sends it. */
 const NOTCH = 100
 /** The app's wheel: `s *= exp(-deltaY * 0.0015)`, so one notch in multiplies the scale by this. */
@@ -420,7 +420,7 @@ async function run(ctx: CheckContext): Promise<void> {
   ctx.info('field', `${String(hulls.length)} projects, ${String(full.width)}×${String(full.height)} px, full-view scale ${fullCam.s.toFixed(4)}, wheel reaches ${full.maxZoom.toFixed(1)}x`)
   const report: string[] = []
 
-  await ctx.step('the hint reads "scroll to zoom · F snap · ⌘K search"', async () => {
+  await ctx.step('the hint reads "scroll to zoom · F snap · Ctrl+K search"', async () => {
     if (full.hint !== HINT) throw new Error(`The hint reads ${JSON.stringify(full.hint)}`)
     ctx.info('hint', `"${full.hint}"`)
   })

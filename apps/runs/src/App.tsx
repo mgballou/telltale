@@ -38,6 +38,7 @@ import { useSearch } from './search/use-search'
 import type { SearchScope } from './search/use-search'
 import { AppShell } from './shell/app-shell'
 import type { TimeRangeKey } from './shell/top-bar'
+import { failureText } from './lib/error-text'
 import { useSourcesSummary } from './shell/use-sources-summary'
 
 interface ProfileInfo {
@@ -120,6 +121,8 @@ interface ScreenProps {
   readonly runsPlace: RefObject<RunsTablePlace | null>
   readonly goalsPlace: RefObject<GoalsPlace | null>
   readonly tabPlace: RefObject<DrawerTab>
+  readonly projectCursor: RefObject<string | null>
+  readonly runCursor: RefObject<{ readonly projectId: string; readonly runId: string } | null>
   readonly onCompareProject: (project: CompareView['scopeProject']) => void
   readonly onRecordNames: (names: RecordNames | null) => void
   readonly chips: readonly FilterChip[]
@@ -135,7 +138,7 @@ const NO_CHIPS: readonly FilterChip[] = []
 const NO_HIDDEN: readonly string[] = []
 const timeZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone
 
-function Screen({ route, navigate, range, profile, reader, onProject, runsPlace, goalsPlace, tabPlace, onCompareProject, onRecordNames, chips, onChips, hiddenSources, onHiddenSources, sourceLabels, search, onView }: ScreenProps) {
+function Screen({ route, navigate, range, profile, reader, onProject, runsPlace, goalsPlace, tabPlace, projectCursor, runCursor, onCompareProject, onRecordNames, chips, onChips, hiddenSources, onHiddenSources, sourceLabels, search, onView }: ScreenProps) {
   const filters = useMemo(() => filtersOf(chips), [chips])
   const barChips = useMemo(() => chips.map((c) => ({ id: c.id, label: c.label, title: c.filter.value })), [chips])
   const narrowing = useMemo(() => ({ filters, hiddenSourceLabels: hiddenSources }), [filters, hiddenSources])
@@ -185,6 +188,7 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
           onOpenProject={(projectId) => {
             navigate({ screen: 'project', projectId })
           }}
+          cursor={projectCursor}
           onView={onView}
         />
       )
@@ -193,7 +197,7 @@ function Screen({ route, navigate, range, profile, reader, onProject, runsPlace,
     case 'delivery':
       return <DeliveryScreen key={`${route.runId} ${route.goal ?? ''}`} client={reader?.client ?? null} runId={route.runId} goal={route.goal ?? null} onOpenRun={(runId) => { navigate({ screen: 'record', runId, returnDeliveryId: route.runId, ...goalPageOf(route), ...(route.returnProjectId !== undefined && { returnProjectId: route.returnProjectId }) }) }} />
     case 'project':
-      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onProject} runsPlace={runsPlace} goalsPlace={goalsPlace} tabPlace={tabPlace} />
+      return <ProjectScreen key={route.projectId} id={route.projectId} client={reader?.client ?? null} range={range} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onProject} runsPlace={runsPlace} goalsPlace={goalsPlace} tabPlace={tabPlace} cursor={runCursor} />
     case 'compare':
       return <CompareScreen client={reader?.client ?? null} route={route} narrowing={narrowing} filterBar={filterBar} navigate={navigate} onProject={onCompareProject} />
   }
@@ -213,6 +217,13 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const runsPlace = useRef<RunsTablePlace | null>(null)
   const goalsPlace = useRef<GoalsPlace | null>(null)
   const tabPlace = useRef<DrawerTab>('totals')
+  // Where the arrow keys are in each galaxy. The way back to the Index is to the project last open.
+  const projectCursor = useRef<string | null>(null)
+  const runCursor = useRef<{ readonly projectId: string; readonly runId: string } | null>(null)
+  const openProjectId = route.screen === 'project' ? route.projectId : null
+  useEffect(() => {
+    if (openProjectId !== null) projectCursor.current = openProjectId
+  }, [openProjectId])
   useEffect(() => {
     if (route.screen !== 'project' && route.screen !== 'record') runsPlace.current = null
     // The list of goals keeps its place through a goal's page too.
@@ -251,7 +262,7 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const searched = useSearch(client, paletteOpen, query, searchScope, zone)
   const recent = useRecentRuns(client, paletteOpen, searchScope, zone, heldView)
   const hasQuery = query.trim() !== ''
-  const recentError = recent.error === null ? null : `Could not read the recent runs (${recent.error.kind}).`
+  const recentError = recent.error === null ? null : failureText('Your recent runs did not load.', 'Type to search, or close this and open it again.', recent.error)
   const { result, seq } = searched
   const indexSearch = useMemo<IndexSearch | null>(() => (paletteOpen && hasQuery && result !== null ? { seq, result } : null), [paletteOpen, hasQuery, result, seq])
 
@@ -311,6 +322,8 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         runsPlace={runsPlace}
         goalsPlace={goalsPlace}
         tabPlace={tabPlace}
+        projectCursor={projectCursor}
+        runCursor={runCursor}
         onCompareProject={setScopeProject}
         onRecordNames={onRecordNames}
         chips={chips}
@@ -327,7 +340,7 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
         results={result}
         recent={recent.rows}
         loading={hasQuery ? searched.loading : recent.loading}
-        error={!hasQuery ? recentError : searched.error === null ? null : `Search failed (${searched.error.kind}).`}
+        error={!hasQuery ? recentError : searched.error === null ? null : failureText('The search did not finish.', 'Change a word to search again.', searched.error)}
         onOpenChange={setPaletteOpen}
         onQueryChange={setQuery}
         onSelectRun={(row) => {

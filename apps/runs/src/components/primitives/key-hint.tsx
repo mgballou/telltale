@@ -14,8 +14,8 @@ import { cn } from '@/lib/utils'
 export type KeyHintVariant = 'inline' | 'hud' | 'snapBadge';
 
 export interface KeyHintProps {
-  readonly keys: string; // e.g., "⌘K", "Esc", "↵ open", "zoom 3.4×"
-  readonly label?: string; // e.g., "billing-api · F to snap", "scroll to zoom · F snap · ⌘K search"
+  readonly keys: string; // e.g., "Ctrl+K", "Esc", "↵ open", "zoom 3.4×"
+  readonly label?: string; // e.g., "billing-api · F to snap", "scroll to zoom · F snap · Ctrl+K search"
   readonly variant?: KeyHintVariant;
   readonly clickable?: boolean; // true for TopBar "Esc" button in Project view
   readonly onClick?: () => void;

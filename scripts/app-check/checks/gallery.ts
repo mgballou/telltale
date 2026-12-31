@@ -241,7 +241,7 @@ export default defineCheck({
         throw new Error(`Tab stop ${String(first + 1)} is ${String(got[first])}, expected ${String(expected[first])} (order so far: ${got.slice(0, first + 1).join(' ')})`)
       }
       if (expected.includes(seen[expected.length] ?? '')) throw new Error(`Tab wrapped back into the gallery early: ${String(seen[expected.length])}`)
-      ctx.info('tab stops', `${String(expected.length)} in order, disabled and loading skipped, each tab list one stop`)
+      ctx.info('tab stops', `${String(expected.length)} in order, disabled skipped, each tab list one stop`)
     })
 
     await ctx.step('Enter and Space press a button', async () => {

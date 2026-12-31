@@ -131,3 +131,82 @@ body,
 #root {
   height: 100%;
 }
+
+/*
+ * Less motion, when the system asks for it: a spinner, a pulse or a transition is at its end at
+ * once. The canvases ask for themselves (src/lib/platform.ts). Playback still plays: a person
+ * starts it.
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/*
+ * A Windows contrast theme. The system draws text, borders and backgrounds in its own few colors
+ * and drops shadows, so a state shown only by a background or a shadow needs an outline here.
+ */
+@media (forced-colors: active) {
+  /* The canvases read these. Each keeps a black ground and its own colors, whatever the theme. */
+  :root {
+    --rx-bg-bar: #000000;
+    --rx-bg-field: #000000;
+    --rx-bg-panel: #000000;
+    --rx-border-strong: #FFFFFF;
+    --rx-fg: #FFFFFF;
+    --rx-fg-dim: #FFFFFF;
+    --rx-fg-muted: #C0C0C0;
+    --rx-hull-stroke: #C0C0C0;
+    --rx-dim-dot: #808080;
+  }
+
+  canvas {
+    forced-color-adjust: none;
+    background-color: #000000;
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+
+  /* A chart's crosshair lies over its dots. */
+  canvas + canvas {
+    background-color: transparent;
+    outline: none;
+  }
+
+  canvas:focus-visible {
+    outline: 3px solid Highlight;
+    outline-offset: -3px;
+  }
+
+  /* A color that means something keeps it: a model, a tool, a source's state. */
+  [style*='background'],
+  [data-slot='source-dot'] {
+    forced-color-adjust: none;
+  }
+
+  /* What is selected or on. A checkbox has its tick. */
+  tr[data-selected='true'],
+  td[data-selected='true'],
+  [role='option'][aria-selected='true'],
+  [role='option'][data-highlighted],
+  [data-slot='button'][data-active='true']:not(:focus-visible) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  [role='tab'][data-state='active']::after {
+    forced-color-adjust: none;
+    background-color: Highlight;
+  }
+
+  [data-slot='button']:disabled,
+  [role='tab'][data-disabled] {
+    color: GrayText;
+  }
+}
