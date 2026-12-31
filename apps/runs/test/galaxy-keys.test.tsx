@@ -343,6 +343,7 @@ describe('a project by keyboard', () => {
     const drawn = await open('project', view())
     await press('ArrowRight')
     const at = state().cursor
+    expect(at).toMatch(/^run-/)
     drawn.rerender(<Field mode="project" view={view()} />)
     await settle()
     expect(state().cursor).toBe(at)

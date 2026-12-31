@@ -66,7 +66,8 @@ const stopNow = (ctx: CheckContext): Promise<Stop> =>
   ctx.page.evaluate(() => {
     const el = document.activeElement
     if (el === null || el === document.body) return { name: 'the page', isBody: true, ring: false, inView: false }
-    const style = getComputedStyle(el)
+    // A table draws its ring on the frame it scrolls in.
+    const style = getComputedStyle(el.getAttribute('role') === 'grid' ? (el.closest('[data-slot="table-viewport"]') ?? el) : el)
     const box = el.getBoundingClientRect()
     const label = el.getAttribute('aria-label') ?? el.textContent.trim().replace(/\s+/g, ' ')
     return {
@@ -86,13 +87,11 @@ async function tabThrough(ctx: CheckContext, screen: string): Promise<string[]> 
   })
   let count = 0
   let left = false
-  for (; count < MOST_STOPS; count += 1) {
+  for (let tabs = 0; tabs < MOST_STOPS; tabs += 1) {
     await ctx.page.keyboard.press('Tab')
     const stop = await stopNow(ctx)
-    if (stop.isBody) {
-      left = true
-      break
-    }
+    // Past the last control the page itself has focus once, and the next Tab starts over.
+    if (stop.isBody) continue
     const again = await ctx.page.evaluate(() => {
       const { keyStops } = window as unknown as { keyStops: Set<Element> }
       const el = document.activeElement
@@ -104,6 +103,7 @@ async function tabThrough(ctx: CheckContext, screen: string): Promise<string[]> 
       left = true
       break
     }
+    count += 1
     if (!stop.ring) faults.push(`${screen}: no ring on ${stop.name}`)
     if (!stop.inView) faults.push(`${screen}: out of view, ${stop.name}`)
   }
@@ -121,6 +121,15 @@ async function tabTo(ctx: CheckContext, name: string | RegExp): Promise<void> {
     await ctx.page.keyboard.press('Tab')
   }
   assert.fail(`Tab never reached ${String(name)}`)
+}
+
+/** Tabs to the galaxy and returns how many Tabs it took. */
+async function tabToGalaxy(ctx: CheckContext): Promise<number> {
+  for (let tabs = 0; tabs < MOST_STOPS; tabs += 1) {
+    if ((await field(ctx)).focused) return tabs
+    await ctx.page.keyboard.press('Tab')
+  }
+  assert.fail('Tab never reached the galaxy')
 }
 
 /** Focus must be on something in the new screen, not on the page's body. */
@@ -142,13 +151,17 @@ export default defineCheck({
     let runId = ''
 
     await ctx.step('Tab reaches the galaxy, and a ring shows', async () => {
+      // A read made while the page still loads dies with it; this wait does not.
+      await page.getByTestId('screen-index').waitFor()
       await settled(ctx, ctx.timeoutSeconds)
-      let tabs = 0
-      while (!(await field(ctx)).focused) {
-        assert.ok(tabs < MOST_STOPS, 'Tab never reached the galaxy')
+      // The made-up runs are older than the range the app opens on.
+      for (let i = 0; !(await stopNow(ctx)).name.startsWith('tab '); i += 1) {
+        assert.ok(i < MOST_STOPS, 'Tab never reached the range tabs')
         await page.keyboard.press('Tab')
-        tabs += 1
       }
+      await press(ctx, 'End')
+      await settled(ctx, ctx.timeoutSeconds)
+      const tabs = await tabToGalaxy(ctx)
       const at = await onField(ctx, 'index')
       assert.ok((await stopNow(ctx)).ring, 'The galaxy has focus and no ring')
       ctx.info('Tabs to the galaxy', String(tabs))
@@ -210,9 +223,9 @@ export default defineCheck({
       await page.getByRole('dialog').waitFor()
       await page.keyboard.press('Escape')
       await page.getByRole('dialog').waitFor({ state: 'detached' })
-      assert.match((await stopNow(ctx)).name, /Search runs/, 'Closing the search lost focus')
+      await until(ctx, 'focus back on the search button', 5, async () => ((await stopNow(ctx)).name.includes('Search runs') ? true : undefined))
 
-      while (!(await field(ctx)).focused) await page.keyboard.press('Tab')
+      await tabToGalaxy(ctx)
       await page.keyboard.press('Enter')
       await onField(ctx, 'project')
       faults.push(...await tabThrough(ctx, 'Project'))
@@ -224,7 +237,7 @@ export default defineCheck({
       await page.keyboard.press('Escape')
       await until(ctx, 'focus back on Compare periods', 20, async () => ((await stopNow(ctx)).name.includes('Compare periods') ? true : undefined))
 
-      while (!(await field(ctx)).focused) await page.keyboard.press('Tab')
+      await tabToGalaxy(ctx)
       await page.keyboard.press('Enter')
       await page.getByTestId('screen-record').getByRole('grid').first().waitFor()
       recordFaults.push(...await tabThrough(ctx, 'Record'))
@@ -247,22 +260,24 @@ export default defineCheck({
       await focusKept(ctx, 'opening Sources')
       faults.push(...await tabThrough(ctx, 'Sources'))
       ctx.info('Record page', recordFaults.length === 0 ? 'no fault' : recordFaults.join('; '))
-      assert.deepEqual(faults, [])
+      assert.ok(faults.length === 0, faults.join('; '))
     })
 
     await ctx.step('reduced motion: a snap lands on its first frame', async () => {
-      await page.keyboard.press('Escape')
+      // Escape does not leave Sources; the way back is its breadcrumb.
+      await tabTo(ctx, 'All projects')
+      await page.keyboard.press('Enter')
       await page.getByTestId('screen-index').waitFor()
       await page.emulateMedia({ reducedMotion: 'reduce' })
-      while (!(await field(ctx)).focused) await page.keyboard.press('Tab')
+      await tabToGalaxy(ctx)
       await page.keyboard.press('Enter')
       await onField(ctx, 'project')
-      const ms = await page.evaluate(() => {
+      const frames = await page.evaluate(() => {
         const moves = performance.getEntriesByName('runs:camera-move') as PerformanceMark[]
         const last = moves.findLast((m) => (m.detail as { via: string }).via === 'enter')
         return (last?.detail as { frames?: number } | undefined)?.frames ?? null
       })
-      assert.ok(ms !== null && ms <= 1, `The snap took ${String(ms)} frames`)
+      assert.ok(frames !== null && frames <= 1, `The snap took ${String(frames)} frames`)
       await page.emulateMedia({ reducedMotion: 'no-preference' })
       await page.keyboard.press('Escape')
       await onField(ctx, 'index')

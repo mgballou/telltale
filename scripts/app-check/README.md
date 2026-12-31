@@ -7,6 +7,7 @@ node scripts/app-check.mjs smoke                 # launch, read, screenshot, pri
 node scripts/app-check.mjs smoke --record 5      # also save a 5 s MP4 of the window
 node scripts/app-check.mjs gallery               # every primitive state, screenshots and keyboard checks
 node scripts/app-check.mjs failures --timeout 120  # a made-up run of 2,500 steps: its seven failures by strip, key, button and switch
+node scripts/app-check.mjs keyboard --spec-dataset --timeout 60  # find a project, open a run and come back by keys alone; Tab through every screen; a contrast theme
 node scripts/app-check.mjs canvas-bench          # RendererCore on generated dots: bench, idle frames, resizes, 0 x 0
 node scripts/app-check.mjs installed --exe <installed runs.exe> --bare-path --timeout 40  # an installed app, made-up logs, no network
 node scripts/app-check.mjs --list                # the checks
