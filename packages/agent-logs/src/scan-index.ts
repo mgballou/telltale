@@ -891,11 +891,11 @@ export class ScanIndex {
 
   /** Projects that hold at least one run, with their drawn radius. */
   projects(): readonly Project[] {
-    return fitGalaxyRadii(this.#projects())
+    return fitGalaxyRadii(this.#projectsWithNaturalRadii())
   }
 
   /** Natural radii also preserve the run counts needed when older snapshots migrate. */
-  #projects(): readonly Project[] {
+  #projectsWithNaturalRadii(): readonly Project[] {
     const runs = new Map<ProjectId, number>()
     for (const e of this.#entries.values()) runs.set(e.projectId, (runs.get(e.projectId) ?? 0) + 1)
     // A live view publishes centers before the scan ends. Absent projects
@@ -1029,7 +1029,7 @@ export class ScanIndex {
       format: SCAN_INDEX_FORMAT,
       pricesVersion: PRICES_VERSION,
       files: [...this.#files.values()].map((s) => s.log),
-      projects: this.#projects(),
+      projects: this.#projectsWithNaturalRadii(),
       entries,
       waiting,
       ...(pendingGitCwds.size === 0 ? {} : { pendingGitCwds: [...pendingGitCwds].sort() }),

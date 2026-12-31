@@ -1049,7 +1049,6 @@ export class ReaderService {
       case 'getIndexView': {
         const request = checkIndexViewRequest(params)
         if (!request.ok) return request
-        let canCheckpoint = true
         for (;;) {
           // A reply holds until the index changes; then every cached one goes.
           if (this.#viewsAt !== this.#version) {
@@ -1066,16 +1065,15 @@ export class ReaderService {
           // A window may close as soon as it draws these centers. Checkpoint only when
           // the Index would publish new ones. Read the view after the write, because
           // another batch may land while the store is writing.
-          if (canCheckpoint && this.#index.layoutVersion !== this.#savedLayoutVersion) {
-            canCheckpoint = await this.#serial(async () => this.#index.layoutVersion === this.#savedLayoutVersion || this.#save())
+          if (this.#index.layoutVersion !== this.#savedLayoutVersion) {
+            const saved = await this.#serial(async () => this.#index.layoutVersion === this.#savedLayoutVersion || this.#save())
+            if (!saved) return { ok: false, error: { kind: 'internal', why: 'Could not save the Index layout' } }
             continue
           }
           const view = indexViewOf(request.value, { entries: this.#index.entries(), projects, sources })
           if (!view.ok) return view
-          if (canCheckpoint) {
-            if (this.#views.size >= INDEX_VIEWS_KEPT) this.#views.delete(this.#views.keys().next().value ?? key)
-            this.#views.set(key, view.value)
-          }
+          if (this.#views.size >= INDEX_VIEWS_KEPT) this.#views.delete(this.#views.keys().next().value ?? key)
+          this.#views.set(key, view.value)
           return view
         }
       }
