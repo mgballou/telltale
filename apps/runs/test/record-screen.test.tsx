@@ -127,6 +127,8 @@ function viewOf(run: Run, playbackMode: 'short' | 'long' = 'short'): RecordView 
     subAgents: [],
     subAgentGroups: [],
     waits: [],
+    failures: { byCategory: { Read: 0, Command: 0, Edit: 0, Web: 0, Agent: 0, Other: 0 }, steps: [], withoutResult: 0 },
+    limitStops: { stops: [], unknown: null },
     idleGaps: [],
     turns: [],
     statsStrip: {
@@ -414,7 +416,7 @@ describe('the record page', () => {
     render(<RecordScreen client={s.client} runId={ID} onCrumbs={() => undefined} />)
     await s.reply()
     const mark = lastMark()
-    expect(Object.keys(mark).sort()).toEqual(['playbackMode', 'projectName', 'run', 'runId', 'state', 'statsStrip'])
+    expect(Object.keys(mark).sort()).toEqual(['failedSteps', 'limitStops', 'playbackMode', 'projectName', 'run', 'runId', 'state', 'statsStrip'])
     expect(mark).toMatchObject({ runId: ID, state: 'view', playbackMode: 'short', projectName: 'billing-api', statsStrip: view.statsStrip })
     expect(mark['run']).toEqual(less(run, ['rootSession', 'filesTouched']))
     expect(JSON.stringify(mark)).not.toMatch(/\/logs\/|\/work\//)

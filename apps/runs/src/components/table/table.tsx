@@ -53,8 +53,8 @@ export interface TableProps<Row> {
   readonly onRowHover?: (row: Row | null) => void;
   /** The keyboard moved the selection to this row. */
   readonly onRowSelect?: (row: Row) => void;
-  /** Brings a row into view each time `key` changes: a selection made elsewhere. */
-  readonly scrollTo?: { readonly index: number; readonly key: string } | null;
+  /** Brings a row into view each time `key` changes: a selection made elsewhere. `center` shows what is on both sides of it. */
+  readonly scrollTo?: { readonly index: number; readonly key: string; readonly align?: 'auto' | 'center' } | null;
   /** The last row of a virtual table's window, for a caller that pages rows in. */
   readonly onLastVisible?: (index: number) => void;
   /** Every row of a virtual table is `rowHeight`, so none is measured. */
@@ -282,12 +282,12 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
     if (row !== undefined) p.onRowHover?.(row.original)
   }, [])
 
-  const scrollToRow = (index: number) => {
+  const scrollToRow = (index: number, align: 'auto' | 'center' = 'auto') => {
     if (virtualize) {
-      virtualizer.scrollToIndex(index, { align: 'auto' })
+      virtualizer.scrollToIndex(index, { align })
       return
     }
-    document.getElementById(`${uid}-r${String(index)}`)?.scrollIntoView({ block: 'nearest' })
+    document.getElementById(`${uid}-r${String(index)}`)?.scrollIntoView({ block: align === 'center' ? 'center' : 'nearest' })
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLTableElement>) => {
@@ -338,7 +338,7 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
   const scrollKey = props.scrollTo?.key
   useEffect(() => {
     const to = latest.current.props.scrollTo
-    if (to != null) scrollToRow(to.index)
+    if (to != null) scrollToRow(to.index, to.align)
     // Only a new key scrolls, so a reader who scrolled away is not pulled back.
   }, [scrollKey])
 

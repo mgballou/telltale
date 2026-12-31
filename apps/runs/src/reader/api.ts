@@ -11,6 +11,7 @@ import type {
   FileProblemReport,
   IdleGap,
   Instant,
+  LimitStops,
   Project,
   ProjectId,
   Run,
@@ -268,6 +269,8 @@ export interface RecordView {                    // steps come in StepPage
   readonly idleGaps: readonly IdleGap[]
   readonly turns: readonly Turn[]
   readonly statsStrip: RecordStats
+  readonly failures: RecordFailures
+  readonly limitStops: LimitStops                // from the runner's own error word; `unknown` when a log cannot say
   readonly firstPage: StepPage                   // the whole run when it has <= 1,000 steps
 }
 
@@ -283,10 +286,27 @@ export interface RecordStats {                   // the Record page's stats stri
   readonly activeDuration: Duration
   readonly tokensTotal: number
 }
+/** The run's failed steps, each by its log's own result (`Step.isError`). */
+export interface RecordFailures {
+  readonly byCategory: Readonly<Record<ToolCategory, number>>
+  readonly steps: readonly FailedStep[]           // every one, in the table's order
+  readonly withoutResult: number                  // steps whose log holds no result: neither failed nor passed
+}
+
+export interface FailedStep {
+  readonly id: StepId
+  readonly sequenceIndex: number
+  readonly startedAt: Instant
+  readonly sessionId: SessionId
+  readonly category: ToolCategory
+  readonly streak: { readonly nth: number; readonly of: number } | null // the same command failing each time it ran; null for a lone failure
+}
+
 export interface RecordStepsRequest {
   readonly runId: RunId
   readonly window: DateRangeValue | null          // null = the whole run
   readonly sessionIds: readonly SessionId[] | null // null = every session; the main stream alone when groups are folded
+  readonly failedOnly?: boolean                   // the failed steps alone, without waits
   readonly cursor: StepCursor | null
   readonly limit: number                          // default 1,000, at most 5,000
 }

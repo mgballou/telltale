@@ -334,7 +334,10 @@ async function checkStrip(ctx: CheckContext, label: string, page: PageText, mark
   const labels = page.cells.map((c) => c.label)
   if (labels[0] !== 'Est. $') throw new Error(`${label}: the strip's first cell is ${labels[0] ?? 'missing'}, not Est. $`)
   const want = ['Est. $', 'Steps', ...(e.mode === 'short' ? TOOLS : ['Active', 'Tokens']), 'Sub-agents', 'Turns', 'Waits']
-  if (JSON.stringify(labels) !== JSON.stringify(want)) throw new Error(`${label}: the strip reads ${labels.join(', ')}`)
+  // Failures and limit stops follow, only where the run has some.
+  const trouble = labels.slice(want.length)
+  if (trouble.some((l) => l !== 'Failed' && l !== 'Limit stops')) throw new Error(`${label}: the strip ends ${trouble.join(', ')}`)
+  if (JSON.stringify(labels.slice(0, want.length)) !== JSON.stringify(want)) throw new Error(`${label}: the strip reads ${labels.join(', ')}`)
   ctx.info(`${label} strip`, `${e.mode} run (page says ${page.mode}): ${labels.join(' · ')}`)
   /** Hovers a cell and returns its tooltip's text. */
   const tipOf = async (cellLabel: string): Promise<string> => {

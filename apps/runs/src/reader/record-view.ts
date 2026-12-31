@@ -8,6 +8,7 @@
 import type { Project, RunId, RunRecord, Step, ToolCategory, Wait } from 'agent-logs'
 import { runId as runIdOf } from 'agent-logs'
 
+import { failuresOf } from './record-failures'
 import type { RecordRow, RecordStats, RecordView, RecordViewRequest, StepPage, StepRow } from './api'
 import { cursorOf, WHOLE_RUN } from './record-steps'
 import type { Checked } from './wire'
@@ -108,6 +109,8 @@ export function recordViewOf(record: RunRecord, project: Project, rows: readonly
     idleGaps: record.idleGaps,
     turns: record.turns,
     statsStrip: statsOf(record),
+    failures: failuresOf(record.steps),
+    limitStops: record.limitStops,
     firstPage: firstPageOf(record.run.id, rows, stamp),
   }
 }
