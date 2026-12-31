@@ -24,13 +24,15 @@ function caption({ window, range }: ProjectView): string {
 function cells(view: ProjectView | null): StatCellProps[] {
   if (view === null) return ['EST.', 'RUNS', 'WALL', 'ACTIVE', 'TOKENS'].map((label) => ({ label, value: '—' }))
   const t = view.totals
-  const cost = costText(t.costEstimate)
+  const estimate = t.costEstimate
+  const cost = costText(estimate)
   return [
     {
       label: 'EST.', value: cost.value, emphasize: true,
       status: cost.kind === 'priced' ? 'ok' : 'unmeasured',
       ...(cost.note === null ? {} : { unavailableReason: cost.note }),
-      ...(t.costEstimate.kind === 'priced' ? {} : { secondary: t.costEstimate.why }),
+      ...(estimate.kind === 'unpriced' && cost.kind === 'none' ? { inlineNote: 'unpriced' } : {}),
+      ...(estimate.kind === 'priced' || estimate.why === cost.note ? {} : { secondary: estimate.why }),
     },
     { label: 'RUNS', value: countText(t.runCount) },
     { label: 'WALL', value: durationText(t.wallDuration) },

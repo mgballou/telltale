@@ -31,8 +31,8 @@ export type UsageMeasurement =
 /**
  * Estimated USD derived from dated list prices.
  *
- * - `priced`: every billed model in scope has a row in `PRICES`.
- * - `unpriced`: at least one model has no row in `PRICES`; mixed rollups
+ * - `priced`: every billed call in scope has a known rate.
+ * - `unpriced`: at least one call has no known rate; mixed rollups
  *   carry `partialDollars`, `pricedRunCount`, and `totalRunCount` so UI
  *   totals read `$X+ (N unpriced)`.
  * - `unmeasured`: token usage is absent from the underlying log.

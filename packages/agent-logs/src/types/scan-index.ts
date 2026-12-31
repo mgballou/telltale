@@ -11,6 +11,7 @@ import type {
   SourceId,
 } from '../primitives.js'
 import type { RunDelivery } from '../delivery/marks.js'
+import type { ModelCostPart } from '../rollups.js'
 import type { RunnerKind } from '../runner.js'
 import type { ToolCategory } from './step.js'
 import type { CostEstimate, ModelCount, ModelTokens, UsageMeasurement } from './usage.js'
@@ -52,11 +53,13 @@ export interface ScanIndexEntry {
   /** Per-model deduplicated tokens so `PRICES_VERSION` updates reprice without rescanning. */
   readonly tokensByModel: readonly ModelTokens[]
   /**
-   * Each session's own tokens by model, the root first; `[]` for a session with no token
+   * Each session's pricing buckets, the root first; `[]` for a session with no token
    * usage. A reprice sums the sessions one by one, as `Run.costEstimate` does, so N in
    * `$X+ (N unpriced)` still counts sessions.
    */
-  readonly tokensBySession: readonly (readonly ModelTokens[])[]
+  readonly tokensBySession: readonly (readonly ModelCostPart[])[]
+  /** An older snapshot's log still needs a scan to recover per-call billing facts. */
+  readonly pricingRescanPending?: true
   readonly tokensTotal: number
   readonly costEstimate: CostEstimate
   readonly filesTouched: readonly AbsPath[]

@@ -116,6 +116,8 @@ export function usageOf(usage: Readonly<Record<string, unknown>>): TokenSums {
   const created = numberAt(usage, 'cache_creation_input_tokens')
   const breakdown = usage['cache_creation']
   const hasBreakdown = isRecord(breakdown)
+  const serverTools = usage['server_tool_use']
+  const searches = isRecord(serverTools) ? numberAt(serverTools, 'web_search_requests') : 0
 
   const oneHour = hasBreakdown ? numberAt(breakdown, 'ephemeral_1h_input_tokens') : 0
   const fiveMinute = hasBreakdown ? numberAt(breakdown, 'ephemeral_5m_input_tokens') : created
@@ -126,6 +128,8 @@ export function usageOf(usage: Readonly<Record<string, unknown>>): TokenSums {
     cacheReadTokens: numberAt(usage, 'cache_read_input_tokens'),
     cacheWrite5mTokens: fiveMinute,
     cacheWrite1hTokens: oneHour,
+    ...(usage['speed'] === 'fast' ? { fast: true } : {}),
+    ...(Number.isSafeInteger(searches) && searches > 0 ? { webSearchRequests: searches } : {}),
   }
 }
 
@@ -143,6 +147,10 @@ const maxUsage = (a: TokenSums, b: TokenSums): TokenSums => ({
   cacheReadTokens: Math.max(a.cacheReadTokens, b.cacheReadTokens),
   cacheWrite5mTokens: Math.max(a.cacheWrite5mTokens, b.cacheWrite5mTokens),
   cacheWrite1hTokens: Math.max(a.cacheWrite1hTokens, b.cacheWrite1hTokens),
+  ...(a.fast === true || b.fast === true ? { fast: true } : {}),
+  ...((a.webSearchRequests ?? 0) + (b.webSearchRequests ?? 0) > 0
+    ? { webSearchRequests: Math.max(a.webSearchRequests ?? 0, b.webSearchRequests ?? 0) }
+    : {}),
   ...((a.cacheWriteUnknownTokens ?? 0) + (b.cacheWriteUnknownTokens ?? 0) > 0
     ? { cacheWriteUnknownTokens: Math.max(a.cacheWriteUnknownTokens ?? 0, b.cacheWriteUnknownTokens ?? 0) }
     : {}),
@@ -210,15 +218,15 @@ export class TranscriptLedger {
    */
   total(): Priced {
     let sum = 0
-    const unpriced: string[] = []
+    const unpriced = new Set<string>()
 
-    for (const [model, usage] of this.#usageByModel()) {
+    for (const { model, usage } of this.#calls.values()) {
       const priced = priceUsage(model, usage)
-      if (priced.kind === 'unpriced') unpriced.push(priced.model)
+      if (priced.kind === 'unpriced') unpriced.add(priced.model)
       else sum += priced.dollars
     }
 
-    if (unpriced.length > 0) return { kind: 'unpriced', model: unpriced.join(', ') }
+    if (unpriced.size > 0) return { kind: 'unpriced', model: [...unpriced].join(', ') }
     return { kind: 'priced', dollars: dollars(sum) }
   }
 

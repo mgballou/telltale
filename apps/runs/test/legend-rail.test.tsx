@@ -268,6 +268,19 @@ describe('the run tooltip', () => {
     expect(document.querySelector('[data-part="title"]')?.className ?? '').not.toContain('whitespace-nowrap')
   })
 
+  it('allows the long unpriced reason to wrap while keeping the amount and tokens together', () => {
+    const why = 'codex-auto-review is a Codex internal model with no public API price.'
+    const costEstimate = { kind: 'unpriced' as const, unpricedModels: ['codex-auto-review'], why, priceTableVersion: RUN.costEstimate.priceTableVersion }
+    render(<TooltipCard content={runTooltipOf({ ...RUN, costEstimate })} />)
+    const line = document.querySelector('[data-slot="tooltip-line-1"]')
+    expect(line?.textContent).toBe(`Est. — (${why}) 4.1M tok`)
+    expect(line?.classList.contains('whitespace-nowrap')).toBe(false)
+    expect(line?.querySelector('[data-slot="tooltip-tokens"]')?.classList.contains('whitespace-nowrap')).toBe(true)
+    const amount = line?.querySelector('[data-slot="tooltip-cost"]')?.firstElementChild
+    expect(amount?.textContent).toBe('Est. —')
+    expect(amount?.classList.contains('whitespace-nowrap')).toBe(true)
+  })
+
   it('reads a partial and an unmeasured cost as the one formatter does', () => {
     const { rerender } = render(<TooltipCard content={runTooltipOf({ ...RUN, costEstimate: partial(41.2, 7, 10) })} />)
     expect(document.querySelector('[data-slot="tooltip-line-1"]')?.textContent).toBe('Est. $41.20+ (3 unpriced) 4.1M tok')

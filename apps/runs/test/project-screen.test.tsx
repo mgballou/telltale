@@ -118,6 +118,24 @@ it('shows the priced part and how many runs are unpriced', async () => {
   screen.getByText('(1 unpriced)')
 })
 
+it('keeps fully unpriced project totals compact and explains the cost once', async () => {
+  const user = userEvent.setup()
+  const why = 'codex-auto-review is a Codex internal model with no public API price.'
+  const costEstimate = {
+    kind: 'unpriced' as const,
+    unpricedModels: ['codex-auto-review'],
+    why,
+    priceTableVersion: NO_RATE.priceTableVersion,
+  }
+  const now = Date.now()
+  openProject([entry(now - 1000, { costEstimate }), entry(now, { costEstimate })])
+  const cost = await screen.findByRole('group', { name: `EST.: Est. — (${why})` })
+  expect(screen.getAllByTestId('stat-cell').map((cell) => cell.dataset['label'])).toEqual(['EST.', 'RUNS', 'WALL', 'ACTIVE', 'TOKENS'])
+  expect.soft(cost.textContent).toBe('EST.Est. —(unpriced)')
+  await user.hover(cost)
+  expect(screen.getByRole('tooltip').textContent).toBe(why)
+})
+
 it('links back to the Index for an unknown project', async () => {
   openProject([], 'unknown')
   expect((await screen.findByRole('alert')).textContent).toContain('Project not found')

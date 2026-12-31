@@ -390,6 +390,26 @@ describe('the record page', () => {
     expect(est?.textContent).toBe('Est. $$41.20+(3 unpriced)')
   })
 
+  it('keeps a long unpriced reason off the title and strip rows and exposes it on focus', async () => {
+    const why = 'codex-auto-review is a Codex internal model with no public API price; gpt-6.3-astra cache writes have no recorded retention window.'
+    const costEstimate: CostEstimate = { kind: 'unpriced', unpricedModels: ['codex-auto-review', 'gpt-6.3-astra'], why, priceTableVersion: V }
+    const s = scripted(() => ({ ok: true, value: viewOf(runOf({ costEstimate })), meta: META }))
+    render(<RecordScreen client={s.client} runId={ID} onCrumbs={() => undefined} />)
+    await s.reply()
+
+    const hero = screen.getByTestId('record-hero')
+    const cell = screen.getByRole('group', { name: /^Est\. \$:/ })
+    expect(textOf('cost')).toBe('Est. —')
+    expect(cellValue('Est. $')).toBe('Est. —')
+    for (const target of [hero, cell]) {
+      expect(target.textContent).toContain('(unpriced)')
+      expect(target.textContent).not.toContain(why)
+      fireEvent.focus(target)
+      expect(screen.getByRole('tooltip').textContent).toContain(why)
+      fireEvent.blur(target)
+    }
+  })
+
   it('opens a run whose file is gone from its index row, and the river band says so', async () => {
     const run = runOf()
     const missing: ApiError = { kind: 'log-file-missing', runId: ID, path: absPath('/logs/run-06.jsonl'), row: rowOf(run) }

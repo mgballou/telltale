@@ -7,7 +7,7 @@
  */
 
 import type { TokenSums } from './pricing.js'
-import { PRICES_VERSION, priceUsage, priceUsageAt, rateFor } from './pricing.js'
+import { PRICES_VERSION, priceUsage, priceUsageAt, rateFor, stripModelSuffixes } from './pricing.js'
 import type { Instant } from './primitives.js'
 import { dollars } from './primitives.js'
 import type { CostEstimate } from './types/usage.js'
@@ -18,6 +18,8 @@ export interface ModelCostPart {
   readonly tokens: TokenSums
   /** When present, prices the slice at its call time via `priceUsageAt` (needed for rate-changing models). */
   readonly at?: Instant
+  /** Individual prompt length when tokens sums several equivalent calls. */
+  readonly promptTokens?: number
 }
 
 /**
@@ -44,14 +46,14 @@ export function costEstimateOf(byModel: readonly ModelCostPart[]): CostEstimate 
   for (const part of byModel) {
     const priced =
       part.at === undefined
-        ? priceUsage(part.model, part.tokens)
-        : priceUsageAt(part.model, part.tokens, part.at)
+        ? priceUsage(part.model, part.tokens, part.promptTokens)
+        : priceUsageAt(part.model, part.tokens, part.at, part.promptTokens)
     if (priced.kind === 'priced') {
       pricedSum += priced.dollars
       hasPriced = true
     } else {
       unpricedSet.add(priced.model)
-      unpricedReasons.add(unpricedWhy(priced.model, part.tokens))
+      unpricedReasons.add(unpricedWhy(priced.model, part.tokens, part.at))
     }
   }
 
@@ -98,23 +100,33 @@ const NO_RATE = 'no published rate for '
 const NO_RETENTION = 'cache-write retention window not recorded for '
 
 /** Explain why a model's usage could not be priced. */
-export function unpricedWhy(model: string, tokens: TokenSums): string {
-  if (rateFor(model) === null) return `${NO_RATE}${model}`
+export function unpricedWhy(model: string, tokens: TokenSums, at?: Instant): string {
+  const rate = rateFor(model)
+  if (rate === null) return missingRateWhy(model)
+  if (tokens.fast === true && rate.fastMultiplier === undefined) return `no published fast rate for ${model}`
+  if (at === undefined && (rate.changes?.length ?? 0) > 0) return `call date not recorded for ${model}`
   return (tokens.cacheWriteUnknownTokens ?? 0) > 0
     ? `${NO_RETENTION}${model}`
     : `${NO_RATE}${model}`
 }
 
+function missingRateWhy(model: string): string {
+  const id = stripModelSuffixes(model)
+  if (id === 'codex-auto-review') return `${model} has no public per-token rate for automated safety checks`
+  if (id === 'gemini-4-hydrogen-tiered') return `${model} does not identify a published Google service tier`
+  return `${NO_RATE}${model}`
+}
+
 /** Repair the legacy reason on a stored estimate without changing its measured amounts. */
 export function refreshStoredCostReason(estimate: CostEstimate): CostEstimate {
-  if (estimate.kind !== 'unpriced' || !estimate.why.includes(NO_RETENTION)) return estimate
+  if (estimate.kind !== 'unpriced') return estimate
   const reasons = estimate.why.split('; ')
   let changed = false
   for (const [index, reason] of reasons.entries()) {
     if (!reason.startsWith(NO_RETENTION)) continue
     const model = reason.slice(NO_RETENTION.length)
     if (!estimate.unpricedModels.includes(model) || rateFor(model) !== null) continue
-    reasons[index] = `${NO_RATE}${model}`
+    reasons[index] = missingRateWhy(model)
     changed = true
   }
   return changed ? { ...estimate, why: rollupWhy(estimate.unpricedModels, new Set(reasons)) } : estimate

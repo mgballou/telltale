@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { duration, instant } from 'agent-logs'
+import { costEstimateOf, duration, instant, NO_USAGE } from 'agent-logs'
 import type { ScanIndexEntry } from 'agent-logs'
 import { afterEach, expect, it, vi } from 'vitest'
 
@@ -106,6 +106,13 @@ it('keeps partial prices and missing usage distinct from zero', async () => {
   await screen.findByText('Est. $1.00+ (1 unpriced)')
   expect(rows()[3]).toEqual(['est. $', 'Est. $1.00+ (1 unpriced)', 'unmeasured', '—'])
   expect(rows()[1]?.slice(2)).toEqual(['unmeasured', '—'])
+})
+
+it('shows the reason beside an automated review with no token price', async () => {
+  const costEstimate = costEstimateOf([{ model: 'codex-auto-review', tokens: { ...NO_USAGE, inputTokens: 100 } }])
+  mount([entry(day(16), { costEstimate, primaryModel: 'codex-auto-review' })])
+  await screen.findByRole('heading', { name: 'All projects · Nov 8 – 14 vs Nov 15 – 21' })
+  expect(rows()[3]?.[2]).toBe('Est. — (codex-auto-review has no public per-token rate for automated safety checks)')
 })
 
 it('shows no changes for an empty second period and opens the prefilled baseline', async () => {
