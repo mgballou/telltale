@@ -8,7 +8,7 @@
 
 import type { Run } from 'agent-logs'
 
-import { costText, tokensText } from '@/lib/usage-format'
+import { costText, TOKENS_UNMEASURED, tokensText } from '@/lib/usage-format'
 import { countText, dateSpanText, durationText } from '@/lib/time-format'
 import { cn } from '@/lib/utils'
 
@@ -28,6 +28,7 @@ export interface RecordHeaderProps {
   readonly subAgentCount: Run['subAgentCount'];
   readonly turnCount: Run['turnCount'];
   readonly tokensTotal: Run['tokensTotal'];
+  readonly unmeasuredTokens?: Extract<Run['tokens'], { kind: 'unmeasured' }>; // set when the log gives no usage: `tokensTotal` is then no figure
   readonly costEstimate: Run['costEstimate'];
   readonly loading?: boolean;
   readonly onDelivery?: () => void; // opens "Did it ship?" for this run's goal
@@ -57,13 +58,13 @@ export function headerFacts(p: RecordHeaderProps, timeZone?: string, now?: numbe
 }
 
 export function RecordHeader(props: RecordHeaderProps) {
-  const { title, tokensTotal, costEstimate, loading = false, onDelivery, onShare } = props
+  const { title, tokensTotal, unmeasuredTokens, costEstimate, loading = false, onDelivery, onShare } = props
   const cost = costText(costEstimate)
   const reason = costEstimate.kind === 'unpriced' && cost.kind === 'none' ? cost.note : null
   const priceTable = `price table ${costEstimate.priceTableVersion}`
-  const tip = useHoverTip(loading ? null : reason === null ? priceTable : `${priceTable} · ${reason}`)
+  const tip = useHoverTip(loading ? null : [priceTable, reason, unmeasuredTokens?.why ?? null].filter((part) => part !== null).join(' · '))
   const shownTitle = title.trim() === '' ? UNTITLED : title
-  const tokens = loading ? '—' : tokensText(tokensTotal)
+  const tokens = loading ? '—' : unmeasuredTokens === undefined ? tokensText(tokensTotal) : TOKENS_UNMEASURED
   const lead = loading ? '—' : cost.lead
   const note = loading ? null : reason === null ? cost.note : 'unpriced'
   const promoted = !loading && cost.kind === 'none'

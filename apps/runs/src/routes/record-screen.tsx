@@ -22,7 +22,7 @@ import type { RecordHeaderProps } from '@/components/RecordHeader'
 import { StatStrip } from '@/components/StatStrip'
 import type { StatCellProps } from '@/components/StatCell'
 import { countText, durationText, waitsText } from '@/lib/time-format'
-import { costText, tokensExact, tokensShort, tokensText } from '@/lib/usage-format'
+import { costText, TOKENS_UNMEASURED, tokensExact, tokensShort, tokensText } from '@/lib/usage-format'
 
 import type { ApiError, IndexRow, ReaderClient, RecordView } from '../reader/api'
 import { playbackModeFor } from '../reader/record-view'
@@ -54,7 +54,7 @@ export interface RecordFigures {
   readonly header: Omit<RecordHeaderProps, 'loading'>
   readonly toolCounts: Readonly<Record<ToolCategory, number>>
   /** Null when the file is gone: the index keeps no tokens per tool. */
-  readonly toolTokens: Readonly<Record<ToolCategory, number>> | null
+  readonly toolTokens: RecordView['statsStrip']['toolTokens'] | null
   readonly waitCount: number
   readonly totalWaitDuration: number
   readonly playbackMode: 'short' | 'long'
@@ -78,6 +78,7 @@ export function figuresOfView(view: RecordView): RecordFigures {
       subAgentCount: s.subAgentCount,
       turnCount: s.turnCount,
       tokensTotal: s.tokensTotal,
+      ...(run.tokens.kind === 'unmeasured' ? { unmeasuredTokens: run.tokens } : {}),
       costEstimate: s.costEstimate,
     },
     toolCounts: s.toolCounts,
@@ -105,6 +106,7 @@ export function figuresOfRow(row: IndexRow): RecordFigures {
       subAgentCount: row.subAgentCount,
       turnCount: row.turnCount,
       tokensTotal: row.tokensTotal,
+      ...(row.unmeasuredTokens === undefined ? {} : { unmeasuredTokens: row.unmeasuredTokens }),
       costEstimate: row.costEstimate,
     },
     toolCounts: row.toolCounts,
@@ -115,6 +117,13 @@ export function figuresOfRow(row: IndexRow): RecordFigures {
     projectName: row.projectName,
     projectId: row.projectId,
   }
+}
+
+/** The tooltip under a tool's count: its tokens, or why there is no figure. */
+function toolTokensTip(tokens: RecordFigures['toolTokens'], tool: ToolCategory): Pick<StatCellProps, 'secondary' | 'unavailableReason'> {
+  if (tokens === null) return { unavailableReason: 'tokens per tool need the log file' }
+  const figure = tokens[tool]
+  return typeof figure === 'number' ? { secondary: tokensText(figure) } : { unavailableReason: `${TOKENS_UNMEASURED}: ${figure.why}` }
 }
 
 /**
@@ -139,11 +148,13 @@ export function stripItems(f: RecordFigures): StatCellProps[] {
       ? TOOL_CELLS.map((c) => ({
           label: c,
           value: countText(f.toolCounts[c]),
-          ...(f.toolTokens === null ? { unavailableReason: 'tokens per tool need the log file' } : { secondary: tokensText(f.toolTokens[c]) }),
+          ...toolTokensTip(f.toolTokens, c),
         }))
       : [
           { label: 'Active', value: durationText(h.activeDuration) },
-          { label: 'Tokens', value: tokensShort(h.tokensTotal), secondary: tokensExact(h.tokensTotal) },
+          h.unmeasuredTokens === undefined
+            ? { label: 'Tokens', value: tokensShort(h.tokensTotal), secondary: tokensExact(h.tokensTotal) }
+            : { label: 'Tokens', value: '—', status: 'unavailable', unavailableReason: h.unmeasuredTokens.why },
         ]
   return [
     est,

@@ -23,7 +23,7 @@ import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
 import { isRecord, marksFrom, num, openReadouts, sleep, str } from '../app-check-m1/scan.ts'
-import { costText, tokensText } from '../../apps/runs/src/lib/usage-format.ts'
+import { costText, TOKENS_UNMEASURED, tokensText } from '../../apps/runs/src/lib/usage-format.ts'
 import { SWATCH_TOKEN, modelSwatchOf } from '../../apps/runs/src/tokens/model-swatch.ts'
 import { canvasBox, findDots, pickRange, prepare, screenNow, settled, shoot, until } from './index.ts'
 
@@ -122,7 +122,8 @@ function differences(rail: RailRead, reply: Mark, range: string, colors: Readonl
   const empty = visibleRuns === 0
   const wantCost = empty ? '$0.00' : text.value
   const wantNote = empty || text.note === null ? null : `(${text.note})`
-  const wantTokens = tokensText(empty ? 0 : num(d['visibleTokens']))
+  const unmeasured = !empty && num(d['visibleTokens']) === 0 && cost['kind'] === 'unmeasured'
+  const wantTokens = unmeasured ? TOKENS_UNMEASURED : tokensText(empty ? 0 : num(d['visibleTokens']))
   if (rail.header !== `EST. $ · ${RANGE_LABELS[range] ?? '?'}`) out.push(`header reads ${JSON.stringify(rail.header)}`)
   if (rail.cost !== wantCost) out.push(`est. $ ${rail.cost} vs reply ${wantCost}`)
   if (rail.note !== wantNote) out.push(`note ${String(rail.note)} vs reply ${String(wantNote)}`)

@@ -34,7 +34,7 @@
 import { readFileSync, renameSync, writeFileSync, mkdirSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-import { costText, tokensExact, tokensShort, tokensText } from '../../apps/runs/src/lib/usage-format.ts'
+import { costText, TOKENS_UNMEASURED, tokensExact, tokensShort, tokensText } from '../../apps/runs/src/lib/usage-format.ts'
 import { countText, dateSpanText, durationText, waitsText } from '../../apps/runs/src/lib/time-format.ts'
 import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
@@ -202,6 +202,8 @@ interface Expected {
   readonly waitCount: number
   readonly totalWaitDuration: number
   readonly tokensTotal: number
+  /** Why the log gives no usage; null when it does. */
+  readonly unmeasuredTokens: string | null
   readonly cost: CostEstimate
   readonly toolCounts: Record<string, unknown>
   /** Null when the file is gone: the index keeps no tokens per tool. */
@@ -218,6 +220,8 @@ const recordAt = (o: Record<string, unknown>, key: string): Record<string, unkno
   if (!isRecord(v)) throw new Error(`The page mark holds no ${key}`)
   return v
 }
+
+const whyUnmeasured = (tokens: unknown): string | null => (isRecord(tokens) && tokens['kind'] === 'unmeasured' ? str(tokens['why']) : null)
 
 function costOfRaw(o: Record<string, unknown>): CostEstimate {
   const cost = recordAt(o, 'costEstimate')
@@ -248,6 +252,7 @@ function expectedOf(mark: Mark): Expected {
       waitCount: num(row['waitCount']),
       totalWaitDuration: num(row['totalWaitDuration']),
       tokensTotal: num(row['tokensTotal']),
+      unmeasuredTokens: whyUnmeasured(row['unmeasuredTokens']),
       cost: costOfRaw(row),
       toolCounts: recordAt(row, 'toolCounts'),
       toolTokens: null,
@@ -272,6 +277,7 @@ function expectedOf(mark: Mark): Expected {
     waitCount: num(s['waitCount']),
     totalWaitDuration: num(s['totalWaitDuration']),
     tokensTotal: num(s['tokensTotal']),
+    unmeasuredTokens: whyUnmeasured(run['tokens']),
     cost: costOfRaw(s),
     toolCounts: recordAt(s, 'toolCounts'),
     toolTokens: recordAt(s, 'toolTokens'),
@@ -297,7 +303,7 @@ function compare(page: PageText, mark: Mark, timeZone: string): [string, boolean
   const out: [string, boolean][] = [
     ['est. $ (header)', page.fields['cost'] === cost.lead && (note === null ? page.fields['cost-note'] === undefined : page.fields['cost-note'] === `(${note})`)],
     ['est. $ (strip)', cell('Est. $')?.value === cost.value && (note === null ? cell('Est. $')?.note === '' : cell('Est. $')?.note === `(${note})`)],
-    ['tokens', page.fields['tokens'] === tokensText(e.tokensTotal)],
+    ['tokens', page.fields['tokens'] === (e.unmeasuredTokens === null ? tokensText(e.tokensTotal) : TOKENS_UNMEASURED)],
     ['model', page.fields['model'] === e.primaryModel],
     ['runner', page.fields['runner'] === RUNNER_TEXT[e.runner]],
     ['source label', page.fields['source'] === e.sourceLabel],
@@ -316,7 +322,7 @@ function compare(page: PageText, mark: Mark, timeZone: string): [string, boolean
   if (e.mode === 'short') for (const t of TOOLS) out.push([`${t} count`, cell(t)?.value === countText(num(e.toolCounts[t]))])
   else {
     out.push(['Active (strip)', cell('Active')?.value === durationText(e.activeDuration)])
-    out.push(['Tokens (strip)', cell('Tokens')?.value === tokensShort(e.tokensTotal)])
+    out.push(['Tokens (strip)', cell('Tokens')?.value === (e.unmeasuredTokens === null ? tokensShort(e.tokensTotal) : '—')])
   }
   const off = replyDisagrees(mark)
   if (off.length > 0) out.push([`the reply's run and statsStrip (${off.join(', ')})`, false])
@@ -354,14 +360,15 @@ async function checkStrip(ctx: CheckContext, label: string, page: PageText, mark
     return (await tip.textContent())?.trim() ?? ''
   }
   if (e.mode !== 'short') {
-    if ((await tipOf('Tokens')) !== tokensExact(e.tokensTotal)) throw new Error(`${label}: hovering Tokens shows a tooltip that is not every token`)
+    if ((await tipOf('Tokens')) !== (e.unmeasuredTokens ?? tokensExact(e.tokensTotal))) throw new Error(`${label}: hovering Tokens shows a tooltip that is not every token`)
     await ctx.page.mouse.move(2, 300)
     ctx.info(`${label} Tokens tooltip`, 'shows every token, as the reply counts them')
     return
   }
   const hovered: string[] = []
   for (const t of TOOLS) {
-    const expected = e.toolTokens === null ? 'tokens per tool need the log file' : tokensText(num(e.toolTokens[t]))
+    const why = whyUnmeasured(e.toolTokens?.[t])
+    const expected = e.toolTokens === null ? 'tokens per tool need the log file' : why === null ? tokensText(num(e.toolTokens[t])) : `${TOKENS_UNMEASURED}: ${why}`
     if ((await tipOf(t)) !== expected) throw new Error(`${label}: hovering ${t} shows a tooltip that is not its tokens`)
     hovered.push(t)
   }

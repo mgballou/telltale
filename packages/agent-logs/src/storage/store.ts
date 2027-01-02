@@ -3,7 +3,9 @@
  * matches, and deletes them. Every path goes through `guard.ts`.
  *
  * - New paths are recorded for cleanup before the first byte is written. Replacements
- *   use fresh paths, and a single manifest rename publishes the run.
+ *   use fresh paths, and a single line added to the manifest publishes the run.
+ * - A pass writes the manifest whole once, when it ends. A stop before that leaves the lines,
+ *   which say the same.
  * - A run is verified again after staging. Any failed check leaves its committed files alone.
  * - A copy takes the bytes the index has read, and no more: a line written since the last scan
  *   has not been checked against the never-copy patterns.
@@ -25,7 +27,7 @@ import type { ScanIndexSnapshot } from '../scan-index.js'
 import type { StorageDisk } from './disk.js'
 import { guardedPath, removeStoredFile, StorageGuardError, storedParts } from './guard.js'
 import type { StoredCopy } from './manifest.js'
-import { decodeManifest, encodeManifest, MANIFEST_NAME, PARTIAL } from './manifest.js'
+import { decodeManifest, encodeChange, encodeManifest, keyOf, MANIFEST_NAME, PARTIAL } from './manifest.js'
 import { neverCopyMatcher } from './patterns.js'
 import type { CopyCheck, CopyFile, CopyPlan, CopyTally } from './plan.js'
 import { logMatches, runsOf } from './plan.js'
@@ -101,8 +103,6 @@ const SUB_AGENT = /[\\/]subagents[\\/]agent-[^\\/]+\.jsonl$/
 const filesOf = (row: StoredCopy): readonly string[] =>
   row.complete ? [row.stored] : [row.stored + PARTIAL, row.stored]
 
-const keyOf = (path: string): string => path.replaceAll('\\', '/')
-
 const mutations = new Map<string, Promise<unknown>>()
 
 const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.message : String(thrown))
@@ -127,6 +127,8 @@ export class CopyStore {
   /** Folders of the originals, rebuilt after a change. */
   #folders: ReadonlyMap<string, ReadonlyMap<string, boolean>> | null = null
   #cleanup: readonly string[] = []
+  /** What the manifest on disk is. `unknown`: a write to it failed, and may have landed or not. */
+  #list: 'whole' | 'lines' | 'cut' | 'unknown' = 'whole'
 
   private constructor(disk: StorageDisk, root: AbsPath) {
     this.#disk = disk
@@ -165,6 +167,7 @@ export class CopyStore {
       }
     }
     store.#cleanup = manifest.cleanup
+    store.#list = manifest.list
     for (const row of manifest.copies) storedParts(row.stored)
     for (const row of manifest.copies) {
       store.#rows.set(keyOf(row.original), row)
@@ -256,16 +259,14 @@ export class CopyStore {
     for (const { jobs, checks } of groups.values()) {
       options.signal?.throwIfAborted()
       const writes = jobs.filter((job) => job.write)
-      const rows = new Map(this.#rows)
       if (writes.length > 0) {
-        await this.#save(this.#rows, writes.flatMap(({ row }) => [row.stored + PARTIAL, row.stored]))
+        await this.#record([], writes.flatMap(({ row }) => [row.stored + PARTIAL, row.stored]))
         try {
           const failed = await this.#stageRun(files, checks, writes, options, (bytes) => {
             progress.at(done + bytes)
           })
           if (failed === null) {
-            for (const job of jobs) rows.set(keyOf(job.row.original), job.row)
-            await this.#save(rows, writes.flatMap(({ previous }) => previous === undefined ? [] : filesOf(previous)))
+            await this.#record(jobs.map((job) => job.row), writes.flatMap(({ previous }) => previous === undefined ? [] : filesOf(previous)))
             copiedFiles += writes.length
             copiedBytes += writes.reduce((sum, job) => sum + job.row.sizeBytes, 0)
           } else {
@@ -284,8 +285,7 @@ export class CopyStore {
         progress.at(done)
       } else if (jobs.some(({ row, previous }) => previous !== undefined &&
         (row.runId !== previous.runId || row.cwds.length !== previous.cwds.length))) {
-        for (const job of jobs) rows.set(keyOf(job.row.original), job.row)
-        await this.#save(rows, [])
+        await this.#record(jobs.map((job) => job.row), [])
       }
     }
     await progress.end()
@@ -515,43 +515,69 @@ export class CopyStore {
     this.#folders = null
   }
 
-  async #save(rows = this.#rows, cleanup = this.#cleanup): Promise<void> {
-    await writing(async () => {
+  /** Writes the manifest whole, in one rename. */
+  async #save(): Promise<void> {
+    await this.#write(async () => {
       const temp = await guardedPath(this.#disk, this.#root, `${MANIFEST_NAME}${PARTIAL}`, true)
       const final = await guardedPath(this.#disk, this.#root, MANIFEST_NAME)
       if (temp.entry !== null) await this.#disk.removeFile(temp.path)
-      await this.#disk.create(temp.path, encodeManifest(rows.values(), cleanup))
+      await this.#disk.create(temp.path, encodeManifest(this.#rows.values(), this.#cleanup))
       try {
         await this.#disk.rename(temp.path, final.path)
       } catch (error) {
         await this.#disk.removeFile(temp.path).catch(() => undefined)
         throw error
       }
-    })
-    this.#rows = rows
+    }, 'whole')
+  }
+
+  /** Adds one change to the manifest's end, so its cost does not grow with the copies listed. */
+  async #record(changed: readonly StoredCopy[], cleanup: readonly string[]): Promise<void> {
+    const { path, entry } = await writing(() => guardedPath(this.#disk, this.#root, MANIFEST_NAME))
+    if (entry === null || this.#list === 'cut' || this.#list === 'unknown') await this.#save()
+    await this.#write(() => this.#disk.append(path, encodeChange(changed, cleanup)), 'lines')
+    for (const row of changed) this.#rows.set(keyOf(row.original), row)
     this.#cleanup = cleanup
     this.#folders = null
   }
 
+  async #write(step: () => Promise<void>, then: 'whole' | 'lines'): Promise<void> {
+    this.#list = 'unknown'
+    await writing(step)
+    this.#list = then
+  }
+
   async #clearPending(): Promise<void> {
+    // After a failed write only the disk can say which files the manifest names.
+    if (this.#list === 'unknown') await this.#reload()
     if (this.#cleanup.length === 0) return
     for (const target of this.#cleanup) {
       await writing(() => removeStoredFile(this.#disk, this.#root, target))
     }
-    await this.#save(this.#rows, [])
+    await this.#record([], [])
+  }
+
+  async #reload(): Promise<void> {
+    const current = await CopyStore.open(this.#disk, this.#root)
+    this.#rows = current.#rows
+    this.#unavailable = current.#unavailable
+    this.#cleanup = current.#cleanup
+    this.#list = current.#list
+    this.#folders = null
   }
 
   #serial<T>(step: () => Promise<T>): Promise<T> {
     const key = keyOf(this.#root).replace(/\/+$/, '').toLowerCase()
     const next = (mutations.get(key) ?? Promise.resolve()).then(async () => {
       // Another handle may have committed since this one was opened.
-      const current = await CopyStore.open(this.#disk, this.#root)
-      this.#rows = current.#rows
-      this.#unavailable = current.#unavailable
-      this.#cleanup = current.#cleanup
-      this.#folders = null
-      await this.#clearPending()
-      return step()
+      await this.#reload()
+      try {
+        await this.#clearPending()
+        return await step()
+      } finally {
+        // The lines say the same as the whole list, so a refusal here loses nothing.
+        if (this.#list !== 'whole') await this.#save().catch(() => undefined)
+      }
     })
     const tail = next.catch(() => undefined)
     mutations.set(key, tail)

@@ -6,7 +6,10 @@
 //
 // The profile holds 28 goals: two refused, six with no review, twenty approved or merged and never
 // used. The check opens the tab, finds the refused ones on top, opens each and reads the same answer
-// on its page, and comes back with Escape and with Back to the same tab, groups and scroll.
+// on its page, and comes back with Escape and with Back to the same tab, groups and scroll. It then
+// sorts and scrolls the runs table, goes through a run to "Did it ship?" and comes back both ways to
+// the same order, scroll and row. Last it opens a run whose log has no token usage, which must not
+// read 0.
 
 import { strict as assert } from 'node:assert'
 
@@ -161,6 +164,59 @@ export default defineCheck({
       await page.waitForFunction((top) => Math.abs((document.querySelector('[aria-label="Work by outcome"] [data-slot="table-viewport"]')?.scrollTop ?? 0) - top) <= 1, before)
       assert.equal(await list.locator('tr[data-selected="true"]').getAttribute('data-row-id'), id, 'Another row is marked')
       ctx.info('scroll', `${String(before)} before, ${String(await scrollTop())} after`)
+    })
+
+    await ctx.step('the runs table keeps its place through a run and “Did it ship?”', async () => {
+      await page.getByRole('tab', { name: 'Totals & runs' }).click()
+      const runs = page.getByRole('region', { name: 'Runs' })
+      const viewport = runs.locator('[data-slot="table-viewport"]')
+      const title = runs.getByRole('columnheader', { name: /^TITLE/ })
+      const place = async () => ({ sort: await title.getAttribute('aria-sort'), scroll: await viewport.evaluate((el) => el.scrollTop) })
+      await title.getByRole('button').click()
+      await viewport.hover()
+      await page.mouse.wheel(0, 150)
+      await page.waitForFunction(() => (document.querySelector('[aria-label="Runs"] [data-slot="table-viewport"]')?.scrollTop ?? 0) > 0)
+      await page.waitForTimeout(300)
+      // A row in view, so that the click itself does not scroll the table.
+      const box = await viewport.boundingBox()
+      assert.ok(box !== null)
+      const at = { x: box.x + 80, y: box.y + box.height / 2 }
+      const id = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('tr')?.dataset['rowId'] ?? '', at)
+      assert.notEqual(id, '', 'No row in the middle of the table')
+      for (const way of ['Back', 'Escape'] as const) {
+        const before = await place()
+        assert.ok(before.sort === 'ascending' && before.scroll > 0, `The table did not sort and scroll: ${JSON.stringify(before)}`)
+        await ctx.screenshot(`runs-before-${way.toLowerCase()}`)
+        await page.mouse.click(at.x, at.y)
+        await page.locator('[data-testid="screen-record"][data-state="view"]').waitFor()
+        await page.getByRole('button', { name: 'Did it ship?' }).click()
+        await answer.waitFor()
+        for (const screen of ['screen-record', 'screen-project']) {
+          if (way === 'Back') await page.goBack()
+          else await page.keyboard.press('Escape')
+          await page.getByTestId(screen).waitFor()
+        }
+        await runs.locator('tr[data-row-id]').first().waitFor()
+        await page.waitForTimeout(300)
+        await ctx.screenshot(`runs-after-${way.toLowerCase()}`)
+        const after = await place()
+        ctx.info(`${way}: sort, scroll`, `${String(before.sort)}, ${String(before.scroll)} before; ${String(after.sort)}, ${String(after.scroll)} after`)
+        assert.deepEqual(after, before)
+        assert.equal(await runs.locator('tr[aria-selected="true"]').getAttribute('data-row-id'), id, 'Another row is marked')
+      }
+    })
+
+    await ctx.step('a run with no usage in its log reads unmeasured, not 0', async () => {
+      await page.getByRole('region', { name: 'Runs' }).locator('tr[data-row-id]').filter({ hasText: 'Add a CSV export' }).filter({ hasText: '—' }).click()
+      await page.locator('[data-testid="screen-record"][data-state="view"]').waitFor()
+      await ctx.screenshot('run-without-usage')
+      assert.equal(await text(page.locator('[data-testid="record-hero"] [data-field="tokens"]')), 'tokens unmeasured')
+      await page.locator('[data-testid="stat-cell"][data-label="Command"]').hover()
+      await page.getByRole('tooltip').filter({ hasText: 'tokens unmeasured' }).waitFor()
+      await ctx.screenshot('run-without-usage-tooltip')
+      await page.keyboard.press('Escape')
+      await tab.click()
+      await listed()
     })
 
     await ctx.step('the keyboard closes a group and opens a goal', async () => {

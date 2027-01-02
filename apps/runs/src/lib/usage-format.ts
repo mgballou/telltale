@@ -69,6 +69,9 @@ export function tokensShort(tokens: number): string {
 /** `4.1M tok`. */
 export const tokensText = (tokens: number): string => `${tokensShort(tokens)} tok`
 
+/** In place of a token figure the log does not give, which is not zero. */
+export const TOKENS_UNMEASURED = 'tokens unmeasured'
+
 /** Every token, for a tooltip under a short figure: `4,123,456 tok`. A non-finite count reads `—`. */
 export const tokensExact = (tokens: number): string =>
   Number.isFinite(tokens) ? `${Math.round(Math.max(0, tokens)).toLocaleString(US)} tok` : '—'

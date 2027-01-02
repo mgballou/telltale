@@ -19,7 +19,7 @@ import { useId } from 'react'
 import type { ReactNode } from 'react'
 
 import { Checkbox, countText } from '@/components/primitives/checkbox'
-import { costText, tokensText } from '@/lib/usage-format'
+import { costText, TOKENS_UNMEASURED, tokensText } from '@/lib/usage-format'
 import { cn } from '@/lib/utils'
 
 import type { IndexView, TimeRangeKey } from '../reader/api'
@@ -92,7 +92,8 @@ export function LegendRail({ rangeLabel, visibleCost, visibleTokens, modelBucket
   const cost = costText(visibleCost)
   const hero = loading ? '—' : empty ? '$0.00' : cost.value
   const note = loading || empty ? null : cost.note
-  const tokens = loading ? '—' : tokensText(empty ? 0 : visibleTokens)
+  const unmeasured = !empty && visibleTokens === 0 && visibleCost.kind === 'unmeasured'
+  const tokens = loading ? '—' : unmeasured ? TOKENS_UNMEASURED : tokensText(empty ? 0 : visibleTokens)
   const idBase = useId()
 
   return (
