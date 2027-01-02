@@ -284,7 +284,7 @@ const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.
 const ms = (n: number): number => Math.max(0, Math.round(n))
 
 /** Sends one queued item per slot, oldest source first, and can wait for the queue to empty. */
-class Pacer {
+export class Pacer {
   readonly #pending = new Map<SourceId, ScanProgress>()
   #last: number
   #timer: ReturnType<typeof setTimeout> | null = null
@@ -306,7 +306,13 @@ class Pacer {
 
   push(progress: ScanProgress): void {
     this.#pending.set(progress.sourceId, progress)
-    this.#schedule()
+    if (this.clock() - this.#last < this.gapMs) {
+      this.#schedule()
+      return
+    }
+    // Putting a large source together keeps the worker from its timers for a second or more.
+    if (this.#timer !== null) clearTimeout(this.#timer)
+    this.#flush()
   }
 
   drain(): Promise<void> {

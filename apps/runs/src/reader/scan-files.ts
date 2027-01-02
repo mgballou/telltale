@@ -1,39 +1,37 @@
 // The `FileAccess` one scan reads through, in the worker. `ScanIndex` asks for one thing
 // at a time, and each ask crosses to the window, to Rust and, for a WSL source, over the
 // share, so the time goes to round trips rather than bytes. This view keeps several of
-// those trips in flight, in three ways:
+// those trips in flight, in two ways:
 //
 // - A folder listing carries each file's size and time (`reader_list`), so the `stat`
 //   that `ScanIndex` makes of every file it found is answered from the listing.
-// - When a folder is listed, its subfolders are listed too, one level ahead.
 // - Reads ahead. A read of `SEQUENTIAL_CHUNK` bytes or more starts the next
-//   `SEQUENTIAL_DEPTH` chunks of the same file. In a full scan, which reads every file, a file's first chunk also starts
-//   the same read for the next `READ_AHEAD_FILES` log files in listing order, the order
-//   the scan reads them in, and reads each one's `agent-<id>.meta.json` whole, as a
-//   Claude Code sub-agent's head does next. At most `READ_AHEAD_BYTES` wait at once.
+//   `SEQUENTIAL_DEPTH` chunks of the same file. In a full scan, which reads every file, a log's
+//   first chunk also starts its `agent-<id>.meta.json`, whole, as a Claude Code sub-agent's
+//   head asks for next. `ScanIndex` itself keeps many logs open at once. At most
+//   `READ_AHEAD_BYTES` wait at once.
 //
 // Each answer is used once, then forgotten, and the whole view ends with its scan. Once
-// the scan's signal aborts, the view starts nothing new; reads already sent finish.
+// the scan's signal aborts, the view starts nothing new, and a read still on its way rejects at
+// once: Rust finishes it, but the scan does not wait.
 
 import { absPath, joinPath } from 'agent-logs'
 import type { AbsPath, DirEntry, FileAccess, FileStat } from 'agent-logs'
 import { instant } from 'agent-logs'
 
-import type { ListedEntry } from './bridge'
+import type { BatchedReadOptions, ListedEntry } from './bridge'
 
 /** What the view reads through: the window, over the bridge. */
 export interface ListingFiles {
   stat(path: AbsPath): Promise<FileStat | null>
   list(path: AbsPath): Promise<readonly ListedEntry[]>
-  read(path: AbsPath, offset: number, length: number): Promise<Uint8Array>
+  read(path: AbsPath, offset: number, length: number, options?: BatchedReadOptions): Promise<Uint8Array>
 }
 
 /** How many listings may be in flight at once. */
 export const PARALLEL = 32
 /** How many reads ahead may be in flight at once. */
 export const READS_AHEAD = 16
-/** How many of the next log files get their first chunk read ahead. */
-export const READ_AHEAD_FILES = 16
 /** The most bytes read ahead and not yet used. */
 export const READ_AHEAD_BYTES = 64 * 1024 * 1024
 /** Reads this long are a file read through in order, so the next chunks are read ahead. */
@@ -43,14 +41,14 @@ export const SEQUENTIAL_DEPTH = 3
 
 export interface ScanFilesCounts {
   listings: number
-  listingsAhead: number
-  listingsUsed: number
   stats: number
   statsFromListings: number
   reads: number
   readsAhead: number
   readsAheadUsed: number
   bytesRead: number
+  /** Batches of reads that came back with no answer, so each read was asked for again alone. */
+  failedBatches: number
 }
 
 /** A gate that lets at most `limit` calls run at once. */
@@ -84,17 +82,14 @@ const keyOf = (path: AbsPath, offset: number, length: number): string => `${path
 export interface ScanFilesOptions {
   /** Stops new listings and reads ahead. */
   readonly signal?: AbortSignal
-  /** Read the first chunk of the next log files ahead: only when the scan reads every file. */
-  readonly acrossFiles?: boolean
+  /** Read a sub-agent's meta file ahead with its log: only when the scan reads every file. */
+  readonly metaWithLog?: boolean
 }
 
 export function scanFiles(inner: ListingFiles, options: ScanFilesOptions = {}): ScanFiles {
-  const { signal, acrossFiles = false } = options
+  const { signal, metaWithLog = false } = options
   const stats = new Map<AbsPath, FileStat>()
   const sizes = new Map<AbsPath, number>()
-  const listedAhead = new Map<AbsPath, Promise<readonly ListedEntry[]>>()
-  const logs: AbsPath[] = []
-  const logIndex = new Map<AbsPath, number>()
   const started = new Set<AbsPath>()
   const readAhead = new Map<string, Ahead>()
   let aheadBytes = 0
@@ -102,14 +97,38 @@ export function scanFiles(inner: ListingFiles, options: ScanFilesOptions = {}): 
   const reading = gate(READS_AHEAD)
   const counts: ScanFilesCounts = {
     listings: 0,
-    listingsAhead: 0,
-    listingsUsed: 0,
     stats: 0,
     statsFromListings: 0,
     reads: 0,
     readsAhead: 0,
     readsAheadUsed: 0,
     bytesRead: 0,
+    failedBatches: 0,
+  }
+
+  const readNow = (path: AbsPath, offset: number, length: number): Promise<Uint8Array> =>
+    inner.read(path, offset, length, {
+      signal,
+      onFailedBatch: () => {
+        counts.failedBatches += 1
+      },
+    })
+
+  const stops = new Set<() => void>()
+  signal?.addEventListener('abort', () => {
+    for (const stop of stops) stop()
+    stops.clear()
+  }, { once: true })
+  /** `pending`, or the signal's reason as soon as it aborts. */
+  const unlessStopped = <T>(pending: Promise<T>): Promise<T> => {
+    if (signal === undefined) return pending
+    return new Promise<T>((resolve, reject) => {
+      const stop = (): void => {
+        reject(signal.reason instanceof Error ? signal.reason : new Error('The scan was cancelled'))
+      }
+      stops.add(stop)
+      pending.then(resolve, reject).finally(() => stops.delete(stop))
+    })
   }
 
   const listNow = (dir: AbsPath): Promise<readonly ListedEntry[]> => {
@@ -123,7 +142,7 @@ export function scanFiles(inner: ListingFiles, options: ScanFilesOptions = {}): 
     if (size !== undefined && offset >= size) return
     const key = keyOf(path, offset, length)
     if (readAhead.has(key) || aheadBytes + length > READ_AHEAD_BYTES) return
-    const promise = reading(() => (signal?.aborted === true ? Promise.resolve(new Uint8Array(0)) : inner.read(path, offset, length)))
+    const promise = reading(() => (signal?.aborted === true ? Promise.resolve(new Uint8Array(0)) : readNow(path, offset, length)))
     // The scan may never ask for it; its failure must not go unheard.
     promise.catch(() => undefined)
     readAhead.set(key, { promise, length })
@@ -142,18 +161,7 @@ export function scanFiles(inner: ListingFiles, options: ScanFilesOptions = {}): 
     if (length >= SEQUENTIAL_CHUNK) {
       for (let k = 1; k <= SEQUENTIAL_DEPTH; k += 1) prefetch(path, offset + k * length, length)
     }
-    if (!acrossFiles || offset !== 0) return
-    const at = logIndex.get(path)
-    if (at === undefined) return
-    prefetchMeta(path)
-    let queued = 0
-    for (let i = at + 1; i < logs.length && queued < READ_AHEAD_FILES; i += 1) {
-      const next = logs[i]
-      if (next === undefined || started.has(next)) continue
-      prefetch(next, 0, length)
-      prefetchMeta(next)
-      queued += 1
-    }
+    if (metaWithLog && offset === 0 && isLog(path)) prefetchMeta(path)
   }
 
   return {
@@ -171,33 +179,19 @@ export function scanFiles(inner: ListingFiles, options: ScanFilesOptions = {}): 
     },
 
     async list(dir): Promise<readonly DirEntry[]> {
-      let pending = listedAhead.get(dir)
-      if (pending === undefined) pending = listNow(dir)
-      else {
-        listedAhead.delete(dir)
-        counts.listingsUsed += 1
-      }
-      const entries = await pending
+      const entries = await unlessStopped(listNow(dir))
       for (const entry of entries) {
         const path = joinPath(dir, entry.name)
         if (!entry.isDirectory) {
           stats.set(path, { sizeBytes: entry.sizeBytes, mtimeMs: instant(entry.mtimeMs), isDirectory: false })
           sizes.set(path, entry.sizeBytes)
-          if (isLog(entry.name) && !logIndex.has(path)) {
-            logIndex.set(path, logs.length)
-            logs.push(path)
-          }
-        } else if (!listedAhead.has(path) && signal?.aborted !== true) {
-          const next = listNow(path)
-          next.catch(() => undefined)
-          counts.listingsAhead += 1
-          listedAhead.set(path, next)
         }
       }
       return entries.map((e) => ({ name: e.name, isDirectory: e.isDirectory }))
     },
 
     async readRange(path, offset, length) {
+      signal?.throwIfAborted()
       counts.reads += 1
       started.add(path)
       const key = keyOf(path, offset, length)
@@ -209,10 +203,10 @@ export function scanFiles(inner: ListingFiles, options: ScanFilesOptions = {}): 
         counts.readsAheadUsed += 1
         pending = hit.promise
       } else {
-        pending = inner.read(path, offset, length)
+        pending = readNow(path, offset, length)
       }
       readAheadFrom(path, offset, length)
-      const bytes = await pending
+      const bytes = await unlessStopped(pending)
       counts.bytesRead += bytes.length
       return bytes
     },

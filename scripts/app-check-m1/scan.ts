@@ -25,7 +25,7 @@ import { defineCheck } from '../app-check/check-api.ts'
 import type { CheckContext } from '../app-check/check-api.ts'
 import { MANIFEST } from '../app-check-m2/corpus.ts'
 import { prepareCorpusProfile } from '../app-check-m2/corpus-check.ts'
-import { judgeFirstScan, keepWarmSeed, wslIndexesIn } from './first-scan.ts'
+import { holdSources, judgeFirstScan, keepWarmSeed, movementOf, wslIndexesIn } from './first-scan.ts'
 
 export type Runner = 'claude_code' | 'codex' | 'agy'
 export const RUNNERS: readonly Runner[] = ['claude_code', 'codex', 'agy']
@@ -343,11 +343,13 @@ export function reportScan(ctx: CheckContext, stream: Stream, startedAt: number,
     const io = isRecord(settled.detail['io']) ? settled.detail['io'] : {}
     ctx.info(
       `${label}: reads`,
-      `${String(num(io['reads']))} reads (${String(num(io['readsAheadUsed']))} of ${String(num(io['readsAhead']))} read ahead were used), ${mb(num(io['bytesRead']))}; ${String(num(io['listings']))} listings (${String(num(io['listingsUsed']))} of ${String(num(io['listingsAhead']))} ahead used); ${String(num(io['stats']))} stats, ${String(num(io['statsFromListings']))} from listings`,
+      `${String(num(io['reads']))} reads (${String(num(io['readsAheadUsed']))} of ${String(num(io['readsAhead']))} read ahead were used), ${mb(num(io['bytesRead']))}; ${String(num(io['listings']))} listings; ${String(num(io['stats']))} stats, ${String(num(io['statsFromListings']))} from listings; ${String(num(io['failedBatches']))} batches of reads failed`,
     )
   }
   return finished
 }
+
+let putSourcesBack: (() => void) | null = null
 
 async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>> | null, corpus: boolean): Promise<void> {
   // The app opens on a screen (the Index) and its launch scan starts before the readouts
@@ -357,9 +359,17 @@ async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>> |
   // that. The WSL reader's first job does not stop at the reload: it runs in Rust, and the
   // reloaded page's job waits its turn. The measured wall time spans the scan's start and
   // finish events, not the time spent opening the readout.
+  // The corpus run starts with no folders (`holdSources`), so nothing has been read or saved yet.
   const memory = watchMemory(ctx.pid)
   await ctx.step('start the reader again with the readout open', async () => {
-    await ctx.page.reload()
+    // DevTools can connect before the app has left its blank page.
+    await ctx.page.waitForURL((at) => at.protocol !== 'about:')
+    const url = ctx.page.url()
+    if (corpus) {
+      await ctx.page.goto('about:blank')
+      putSourcesBack?.()
+      await ctx.page.goto(url)
+    } else await ctx.page.reload()
     await openReadouts(ctx, 'scan-readout')
   })
   const stream = new Stream(ctx)
@@ -416,8 +426,20 @@ async function cold(ctx: CheckContext, roots: Readonly<Record<Runner, string>> |
       assembly += row.last - (row.planned ?? row.last)
       end = row.last
     }
-    ctx.info('where the time goes', `find, stat and head reads ${secs(prep)}; assembly ${secs(assembly)}; after the last source ${secs(finished.at - end)}; ${String(rows.size)} sources`)
+    ctx.info('where the time goes', `waiting for logs to be found and opened ${secs(prep)}; assembly ${secs(assembly)}; after the last source ${secs(finished.at - end)}; ${String(rows.size)} sources`)
   }
+  const moved = movementOf(
+    stream.of('scan-progress', startIndex).flatMap((e) => {
+      const p = e.detail['progress']
+      return isRecord(p) ? [{ at: e.at, sourceId: str(p['sourceId']), filesDone: num(p['filesDone']), runsIndexed: num(p['runsIndexed']) }] : []
+    }),
+    started.at,
+    finished.at,
+  )
+  ctx.info(
+    'the count',
+    `stood still for at most ${secs(moved.longestStillMs)}, from ${secs(moved.stillFromMs)} in; went backward ${String(moved.backward)} times; first run at ${moved.firstRunMs === null ? 'no time' : secs(moved.firstRunMs)}, last log opened at ${secs(moved.lastOpenedMs)}`,
+  )
   ctx.info('peak memory', `${mb(peak.sampledPeak)} largest sampled working set over ${String(peak.processes)} processes; ${mb(peak.processPeaks)} if every process peaked at once`)
 
   await ctx.step('progress kept to ten a second', () => {
@@ -570,8 +592,10 @@ export default defineCheck({
   description: 'Scan the three WSL sources in the reader: --cold, a full scan in a fresh profile; --warm, the index from the snapshot, a launch rescan and a cancel. Add --corpus to --cold to assert the 10,000-run time and memory targets.',
   flags: ['--cold', '--warm', '--corpus'],
   prepare(profile, args) {
-    if (args.includes('--corpus')) prepareCorpusProfile(profile, args)
-    else seedWarmProfile(profile, args)
+    if (args.includes('--corpus')) {
+      prepareCorpusProfile(profile, args)
+      putSourcesBack = holdSources(join(profile, 'config', SOURCES_CONFIG))
+    } else seedWarmProfile(profile, args)
   },
   async run(ctx) {
     const mode = ctx.args.includes('--warm') ? 'warm' : ctx.args.includes('--cold') ? 'cold' : null

@@ -1401,6 +1401,101 @@ describe('ScanIndex: a full update of some sources', () => {
   })
 })
 
+describe('ScanIndex: opening logs ahead', () => {
+  const settle = async (): Promise<void> => {
+    for (let i = 0; i < 200; i += 1) await Promise.resolve()
+  }
+  /** `files`, where a read of a path `holds` names waits for `open`. Lists the logs read so far. */
+  const heldReads = (files: FileAccess, holds: (path: AbsPath) => boolean) => {
+    let open: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => (open = resolve))
+    const read: AbsPath[] = []
+    const held: FileAccess = {
+      stat: (path) => files.stat(path),
+      list: (path) => files.list(path),
+      async readRange(path, offset, length) {
+        read.push(path)
+        if (holds(path)) await gate
+        return files.readRange(path, offset, length)
+      },
+    }
+    return { files: held, read, open }
+  }
+
+  it('opens the next source\'s logs while a log of the first is still being read', async () => {
+    const base = tree()
+    // Its head comes from the first read; assembly reads the rest, and waits there.
+    const long = new TextDecoder().decode(await base.readRange(claudeRootFile, 0, 1_000_000)) + `${' '.repeat(1023)}\n`.repeat(200)
+    base.put(claudeRootFile, long, later(1))
+    let reads = 0
+    const { files, read, open } = heldReads(base, (path) => path === claudeRootFile && (reads += 1) > 1)
+    const index = ScanIndex.fromSnapshot(null)
+    const scanning = update(index, files, host())
+    for (let i = 0; i < 20; i += 1) await settle()
+    expect(reads).toBeGreaterThan(1)
+    expect(index.entry(runId('claude_code:00000000-0000-4000-8000-000000000101'))).toBeNull()
+    expect(read).toContain(codexRootFile)
+    // The next source is only read, not filed, until its turn.
+    expect(index.entry(CODEX_RUN)).toBeNull()
+    open()
+    await scanning
+    expect(index.entries()).toHaveLength(4)
+  })
+
+  it('goes on opening logs past a slow one, and counts each as it is read', async () => {
+    const base = tree()
+    addClaudeRuns(base, 60)
+    const counts: number[] = []
+    let total = 0
+    const { files, open } = heldReads(base, (path) => path === claudeRootFile)
+    let tick = 0
+    const index = ScanIndex.fromSnapshot(null)
+    const scanning = index.update(files, host(), SOURCES.slice(0, 1), {
+      now: T0,
+      mode: 'full',
+      clock: () => (tick += 1000),
+      onProgress: (p) => {
+        counts.push(p.filesDone)
+        total = p.filesTotal ?? 0
+      },
+    })
+    for (let i = 0; i < 20; i += 1) await settle()
+    expect(total).toBeGreaterThan(60)
+    expect(counts.at(-1)).toBe(total - 1)
+    expect(index.entries()).toHaveLength(0)
+    open()
+    await scanning
+    expect(counts.at(-1)).toBe(total)
+    expect(counts).toEqual([...counts].sort((a, b) => a - b))
+  })
+
+  it('opens and assembles the newest logs first', async () => {
+    const files = memoryFileAccess(T0)
+    for (const suffix of ['901', '905', '903']) putClaudeRun(files, REPO, suffix)
+    const index = ScanIndex.fromSnapshot(null)
+    await update(index, files, host())
+    const opened = [...new Set(files.reads.map((r) => r.path.slice(-9, -6)))]
+    expect(opened).toEqual(['905', '903', '901'])
+    expect(index.entries().map((e) => e.runId.slice(-3))).toEqual(['905', '903', '901'])
+  })
+
+  it('asks for each log\'s size and time once', async () => {
+    const base = tree()
+    const statted: AbsPath[] = []
+    const files: FileAccess = {
+      stat: (path) => {
+        if (path.endsWith('.jsonl') && !path.endsWith('history.jsonl')) statted.push(path)
+        return base.stat(path)
+      },
+      list: (path) => base.list(path),
+      readRange: (path, offset, length) => base.readRange(path, offset, length),
+    }
+    await update(ScanIndex.fromSnapshot(null), files, host())
+    expect(statted.length).toBeGreaterThan(4)
+    expect(new Set(statted).size).toBe(statted.length)
+  })
+})
+
 describe('ScanIndex: abort and progress', () => {
   it('keeps the runs it finished when aborted, and the next update reads only the rest', async () => {
     const files = tree()
@@ -3194,7 +3289,7 @@ describe('ScanIndex: a rescan of more runs than stay warm', () => {
 })
 
 describe('ScanIndex: what a scan keeps of the heads it read', () => {
-  const LIMIT = 8 * 1024 * 1024
+  const LIMIT = 32 * 1024 * 1024
   const paths = (count: number): readonly AbsPath[] =>
     Array.from({ length: count }, (_, i) =>
       absPath(`${CLAUDE_ROOT}/${SLUG}/00000000-0000-4000-8000-${(0x3000 + i).toString(16).padStart(12, '0')}.jsonl`),
@@ -3232,9 +3327,9 @@ describe('ScanIndex: what a scan keeps of the heads it read', () => {
     expect(reused).toEqual([])
   })
 
-  it('holds at most 8 MiB of the files a head read took in whole', async () => {
+  it('holds at most 32 MiB of the files a head read took in whole', async () => {
     const size = 60_000
-    const { reused } = await scan(150, size)
+    const { reused } = await scan(600, size)
     expect(reused.length * size).toBeLessThanOrEqual(LIMIT)
     expect(reused.length).toBe(Math.floor(LIMIT / size))
   })

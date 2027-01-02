@@ -32,7 +32,7 @@ export function runReaderWorker(port: Port, clocks: WorkerClocks = defaultClocks
     return copyStore
   })
   const service = new ReaderService({
-    files: ({ signal, mode }) => scanFiles(bridge, { signal, acrossFiles: mode === 'full' }),
+    files: ({ signal, mode }) => scanFiles(bridge, { signal, metaWithLog: mode === 'full' }),
     host: bridge.host,
     store: bridge.store,
     emit: (event: ReaderEvent) => {

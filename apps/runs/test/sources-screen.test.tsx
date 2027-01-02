@@ -408,6 +408,10 @@ describe('the Sources screen', () => {
     })
     expect(statusText(DANA_CLAUDE)).toBe('scanning… 25%')
     expect(statusText(CI_VM)).toBe('scanning…')
+    act(() => {
+      s.emit({ kind: 'scan-progress', scanId: SCAN, progress: { sourceId: CI_VM.id, filesDone: 20, filesTotal: 20, bytesDone: 0, bytesTotal: null, runsIndexed: 0 } })
+    })
+    expect(statusText(CI_VM)).toBe('waiting its turn…')
     expect(rescanAll.getAttribute('aria-busy')).toBe('true')
 
     s.view = viewOf([DANA_CLAUDE, CI_VM])

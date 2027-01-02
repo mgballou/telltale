@@ -446,8 +446,13 @@ const RESUMABLE: ReadonlySet<RunnerKind> = new Set<RunnerKind>(['claude_code', '
 const READ_CHUNK_BYTES = 1024 * 1024
 const OPEN_RUN_IO_CONCURRENCY = 64
 const OPEN_RUN_TRANSCRIPT_BATCH = 16
-/** Bounded parallelism for independent file metadata and head reads during a first scan. */
+/** Bounded parallelism for independent file metadata during a first scan. */
 const SCAN_FILE_IO_CONCURRENCY = 16
+/**
+ * How many logs are open for their heads at once. The app sends 32 reads in a message, which is
+ * answered when its slowest is done, so this keeps more than one message on its way.
+ */
+const SCAN_HEAD_IO_CONCURRENCY = 96
 /** Bounded parallelism across independent runs; file order within each run stays serial. */
 const SCAN_RUN_IO_CONCURRENCY = 16
 /** Directory listings are independent within one discovery level. */
@@ -466,6 +471,29 @@ async function mapInBatches<T, U>(values: readonly T[], size: number, work: (val
     }
   }
   return result
+}
+
+/**
+ * Runs `work` on each value in order, with up to `size` under way at all times: one slow file
+ * holds up no other. After a failure it starts no more, waits for those under way, then throws.
+ */
+async function forEachInWindow<T>(values: readonly T[], size: number, work: (value: T) => Promise<void>): Promise<void> {
+  const left = values.values()
+  let failed = false
+  const lane = async (): Promise<void> => {
+    // Every lane takes its next value from the one iterator.
+    for (const value of left) {
+      try {
+        await work(value)
+      } catch (thrown) {
+        failed = true
+        throw thrown
+      }
+      if (failed) return
+    }
+  }
+  const settled = await Promise.allSettled(Array.from({ length: Math.min(size, values.length) }, lane))
+  for (const row of settled) if (row.status === 'rejected') throw row.reason
 }
 
 const runIdOf = (runner: RunnerKind, session: SessionId): RunId => runId(`${runner}:${session}`)
@@ -1223,18 +1251,35 @@ export class ScanIndex {
       }
     }
 
+    const tallies: Tallies = { changed, removed, projectsTouched, newest }
+    const headCache = new HeadCache()
+    const scans = sources.map((source) => new SourceScan(this, files, host, source, options, tallies, headCache))
+    /*
+     * Opening a log for the first time is the slow part of a first scan: a virus scanner reads it
+     * before the app may. So later sources are found and opened while earlier ones are assembled.
+     * Neither step changes the index; `run` does, one source at a time and in order.
+     */
+    let stopped = false
+    const findAll = async (): Promise<void> => {
+      for (const scan of scans) if (!stopped) await scan.find()
+    }
+    const openAll = async (): Promise<void> => {
+      // What the first source lost leaves the index before any log is opened.
+      await scans[0]?.compare()
+      for (const scan of scans) if (!stopped) await scan.openNew()
+    }
+    const ahead = Promise.allSettled([findAll(), openAll()])
     try {
-      for (const source of sources) {
-        const whole = await new SourceScan(this, files, host, source, options, problems, {
-          changed,
-          removed,
-          projectsTouched,
-          newest,
-        }).run()
-        if (whole) finished.push(source.id)
+      for (const scan of scans) {
+        const whole = await scan.run()
+        problems.push(...scan.problems)
+        scan.release()
+        if (whole) finished.push(scan.source.id)
       }
       options.signal?.throwIfAborted()
     } catch (thrown) {
+      stopped = true
+      await ahead
       if (options.signal?.aborted === true) this.#forgetUnfinished()
       refreshProjects()
       // Place the last projects before saving a partial scan.
@@ -1693,12 +1738,24 @@ interface Tallies {
   readonly newest: Map<RunId, number>
 }
 
+/** What a source's scan has to do: runs to assemble, those to assemble from the start, and logs whose heads to read. */
+interface Changes {
+  readonly dirty: Set<RunId>
+  readonly cold: Set<RunId>
+  readonly fresh: AbsPath[]
+}
+
 class SourceScan {
+  #finding: Promise<Discovery> | null = null
+  #comparing: Promise<Changes> | null = null
+  #opening: Promise<void> | null = null
+  /** Logs counted in `filesDone`, so one opened ahead is not counted again. */
+  readonly #counted = new Set<AbsPath>()
   readonly #stats = new Map<AbsPath, FileStat>()
   readonly #heads = new Map<AbsPath, SessionFile>()
   /** Warm runs this scan has planned to resume and not yet resumed: their assemblers stay. */
   readonly #resuming = new Set<RunId>()
-  readonly #headCache = new HeadCache()
+  readonly #headCache: HeadCache
   readonly #headFiles: FileAccess
   /** Logs that could not be read in this update, and folders that could not be listed. */
   readonly #unreadable = new Set<AbsPath>()
@@ -1706,7 +1763,6 @@ class SourceScan {
   #agyRead: Promise<AgyIndex> | null = null
   /** Every path this scan could not reach, whatever asked for it: any one leaves the source unfinished. */
   readonly #unreached = new Set<AbsPath>()
-  #filesDone = 0
   #filesTotal: number | null = null
   #bytesDone = 0
   #bytesTotal: number | null = null
@@ -1718,7 +1774,7 @@ class SourceScan {
   readonly host: ScanHost
   readonly source: Source
   readonly options: ScanOptions
-  readonly problems: FileProblemReport[]
+  readonly problems: FileProblemReport[] = []
   readonly tallies: Tallies
 
   constructor(
@@ -1727,18 +1783,23 @@ class SourceScan {
     host: ScanHost,
     source: Source,
     options: ScanOptions,
-    problems: FileProblemReport[],
     tallies: Tallies,
+    headCache: HeadCache,
   ) {
     this.index = index
     this.files = watchedFiles(files, this.#unreached)
     this.host = host
     this.source = source
     this.options = options
-    this.problems = problems
     this.tallies = tallies
+    this.#headCache = headCache
     this.#headFiles = {
-      stat: (path) => this.files.stat(path),
+      // `find` asked already about a log the index has never seen, and filed it under that answer.
+      // A known log is looked at again: if it is refused by now, its run is held back from a copy.
+      stat: (path) => {
+        const seen = this.index._files.has(path) ? undefined : this.#stats.get(path)
+        return seen === undefined ? this.files.stat(path) : Promise.resolve(seen)
+      },
       list: (path) => this.files.list(path),
       readRange: async (path, offset, length) => {
         const bytes = await this.files.readRange(path, offset, length)
@@ -1754,13 +1815,55 @@ class SourceScan {
     return this.options.signal
   }
 
-  /** Resolves to false when the scan missed something, so a run or project missing now may still exist. */
-  async run(): Promise<boolean> {
+  /** Lists the source's logs with their sizes and times. Changes nothing in the index. */
+  async find(): Promise<void> {
+    await (this.#finding ??= this.#find())
+  }
+
+  /** Reads the heads of logs the index has never seen, newest first. Changes nothing in the index. */
+  openNew(): Promise<void> {
+    return (this.#opening ??= this.#openNew())
+  }
+
+  async #openNew(): Promise<void> {
+    await this.find()
+    const known = this.index._files
+    await this.#open([...this.#stats.keys()].filter((path) => !known.has(path)))
+  }
+
+  /** Reads the heads of `paths`, newest first, into `#heads`, and counts each log as it is read. */
+  #open(paths: readonly AbsPath[]): Promise<void> {
+    return forEachInWindow(this.#newestFirst(paths, (path) => path), SCAN_HEAD_IO_CONCURRENCY, async (path) => {
+      this.#signal?.throwIfAborted()
+      await this.#headOf(path)
+      this.#count(path)
+    })
+  }
+
+  #newestFirst<T>(values: readonly T[], pathOf: (value: T) => AbsPath | undefined): T[] {
+    const at = (value: T): number => {
+      const path = pathOf(value)
+      return (path === undefined ? undefined : this.#stats.get(path)?.mtimeMs) ?? 0
+    }
+    return [...values].sort((a, b) => at(b) - at(a))
+  }
+
+  #count(path: AbsPath): void {
+    this.#counted.add(path)
+    this.#emit(false)
+  }
+
+  /** Lets go of what was read. The update keeps every source's scan until the last one ends. */
+  release(): void {
+    this.#heads.clear()
+    for (const path of this.#stats.keys()) this.#headCache.drop(path)
+  }
+
+  async #find(): Promise<Discovery> {
     this.#emit(true)
     const discovery = new Discovery(this.files, this.source, this.problems, this.#signal)
     this.#found = await discovery.run()
     for (const dir of discovery.unlisted) this.#unreadable.add(dir)
-    this.#filesTotal = this.#found.size
 
     const statResults = await mapInBatches([...this.#found.values()], SCAN_FILE_IO_CONCURRENCY, async (found) => {
       this.#signal?.throwIfAborted()
@@ -1779,6 +1882,17 @@ class SourceScan {
       }
     }
     this.#filesTotal = this.#stats.size
+    this.#emit(false)
+    return discovery
+  }
+
+  /** Works out what changed since the last scan, and takes what is gone out of the index. */
+  async compare(): Promise<void> {
+    await (this.#comparing ??= this.#compare())
+  }
+
+  async #compare(): Promise<Changes> {
+    await this.find()
 
     const dirty = new Set<RunId>()
     const cold = new Set<RunId>()
@@ -1837,8 +1951,7 @@ class SourceScan {
           cold.add(state.run)
         }
         /* Current, or waiting and unchanged: no assembly required. */
-        this.#filesDone += 1
-        this.#emit(false)
+        this.#count(path)
         continue
       }
       dirty.add(state.run)
@@ -1853,17 +1966,24 @@ class SourceScan {
       if (this.#stats.has(path) || this.#unreadable.has(path)) continue
       drop(path, state)
     }
+    return { dirty, cold, fresh }
+  }
+
+  /** Resolves to false when the scan missed something, so a run or project missing now may still exist. */
+  async run(): Promise<boolean> {
+    const discovery = await (this.#finding ??= this.#find())
+    const { dirty, cold, fresh } = await (this.#comparing ??= this.#compare())
+    const files = this.index._files
+    const entries = this.index._entries
 
     /* new files, and files still waiting for a root: read their heads */
-    const heads = await mapInBatches(fresh, SCAN_FILE_IO_CONCURRENCY, async (path) => {
+    await this.openNew()
+    await this.#open(fresh.filter((path) => !this.#heads.has(path)))
+    // Filed in the order they were found: of two copies of a run's root, the first is kept.
+    for (const path of fresh) {
       this.#signal?.throwIfAborted()
-      return { path, head: await this.#headOf(path) }
-    })
-    for (const { path, head } of heads) {
-      this.#signal?.throwIfAborted()
-      this.#filesDone += 1
-      this.#emit(false)
-      if (head === null) continue
+      const head = this.#heads.get(path)
+      if (head === undefined) continue
       const run = this.#runOf(path, head)
       const isRoot = head.head.lineage.kind !== 'sub-agent'
       const info = this.#stats.get(path)
@@ -1925,7 +2045,7 @@ class SourceScan {
     this.#emit(true)
 
     for (const plan of plans) if (!plan.cold) this.#resuming.add(plan.run)
-    await mapInBatches(plans, SCAN_RUN_IO_CONCURRENCY, async (plan) => {
+    await forEachInWindow(this.#newestFirst(plans, (plan) => plan.paths[0]), SCAN_RUN_IO_CONCURRENCY, async (plan) => {
       this.#signal?.throwIfAborted()
       try {
         if (plan.cold) await this.#assembleCold(plan)
@@ -2472,17 +2592,17 @@ class SourceScan {
         this.#lastEmit = t
       } else {
         const step = Math.max(1, Math.ceil((this.#filesTotal ?? 100) / 100))
-        if (this.#filesDone - this.#lastEmitFiles < step) return
+        if (this.#counted.size - this.#lastEmitFiles < step) return
       }
     } else if (clock !== undefined) {
       this.#lastEmit = clock()
     }
-    this.#lastEmitFiles = this.#filesDone
+    this.#lastEmitFiles = this.#counted.size
     let runs = 0
     for (const e of this.index._entries.values()) if (e.sourceId === this.source.id) runs += 1
     onProgress({
       sourceId: this.source.id,
-      filesDone: this.#filesDone,
+      filesDone: this.#counted.size,
       filesTotal: this.#filesTotal,
       bytesDone: this.#bytesDone,
       bytesTotal: this.#bytesTotal,
