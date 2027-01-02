@@ -9,19 +9,19 @@ import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { absPath, instant, projectId, scanIndexSnapshotOf } from 'agent-logs'
+import { FileAccessError, absPath, instant, projectId, scanIndexSnapshotOf } from 'agent-logs'
 import type { AbsPath, AgySummaryRow, FileStat, SourceId } from 'agent-logs'
 import { nodeStorageDisk } from 'agent-logs/node'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import type { ApiError, ReaderClient, ReaderEvent, ReplyMessage, ScanId, Transport } from '../src/reader/api'
 import type { ListedEntry, Port, ReaderHostServices, SourceFolder } from '../src/reader/bridge'
-import { serveBridge, workerBridge } from '../src/reader/bridge'
+import { bridgeErrorOf, decodeReadBatch, encodeReadBatch, serveBridge, workerBridge } from '../src/reader/bridge'
 import { readerClient } from '../src/reader/client'
 import { scanFiles } from '../src/reader/scan-files'
 import type { ListingFiles } from '../src/reader/scan-files'
 import type { ReaderNote, ReaderService } from '../src/reader/service'
-import { INDEX_CHANGED_GAP_MS, PROGRESS_PER_SECOND } from '../src/reader/service'
+import { INDEX_CHANGED_GAP_MS, PROGRESS_PER_SECOND, Pacer } from '../src/reader/service'
 import { sourceOfFolder } from '../src/reader/sources'
 import { overTheWire } from '../src/reader/wire'
 import { runReaderWorker } from '../src/reader/worker-main'
@@ -263,6 +263,11 @@ function perSecond(seen: readonly Seen[], kind: ReaderEvent['kind']): number {
   return most
 }
 
+/** Makes the Codex logs longer than one head read, so assembly goes back to disk and takes long enough to cancel. */
+function outgrowHeads(root: string): void {
+  for (const path of filesUnder(join(root, 'codex'))) appendFileSync(path, '\n'.repeat(70_000))
+}
+
 describe('the reader', () => {
   it('scans on launch with progress, indexes every run, and saves the snapshot', async () => {
     const { folders } = corpus()
@@ -310,6 +315,97 @@ describe('the reader', () => {
     await sleep(10)
 
     expect(readBatchSizes(sent)).toEqual([32, 32, 32, 4])
+  })
+
+  /** A bridge and its window half, joined directly. */
+  function joined(services: Partial<ReaderHostServices>) {
+    type Handler = Parameters<Port['addEventListener']>[1]
+    const handlers: { worker: Handler[]; window: Handler[] } = { worker: [], window: [] }
+    const port = (to: 'worker' | 'window', own: 'worker' | 'window'): Port => ({
+      postMessage: (message) => {
+        const data: unknown = structuredClone(message)
+        setTimeout(() => {
+          for (const handler of handlers[to]) handler({ data })
+        }, 0)
+      },
+      addEventListener: (_type, handler) => handlers[own].push(handler),
+      removeEventListener: () => undefined,
+    })
+    serveBridge(port('worker', 'window'), { onSources: () => () => undefined, ...services } as ReaderHostServices)
+    return workerBridge(port('window', 'worker'))
+  }
+
+  it('a read that fails in a batch fails alone, with its own reason, and nothing is asked for twice', async () => {
+    const asked: string[] = []
+    const files = scanFiles(joined({
+      read: (path) => {
+        asked.push(path)
+        if (path.endsWith('gone.jsonl')) return Promise.reject(FileAccessError.notFound(path))
+        return Promise.resolve(new TextEncoder().encode(path.slice(-7)))
+      },
+    }))
+    const of = (name: string) => files.readRange(absPath(`/home/dev/logs/${name}.jsonl`), 0, 64)
+    const [a, gone, b] = await Promise.allSettled([of('a'), of('gone'), of('b')])
+
+    expect(a).toMatchObject({ status: 'fulfilled', value: new TextEncoder().encode('a.jsonl') })
+    expect(b).toMatchObject({ status: 'fulfilled', value: new TextEncoder().encode('b.jsonl') })
+    expect(gone).toMatchObject({ status: 'rejected', reason: { reason: 'not-found', path: '/home/dev/logs/gone.jsonl' } })
+    expect(asked).toHaveLength(3)
+    expect(files.counts.failedBatches).toBe(0)
+  })
+
+  it('a batch that fails whole is read one at a time, and the scan reports how many did', async () => {
+    const { folders } = corpus()
+    let failing = 2
+    const services = nodeServices(folders, { bytes: new Uint8Array(0) })
+    const h = start({
+      ...services,
+      readBatch: async (requests) => {
+        if (failing > 0) {
+          failing -= 1
+          throw new Error('the reader task stopped')
+        }
+        return encodeReadBatch(await Promise.all(requests.map((r) =>
+          services.read(absPath(r.path), r.offset, r.length).catch((thrown: unknown) => bridgeErrorOf(thrown, r.path)))))
+      },
+    })
+    expect((await h.next('scan-finished')).event).toMatchObject({ outcome: 'done' })
+    expect(h.service.runCount).toBe(3 + EXTRA_RUNS)
+    await sleep(10)
+    const settled = h.notes.find((n) => n.kind === 'scan-settled')
+    expect(settled?.kind === 'scan-settled' ? settled.io['failedBatches'] : null).toBe(2)
+  })
+
+  it('reads the rows Rust writes, and refuses a reply that does not fit what was asked', () => {
+    const asked = [{ path: '/home/dev/a.jsonl', offset: 0, length: 3 }, { path: '/home/dev/b.jsonl', offset: 0, length: 3 }]
+    const error = new TextEncoder().encode('{"reason":"permission-denied","message":"outside the source folders"}')
+    const rust = new Uint8Array([0, 2, 0, 0, 0, 104, 105, 1, error.length, 0, 0, 0, ...error])
+    expect(decodeReadBatch(rust, asked)).toEqual([
+      new Uint8Array([104, 105]),
+      { reason: 'permission-denied', path: '/home/dev/b.jsonl', message: 'outside the source folders' },
+    ])
+    expect(() => decodeReadBatch(rust.slice(0, -1), asked)).toThrow('Invalid')
+    expect(() => decodeReadBatch(rust.slice(0, 7), asked)).toThrow('Incomplete')
+    expect(() => decodeReadBatch(rust, asked.slice(0, 1))).toThrow('Trailing')
+    expect(() => decodeReadBatch(new Uint8Array([0, 4, 0, 0, 0, 1, 2, 3, 4]), asked.slice(0, 1))).toThrow('Invalid')
+  })
+
+  it('sends progress while the reader is too busy for its timers, still ten a second at most', async () => {
+    let now = 1000
+    const sent: number[] = []
+    const pacer = new Pacer(100, () => now, (p) => sent.push(p.runsIndexed), 950)
+    const push = (runsIndexed: number): void => {
+      pacer.push({ sourceId: 'src-1' as SourceId, filesDone: 9, filesTotal: 9, bytesDone: 0, bytesTotal: 9, runsIndexed })
+    }
+    // No timer can fire between these: nothing here is awaited.
+    for (let run = 1; run <= 10; run += 1) {
+      push(run)
+      now += 50
+    }
+    expect(sent).toEqual([2, 4, 6, 8, 10])
+    push(11)
+    await pacer.drain()
+    expect(sent).toEqual([2, 4, 6, 8, 10, 11])
   })
 
   it('paces progress to ten a second and index-changed to one a second during a first scan', async () => {
@@ -548,7 +644,8 @@ describe('the reader', () => {
   }, 20_000)
 
   it('cancelScan stops reading within 200 ms, and the index keeps what it finished', async () => {
-    const { folders } = corpus()
+    const { folders, root } = corpus()
+    outgrowHeads(root)
     const snapshot = { bytes: new Uint8Array(0) }
     const services = nodeServices(folders, snapshot, { readDelayMs: 100 })
     const h = start(services)
@@ -590,8 +687,7 @@ describe('the reader', () => {
   it('sends index-changed when a price reread is cancelled partway', async () => {
     const { root, folders } = corpus()
     const codex = folders.filter((folder) => folder.runner === 'codex')
-    // Logs over one head chunk, so the reread goes back to disk and takes long enough to cancel.
-    for (const path of filesUnder(join(root, 'codex'))) appendFileSync(path, '\n'.repeat(70_000))
+    outgrowHeads(root)
     const snapshot = { bytes: new Uint8Array(0) }
     const first = start(nodeServices(codex, snapshot))
     await first.next('scan-finished')
@@ -640,7 +736,8 @@ describe('the reader', () => {
   })
 
   it('a rescan sent after a cancel starts a new scan, not the cancelled one', async () => {
-    const { folders } = corpus()
+    const { folders, root } = corpus()
+    outgrowHeads(root)
     // A slow save keeps the cancelled scan ending while the rescan arrives, as a large snapshot does.
     const h = start(nodeServices(folders, { bytes: new Uint8Array(0) }, { readDelayMs: 200, writeDelayMs: 500 }))
     const started = await h.next('scan-started')
@@ -787,7 +884,7 @@ describe('readerClient', () => {
 })
 
 describe('scanFiles', () => {
-  it('answers stat from the folder listing, and lists subfolders one level ahead', async () => {
+  it('answers stat from the folder listing, and lists only the folders asked for', async () => {
     const tree: Readonly<Record<string, readonly ListedEntry[]>> = {
       '/r': [{ name: 'a', isDirectory: true, sizeBytes: 0, mtimeMs: 1 }, { name: 'x.jsonl', isDirectory: false, sizeBytes: 7, mtimeMs: 9 }],
       '/r/a': [{ name: 'b', isDirectory: true, sizeBytes: 0, mtimeMs: 1 }],
@@ -807,10 +904,10 @@ describe('scanFiles', () => {
       { name: 'a', isDirectory: true },
       { name: 'x.jsonl', isDirectory: false },
     ])
-    expect(asked).toEqual(['/r', '/r/a'])
+    expect(asked).toEqual(['/r'])
     expect(await files.stat(absPath('/r/x.jsonl'))).toEqual({ sizeBytes: 7, mtimeMs: 9, isDirectory: false })
     await files.list(absPath('/r/a'))
-    expect(files.counts).toMatchObject({ listings: 3, listingsUsed: 1, statsFromListings: 1, stats: 0 })
+    expect(files.counts).toMatchObject({ listings: 2, statsFromListings: 1, stats: 0 })
     // Used once: a second stat asks again.
     expect(await files.stat(absPath('/r/x.jsonl'))).toBeNull()
   })
@@ -835,17 +932,6 @@ describe('scanFiles', () => {
     return { inner, reads }
   }
 
-  it('in a full scan, reads the first chunk of the next logs ahead, and serves them from that read', async () => {
-    const { inner, reads } = logsFolder()
-    const files = scanFiles(inner, { acrossFiles: true })
-    await files.list(absPath('/s'))
-    await files.readRange(absPath('/s/b.jsonl'), 0, 65536)
-    expect(reads).toEqual(['b.jsonl@0+65536', 'c.jsonl@0+65536', 'd.jsonl@0+65536', 'e.jsonl@0+65536'])
-    await files.readRange(absPath('/s/c.jsonl'), 0, 65536)
-    expect(reads).toHaveLength(4)
-    expect(files.counts).toMatchObject({ reads: 2, readsAhead: 3, readsAheadUsed: 1 })
-  })
-
   it("reads a sub-agent's meta file ahead with its log", async () => {
     const reads: string[] = []
     const entries: ListedEntry[] = [
@@ -862,11 +948,11 @@ describe('scanFiles', () => {
         return Promise.resolve(new Uint8Array(1))
       },
     }
-    const files = scanFiles(inner, { acrossFiles: true })
+    const files = scanFiles(inner, { metaWithLog: true })
     await files.list(absPath('/s'))
     await files.readRange(absPath('/s/agent-a1.jsonl'), 0, 65536)
-    expect(reads).toEqual(['agent-a1.jsonl@0+65536', 'agent-a1.meta.json@0+60', 'agent-a2.jsonl@0+65536', 'agent-a2.meta.json@0+70'])
-    // The head's own reads of both meta files are served from those.
+    expect(reads).toEqual(['agent-a1.jsonl@0+65536', 'agent-a1.meta.json@0+60'])
+    // The head's own read of each meta file is served from that.
     await files.readRange(absPath('/s/agent-a1.meta.json'), 0, 60)
     await files.readRange(absPath('/s/agent-a2.jsonl'), 0, 65536)
     await files.readRange(absPath('/s/agent-a2.meta.json'), 0, 70)
@@ -884,18 +970,23 @@ describe('scanFiles', () => {
     expect(files.counts).toMatchObject({ reads: 3, readsAheadUsed: 2 })
   })
 
-  it('starts nothing ahead once the scan is cancelled, and nothing across files in an incremental scan', async () => {
+  it('starts nothing ahead once the scan is cancelled', async () => {
     const { inner, reads } = logsFolder()
-    const incremental = scanFiles(inner)
-    await incremental.list(absPath('/s'))
-    await incremental.readRange(absPath('/s/b.jsonl'), 0, 65536)
-    expect(reads).toEqual(['b.jsonl@0+65536'])
-
+    const mb = 1024 * 1024
     const controller = new AbortController()
-    const full = scanFiles(inner, { signal: controller.signal, acrossFiles: true })
-    await full.list(absPath('/s'))
+    const files = scanFiles(inner, { signal: controller.signal })
+    await files.list(absPath('/s'))
     controller.abort()
-    await full.readRange(absPath('/s/b.jsonl'), 0, 65536)
-    expect(reads).toEqual(['b.jsonl@0+65536', 'b.jsonl@0+65536'])
+    await expect(files.readRange(absPath('/s/a.jsonl'), 0, mb)).rejects.toThrow()
+    expect(reads).toEqual([])
+  })
+
+  it('does not wait for a read on its way once the scan is cancelled', async () => {
+    const { inner } = logsFolder()
+    const controller = new AbortController()
+    const files = scanFiles({ ...inner, read: () => new Promise(() => undefined) }, { signal: controller.signal })
+    const read = files.readRange(absPath('/s/b.jsonl'), 0, 65536)
+    controller.abort()
+    await expect(read).rejects.toBe(controller.signal.reason)
   })
 })

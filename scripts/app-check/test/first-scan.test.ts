@@ -4,7 +4,7 @@ import { join } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
-import { judgeFirstScan, keepWarmSeed, type FirstScan } from '../../app-check-m1/first-scan.ts'
+import { holdSources, judgeFirstScan, keepWarmSeed, movementOf, type FirstScan } from '../../app-check-m1/first-scan.ts'
 
 describe('the 10,000-run first scan', () => {
   const passing: FirstScan = { manifestRuns: 10_000, savedRuns: 10_000, wallMs: 29_999, peakBytes: 999_999_999, processes: 6 }
@@ -93,5 +93,41 @@ describe('the warm seed a cold scan keeps', () => {
     const before = read(seed)
     keepWarmSeed(profile('corpus'), join(seed, 'scan-index.json'), true)
     expect(read(seed)).toEqual(before)
+  })
+})
+
+describe('how the count moved', () => {
+  const at = (ms: number, sourceId: string, filesDone: number, runsIndexed = 0) => ({ at: 1000 + ms, sourceId, filesDone, runsIndexed })
+
+  it('finds the longest time the count stood still, and when it began', () => {
+    const moved = movementOf([at(100, 'a', 1), at(200, 'a', 2), at(900, 'a', 2), at(1500, 'b', 4), at(1600, 'a', 2, 1)], 1000, 2700)
+    expect(moved).toEqual({ longestStillMs: 1300, stillFromMs: 200, backward: 0, firstRunMs: 1600, lastOpenedMs: 1500 })
+  })
+
+  it('counts the start and the end of the scan as standing still too', () => {
+    expect(movementOf([at(500, 'a', 1)], 1000, 1600)).toMatchObject({ longestStillMs: 500, stillFromMs: 0 })
+    expect(movementOf([at(100, 'a', 1)], 1000, 3000)).toMatchObject({ longestStillMs: 1900, stillFromMs: 100, firstRunMs: null })
+    expect(movementOf([], 1000, 3000)).toMatchObject({ longestStillMs: 2000 })
+  })
+
+  it('counts each time a source went backward', () => {
+    expect(movementOf([at(10, 'a', 5), at(20, 'b', 1), at(30, 'a', 4), at(40, 'b', 1, 2), at(50, 'b', 1, 1)], 1000, 1100).backward).toBe(2)
+  })
+})
+
+describe('a profile whose sources wait', () => {
+  it('starts with none, then has its own list back', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'first-scan-hold-'))
+    try {
+      const config = join(dir, 'sources.json')
+      writeFileSync(config, '{"format":1,"sources":[{"id":"claude-local"}]}')
+      const putBack = holdSources(config)
+      expect(JSON.parse(readFileSync(config, 'utf8'))).toEqual({ format: 1, sources: [] })
+      putBack()
+      expect(readFileSync(config, 'utf8')).toBe('{"format":1,"sources":[{"id":"claude-local"}]}')
+      expect(readdirSync(dir)).toEqual(['sources.json'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

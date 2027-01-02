@@ -14,6 +14,8 @@
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
 
 use serde::Serialize;
@@ -31,6 +33,8 @@ pub const MAX_READ: u64 = 16 * 1024 * 1024;
 pub const MAX_BATCH_READS: usize = 32;
 /// The most requested bytes a single worker bridge batch can contain.
 pub const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+/// How many files of one batch are open at once.
+const BATCH_THREADS: usize = 16;
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -286,11 +290,18 @@ pub async fn reader_read(
     Ok(Response::new(bytes))
 }
 
-#[tauri::command]
-pub async fn reader_read_batch(
-    app: AppHandle,
-    requests: Vec<ReadRequest>,
-) -> Result<Response, ReadError> {
+/// How a read in a batch went: the first byte of its row. `bridge.ts` reads the same.
+const ROW_READ: u8 = 0;
+const ROW_FAILED: u8 = 1;
+
+/// Several reads at once, as one row each, in order: a byte that says how it went, the length as
+/// four little-endian bytes, then the bytes read or the error as JSON. Each path is checked
+/// against `allowed`, and a read that is refused or fails takes no other with it. The whole
+/// batch fails only when it asks for too much.
+pub fn read_batch_at(
+    requests: &[ReadRequest],
+    allowed: impl Fn(&Path) -> bool + Sync,
+) -> Result<Vec<u8>, ReadError> {
     if requests.len() > MAX_BATCH_READS {
         return Err(ReadError::new("io", "Too many reads in one batch"));
     }
@@ -305,47 +316,55 @@ pub async fn reader_read_batch(
             "Batched read exceeds the 64 MiB limit",
         ));
     }
+    let read = |request: &ReadRequest| -> Result<Vec<u8>, ReadError> {
+        read_at(
+            &checked(&request.path, &allowed)?,
+            request.offset,
+            request.length,
+        )
+    };
+    let next = AtomicUsize::new(0);
+    let rows: Vec<OnceLock<Result<Vec<u8>, ReadError>>> =
+        requests.iter().map(|_| OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..requests.len().min(BATCH_THREADS) {
+            scope.spawn(|| {
+                while let Some((request, row)) = {
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    requests.get(at).zip(rows.get(at))
+                } {
+                    let _ = row.set(read(request));
+                }
+            });
+        }
+    });
+    let mut out = Vec::new();
+    for row in rows {
+        let (kind, body) = match row.into_inner() {
+            Some(Ok(bytes)) => (ROW_READ, bytes),
+            Some(Err(e)) => (
+                ROW_FAILED,
+                serde_json::to_vec(&e).map_err(|e| ReadError::new("io", e.to_string()))?,
+            ),
+            None => return Err(ReadError::new("io", "A batched read never ran")),
+        };
+        let size = u32::try_from(body.len())
+            .map_err(|_| ReadError::new("io", "Read result is too large"))?;
+        out.push(kind);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&body);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn reader_read_batch(
+    app: AppHandle,
+    requests: Vec<ReadRequest>,
+) -> Result<Response, ReadError> {
     let allowed = scope_of(&app);
     let bytes = off_main(
-        move || {
-            let paths: Vec<_> = requests
-                .iter()
-                .map(|request| {
-                    Ok((
-                        checked(&request.path, &allowed)?,
-                        request.offset,
-                        request.length,
-                    ))
-                })
-                .collect::<Result<_, ReadError>>()?;
-            let mut rows = Vec::with_capacity(paths.len());
-            for batch in paths.chunks(16) {
-                let batch_rows = std::thread::scope(|scope| {
-                    let jobs: Vec<_> = batch
-                        .iter()
-                        .map(|(path, offset, length)| {
-                            scope.spawn(move || read_at(path, *offset, *length))
-                        })
-                        .collect();
-                    jobs.into_iter()
-                        .map(|job| {
-                            job.join().map_err(|_| {
-                                ReadError::new("io", "A batched read worker panicked")
-                            })?
-                        })
-                        .collect::<Result<Vec<_>, ReadError>>()
-                })?;
-                rows.extend(batch_rows);
-            }
-            let mut out = Vec::with_capacity(usize::try_from(requested_bytes).unwrap_or(0));
-            for row in rows {
-                let size = u32::try_from(row.len())
-                    .map_err(|_| ReadError::new("io", "Read result is too large"))?;
-                out.extend_from_slice(&size.to_le_bytes());
-                out.extend_from_slice(&row);
-            }
-            Ok(out)
-        },
+        move || read_batch_at(&requests, allowed),
         |m| ReadError::new("io", m),
     )
     .await?;
@@ -466,6 +485,92 @@ mod tests {
         let missing = inside.join("gone.jsonl").to_string_lossy().into_owned();
         assert_eq!(checked(&missing, allowed).unwrap_err().reason, "not-found");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A batch's rows: how each went, and its bytes.
+    fn rows_of(mut reply: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut rows = Vec::new();
+        while let [kind, a, b, c, d, rest @ ..] = reply {
+            let size = usize::try_from(u32::from_le_bytes([*a, *b, *c, *d])).unwrap();
+            rows.push((*kind, rest[..size].to_vec()));
+            reply = &rest[size..];
+        }
+        assert!(reply.is_empty());
+        rows
+    }
+
+    fn request(path: &Path, offset: u64, length: u64) -> ReadRequest {
+        ReadRequest {
+            path: path.to_string_lossy().into_owned(),
+            offset,
+            length,
+        }
+    }
+
+    #[test]
+    fn a_batch_answers_every_read_in_order() {
+        let dir = temp_dir("batch");
+        let requests: Vec<_> = (0..MAX_BATCH_READS)
+            .map(|i| {
+                let file = dir.join(format!("{i}.jsonl"));
+                fs::write(&file, format!("log {i}")).unwrap();
+                request(&file, 4, 10)
+            })
+            .collect();
+        let rows = rows_of(&read_batch_at(&requests, |_| true).unwrap());
+        let expected: Vec<_> = (0..MAX_BATCH_READS)
+            .map(|i| (ROW_READ, i.to_string().into_bytes()))
+            .collect();
+        assert_eq!(rows, expected);
+        assert!(read_batch_at(&[], |_| true).unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_that_fails_or_is_refused_takes_no_other_with_it() {
+        let dir = temp_dir("batch-fails");
+        let inside = dir.join("src");
+        fs::create_dir(&inside).unwrap();
+        let good = inside.join("a.jsonl");
+        let outside = dir.join("private.txt");
+        fs::write(&good, b"abc").unwrap();
+        fs::write(&outside, b"not a log").unwrap();
+        let climbing = inside.join("..").join("private.txt");
+        let requests = [
+            request(&inside.join("gone.jsonl"), 0, 10),
+            request(&good, 0, 10),
+            request(&outside, 0, 10),
+            request(&climbing, 0, 10),
+            request(&inside, 0, 10),
+            request(&good, 0, MAX_READ + 1),
+            request(&good, 1, 1),
+        ];
+        let allowed = |p: &Path| p.exists() && p.starts_with(&inside);
+        let rows = rows_of(&read_batch_at(&requests, allowed).unwrap());
+        let reason = |i: usize| -> String {
+            assert_eq!(rows[i].0, ROW_FAILED);
+            let error: serde_json::Value = serde_json::from_slice(&rows[i].1).unwrap();
+            error["reason"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(reason(0), "not-found");
+        assert_eq!(rows[1], (ROW_READ, b"abc".to_vec()));
+        assert_eq!(reason(2), "permission-denied");
+        assert_eq!(reason(3), "permission-denied");
+        assert_eq!(reason(4), "not-a-file");
+        assert_eq!(reason(5), "io");
+        assert_eq!(rows[6], (ROW_READ, b"b".to_vec()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_that_asks_for_too_much_fails_whole() {
+        let path = Path::new("/home/dev/a.jsonl");
+        let many = vec![request(path, 0, 1); MAX_BATCH_READS + 1];
+        assert_eq!(read_batch_at(&many, |_| true).unwrap_err().reason, "io");
+        let large = vec![request(path, 0, MAX_READ); 5];
+        assert_eq!(read_batch_at(&large, |_| true).unwrap_err().reason, "io");
+        let endless = vec![request(path, 0, u64::MAX); 2];
+        assert_eq!(read_batch_at(&endless, |_| true).unwrap_err().reason, "io");
     }
 
     #[test]

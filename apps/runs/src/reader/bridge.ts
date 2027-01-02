@@ -370,7 +370,8 @@ async function perform(
     }
     case 'read-batch': {
       const bytes = owned(services.readBatch === undefined
-        ? new Uint8Array(await Promise.all(request.requests.map((r) => services.read(absPath(r.path), r.offset, r.length))).then((rows) => encodeReadBatch(rows)))
+        ? encodeReadBatch(await Promise.all(request.requests.map((r) =>
+            services.read(absPath(r.path), r.offset, r.length).catch((thrown: unknown) => bridgeErrorOf(thrown, r.path)))))
         : await services.readBatch(request.requests))
       return { value: bytes, transfer: [bytes.buffer] }
     }
@@ -570,11 +571,18 @@ export function asFolders(v: unknown): readonly SourceFolder[] {
   })
 }
 
+export interface BatchedReadOptions {
+  /** A read that has not left the worker when this aborts is never sent. */
+  readonly signal?: AbortSignal | undefined
+  /** Hears of it when the batch this read went in failed whole. Called once a batch. */
+  readonly onFailedBatch?: () => void
+}
+
 /** What the worker asks of the window. */
 export interface WorkerBridge {
   stat(path: AbsPath): Promise<FileStat | null>
   list(path: AbsPath): Promise<readonly ListedEntry[]>
-  read(path: AbsPath, offset: number, length: number): Promise<Uint8Array>
+  read(path: AbsPath, offset: number, length: number, options?: BatchedReadOptions): Promise<Uint8Array>
   readonly host: ScanHost
   readonly store: SnapshotStore
   sources(): Promise<readonly SourceFolder[]>
@@ -589,25 +597,42 @@ export interface WorkerBridge {
   readonly storageDisk: StorageDisk
 }
 
-function encodeReadBatch(rows: readonly Uint8Array[]): number[] {
-  const out: number[] = []
-  for (const bytes of rows) {
-    const size = bytes.length
-    out.push(size & 0xff, (size >>> 8) & 0xff, (size >>> 16) & 0xff, (size >>> 24) & 0xff)
-    for (const byte of bytes) out.push(byte)
-  }
+/** How a read in a batch went: the first byte of its row. `reader.rs` writes the same. */
+const ROW_READ = 0
+const ROW_FAILED = 1
+
+/*
+ * A batch's reply is one row for each read, in order: a byte that says how it went, four bytes
+ * of length, low byte first, then the bytes read or, for a failed read, its error as JSON.
+ */
+export function encodeReadBatch(rows: readonly (Uint8Array | BridgeError)[]): Uint8Array {
+  const bodies = rows.map((row) => (row instanceof Uint8Array ? row : new TextEncoder().encode(JSON.stringify(row))))
+  const out = new Uint8Array(bodies.reduce((n, body) => n + 5 + body.length, 0))
+  const view = new DataView(out.buffer)
+  let at = 0
+  bodies.forEach((body, i) => {
+    out[at] = rows[i] instanceof Uint8Array ? ROW_READ : ROW_FAILED
+    view.setUint32(at + 1, body.length, true)
+    out.set(body, at + 5)
+    at += 5 + body.length
+  })
   return out
 }
 
-function decodeReadBatch(bytes: Uint8Array, requests: readonly ReadRequest[]): Uint8Array[] {
-  const rows: Uint8Array[] = []
+export function decodeReadBatch(bytes: Uint8Array, requests: readonly ReadRequest[]): (Uint8Array | BridgeError)[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+  const rows: (Uint8Array | BridgeError)[] = []
   let at = 0
   for (const request of requests) {
-    if (at + 4 > bytes.length) throw new Error('Incomplete batched read response')
-    const size = (bytes[at] ?? 0) | ((bytes[at + 1] ?? 0) << 8) | ((bytes[at + 2] ?? 0) << 16) | ((bytes[at + 3] ?? 0) << 24)
-    at += 4
-    if (size < 0 || size > request.length || at + size > bytes.length) throw new Error('Invalid batched read response')
-    rows.push(bytes.slice(at, at + size))
+    if (at + 5 > bytes.length) throw new Error('Incomplete batched read response')
+    const kind = bytes[at]
+    const size = view.getUint32(at + 1, true)
+    at += 5
+    if ((kind !== ROW_READ && kind !== ROW_FAILED) || at + size > bytes.length || (kind === ROW_READ && size > request.length)) {
+      throw new Error('Invalid batched read response')
+    }
+    const body = bytes.slice(at, at + size)
+    rows.push(kind === ROW_READ ? body : bridgeErrorOf(JSON.parse(new TextDecoder().decode(body)), request.path))
     at += size
   }
   if (at !== bytes.length) throw new Error('Trailing bytes in batched read response')
@@ -635,6 +660,7 @@ export function workerBridge(port: Port): WorkerBridge {
     readonly request: ReadRequest
     readonly resolve: (bytes: Uint8Array) => void
     readonly reject: (error: Error) => void
+    readonly options: BatchedReadOptions | undefined
   }
   const readQueue: PendingRead[] = []
   let readTimer: ReturnType<typeof setTimeout> | null = null
@@ -672,14 +698,22 @@ export function workerBridge(port: Port): WorkerBridge {
 
   const flushReads = (): void => {
     readTimer = null
-    const batch = readQueue.splice(0, 32)
+    const batch: PendingRead[] = []
+    for (let row = readQueue.shift(); row !== undefined; row = batch.length < 32 ? readQueue.shift() : undefined) {
+      if (row.options?.signal?.aborted === true) row.reject(new Error('The read was cancelled'))
+      else batch.push(row)
+    }
     if (batch.length === 0) return
     const requests = batch.map((row) => row.request)
     ask({ op: 'read-batch', requests }).then((value) => {
       const rows = decodeReadBatch(asBytes(value), requests)
-      rows.forEach((bytes, i) => batch[i]?.resolve(bytes))
+      rows.forEach((row, i) => {
+        if (row instanceof Uint8Array) batch[i]?.resolve(row)
+        else batch[i]?.reject(thrownOf(row))
+      })
     }).catch(async () => {
-      // A missing or unreadable file should fail only its own read, as it did before batching.
+      // A file that cannot be read fails in its own row. This is the batch itself failing: say so, then ask one at a time.
+      batch[0]?.options?.onFailedBatch?.()
       await Promise.all(batch.map(async (row) => {
         try {
           row.resolve(asBytes(await ask({ op: 'read', ...row.request })))
@@ -733,8 +767,8 @@ export function workerBridge(port: Port): WorkerBridge {
   return {
     stat: async (path) => asFileStat(await ask({ op: 'stat', path })),
     list: async (path) => asListing(await ask({ op: 'list', path })),
-    read: (path, offset, length) => new Promise((resolve, reject) => {
-      readQueue.push({ request: { path, offset, length }, resolve, reject })
+    read: (path, offset, length, options) => new Promise((resolve, reject) => {
+      readQueue.push({ request: { path, offset, length }, resolve, reject, options })
       if (readQueue.length >= 32) {
         if (readTimer !== null) clearTimeout(readTimer)
         flushReads()

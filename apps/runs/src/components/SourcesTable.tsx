@@ -128,6 +128,9 @@ export function statusOf(source: Source, progress: ScanProgress | undefined, roo
       if (progress !== undefined) {
         if (progress.bytesTotal !== null && progress.bytesTotal > 0) {
           label = `scanning… ${String(Math.min(99, Math.floor((progress.bytesDone / progress.bytesTotal) * 100)))}%`
+        } else if (progress.filesTotal !== null && progress.filesTotal > 0 && progress.filesDone === progress.filesTotal) {
+          // Its logs were opened ahead, while the scan works on a source before it.
+          label = 'waiting its turn…'
         } else if (progress.filesTotal !== null) {
           label = `scanning… ${formatCount(progress.filesDone)}/${formatCount(progress.filesTotal)}`
         }
