@@ -352,9 +352,11 @@ describe('a project by keyboard', () => {
 })
 
 describe('reduced motion', () => {
-  it('lands the camera on its first frame', async () => {
+  it('lands the camera on its first frame even if its timestamp predates Enter', async () => {
     vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('reduced-motion'), addEventListener: noDraw, removeEventListener: noDraw }))
     await open('index', threeProjects(), '/p/right')
+    // The browser stamps the frame before invoking its callbacks.
+    vi.spyOn(performance, 'now').mockImplementation(() => clock + 17)
     const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
     act(() => {
       canvasOf().dispatchEvent(event)

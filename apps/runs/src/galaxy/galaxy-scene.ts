@@ -456,8 +456,7 @@ export class GalaxyScene {
   /** Starts a 300 ms ease to `target`, as a new camera move. */
   private fly(target: Camera2D, via: CameraVia, projectId: string | null): void {
     const startMs = performance.now()
-    // With reduced motion the ease is already over when it starts, so its first frame lands it.
-    const animation = flyTo(this.camera, target, reducedMotion() ? startMs - SNAP_MS : startMs)
+    const animation = flyTo(this.camera, target, startMs, reducedMotion() ? 0 : SNAP_MS)
     if (animation === null) return
     this.endMove(true)
     this.animation = animation
@@ -505,7 +504,7 @@ export class GalaxyScene {
         projectId: move.projectId,
         interrupted,
         startMs: round2(move.startMs),
-        durationMs: round2(lastAt - move.startMs),
+        durationMs: round2(Math.max(0, lastAt - move.startMs)),
         frames: move.frameAt.length,
         frameMs,
         drawMs: move.drawMs.map(round2),

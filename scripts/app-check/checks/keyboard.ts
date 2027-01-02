@@ -19,6 +19,7 @@ const SAID_MS = 600
 
 interface Field {
   readonly mode: string
+  readonly expected: number
   readonly cursor: string | null
   readonly hovered: string | null
   readonly focused: boolean
@@ -29,9 +30,10 @@ interface Field {
 const field = (ctx: CheckContext): Promise<Field> =>
   ctx.page.evaluate(() => {
     const box = document.querySelector<HTMLElement>('[data-testid="galaxy-field"]')
-    const { cursor = null, hovered = null } = JSON.parse(box?.dataset['state'] ?? '{}') as { cursor?: string | null; hovered?: string | null }
+    const { cursor = null, hovered = null, expected = 0 } = JSON.parse(box?.dataset['state'] ?? '{}') as Partial<Field>
     return {
       mode: box?.dataset['mode'] ?? '',
+      expected,
       cursor,
       hovered,
       focused: document.activeElement?.getAttribute('data-testid') === 'galaxy-canvas',
@@ -47,11 +49,11 @@ async function press(ctx: CheckContext, key: string): Promise<void> {
   await ctx.page.waitForTimeout(60)
 }
 
-/** Waits until the galaxy of `mode` has focus with its keys on something. */
+/** Waits for a populated galaxy of `mode` with focus and a cursor. */
 const onField = (ctx: CheckContext, mode: string): Promise<Field> =>
-  until(ctx, `${mode} galaxy with the keys`, 20, async () => {
+  until(ctx, `drawn ${mode} galaxy with the keys`, 20, async () => {
     const now = await field(ctx)
-    return now.mode === mode && now.focused && now.cursor !== null ? now : undefined
+    return now.mode === mode && now.focused && now.cursor !== null && now.expected > 0 ? now : undefined
   })
 
 interface Stop {
@@ -226,6 +228,7 @@ export default defineCheck({
       await until(ctx, 'focus back on the search button', 5, async () => ((await stopNow(ctx)).name.includes('Search runs') ? true : undefined))
 
       await tabToGalaxy(ctx)
+      await onField(ctx, 'index')
       await page.keyboard.press('Enter')
       await onField(ctx, 'project')
       faults.push(...await tabThrough(ctx, 'Project'))
@@ -238,6 +241,7 @@ export default defineCheck({
       await until(ctx, 'focus back on Compare periods', 20, async () => ((await stopNow(ctx)).name.includes('Compare periods') ? true : undefined))
 
       await tabToGalaxy(ctx)
+      await onField(ctx, 'project')
       await page.keyboard.press('Enter')
       await page.getByTestId('screen-record').getByRole('grid').first().waitFor()
       recordFaults.push(...await tabThrough(ctx, 'Record'))
@@ -270,14 +274,17 @@ export default defineCheck({
       await page.getByTestId('screen-index').waitFor()
       await page.emulateMedia({ reducedMotion: 'reduce' })
       await tabToGalaxy(ctx)
+      await onField(ctx, 'index')
+      const before = await page.evaluate(() => performance.getEntriesByName('runs:camera-move').length)
       await page.keyboard.press('Enter')
       await onField(ctx, 'project')
-      const frames = await page.evaluate(() => {
-        const moves = performance.getEntriesByName('runs:camera-move') as PerformanceMark[]
+      const move = await page.evaluate((count) => {
+        const moves = performance.getEntriesByName('runs:camera-move').slice(count) as PerformanceMark[]
         const last = moves.findLast((m) => (m.detail as { via: string }).via === 'enter')
-        return (last?.detail as { frames?: number } | undefined)?.frames ?? null
-      })
-      assert.ok(frames !== null && frames <= 1, `The snap took ${String(frames)} frames`)
+        return (last?.detail as { frames: number; interrupted: boolean } | undefined) ?? null
+      }, before)
+      assert.ok(move !== null && !move.interrupted, 'Enter did not complete a snap')
+      assert.equal(move.frames, 1, `The snap took ${String(move.frames)} frames`)
       await page.emulateMedia({ reducedMotion: 'no-preference' })
       await page.keyboard.press('Escape')
       await onField(ctx, 'index')
