@@ -349,6 +349,99 @@ describe('IndexScreen', () => {
     expect(screen.queryByTestId('galaxy-scanning')).toBeNull()
   })
 
+  it('counts logs opened and runs ready while a scan runs, and says the totals are not final', async () => {
+    let view = viewOf([])
+    const f = fakeClient(() => ({ view, meta: { scanning: true } }))
+    render(<IndexScreen client={f.client} range="30d" onOpenSources={() => undefined} />)
+    await act(flush)
+    expect(screen.queryByTestId('scan-count')).toBeNull()
+    const progress = (sourceId: string, filesDone: number, filesTotal: number | null, runsIndexed: number): void => {
+      f.emit({ kind: 'scan-progress', scanId: 'scan-1' as never, progress: { sourceId: sourceId as never, filesDone, filesTotal, bytesDone: 0, bytesTotal: null, runsIndexed } })
+    }
+    act(() => {
+      f.emit({ kind: 'scan-started', scanId: 'scan-1' as never, sourceIds: ['a', 'b'] as never, mode: 'full' })
+    })
+    expect(screen.getByTestId('scan-count').textContent).toBe('Finding logs…')
+    act(() => {
+      progress('a', 1204, 5310, 0)
+    })
+    expect(screen.getByTestId('scan-count').textContent).toBe('1,204 of 5,310 logs opened, more being found · 0 runs ready')
+    expect(screen.queryByTestId('galaxy-so-far')).toBeNull()
+
+    view = viewOf([galaxy(project('/p/a', 'alpha', 0, 0, 3), runsOf(3))])
+    await act(async () => {
+      f.emit({ kind: 'index-changed', indexVersion: 2, projectIds: 'all', runIds: 'all' })
+      progress('a', 5310, 5310, 3)
+      progress('b', 10, 7662, 0)
+      await flush()
+    })
+    expect(screen.getByTestId('scan-count').textContent).toBe('5,320 of 12,972 logs opened · 3 runs ready')
+    expect(screen.getByTestId('galaxy-so-far').textContent).toBe('Totals are not final until the scan ends')
+  })
+
+  it('keeps the note until the last totals land, and a rescan of a full index says nothing of its totals', async () => {
+    const waiting: (() => void)[] = []
+    let hold = false
+    const view = viewOf([galaxy(project('/p/a', 'alpha', 0, 0, 3), runsOf(3))])
+    const f = fakeClient(() => ({ view, meta: { scanning: true } }))
+    const client = {
+      ...f.client,
+      getIndexView: async (...args: Parameters<typeof f.client.getIndexView>) => {
+        if (hold) await new Promise<void>((resolve) => waiting.push(resolve))
+        return f.client.getIndexView(...args)
+      },
+    }
+    render(<IndexScreen client={client} range="30d" onOpenSources={() => undefined} />)
+    await act(flush)
+    const start = (mode: 'full' | 'incremental'): void => {
+      f.emit({ kind: 'scan-started', scanId: 'scan-1' as never, sourceIds: ['a'] as never, mode })
+    }
+    act(() => {
+      start('incremental')
+    })
+    expect(screen.getByTestId('scan-count').textContent).toBe('Finding logs…')
+    expect(screen.queryByTestId('galaxy-so-far')).toBeNull()
+    act(() => {
+      start('full')
+    })
+    expect(screen.queryByTestId('galaxy-so-far')).not.toBeNull()
+
+    hold = true
+    await act(async () => {
+      f.emit({ kind: 'scan-finished', scanId: 'scan-1' as never, outcome: 'done', elapsed: 5 as never, indexVersion: 3 })
+      await flush()
+    })
+    expect(screen.queryByTestId('galaxy-so-far')).not.toBeNull()
+  })
+
+  it('counts the seconds while the index is saved, when no progress comes', async () => {
+    const f = fakeClient(() => ({ view: viewOf([galaxy(project('/p/a', 'alpha', 0, 0, 3), runsOf(3))]), meta: { scanning: true } }))
+    render(<IndexScreen client={f.client} range="30d" onOpenSources={() => undefined} />)
+    await act(flush)
+    vi.useFakeTimers()
+    try {
+      act(() => {
+        f.emit({ kind: 'scan-started', scanId: 'scan-1' as never, sourceIds: ['a'] as never, mode: 'full' })
+        f.emit({
+          kind: 'scan-progress',
+          scanId: 'scan-1' as never,
+          progress: { sourceId: 'a' as never, filesDone: 3, filesTotal: 3, bytesDone: 9, bytesTotal: 9, runsIndexed: 3 },
+        })
+      })
+      expect(screen.getByTestId('scan-count').textContent).toBe('3 runs ready. Saving the index…')
+      act(() => {
+        vi.advanceTimersByTime(1000)
+      })
+      expect(screen.getByTestId('scan-count').textContent).toBe('3 runs ready. Saving the index… 1 s')
+      act(() => {
+        vi.advanceTimersByTime(1500)
+      })
+      expect(screen.getByTestId('scan-count').textContent).toBe('3 runs ready. Saving the index… 2 s')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('asks for log folders when there are no sources, and the button opens Sources', async () => {
     const f = fakeClient(() => ({ view: viewOf([], []) }))
     const opened: string[] = []

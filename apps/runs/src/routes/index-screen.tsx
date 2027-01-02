@@ -6,7 +6,7 @@
 //   ├─ LegendRail (left 220 px): est. $, tokens, models, size key, sources
 //   ├─ FilterBar (36 px, only while a search filter is on): removable chips and Reset
 //   ├─ GalaxyField mode='index'
-//   │  ├─ "Scanning logs…" while a scan runs (centered until a dot lands, then in the corner)
+//   │  ├─ "Scanning logs…" and the count while a scan runs (centered until a dot lands, then in the corner)
 //   │  ├─ the empty prompts: no sources, or no runs match
 //   │  ├─ the error banner
 //   │  ├─ the hint for the pointer, or for the keys while they are in use, bottom right
@@ -26,6 +26,7 @@ import { Button } from '@/components/primitives/button'
 import { FilterBar, NO_RUNS_TEXT } from '@/components/filter-bar'
 import type { FilterBarChip } from '@/components/filter-bar'
 import { LegendRail, railItemsOf, rangeLabelOf } from '@/components/legend-rail'
+import { ScanCount } from '@/components/scan-count'
 import { failureText } from '@/lib/error-text'
 import { searchKeys } from '@/lib/platform'
 
@@ -215,6 +216,23 @@ function Prompt({ children }: { readonly children: ReactNode }) {
   )
 }
 
+/** Centered until a dot lands, then in the corner. One element in both places, so the count does not start over. */
+function ScanNote({ client, corner }: { readonly client: ReaderClient | null; readonly corner: boolean }) {
+  return (
+    <div
+      className={
+        corner
+          ? 'pointer-events-none absolute top-[var(--rx-space-sm)] left-8 flex flex-col gap-0.5 font-mono text-micro text-rx-dim'
+          : 'pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-[var(--rx-space-sm)] text-center font-mono text-data text-rx-dim'
+      }
+      data-testid={corner ? undefined : 'galaxy-prompt'}
+    >
+      <span data-testid={corner ? 'galaxy-scanning' : undefined}>{SCANNING_TEXT}</span>
+      <ScanCount client={client} besideTotals={corner} />
+    </div>
+  )
+}
+
 /** The search palette's newest reply while it is open with a query. */
 export interface IndexSearch {
   readonly seq: number
@@ -358,16 +376,8 @@ export function IndexScreen({
               {failureText('Your runs did not load.', 'Pick another range to try again, or wait: the next scan tries by itself.', state.error)}
             </div>
           ) : null}
-          {prompt === 'scanning' ? (
-            <Prompt>
-              <span>{SCANNING_TEXT}</span>
-            </Prompt>
-          ) : null}
-          {prompt === null && state.scanning ? (
-            <div className="pointer-events-none absolute top-[var(--rx-space-sm)] left-[var(--rx-space-md)] font-mono text-micro text-rx-dim" data-testid="galaxy-scanning">
-              {SCANNING_TEXT}
-            </div>
-          ) : null}
+          {/* It stays until the totals of a scan that ended are on screen. */}
+          {prompt === 'scanning' || (prompt === null && (state.scanning || state.refreshingAfterScan)) ? <ScanNote client={client} corner={prompt === null} /> : null}
           {prompt === 'no-sources' ? (
             <Prompt>
               <span>{NO_SOURCES_TEXT}</span>
