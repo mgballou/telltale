@@ -2,6 +2,10 @@
  * The storage folder's own list of what it holds, `manifest.json`. A copy's source file may be
  * pruned, and then this is all that says where the copy came from and which folders its session
  * named, so never-copy and delete go on working.
+ *
+ * Its first line is the whole list. A copy pass adds a line for each change, so that one more
+ * file costs the same however many are listed, and writes the list whole again when it ends. A
+ * stop can cut the last line short: that change never happened, and the lines before it hold.
  */
 
 import { isRecord } from '../head.js'
@@ -35,10 +39,20 @@ interface Manifest {
   readonly copies: readonly StoredCopy[]
   /** Unpublished or superseded files to remove before the next mutation. */
   readonly cleanup: readonly string[]
+  /** `whole`: one line. `lines`: changes follow it. `cut`: the last one is cut short, so nothing may be added after it. */
+  readonly list: 'whole' | 'lines' | 'cut'
 }
+
+/** What tells two originals apart: the path, with `/` between its parts. */
+export const keyOf = (path: string): string => path.replaceAll('\\', '/')
 
 export function encodeManifest(copies: Iterable<StoredCopy>, cleanup: readonly string[]): Uint8Array {
   return new TextEncoder().encode(JSON.stringify({ format: MANIFEST_FORMAT, copies: [...copies], cleanup, exactCleanup: true }))
+}
+
+/** One change, as a line for the end of the list: rows that join it or replace their original's row, and the new cleanup. */
+export function encodeChange(copies: readonly StoredCopy[], cleanup: readonly string[]): Uint8Array {
+  return new TextEncoder().encode(`\n${JSON.stringify({ copies, cleanup })}`)
 }
 
 const isRow = (v: unknown): v is StoredCopy => {
@@ -56,21 +70,42 @@ const isRow = (v: unknown): v is StoredCopy => {
   )
 }
 
+const isPaths = (v: unknown): v is string[] => Array.isArray(v) && v.every((path) => typeof path === 'string')
+
+/** `undefined` when the text is not JSON. */
+function parse(text: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
 /** `null` when the bytes are not a manifest of this format. */
 export function decodeManifest(bytes: Uint8Array): Manifest | null {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(bytes))
-  } catch {
-    return null
-  }
-  if (!isRecord(parsed)) return null
-  const copies = parsed['copies']
-  const cleanup = parsed['cleanup'] ?? []
-  if (parsed['format'] !== MANIFEST_FORMAT || !Array.isArray(copies) || !copies.every(isRow) ||
-      !Array.isArray(cleanup) || !cleanup.every((path): path is string => typeof path === 'string')) return null
+  const text = new TextDecoder().decode(bytes)
+  const whole = parse(text)
+  const [first = '', ...lines] = whole === undefined ? text.split('\n') : []
+  const base = whole ?? parse(first)
+  if (!isRecord(base)) return null
+  const copies = base['copies']
+  const listed = base['cleanup'] ?? []
+  if (base['format'] !== MANIFEST_FORMAT || !Array.isArray(copies) || !copies.every(isRow) || !isPaths(listed)) return null
   // Older manifests record base names and implicitly include their staging paths.
-  const exactCleanup = parsed['exactCleanup']
+  const exactCleanup = base['exactCleanup']
   if (exactCleanup !== undefined && exactCleanup !== true) return null
-  return { copies, cleanup: exactCleanup === true ? cleanup : cleanup.flatMap((path) => [path + PARTIAL, path]) }
+  let cleanup = exactCleanup === true ? listed : listed.flatMap((path) => [path + PARTIAL, path])
+  if (lines.length === 0) return { copies, cleanup, list: 'whole' }
+
+  const rows = new Map(copies.map((row) => [keyOf(row.original), row]))
+  for (const [i, line] of lines.entries()) {
+    const change = parse(line)
+    if (change === undefined && i === lines.length - 1) return { copies: [...rows.values()], cleanup, list: 'cut' }
+    if (!isRecord(change)) return null
+    const { copies: changed, cleanup: next } = change
+    if (!Array.isArray(changed) || !changed.every(isRow) || !isPaths(next)) return null
+    for (const row of changed) rows.set(keyOf(row.original), row)
+    cleanup = next
+  }
+  return { copies: [...rows.values()], cleanup, list: 'lines' }
 }

@@ -1,6 +1,6 @@
 /** The estimate, the copy pass, delete by pattern, and reading a pruned run from its copy. */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 
 import { afterEach, describe, expect, it } from 'vitest'
@@ -10,10 +10,11 @@ import { nodeStorageDisk } from '../../src/node/storage-disk.js'
 import { absPath, instant, type AbsPath } from '../../src/primitives.js'
 import { ScanIndex } from '../../src/scan-index.js'
 import { StorageGuardError } from '../../src/storage/guard.js'
-import { copyPlanOf } from '../../src/storage/plan.js'
+import type { StorageDisk } from '../../src/storage/disk.js'
+import { copyPlanOf, type CopyPlan } from '../../src/storage/plan.js'
 import type { CopyProgress } from '../../src/storage/store.js'
 import { CopyStore, StorageError } from '../../src/storage/store.js'
-import { encodeManifest } from '../../src/storage/manifest.js'
+import { decodeManifest, encodeChange, encodeManifest } from '../../src/storage/manifest.js'
 import { withStoredCopies } from '../../src/storage/stored-files.js'
 import {
   AGY_RUN,
@@ -646,10 +647,10 @@ describe('what a stopped copy leaves', () => {
       ...disk,
       async create(path, bytes) {
         if (path.endsWith('.partial') && !path.endsWith('manifest.json.partial')) {
-          const manifest = JSON.parse(readFileSync(join(w.storage, 'manifest.json'), 'utf8')) as { cleanup: string[] }
+          const manifest = decodeManifest(readFileSync(join(w.storage, 'manifest.json')))
           const partial = relative(w.storage, path)
-          expect(manifest.cleanup).toContain(partial)
-          expect(manifest.cleanup).toContain(partial.slice(0, -'.partial'.length))
+          expect(manifest?.cleanup).toContain(partial)
+          expect(manifest?.cleanup).toContain(partial.slice(0, -'.partial'.length))
           listed += 1
         }
         await disk.create(path, bytes)
@@ -657,6 +658,137 @@ describe('what a stopped copy leaves', () => {
     }, w.storage)
     await store.copy(files, plan)
     expect(listed).toBe(plan.files.length + plan.files.filter((f) => f.metaBytes > 0).length)
+  })
+
+  it.each(['whole', 'cut short'])('opens a list whose last line is %s, and ends the next pass with the list on one line', async (last) => {
+    const w = make()
+    const index = await w.scan()
+    const store = await copyAll(w, index)
+    const copy = store.copyOf(absPath(main(w)))
+    if (copy === null) throw new Error('fixture copy is missing')
+    const path = join(w.storage, 'manifest.json')
+    const change = encodeChange([{ ...copy, cwds: [] }], [])
+    appendFileSync(path, last === 'whole' ? change : change.subarray(0, -1))
+    const reopened = await openStore(w)
+    expect(reopened.copies()).toHaveLength(store.copies().length)
+    expect(reopened.copyOf(copy.original)).toEqual(last === 'whole' ? { ...copy, cwds: [] } : copy)
+    await reopened.copy(files, planFor(w, index))
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ format: 1, cleanup: [] })
+  })
+
+  it('refuses a list with a line it cannot read before the last, and leaves it as it is', async () => {
+    const w = make()
+    await copyAll(w, await w.scan())
+    const path = join(w.storage, 'manifest.json')
+    appendFileSync(path, '\n{"copies":\n{"copies":[],"cleanup":[]}')
+    const before = readFileSync(path, 'utf8')
+    await expect(openStore(w)).rejects.toThrow(StorageError)
+    expect(readFileSync(path, 'utf8')).toBe(before)
+  })
+
+  /** Fails the disk's `at`th write. After it a closed app writes nothing more, and a full disk can still rename and delete. */
+  const failingAt = (at: number, lands: 'nothing' | 'half' | 'all', after: 'closed' | 'full') => {
+    let writes = 0
+    const state = { failed: false }
+    const write = async (whole: () => Promise<void>, half?: () => Promise<void>): Promise<void> => {
+      if (state.failed && (after === 'closed' || half !== undefined)) throw new Error(`the ${after === 'closed' ? 'app is closed' : 'disk is full'}`)
+      writes += 1
+      if (writes !== at) return whole()
+      if (lands === 'all') await whole()
+      if (lands === 'half') await half?.()
+      state.failed = true
+      throw new Error('the write failed')
+    }
+    const halfOf = (bytes: Uint8Array): Uint8Array => bytes.subarray(0, Math.floor(bytes.length / 2))
+    const failing: StorageDisk = {
+      ...disk,
+      makeRoot: (dir) => write(() => disk.makeRoot(dir)),
+      makeDir: (dir) => write(() => disk.makeDir(dir)),
+      create: (path, bytes) => write(() => disk.create(path, bytes), () => disk.create(path, halfOf(bytes))),
+      append: (path, bytes) => write(() => disk.append(path, bytes), () => disk.append(path, halfOf(bytes))),
+      rename: (from, to) => write(() => disk.rename(from, to)),
+      removeFile: (path) => write(() => disk.removeFile(path)),
+      removeEmptyDir: (dir) => write(() => disk.removeEmptyDir(dir)),
+    }
+    return { failing, state }
+  }
+
+  it.each([
+    ...(['the first copy', 'a later copy'] as const).flatMap((pass) => [
+      [pass, 'the app closes before', 'nothing', 'closed'],
+      [pass, 'the app closes halfway through', 'half', 'closed'],
+      [pass, 'the disk fills up halfway through', 'half', 'full'],
+      [pass, 'the disk reports a failure after', 'all', 'full'],
+    ] as const),
+    ['a copy after a stop that cut the list short', 'the app closes before', 'nothing', 'closed'],
+  ] as const)('in %s, keeps every saved log whole when %s any one write', async (pass, _, lands, after) => {
+    const w = make()
+    const index = await w.scan()
+    const own = (): CopyPlan => {
+      const plan = planFor(w, index)
+      return { ...plan, files: plan.files.filter((f) => f.runId === CLAUDE_MAIN || f.runId === CLAUDE_CLIENT) }
+    }
+    mkdirSync(w.storage, { recursive: true })
+    if (pass !== 'the first copy') await (await openStore(w)).copy(files, { ...own(), files: own().files.filter((f) => f.runId === CLAUDE_MAIN) })
+    const saved = (await openStore(w)).copies().map((row) => row.original)
+    const wasText = new Map(saved.map((path) => [path, readFileSync(path, 'utf8')]))
+    appendFileSync(main(w), readFileSync(main(w), 'utf8').split('\n').slice(-2).join('\n'))
+    await w.scan(index)
+    const plan = own()
+    if (pass === 'a copy after a stop that cut the list short') appendFileSync(join(w.storage, 'manifest.json'), '\n{"copies":[')
+    const start = join(w.temp, 'start')
+    cpSync(w.storage, start, { recursive: true })
+
+    let at = 0
+    for (let failed = true; failed;) {
+      at += 1
+      rmSync(w.storage, { recursive: true })
+      cpSync(start, w.storage, { recursive: true })
+      const { failing, state } = failingAt(at, lands, after)
+      await (await CopyStore.open(failing, w.storage)).copy(files, plan).catch(() => undefined)
+      failed = state.failed
+      const where = `write ${String(at)}`
+
+      const left = await openStore(w)
+      expect(left.copies().every((row) => row.complete), where).toBe(true)
+      for (const original of saved) expect(left.copyOf(original), where).not.toBeNull()
+      for (const row of left.copies()) {
+        const text = Buffer.from(await left.readCopy(row, 0, row.sizeBytes)).toString()
+        expect([readFileSync(row.original, 'utf8'), wasText.get(row.original)], where).toContain(text)
+      }
+
+      await left.copy(files, plan)
+      expect(left.copies().map((row) => row.original).sort(), where).toEqual(plan.files.flatMap((f) => [f.original, ...(f.metaBytes > 0 ? [f.original.replace(/\.jsonl$/, '.meta.json')] : [])]).sort())
+      expect(stored(w), where).toEqual(left.copies().map((row) => row.stored).sort())
+      expect(JSON.parse(readFileSync(join(w.storage, 'manifest.json'), 'utf8')), where).toMatchObject({ cleanup: [] })
+    }
+    expect(at).toBeGreaterThan(10)
+  })
+
+  it('writes as much to the list for the last of many logs as for the first', async () => {
+    const w = make()
+    const text = readFileSync(join(w.claude, CLIENT_SLUG, `${CLIENT_ID}.jsonl`), 'utf8')
+    for (let i = 0; i < 40; i += 1) {
+      const id = `00000000-0000-4000-8000-0000000005${String(i).padStart(2, '0')}`
+      writeFileSync(join(w.claude, CLIENT_SLUG, `${id}.jsonl`), text.replaceAll(CLIENT_ID, id))
+    }
+    const plan = planFor(w, await w.scan())
+    const many = { ...plan, files: plan.files.filter((f) => f.original.includes(CLIENT_SLUG)) }
+    let bytesToList = 0
+    const atFile: number[] = []
+    const count = (path: string, bytes: Uint8Array): void => {
+      if (path.includes('manifest.json')) bytesToList += bytes.length
+      else if (bytes.length === 0) atFile.push(bytesToList)
+    }
+    const store = await CopyStore.open({
+      ...disk,
+      create: (path, bytes) => { count(path, bytes); return disk.create(path, bytes) },
+      append: (path, bytes) => { count(path, bytes); return disk.append(path, bytes) },
+    }, w.storage)
+    await store.copy(files, many)
+    expect(atFile).toHaveLength(41)
+    const each = atFile.slice(1).map((n, i) => n - (atFile[i] ?? 0))
+    expect(each.at(-1)).toBeLessThan(1.1 * (each[0] ?? 0))
   })
 
   it('never leaves a file the list no longer names', async () => {
@@ -708,8 +840,11 @@ describe('what a stopped copy leaves', () => {
           replaced = true
           return
         }
-        if (replaced && to === manifest) throw new Error('simulated interruption before manifest commit')
         await disk.rename(from, to)
+      },
+      async append(path: AbsPath, bytes: Uint8Array): Promise<void> {
+        if (replaced && path === manifest) throw new Error('simulated interruption before manifest commit')
+        await disk.append(path, bytes)
       },
     }
     const store = await CopyStore.open(interruptedDisk, w.storage)

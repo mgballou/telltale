@@ -569,11 +569,16 @@ describe('a metadata-only scan', () => {
         ...disk,
         rename(from, to) {
           if (!to.endsWith('manifest.json')) renames += 1
-          if ((fault === 'rename' && !to.endsWith('manifest.json') && renames === 2) ||
-              (fault === 'manifest' && to.endsWith('manifest.json') && renames === 2)) {
+          if (fault === 'rename' && !to.endsWith('manifest.json') && renames === 2) {
             return Promise.reject(new Error('fixture write refusal'))
           }
           return disk.rename(from, to)
+        },
+        append(path, bytes) {
+          if (fault === 'manifest' && path.endsWith('manifest.json') && renames === 2) {
+            return Promise.reject(new Error('fixture write refusal'))
+          }
+          return disk.append(path, bytes)
         },
       }, w.storage)
       const access: FileAccess = {
