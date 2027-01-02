@@ -14,7 +14,7 @@
 // - A figure the logs do not give stays a tagged estimate with its reason (`sumCostEstimates`);
 //   an empty project's estimate is `unmeasured`, never 0.
 
-import { duration, modelFamilyOf, projectId, sumCostEstimates, TOOL_CATEGORIES } from 'agent-logs'
+import { duration, modelFamilyOf, projectId, sumCostEstimates, sumCostLines, TOOL_CATEGORIES } from 'agent-logs'
 import type { CostEstimate, Project, ProjectId, ScanIndexEntry, ToolCategory } from 'agent-logs'
 
 import { windowOf } from '../lib/local-days'
@@ -149,6 +149,10 @@ export function projectViewOf(request: ProjectViewRequest, inputs: ProjectInputs
         activeDuration: duration(active),
         tokensTotal: tokens,
         costEstimate: sumCostEstimates(costs),
+      },
+      costBreakdown: {
+        byKind: sumCostLines(shown.flatMap((entry) => entry.costBreakdown?.byKind ?? [])),
+        byModel: sumCostLines(shown.flatMap((entry) => entry.costBreakdown?.byModel ?? [])),
       },
       byModel: modelSharesOf(shown),
       byTool: toolSharesOf(shown),

@@ -6,10 +6,10 @@
 // gaps come from `RunAssembler` as it built them.
 
 import type { Project, RunId, RunRecord, Step, ToolCategory, Wait } from 'agent-logs'
-import { runId as runIdOf } from 'agent-logs'
+import { knownDollars, NO_USAGE, plusUsage, runId as runIdOf, sumCostEstimates } from 'agent-logs'
 
 import { failuresOf } from './record-failures'
-import type { RecordRow, RecordStats, RecordView, RecordViewRequest, StepPage, StepRow } from './api'
+import type { RecordCosts, RecordRow, RecordStats, RecordView, RecordViewRequest, StepPage, StepRow } from './api'
 import { cursorOf, WHOLE_RUN } from './record-steps'
 import type { Checked } from './wire'
 import { brandOf, invalid, isObject } from './wire'
@@ -98,9 +98,39 @@ export function firstPageOf(runId: RunId, rows: readonly RecordRow[], stamp: str
   }
 }
 
+function costsOf(record: RunRecord): RecordCosts | undefined {
+  if (record.costBreakdown === undefined) return undefined
+  const ranked = record.steps
+    .filter((step) => (knownDollars(step.costShare) ?? 0) > 0)
+    .sort((a, b) => (knownDollars(b.costShare) ?? 0) - (knownDollars(a.costShare) ?? 0) || a.sequenceIndex - b.sequenceIndex)
+    .slice(0, 10)
+  const shown = new Set(ranked.map((step) => step.id))
+  const rest = record.steps.filter((step) => !shown.has(step.id))
+  const usage = record.costWithoutSteps
+  const measured = rest.flatMap((step) => step.tokenShare.kind === 'measured' ? [step.tokenShare.tokens] : [])
+  return {
+    breakdown: record.costBreakdown,
+    steps: ranked.map(({ id, sessionId, startedAt, sequenceIndex, rawToolName, costShare, tokenShare }) => ({
+      id, sessionId, startedAt, sequenceIndex, rawToolName, cost: costShare, tokens: tokenShare,
+    })),
+    ...(rest.length === 0 ? {} : { otherSteps: {
+      cost: sumCostEstimates(rest.map((step) => step.costShare)),
+      tokens: measured.length === 0
+        ? { kind: 'unmeasured', why: 'the API calls carried no usage' }
+        : { kind: 'measured', tokens: measured.reduce(plusUsage, NO_USAGE) },
+    } }),
+    ...(usage === undefined ? {} : { withoutSteps: {
+      cost: usage.cost,
+      tokens: usage.tokens,
+    } }),
+  }
+}
+
 export function recordViewOf(record: RunRecord, project: Project, rows: readonly RecordRow[], stamp: string): RecordView {
+  const costs = costsOf(record)
   return {
     run: record.run,
+    ...(costs === undefined ? {} : { costs }),
     project,
     playbackMode: playbackModeOf(record),
     subAgents: record.subAgents,

@@ -11,7 +11,7 @@ import type {
   SourceId,
 } from '../primitives.js'
 import type { RunDelivery } from '../delivery/marks.js'
-import type { ModelCostPart } from '../rollups.js'
+import type { CostBreakdown, ModelCostPart } from '../rollups.js'
 import type { RunnerKind } from '../runner.js'
 import type { ToolCategory } from './step.js'
 import type { CostEstimate, ModelCount, ModelTokens, UsageMeasurement } from './usage.js'
@@ -62,6 +62,8 @@ export interface ScanIndexEntry {
   readonly pricingRescanPending?: true
   readonly tokensTotal: number
   readonly costEstimate: CostEstimate
+  /** Cached dollar and token parts from the same calculation as the estimate. */
+  readonly costBreakdown?: CostBreakdown
   readonly filesTouched: readonly AbsPath[]
   readonly toolsUsed: readonly string[]
   /** Pull requests and commits the run worked on. Every scanned entry has it; absent means not read. */

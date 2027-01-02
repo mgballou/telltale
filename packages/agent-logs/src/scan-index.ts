@@ -97,10 +97,10 @@ import { FolderTally, foldersOfText } from './events/folders.js'
 import type { DirEntry, FileAccess, FileStat } from './file-access.js'
 import { readLines } from './file-access.js'
 import { readLineRanges } from './line-ranges.js'
-import { PRICES_VERSION } from './pricing.js'
+import { COST_KINDS, PRICES_VERSION } from './pricing.js'
 import type { AbsPath, Instant, ProjectId, RunId, SessionId, SourceId, StepId } from './primitives.js'
 import { absPath, isAbsolutePath, joinPath, projectId, runId } from './primitives.js'
-import { costEstimateOf, refreshStoredCostReason, sumCostEstimates } from './rollups.js'
+import { costBreakdownOf, costEstimateFromParts, priceCostPart, refreshStoredCostReason, sumCostEstimates } from './rollups.js'
 import type { RunnerKind } from './runner.js'
 import type { StoredCopies } from './storage/stored-files.js'
 import { projectRootOf } from './step-rules.js'
@@ -231,12 +231,21 @@ const isLogFile = (v: unknown): v is LogFile =>
   arrays(v, 'cwds') && typeof v['hasUnreadCwd'] === 'boolean' &&
   ['copyDigest', 'scanDigest', 'metaDigest'].every((key) => v[key] === null || typeof v[key] === 'string')
 const isProject = (v: unknown): v is Project => isObject(v) && strings(v, 'id', 'name') && arrays(v, 'worktreePaths')
+const validCostBreakdown = (value: unknown): boolean =>
+  isObject(value) && ['byKind', 'byModel'].every((key) => {
+    const rows = value[key]
+    return Array.isArray(rows) && rows.every((row: unknown) => isObject(row) &&
+      strings(row, 'key') && (key !== 'byKind' || COST_KINDS.some((kind) => kind === row['key'])) &&
+      numbers(row, 'tokens') && typeof row['unpriced'] === 'boolean' &&
+      (row['dollars'] === undefined || numbers(row, 'dollars')))
+  })
 const isEntry = (v: unknown): v is ScanIndexEntry =>
   isObject(v) &&
   strings(v, 'runId', 'sourceId', 'projectId', 'runner', 'rootFilePath') &&
   numbers(v, 'startedAt', 'endedAt') &&
   arrays(v, 'fileFingerprints', 'tokensByModel', 'tokensBySession') &&
   isObject(v['costEstimate']) &&
+  (v['costBreakdown'] === undefined || validCostBreakdown(v['costBreakdown'])) &&
   (v['rootCwd'] === undefined || v['rootCwd'] === null || (typeof v['rootCwd'] === 'string' && isAbsolutePath(v['rootCwd'])))
 const isWaiting = (v: unknown): v is WaitingFile => isObject(v) && strings(v, 'path')
 
@@ -1142,7 +1151,7 @@ export class ScanIndex {
       const needsRescan = snapshot.format === MODEL_TOTALS_FORMAT || stored.pricingRescanPending === true
       let entry = stored
       if (needsRescan) entry = pricingRescanPending(stored)
-      else if (reprice) entry = repriced(stored)
+      else if (reprice || stored.costBreakdown === undefined) entry = repriced(stored)
       else {
         const costEstimate = refreshStoredCostReason(stored.costEstimate)
         if (costEstimate !== stored.costEstimate) entry = { ...stored, costEstimate }
@@ -1691,14 +1700,17 @@ export class ScanIndex {
 
 /** Reprice each session's buckets before rolling up the run. */
 function repriced(entry: ScanIndexEntry): ScanIndexEntry {
-  return { ...entry, costEstimate: sumCostEstimates(entry.tokensBySession.map(costEstimateOf)) }
+  const sessions = entry.tokensBySession.map((parts) => parts.map(priceCostPart))
+  return { ...entry, costEstimate: sumCostEstimates(sessions.map(costEstimateFromParts)), costBreakdown: costBreakdownOf(sessions.flat()) }
 }
 
 /** Keep the run visible while its source is unavailable. Its old estimate is stale. */
 function pricingRescanPending(entry: ScanIndexEntry): ScanIndexEntry {
-  if (entry.pricingRescanPending === true && entry.costEstimate.priceTableVersion === PRICES_VERSION) return entry
+  if (entry.pricingRescanPending === true && entry.costEstimate.priceTableVersion === PRICES_VERSION && entry.costBreakdown === undefined) return entry
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- a stale breakdown cannot be displayed
+  const { costBreakdown, ...rest } = entry
   return {
-    ...entry,
+    ...rest,
     pricingRescanPending: true,
     costEstimate: {
       kind: 'unmeasured',

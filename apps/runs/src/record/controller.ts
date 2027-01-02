@@ -20,7 +20,7 @@ export type Selection =
   | { readonly kind: 'wait'; readonly id: string; readonly at: number }
 
 /** Who moved something: a view that moved it itself need not scroll to it. */
-export type ChangeSource = 'river' | 'keys' | 'table' | 'scrubber' | 'play' | 'failures'
+export type ChangeSource = 'river' | 'keys' | 'table' | 'scrubber' | 'play' | 'failures' | 'costs'
 
 export interface RecordChange {
   readonly what: 'selection' | 'playhead' | 'playing' | 'view' | 'axis' | 'groups'
@@ -250,7 +250,7 @@ export class RecordController {
   }
 
   private put(selection: Selection | null, source: ChangeSource): void {
-    if (selection?.id === this.selection?.id && selection?.kind === this.selection?.kind) return
+    if (source !== 'costs' && selection?.id === this.selection?.id && selection?.kind === this.selection?.kind) return
     this.selection = selection
     this.selectedBy = source
     this.emit('selection', source)

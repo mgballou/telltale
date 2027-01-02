@@ -383,19 +383,28 @@ export const plusUsage = (a: TokenSums, b: TokenSums): TokenSums => ({
  * What one model's tokens cost. `unpriced` carries the id so the reason can
  * name it. A caller has to be able to say which model it could not price.
  */
+export const COST_KINDS = ['input', 'cacheRead', 'cacheWrite', 'output', 'webSearch'] as const
+export type CostKind = (typeof COST_KINDS)[number]
+
 export type Priced =
   | { readonly kind: 'priced'; readonly dollars: Dollars }
   | { readonly kind: 'unpriced'; readonly model: string }
+
+type PricedUsage =
+  | (Extract<Priced, { kind: 'priced' }> & { readonly byKind: Readonly<Record<CostKind, number>> })
+  | Extract<Priced, { kind: 'unpriced' }>
 
 /** Total prompt length for one call, including tokens read from or written to caches. */
 export const promptTokensOf = (usage: TokenSums): number =>
   usage.inputTokens + usage.cacheReadTokens + usage.cacheWrite5mTokens +
   usage.cacheWrite1hTokens + (usage.cacheWriteUnknownTokens ?? 0)
 
+function estimateOnly(price: PricedUsage): Priced {
+  return price.kind === 'priced' ? { kind: 'priced', dollars: price.dollars } : price
+}
+
 export function priceUsage(model: string, usage: TokenSums, promptTokens = promptTokensOf(usage)): Priced {
-  const rate = rateFor(model)
-  if (rate === null || (rate.changes?.length ?? 0) > 0) return { kind: 'unpriced', model }
-  return priceAtRate(model, rate, usage, promptTokens)
+  return estimateOnly(priceUsageParts(model, usage, promptTokens))
 }
 
 /** The instant a change takes effect: 00:00 UTC on its date. */
@@ -413,12 +422,17 @@ export function rateAt(rate: ModelRate, at: Instant): ModelRate {
 
 /** What one model's tokens cost at the time of the call, for a rate that may change. */
 export function priceUsageAt(model: string, usage: TokenSums, at: Instant, promptTokens = promptTokensOf(usage)): Priced {
-  const rate = rateFor(model)
-  if (rate === null) return { kind: 'unpriced', model }
-  return priceAtRate(model, rateAt(rate, at), usage, promptTokens)
+  return estimateOnly(priceUsageParts(model, usage, promptTokens, at))
 }
 
-function priceAtRate(model: string, modelRate: ModelRate, usage: TokenSums, promptTokens: number): Priced {
+/** A single rate lookup produces both the estimate and the amounts that make it up. */
+export function priceUsageParts(model: string, usage: TokenSums, promptTokens = promptTokensOf(usage), at?: Instant): PricedUsage {
+  const rate = rateFor(model)
+  if (rate === null || (at === undefined && (rate.changes?.length ?? 0) > 0)) return { kind: 'unpriced', model }
+  return priceAtRate(model, at === undefined ? rate : rateAt(rate, at), usage, promptTokens)
+}
+
+function priceAtRate(model: string, modelRate: ModelRate, usage: TokenSums, promptTokens: number): PricedUsage {
   const rate = modelRate.longPrompt !== undefined && promptTokens > modelRate.longPrompt.over
     ? modelRate.longPrompt
     : modelRate
@@ -438,8 +452,21 @@ function priceAtRate(model: string, modelRate: ModelRate, usage: TokenSums, prom
     ? usage.cacheWrite1hTokens * rate.input * CACHE_WRITE_1H_MULTIPLE
     : usage.cacheWrite1hTokens * longWrite
 
-  const microDollars =
-    usage.inputTokens * rate.input + cacheRead + cacheWrite5m + cacheWrite1h +
-    usage.outputTokens * rate.output + unknownWrites * shortWrite
-  return { kind: 'priced', dollars: dollars(microDollars * speed / 1_000_000 + (usage.webSearchRequests ?? 0) * 0.01) }
+  const input = usage.inputTokens * rate.input
+  const output = usage.outputTokens * rate.output
+  const cacheWriteUnknown = unknownWrites * shortWrite
+  const microDollars = input + cacheRead + cacheWrite5m + cacheWrite1h + output + cacheWriteUnknown
+  const usd = (amount: number): number => amount * speed / 1_000_000
+  const webSearch = (usage.webSearchRequests ?? 0) * 0.01
+  return {
+    kind: 'priced',
+    dollars: dollars(usd(microDollars) + webSearch),
+    byKind: {
+      input: usd(input),
+      cacheRead: usd(cacheRead),
+      cacheWrite: usd(cacheWrite5m + cacheWrite1h + cacheWriteUnknown),
+      output: usd(output),
+      webSearch,
+    },
+  }
 }

@@ -3,7 +3,7 @@ import { homedir, hostname, tmpdir, userInfo } from 'node:os'
 import { join } from 'node:path'
 
 import { absPath, assembleClaudeRun, claudeSessionFile, instant, projectId, ScanIndex, sourceId } from 'agent-logs'
-import type { AbsPath, RunRecord, ScanHost, Source } from 'agent-logs'
+import type { AbsPath, CostBreakdown, CostEstimate, RunRecord, ScanHost, Source } from 'agent-logs'
 import { nodeFileAccess } from 'agent-logs/node'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -100,6 +100,19 @@ describe('the template rewrite', () => {
   })
 })
 
+const amountOf = (cost: CostEstimate): number | undefined =>
+  cost.kind === 'priced' ? cost.dollars : cost.kind === 'unpriced' ? cost.partialDollars : undefined
+
+function reconciles(breakdown: CostBreakdown | undefined, estimate: CostEstimate, tokens: number): boolean {
+  if (breakdown === undefined) return false
+  return [breakdown.byKind, breakdown.byModel].every((lines) => {
+    const amounts = lines.flatMap((row) => row.dollars === undefined ? [] : [row.dollars])
+    const expected = amountOf(estimate)
+    return lines.reduce((sum, row) => sum + row.tokens, 0) === tokens &&
+      (expected === undefined ? amounts.length === 0 : Math.abs(amounts.reduce((sum, value) => sum + value, 0) - expected) < 1e-8)
+  })
+}
+
 describe('the corpus generator', () => {
   // It indexes the whole spec dataset: 3 to 4 s on a quiet machine, past vitest's 5 s default
   // when other agents load it (seen twice on 3 Dec at load 11 to 12).
@@ -109,6 +122,7 @@ describe('the corpus generator', () => {
     const index = await indexOf(dir, manifest)
     const entries = index.entries()
     expect(entries).toHaveLength(SPEC_DATASET.runs)
+    expect(entries.filter((entry) => !reconciles(entry.costBreakdown, entry.costEstimate, entry.tokensTotal)).length).toBe(0)
 
     const names = new Map(index.projects().map((p) => [p.id, p.name]))
     expect(count(entries.map((e) => names.get(e.projectId) ?? '?'))).toEqual(SPEC_DATASET.projects)
@@ -161,6 +175,7 @@ describe('the corpus generator', () => {
     const index = await indexOf(dir, manifest)
     const entries = index.entries()
     expect(entries).toHaveLength(10_000)
+    expect(entries.filter((entry) => !reconciles(entry.costBreakdown, entry.costEstimate, entry.tokensTotal)).length).toBe(0)
     expect(manifest.runs).toBe(10_000)
     expect(manifest.byRunner.claude_code + manifest.byRunner.codex + manifest.byRunner.agy).toBe(10_000)
     expect(entries.reduce((sum, entry) => sum + entry.fileFingerprints.length, 0)).toBe(manifest.transcripts)
@@ -276,6 +291,11 @@ describe('the river-shaped runs', () => {
     const record = await assembled(dir, manifest, long)
     expect(long.wallMs).toBeGreaterThan(15 * 86_400_000)
     expect(record.subAgents.filter((s) => s.blocking)).toHaveLength(long.blockingSubAgents)
+    expect(reconciles(record.costBreakdown, record.run.costEstimate, record.run.tokensTotal)).toBe(true)
+    const stepCosts = record.steps.reduce((sum, step) => sum + (amountOf(step.costShare) ?? 0), 0)
+    const withoutSteps = record.costWithoutSteps
+    expect(withoutSteps).toBeDefined()
+    expect(stepCosts + (withoutSteps === undefined ? 0 : amountOf(withoutSteps.cost) ?? 0)).toBeCloseTo(amountOf(record.run.costEstimate) ?? NaN, 8)
     const nights = record.idleGaps.filter((g) => Number(g.duration) > 10 * 3_600_000)
     expect(nights).toHaveLength(15)
     expect(nights.every((g) => g.includesWait)).toBe(true)
