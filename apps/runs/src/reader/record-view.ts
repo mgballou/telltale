@@ -40,8 +40,15 @@ export function playbackModeOf(record: RunRecord): 'short' | 'long' {
 /** The stats strip: the run's own figures, with each tool category's share of the tokens. */
 export function statsOf(record: RunRecord): RecordStats {
   const { run } = record
-  const toolTokens: Record<ToolCategory, number> = { Read: 0, Command: 0, Edit: 0, Web: 0, Agent: 0, Other: 0 }
-  for (const step of record.steps) toolTokens[step.category] += step.tokenShareTotal
+  const toolTokens: Record<ToolCategory, RecordStats['toolTokens'][ToolCategory]> = { Read: 0, Command: 0, Edit: 0, Web: 0, Agent: 0, Other: 0 }
+  const measured = new Set<ToolCategory>()
+  for (const { category, tokenShare, tokenShareTotal } of record.steps) {
+    const sum = toolTokens[category]
+    if (tokenShare.kind === 'measured') {
+      measured.add(category)
+      toolTokens[category] = (typeof sum === 'number' ? sum : 0) + tokenShareTotal
+    } else if (!measured.has(category)) toolTokens[category] = tokenShare
+  }
   return {
     costEstimate: run.costEstimate,
     stepCount: run.stepCount,

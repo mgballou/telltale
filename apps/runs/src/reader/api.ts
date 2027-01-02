@@ -278,7 +278,8 @@ export interface RecordStats {                   // the Record page's stats stri
   readonly costEstimate: CostEstimate
   readonly stepCount: number
   readonly toolCounts: Readonly<Record<ToolCategory, number>>
-  readonly toolTokens: Readonly<Record<ToolCategory, number>>
+  /** The tokens of the steps that have a figure; unmeasured when a tool has steps and none does. */
+  readonly toolTokens: Readonly<Record<ToolCategory, number | Extract<Step['tokenShare'], { kind: 'unmeasured' }>>>
   readonly subAgentCount: number
   readonly waitCount: number
   readonly totalWaitDuration: Duration

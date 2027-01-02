@@ -110,6 +110,7 @@ function runOf(over: Partial<Run> = {}): Run {
     subAgentCount: 2,
     waitCount: 2,
     totalWaitDuration: duration(96_000),
+    tokens: { kind: 'measured', tokens: {} },
     tokensTotal: 4_100_000,
     costEstimate: PRICED,
     toolCounts: TOOLS,
@@ -188,6 +189,14 @@ describe('the stats strip', () => {
     expect(items.map((i) => i.label)).toEqual(['Est. $', 'Steps', 'Active', 'Tokens', 'Sub-agents', 'Turns', 'Waits'])
     expect(items.slice(1, 4).map((i) => i.value)).toEqual(['2,210', '22h', '540.1M'])
     expect(items[3]?.secondary).toBe('540,128,903 tok')
+  })
+
+  it('shows — and the reason for a long run with no usage in its log, from the log or from its index row', () => {
+    const tokens = { kind: 'unmeasured', why: 'no token usage in log' } as const
+    const run = runOf({ stepCount: 2210, wallDuration: duration(26 * 3_600_000), tokens, tokensTotal: 0, costEstimate: NONE })
+    for (const figures of [figuresOfView(viewOf(run, 'long')), figuresOfRow({ ...rowOf(run), unmeasuredTokens: tokens })]) {
+      expect(stripItems(figures)[3]).toEqual({ label: 'Tokens', value: '—', status: 'unavailable', unavailableReason: tokens.why })
+    }
   })
 
   it('reads est. — with no price, never $0, and $X+ with the unpriced count beside a partial sum', () => {

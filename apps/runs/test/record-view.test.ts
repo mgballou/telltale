@@ -97,11 +97,27 @@ describe('getRecordView: the reply', () => {
     const read = r.steps.filter((s) => s.category === 'Read').reduce((n, s) => n + s.tokenShareTotal, 0)
     expect(read).toBeGreaterThan(0)
     expect(stats.toolTokens.Read).toBe(read)
-    expect(Object.values(stats.toolTokens).reduce((a, b) => a + b, 0)).toBe(r.steps.reduce((n, s) => n + s.tokenShareTotal, 0))
+    expect(Object.values(stats.toolTokens).reduce<number>((n, t) => n + (typeof t === 'number' ? t : Number.NaN), 0)).toBe(r.steps.reduce((n, s) => n + s.tokenShareTotal, 0))
     expect(stats).toMatchObject({ stepCount: r.run.stepCount, subAgentCount: r.run.subAgentCount, waitCount: r.run.waitCount, turnCount: r.run.turnCount, tokensTotal: r.run.tokensTotal })
     const view = recordViewOf(r, PROJECT, rowsOf(r), 'x')
     expect(view.project).toBe(PROJECT)
     expect(view.subAgents).toBe(r.subAgents)
+  })
+})
+
+describe('a tool’s tokens', () => {
+  it('sums the steps that have a figure, and is unmeasured when none of the tool’s steps has', async () => {
+    const r = await fixtureRun()
+    const none = { kind: 'unmeasured', why: 'the API call carried no usage' } as const
+    const reads = r.steps.filter((s) => s.category === 'Read')
+    const without = (left: number): RunRecord => {
+      const kept = new Set(reads.slice(0, left))
+      return { ...r, steps: r.steps.map((s) => (s.category !== 'Read' || kept.has(s) ? s : { ...s, tokenShare: none, tokenShareTotal: 0 })) }
+    }
+    expect(reads.length).toBeGreaterThan(1)
+    expect(statsOf(without(1)).toolTokens.Read).toBe(reads[0]?.tokenShareTotal)
+    expect(statsOf(without(0)).toolTokens.Read).toEqual(none)
+    expect(statsOf({ ...r, steps: r.steps.filter((s) => s.category !== 'Read') }).toolTokens.Read).toBe(0)
   })
 })
 

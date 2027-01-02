@@ -24,7 +24,7 @@ import type { CheckContext } from '../app-check/check-api.ts'
 import { defineCheck } from '../app-check/check-api.ts'
 import type { Mark } from '../app-check-m1/scan.ts'
 import { isRecord, marksFrom, noUnreachableWsl, num, openReadouts, seedWarmProfile, sleep } from '../app-check-m1/scan.ts'
-import { costText, tokensText } from '../../apps/runs/src/lib/usage-format.ts'
+import { costText, TOKENS_UNMEASURED, tokensText } from '../../apps/runs/src/lib/usage-format.ts'
 import { prepareCorpusProfile } from './corpus-check.ts'
 
 const DOTS_MAX = 12
@@ -312,7 +312,7 @@ function railWant(r: ReadoutReply, range: string): RailFigures {
   // LegendRail reads nothing visible as `$0.00` and `0 tok`.
   if (r.visibleRuns === 0) return { header, cost: '$0.00', note: null, tokens: tokensText(0), state: 'empty' }
   const text = costText(r.cost as unknown as Parameters<typeof costText>[0])
-  return { header, cost: text.value, note: text.note === null ? null : `(${text.note})`, tokens: tokensText(r.visibleTokens), state: text.kind }
+  return { header, cost: text.value, note: text.note === null ? null : `(${text.note})`, tokens: r.visibleTokens === 0 && r.cost['kind'] === 'unmeasured' ? TOKENS_UNMEASURED : tokensText(r.visibleTokens), state: text.kind }
 }
 
 /** The rail's fields that differ from `want`, by name only: a figure from your logs could be in either. */
