@@ -148,7 +148,7 @@ function nodeServices(
     },
     gitCommonDirs: (cwds: readonly AbsPath[]) => Promise.resolve(cwds.map((c) => (c.startsWith(REPO) ? absPath(`${REPO}/.git`) : null))),
     agySummaries: () => Promise.resolve(AGY_ROWS),
-    readSnapshot: () => Promise.resolve(snapshot.bytes),
+    readSnapshot: () => Promise.resolve(snapshot.bytes.slice()),
     writeSnapshot: async (bytes) => {
       if (options.writeDelayMs !== undefined) await sleep(options.writeDelayMs)
       snapshot.bytes = new Uint8Array(bytes)
@@ -191,6 +191,7 @@ interface Harness {
   /** Every message the window received from the worker, as it arrived. */
   readonly wire: unknown[]
   readonly window: Port
+  close(): void
   next(kind: ReaderEvent['kind'], after?: number): Promise<Seen>
 }
 
@@ -198,10 +199,11 @@ function start(services: ReaderHostServices): Harness {
   const { port1, port2 } = new MessageChannel()
   const workerSide = port1 as unknown as Port
   const windowSide = port2 as unknown as Port
-  cleanups.push(() => {
+  const close = (): void => {
     port1.close()
     port2.close()
-  })
+  }
+  cleanups.push(close)
   const notes: ReaderNote[] = []
   const seen: Seen[] = []
   const wire: unknown[] = []
@@ -225,6 +227,7 @@ function start(services: ReaderHostServices): Harness {
     notes,
     wire,
     window: windowSide,
+    close,
     async next(kind, after = 0) {
       for (;;) {
         const found = seen.slice(after).find((s) => s.event.kind === kind)
@@ -328,6 +331,123 @@ describe('the reader', () => {
     const versions = changes.map((s) => (s.event.kind === 'index-changed' ? s.event.indexVersion : 0))
     expect(versions).toEqual([...versions].sort((a, b) => a - b))
   }, 20_000)
+
+  it('reopens the centers shown by the Index when the window closes during the first scan', async () => {
+    const { folders, root } = corpus()
+    const snapshot = { bytes: new Uint8Array(0) }
+    const config = { bytes: new Uint8Array(0) }
+    const services = nodeServices(folders, snapshot, { config, writeDelayMs: 80 })
+    const claude = join(root, 'claude')
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => (release = resolve))
+    const first = start({
+      ...services,
+      read: (path, offset, length) => path.startsWith(claude)
+        ? services.read(path, offset, length)
+        : gate.then(() => services.read(path, offset, length)),
+    })
+    const request = {
+      range: 'all', brush: null, asOf: instant(0), timeZone: 'UTC', hiddenSourceLabels: [], filters: [],
+    } as const
+    const centers = async (h: Harness): Promise<Record<string, { x: number; y: number }>> => {
+      const reply = await h.client.getIndexView(request)
+      if (!reply.ok) throw new Error(JSON.stringify(reply.error))
+      return Object.fromEntries(reply.value.projectGalaxies.map(({ project }) => [project.id, project.galaxyCenter]))
+    }
+
+    let shown: Awaited<ReturnType<typeof centers>>
+    let atClose: { snapshot: Uint8Array; config: Uint8Array }
+    try {
+      await first.next('index-changed')
+      shown = await centers(first)
+      expect(Object.keys(shown).length).toBeGreaterThan(0)
+      expect(finished(first)).toEqual([])
+      expect(first.service.runCount).toBeLessThan(3 + EXTRA_RUNS)
+      // A real close discards the worker. Keep only the bytes already written
+      // before letting this in-process worker finish for test cleanup.
+      atClose = { snapshot: snapshot.bytes.slice(), config: config.bytes.slice() }
+    } finally {
+      release()
+      await first.service.idle()
+      first.close()
+    }
+
+    const saved = scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(atClose.snapshot) || 'null'))
+    const savedCenters = Object.fromEntries((saved?.layout ?? []).map(({ projectId, x, y }) => [projectId, { x, y }]))
+    expect(savedCenters).toEqual(shown)
+    const reopened = start(nodeServices(folders, { bytes: atClose.snapshot }, { config: { bytes: atClose.config } }))
+    expect(await centers(reopened)).toMatchObject(shown)
+    await reopened.next('scan-finished')
+    expect(reopened.service.runCount).toBe(3 + EXTRA_RUNS)
+    expect(await centers(reopened)).toMatchObject(shown)
+  })
+
+  it('publishes a saved partial Index while one source keeps adding projects during writes', async () => {
+    const { root } = corpus()
+    const folder = { path: join(root, 'projects'), runner: 'codex' } as const
+    const day = join(folder.path, '2026', '11', '20')
+    mkdirSync(day, { recursive: true })
+    const fixture = readFileSync(join(FIXTURES, 'codex', '2026', '11', '20', `rollout-2026-11-20T10-00-00-${CODEX_ROOT_ID}.jsonl`), 'utf8')
+    const largeRun = fixture.replace('Add a retry to the fetch helper.', 'x'.repeat(96_000))
+    const total = 400
+    for (let i = 0; i < total; i += 1) {
+      const id = `00000000-0000-4000-8000-${(0x1000 + i).toString(16).padStart(12, '0')}`
+      const log = largeRun.replaceAll(CODEX_ROOT_ID, id).replaceAll(REPO, `/home/dev/project-${String(i)}/worktree`)
+      writeFileSync(join(day, `rollout-2026-11-20T10-00-00-${id}.jsonl`), log)
+    }
+
+    const snapshot = { bytes: new Uint8Array(0) }
+    // A write can outlast one refresh, even before the scan reaches its final save.
+    const services = nodeServices([folder], snapshot, { readDelayMs: 100, writeDelayMs: INDEX_CHANGED_GAP_MS + 200 })
+    let arrivalsDuringWrite = false
+    const h = start({
+      ...services,
+      async writeSnapshot(bytes) {
+        const runsAtStart = h.service.runCount
+        await services.writeSnapshot(bytes)
+        if (runsAtStart > 0 && h.service.runCount > runsAtStart) arrivalsDuringWrite = true
+      },
+    })
+    const request = {
+      range: 'all', brush: null, asOf: instant(Date.now()), timeZone: 'UTC', hiddenSourceLabels: [], filters: [],
+    } as const
+    let inFlight: AbortController | undefined
+    const ask = () => {
+      inFlight?.abort()
+      const controller = new AbortController()
+      inFlight = controller
+      return h.client.getIndexView(request, { signal: controller.signal }).then((reply) => {
+        if (controller.signal.aborted) return
+        return { reply, runs: h.service.runCount, bytes: snapshot.bytes }
+      })
+    }
+    const replies = [ask()]
+    const stop = h.client.subscribe((event) => {
+      if (event.kind === 'index-changed' || event.kind === 'scan-finished') replies.push(ask())
+    })
+    try {
+      await h.next('scan-finished')
+      const counts: number[] = []
+      let partialDuringScan = false
+      for (const result of await Promise.all(replies)) {
+        if (result === undefined) continue
+        const { reply, runs, bytes } = result
+        if (!reply.ok) throw new Error(JSON.stringify(reply.error))
+        const galaxies = reply.value.projectGalaxies
+        counts.push(galaxies.length)
+        if (galaxies.length > 0 && galaxies.length < total && runs < total) partialDuringScan = true
+        const saved = bytes.length === 0 ? null : scanIndexSnapshotOf(JSON.parse(new TextDecoder().decode(bytes)))
+        const centers = new Map((saved?.layout ?? []).map(({ projectId, x, y }) => [projectId, { x, y }]))
+        for (const { project } of galaxies) expect(centers.get(project.id)).toEqual(project.galaxyCenter)
+      }
+      expect(arrivalsDuringWrite).toBe(true)
+      expect(partialDuringScan, `Index replies showed ${counts.join(', ')} projects`).toBe(true)
+      expect(counts.at(-1)).toBe(total)
+    } finally {
+      stop()
+      inFlight?.abort()
+    }
+  })
 
   it('loads the snapshot on relaunch, and a launch rescan with nothing new reads nothing and changes nothing', async () => {
     const { folders } = corpus()
@@ -469,19 +589,20 @@ describe('the reader', () => {
 
   it('sends index-changed when a price reread is cancelled partway', async () => {
     const { root, folders } = corpus()
+    const codex = folders.filter((folder) => folder.runner === 'codex')
     // Logs over one head chunk, so the reread goes back to disk and takes long enough to cancel.
     for (const path of filesUnder(join(root, 'codex'))) appendFileSync(path, '\n'.repeat(70_000))
     const snapshot = { bytes: new Uint8Array(0) }
-    const first = start(nodeServices(folders, snapshot))
+    const first = start(nodeServices(codex, snapshot))
     await first.next('scan-finished')
-    // Under older prices every Codex run waits to be read again. Its files, steps and tokens stay as they were.
+    // The old snapshot retains the run rows but needs a scan for per-call pricing data.
     const saved = JSON.parse(new TextDecoder().decode(snapshot.bytes)) as object
-    snapshot.bytes = new TextEncoder().encode(JSON.stringify({ ...saved, pricesVersion: '2026-01-01' }))
+    snapshot.bytes = new TextEncoder().encode(JSON.stringify({ ...saved, format: 12, pricesVersion: '2026-12-11' }))
 
-    const h = start(nodeServices(folders, snapshot, { readDelayMs: 150 }))
+    const h = start(nodeServices(codex, snapshot, { readDelayMs: 150 }))
     const started = await h.next('scan-started')
     const id = started.event.kind === 'scan-started' ? started.event.scanId : ('' as ScanId)
-    // Let some rereads land first. Only Codex has files to read again.
+    // Let some rereads land before cancelling the migration scan.
     while (!h.seen.some((s) => s.event.kind === 'scan-progress' && s.event.progress.bytesDone > (s.event.progress.bytesTotal ?? Infinity) / 4)) {
       await h.next('scan-progress', h.seen.length)
     }

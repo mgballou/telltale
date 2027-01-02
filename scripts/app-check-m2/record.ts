@@ -292,10 +292,11 @@ function replyDisagrees(mark: Mark): string[] {
 function compare(page: PageText, mark: Mark, timeZone: string): [string, boolean][] {
   const e = expectedOf(mark)
   const cost = costText(e.cost)
+  const note = e.cost.kind === 'unpriced' && cost.kind === 'none' ? 'unpriced' : cost.note
   const cell = (label: string): { value: string; note: string } | undefined => page.cells.find((c) => c.label === label)
   const out: [string, boolean][] = [
-    ['est. $ (header)', page.fields['cost'] === cost.lead && (cost.note === null ? page.fields['cost-note'] === undefined : page.fields['cost-note'] === `(${cost.note})`)],
-    ['est. $ (strip)', cell('Est. $')?.value === cost.value && (cost.note === null ? cell('Est. $')?.note === '' : cell('Est. $')?.note === `(${cost.note})`)],
+    ['est. $ (header)', page.fields['cost'] === cost.lead && (note === null ? page.fields['cost-note'] === undefined : page.fields['cost-note'] === `(${note})`)],
+    ['est. $ (strip)', cell('Est. $')?.value === cost.value && (note === null ? cell('Est. $')?.note === '' : cell('Est. $')?.note === `(${note})`)],
     ['tokens', page.fields['tokens'] === tokensText(e.tokensTotal)],
     ['model', page.fields['model'] === e.primaryModel],
     ['runner', page.fields['runner'] === RUNNER_TEXT[e.runner]],

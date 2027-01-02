@@ -132,6 +132,7 @@ export function stripItems(f: RecordFigures): StatCellProps[] {
     secondary: `price table ${h.costEstimate.priceTableVersion}`,
     emphasize: true,
     ...(cost.note === null ? {} : { unavailableReason: cost.note }),
+    ...(h.costEstimate.kind === 'unpriced' && cost.kind === 'none' ? { inlineNote: 'unpriced' } : {}),
   }
   const middle: StatCellProps[] =
     f.playbackMode === 'short'

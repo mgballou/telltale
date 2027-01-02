@@ -25,7 +25,7 @@ export function dollarsText(dollars: number): string {
 export interface CostText {
   readonly kind: 'priced' | 'partial' | 'none'
   readonly lead: string
-  /** `3 unpriced` beside a partial sum; `unmeasured` or `unpriced` beside `est. —`; else null. */
+  /** `3 unpriced` beside a partial sum; a reason or `unmeasured` beside `est. —`; else null. */
   readonly note: string | null
   /** A stat cell's value: `$3.20`, `$41.20+`, or `Est. —` with no price (a bare `—` is Loading). */
   readonly value: string
@@ -46,7 +46,7 @@ export function costText(cost: CostEstimate): CostText {
     const value = `${dollarsText(cost.partialDollars)}+`
     return { kind: 'partial', lead: `Est. ${value}`, note: `${String(unpricedCount(cost))} unpriced`, value }
   }
-  return { kind: 'none', lead: 'Est. —', note: cost.kind, value: 'Est. —' }
+  return { kind: 'none', lead: 'Est. —', note: cost.kind === 'unpriced' ? cost.why : cost.kind, value: 'Est. —' }
 }
 
 /** One line, as the run tooltip writes it: `Est. $3.20`, `Est. $41.20+ (3 unpriced)`, `Est. — (unmeasured)`. */

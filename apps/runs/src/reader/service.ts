@@ -5,7 +5,8 @@
 //
 // The index loads from the snapshot before any call is answered. It is saved after a
 // scan that changed it, including one that was cancelled, since "the index keeps
-// whatever it finished" (`cancelScan`).
+// whatever it finished" (`cancelScan`). The Index also saves newly assigned centers
+// before it publishes them, so closing the window mid-scan keeps their positions.
 //
 // The sources: the saved config (`sources/config.ts`), the three default roots (in WSL, or in
 // a Mac's home folder) on a fresh profile, and `getSourcesView`, `addSource`, `relabelSource` and
@@ -67,6 +68,7 @@ import { checkDeliveryListRequest, deliveryListOf } from './delivery-list'
 import { DeliveryNear } from './delivery-near'
 import { checkDeliveryViewRequest, deliveryViewOf } from './delivery-view'
 import { checkIndexViewRequest, indexRowOf, indexViewKey, indexViewOf } from './index-view'
+import type { IndexInputs } from './index-view'
 import { checkProjectTrendsRequest, projectTrendsOf } from './project-trends'
 import { checkProjectViewRequest, projectViewOf } from './project-view'
 import { checkRecordStepsRequest, checkStepDetailRequest, filterKeyOf, hashOf, pageOf, readCursor, rowsIn, stepDetailOf } from './record-steps'
@@ -275,7 +277,7 @@ interface RunningScan {
 }
 
 type Answer<N extends CallName> =
-  | { readonly ok: true; readonly value: ReaderCalls[N]['result'] }
+  | { readonly ok: true; readonly value: ReaderCalls[N]['result']; readonly indexVersion?: number }
   | { readonly ok: false; readonly error: ApiError }
 
 const reasonOf = (thrown: unknown): string => (thrown instanceof Error ? thrown.message : String(thrown))
@@ -404,6 +406,10 @@ export class ReaderService {
   #added = new Set<SourceId>()
   /** The index changed since the snapshot was written (a repricing on load, say). */
   #dirty = false
+  /** The latest batch of centers successfully written to the profile. */
+  #savedLayoutVersion = 0
+  /** Refreshes can join a pending write and use the same saved batch. */
+  #layoutCheckpoint: Promise<{ readonly inputs: IndexInputs; readonly indexVersion: number } | null> | null = null
   /** When the last `index-changed` went out, on `ports.clock`. */
   #lastChange = Number.NEGATIVE_INFINITY
   /** When the last `scan-progress` went out, on `ports.clock`. */
@@ -926,7 +932,7 @@ export class ReaderService {
       const answer = await this.#answer(call, params)
       if (!answer.ok) return fail(answer.error)
       const meta: ReplyMeta = {
-        indexVersion: this.#version,
+        indexVersion: answer.indexVersion ?? this.#version,
         scanning: this.#scan !== null,
         elapsed: duration(ms(this.ports.clock() - start)),
       }
@@ -1057,7 +1063,14 @@ export class ReaderService {
         const key = `${indexViewKey(request.value)}\n${sources.map((x) => `${x.id}:${x.label}:${x.status}`).join(',')}`
         const cached = this.#views.get(key)
         if (cached !== undefined) return { ok: true, value: cached }
-        const view = indexViewOf(request.value, { entries: this.#index.entries(), projects: this.#index.projects(), sources })
+        const projects = this.#layoutCheckpoint === null ? this.#index.projects() : null
+        if (projects === null || this.#index.layoutVersion !== this.#savedLayoutVersion) {
+          const batch = await this.#checkpointLayout()
+          if (batch === null) return { ok: false, error: { kind: 'internal', why: 'Could not save the Index layout' } }
+          const view = indexViewOf(request.value, batch.inputs)
+          return view.ok ? { ...view, indexVersion: batch.indexVersion } : view
+        }
+        const view = indexViewOf(request.value, { entries: this.#index.entries(), projects, sources })
         if (!view.ok) return view
         if (this.#views.size >= INDEX_VIEWS_KEPT) this.#views.delete(this.#views.keys().next().value ?? key)
         this.#views.set(key, view.value)
@@ -1675,19 +1688,38 @@ export class ReaderService {
     })
   }
 
-  async #save(): Promise<void> {
+  #checkpointLayout(): Promise<{ readonly inputs: IndexInputs; readonly indexVersion: number } | null> {
+    return this.#layoutCheckpoint ??= this.#serial(async () => {
+      // Capture the inputs beside the snapshot so a write publishes exactly this batch,
+      // even if more projects arrive before it completes.
+      const projects = this.#index.projects()
+      const inputs = { entries: this.#index.entries(), projects, sources: this.#view() }
+      const indexVersion = this.#version
+      if (this.#index.layoutVersion !== this.#savedLayoutVersion && !(await this.#save())) return null
+      return { inputs, indexVersion }
+    }).finally(() => {
+      this.#layoutCheckpoint = null
+    })
+  }
+
+  async #save(): Promise<boolean> {
     const { clock, store, note } = this.ports
     const t0 = clock()
     try {
+      const version = this.#version
       const snapshot = this.#index.snapshot()
+      const layoutVersion = this.#index.layoutVersion
       const bytes = new TextEncoder().encode(JSON.stringify(snapshot))
       // The store may hand the buffer over to another thread, which empties `bytes` here.
       const size = bytes.length
       await store.write(bytes)
-      this.#dirty = false
+      this.#savedLayoutVersion = layoutVersion
+      if (this.#version === version) this.#dirty = false
       note({ kind: 'snapshot-saved', bytes: size, ms: ms(clock() - t0), runs: snapshot.entries.length })
+      return true
     } catch (thrown) {
       note({ kind: 'snapshot-failed', why: `write: ${reasonOf(thrown)}` })
+      return false
     }
   }
 }

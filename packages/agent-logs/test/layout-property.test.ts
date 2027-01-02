@@ -21,7 +21,7 @@ import type { FileAccess } from '../src/file-access.js'
 import type { AbsPath, SourceId } from '../src/primitives.js'
 import { absPath, instant, sourceId } from '../src/primitives.js'
 import type { ScanHost, ScanIndexSnapshot } from '../src/scan-index.js'
-import { SCAN_INDEX_FORMAT, ScanIndex, scanIndexSnapshotOf } from '../src/scan-index.js'
+import { ScanIndex, scanIndexSnapshotOf } from '../src/scan-index.js'
 import type { Source } from '../src/types/source.js'
 import { memoryFileAccess } from './memory-file-access.js'
 
@@ -291,7 +291,7 @@ async function broken(steps: readonly Step[]): Promise<string | null> {
       }
       case 'relaunch': {
         const snapshot = saved(app)
-        app = ScanIndex.fromSnapshot(a % 4 === 0 ? { ...snapshot, format: SCAN_INDEX_FORMAT - 1 } : snapshot)
+        app = ScanIndex.fromSnapshot(a % 4 === 0 ? { ...snapshot, format: 11 } : snapshot)
         app.expectSources(configured.map((s) => s.id))
         if (b % 5 === 0) wslFile = null
         break

@@ -1,8 +1,12 @@
-import { duration, instant, projectId } from 'agent-logs'
-import type { ScanIndexEntry } from 'agent-logs'
+import { fileURLToPath } from 'node:url'
+
+import { absPath, duration, instant, projectId, ScanIndex, sourceId } from 'agent-logs'
+import { nodeFileAccess } from 'agent-logs/node'
+import type { ScanHost, ScanIndexEntry, Source } from 'agent-logs'
 import { describe, expect, it } from 'vitest'
 
 import type { ProjectView, ProjectViewRequest } from '../src/reader/api'
+import { compareViewOf } from '../src/reader/compare-view'
 import { indexViewOf } from '../src/reader/index-view'
 import { checkProjectViewRequest, projectViewOf } from '../src/reader/project-view'
 import { billing, BILLING, DAY, entry, HOUR, NO_RATE, PROJECTS, priced, tools, UNASSIGNED, unmeasured, WEB } from './project-fixtures'
@@ -18,6 +22,47 @@ function view(entries: readonly ScanIndexEntry[], more: Partial<ProjectViewReque
   if (!reply.ok) throw new Error(JSON.stringify(reply.error))
   return reply.value
 }
+
+it('shows the scanned price of mixed calls in the record, project and Compare', async () => {
+  const index = ScanIndex.fromSnapshot(null)
+  const files = nodeFileAccess()
+  const host: ScanHost = {
+    gitCommonDir: () => Promise.resolve(absPath('/home/dev/projects/example-app/.git')),
+    agySummaries: () => Promise.resolve([]),
+  }
+  const sources: Source[] = [{
+    id: sourceId('claude-example'), label: 'Example', runner: 'claude_code',
+    rootPath: absPath(fileURLToPath(new URL('../../../packages/agent-logs/fixtures/pricing/claude', import.meta.url))),
+    fileCount: 0, totalBytes: 0, minStartedAt: null, maxEndedAt: null, lastScannedAt: null,
+    malformedLineCount: 0, unreadableFileCount: 0, unknownEventCount: 0,
+    hasRecoveredHistory: false, status: 'ok', hasPlanWindow: false,
+  }]
+  const now = instant(Date.UTC(2026, 11, 28))
+  await index.update(files, host, sources, { now, mode: 'full' })
+  const [run] = index.entries()
+  if (run === undefined) throw new Error('fixture did not scan')
+  const inputs = { entries: index.entries(), projects: index.projects() }
+  const project = projectViewOf(request({ projectId: run.projectId, asOf: now }), inputs)
+  const compare = compareViewOf({
+    scope: run.projectId, asOf: now, periodA: null, periodB: { start: instant(now - DAY), end: now },
+    timeZone: 'UTC', hiddenSourceLabels: [], filters: [],
+  }, inputs)
+  const opened = await index.openRun(files, host, run.runId, sources, { now })
+  if (opened.kind !== 'open') throw new Error('fixture did not open')
+
+  // Haiku short + Haiku long + Opus fast (including two searches) + Sonnet standard.
+  expect(run.costEstimate.kind === 'priced' ? run.costEstimate.dollars : NaN)
+    .toBeCloseTo(0.00645 + 0.0322505 + 0.068 + 0.012, 10)
+  expect(project.ok && project.value.totals.costEstimate).toEqual(run.costEstimate)
+  expect(compare.ok && compare.value.summaryB.costEstimate).toEqual(run.costEstimate)
+  expect(opened.record.run.costEstimate).toEqual(run.costEstimate)
+  expect(opened.record.run.rootSession.ownCostEstimate).toEqual(run.costEstimate)
+  const stepPrices = [0.00645, 0.0322505, 0.034, 0.034, 0.012]
+  expect(opened.record.steps).toHaveLength(stepPrices.length)
+  opened.record.steps.forEach(({ costShare }, i) => {
+    expect(costShare.kind === 'priced' ? costShare.dollars : NaN).toBeCloseTo(stepPrices[i] ?? NaN, 10)
+  })
+})
 
 describe('getProjectView: totals', () => {
   const runs = [

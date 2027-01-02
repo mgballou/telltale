@@ -12,8 +12,8 @@
  * it would have at `RESERVE_RUNS` times its runs. If a removed slot is reused, existing
  * centers stay fixed and the new project takes the first clear point.
  *
- * A galaxy that later grows past its reserve can reach a neighbor's hull. Centers never
- * move to fix that; the hulls overlap, and the next project placed keeps clear of both.
+ * If growth would bring two hulls together, their dots pack into the space between
+ * the existing centers. Placement of new centers still uses the full run counts.
  */
 
 /** A galaxy's center, in world units. */
@@ -24,8 +24,48 @@ export interface GalaxySlot {
 
 /** `9.5 * sqrt(runs)`. */
 export const galaxyRadius = (runs: number): number => 9.5 * Math.sqrt(runs)
+/** A hull is drawn this much wider than the galaxy radius. */
+export const GALAXY_HULL_PAD = 1.08
+const HULL_GAP = 1
 /** The runs `galaxyRadius` was given; 0 for a value that is no radius. */
 export const runsOfRadius = (radius: number): number => (Number.isFinite(radius) ? Math.round((radius / 9.5) ** 2) : 0)
+
+/**
+ * Constrain the drawn radii without changing centers or run counts. For each pair,
+ * keep a smaller galaxy at its natural size if it fits in half the space. The
+ * other can use what remains, with a gap between the hulls.
+ * The sweep only tests pairs whose natural hulls can reach each other.
+ */
+export function fitGalaxyRadii<T extends { readonly galaxyCenter: GalaxySlot; readonly galaxyRadius: number }>(
+  projects: readonly T[],
+): readonly T[] {
+  const largest = projects.reduce((max, project) => Math.max(max, project.galaxyRadius), 0)
+  const byX = [...projects].sort((a, b) => a.galaxyCenter.x - b.galaxyCenter.x)
+  const limits = new Map<T, number>()
+  const limit = (project: T, radius: number): void => {
+    limits.set(project, Math.min(limits.get(project) ?? project.galaxyRadius, radius))
+  }
+  for (const [i, a] of byX.entries()) {
+    const reach = (a.galaxyRadius + largest) * GALAXY_HULL_PAD + HULL_GAP
+    for (let j = i + 1; j < byX.length; j += 1) {
+      const b = byX[j]
+      if (b === undefined) break
+      const dx = b.galaxyCenter.x - a.galaxyCenter.x
+      if (dx >= reach) break
+      const distance = Math.hypot(dx, b.galaxyCenter.y - a.galaxyCenter.y)
+      const available = Math.max(0, (distance - HULL_GAP) / GALAXY_HULL_PAD)
+      if (a.galaxyRadius + b.galaxyRadius <= available) continue
+      const half = available / 2
+      limit(a, Math.max(half, available - b.galaxyRadius))
+      limit(b, Math.max(half, available - a.galaxyRadius))
+    }
+  }
+  if (limits.size === 0) return projects
+  return projects.map((project) => {
+    const radius = limits.get(project)
+    return radius === undefined || radius === project.galaxyRadius ? project : { ...project, galaxyRadius: radius }
+  })
+}
 
 /** Room kept for a galaxy to grow: placement counts it at this many times its runs. */
 export const RESERVE_RUNS = 4

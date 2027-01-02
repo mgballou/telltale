@@ -54,12 +54,10 @@
  * holds for a root the assembler refused too: its project is there, only not in the index.
  *
  * **Repricing.** A snapshot written under another `PRICES_VERSION` is
- * repriced on load or adoption from each entry's `tokensBySession`. Codex entries are
- * marked for a rescan because older token summaries do not record the cache
- * write bucket; other runners can be repriced without rereading their files.
- * Each model's tokens are priced at the run's `startedAt`, so a run that
- * spans a dated rate change (`pricing.ts`, `changes`) is priced at the rate
- * in force when it started.
+ * repriced on load or adoption from each entry's session pricing buckets.
+ * Those buckets retain model, UTC day, prompt length, speed and whether the
+ * write window is known. Format 12 rows keep their place with cost marked
+ * unmeasured until a scan can recover those facts.
  *
  * `filesTouched` keeps at most `FILES_TOUCHED_CAP` paths per run, or the
  * snapshot would grow without limit.
@@ -75,7 +73,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex } from '@noble/hashes/utils.js'
 
 import type { GalaxySlot } from './galaxy-layout.js'
-import { galaxyRadius, placeGalaxies, runsOfRadius } from './galaxy-layout.js'
+import { fitGalaxyRadii, galaxyRadius, placeGalaxies, runsOfRadius } from './galaxy-layout.js'
 import type { AgyHistory, AgySummaryRow } from './agy-head.js'
 import { agyFoldersOf, agyHistoryFolders, agyLogPathOf, agyRootOf, agySummariesById, readAgyHead } from './agy-head.js'
 import { agyRunOf, agySessionFile } from './assemble/agy.js'
@@ -112,7 +110,7 @@ import type { LogFile, Project, Source } from './types/source.js'
 /* ----------------------------------------------------------------- types -- */
 
 /**
- * Bumped whenever the snapshot's shape changes; a snapshot of another format starts a full scan.
+ * Bumped whenever the snapshot's shape changes; formats without a migration start a full scan.
  *
  * - 2: entries gain `tokensBySession`, and a run's `costEstimate` sums its sessions, so
  *   an unmeasured session counts as unpriced. A format-1 entry holds the old cost, which a
@@ -131,8 +129,12 @@ import type { LogFile, Project, Source } from './types/source.js'
  * - 12: git-less folders group under their parent, so previous project mappings must be rebuilt.
  * - 13: Codex steps come from its records of what a script did, and exit codes mark failures, so
  *   steps, files touched and delivery marks are read again.
+ * - 14: model sums are replaced with pricing buckets that retain per-call billing facts.
  */
-export const SCAN_INDEX_FORMAT = 13
+export const SCAN_INDEX_FORMAT = 14
+const MODEL_TOTALS_FORMAT = 12
+const readableFormat = (format: number): boolean =>
+  format === SCAN_INDEX_FORMAT || format === MODEL_TOTALS_FORMAT
 
 /** The most `filesTouched` paths one entry keeps. */
 export const FILES_TOUCHED_CAP = 500
@@ -248,8 +250,7 @@ const unfinishedOf = (v: unknown): UnfinishedScan | null =>
 /**
  * A parsed snapshot file's value as a `ScanIndexSnapshot`, or `null` when its
  * top level is not one. A row that fails its check is dropped, and its run
- * is read again. A snapshot of another `format` passes, and `fromSnapshot`
- * starts it over.
+ * is read again. `fromSnapshot` decides whether to migrate older formats.
  */
 export function scanIndexSnapshotOf(value: unknown): ScanIndexSnapshot | null {
   if (!isObject(value)) return null
@@ -836,6 +837,7 @@ export class ScanIndex {
   readonly #guessedProject = new Map<AbsPath, ProjectId>()
   /** Centers in use: one per project here, and those of absent projects not yet proved gone. */
   readonly #layout = new Map<ProjectId, GalaxySlot>()
+  #layoutVersion = 0
   /** Sources whose last scan did not end, or missed something, so a run missing from them may still exist. */
   readonly #unfinished = new Set<SourceId>()
   /** Runs per project when every source was last finished, or more if more were seen since. */
@@ -852,13 +854,13 @@ export class ScanIndex {
   }
 
   /**
-   * A snapshot with another format starts empty, which forces a full scan. It keeps the
+   * A snapshot with an unsupported format starts empty, which forces a full scan. It keeps the
    * snapshot's centers until every source has finished and tells which projects remain.
    */
   static fromSnapshot(snapshot: ScanIndexSnapshot | null): ScanIndex {
     const index = new ScanIndex()
     if (snapshot === null) return index
-    if (snapshot.format === SCAN_INDEX_FORMAT) index.#load(snapshot)
+    if (readableFormat(snapshot.format)) index.#load(snapshot)
     index.#loadLayout(snapshot)
     index.#place(false)
     return index
@@ -882,20 +884,34 @@ export class ScanIndex {
     return this.#entries.get(id) ?? null
   }
 
-  /** Projects that hold at least one run. */
+  /** Advances whenever projects receive new centers. */
+  get layoutVersion(): number {
+    return this.#layoutVersion
+  }
+
+  /** Projects that hold at least one run, with their drawn radius. */
   projects(): readonly Project[] {
+    return fitGalaxyRadii(this.#projectsWithNaturalRadii())
+  }
+
+  /** Natural radii also preserve the run counts needed when older snapshots migrate. */
+  #projectsWithNaturalRadii(): readonly Project[] {
     const runs = new Map<ProjectId, number>()
     for (const e of this.#entries.values()) runs.set(e.projectId, (runs.get(e.projectId) ?? 0) + 1)
+    // A live view publishes centers before the scan ends. Absent projects
+    // still keep their slots until the scan can settle them.
+    if ([...runs.keys()].some((id) => !this.#layout.has(id))) this.#place(false)
     const out: Project[] = []
-    for (const p of this.#projects.values()) {
-      const count = runs.get(p.id) ?? 0
-      if (count === 0) continue
+    for (const [id, galaxyCenter] of this.#layout) {
+      const p = this.#projects.get(id)
+      const count = runs.get(id)
+      if (p === undefined || count === undefined) continue
       out.push({
-        id: p.id,
+        id,
         name: p.name,
         repoRoot: p.repoRoot,
         worktreePaths: [...p.cwds].sort(),
-        galaxyCenter: this.#layout.get(p.id) ?? { x: 0, y: 0 },
+        galaxyCenter,
         galaxyRadius: galaxyRadius(count),
       })
     }
@@ -1013,7 +1029,7 @@ export class ScanIndex {
       format: SCAN_INDEX_FORMAT,
       pricesVersion: PRICES_VERSION,
       files: [...this.#files.values()].map((s) => s.log),
-      projects: this.projects(),
+      projects: this.#projectsWithNaturalRadii(),
       entries,
       waiting,
       ...(pendingGitCwds.size === 0 ? {} : { pendingGitCwds: [...pendingGitCwds].sort() }),
@@ -1080,15 +1096,14 @@ export class ScanIndex {
     if (fresh.length === 0) return
     const placed = [...this.#layout].map(([id, slot]) => ({ slot, runs: this.#layoutRuns.get(id) ?? 0 }))
     for (const [id, slot] of placeGalaxies(placed, fresh)) this.#layout.set(id, slot)
+    this.#layoutVersion += 1
   }
 
   /**
    * Takes the entries, files and waiting files of sources `wanted` (every source when
    * null) from `snapshot`, and returns the entries as taken. Load and adoption both come
-   * through here, so a snapshot of older prices migrates the same way in each: a Codex
-   * entry turns unmeasured with its files waiting for a reread, every other entry is
-   * repriced, and a file that was waiting still waits. For current prices, refresh
-   * legacy reasons while keeping the stored amounts.
+   * through here. Rows that lack per-call billing facts keep their location and
+   * wait for a rescan. Complete rows can be repriced without I/O.
    */
   #takeRows(snapshot: ScanIndexSnapshot, wanted: ReadonlySet<SourceId> | null): readonly ScanIndexEntry[] {
     const logs = new Map(snapshot.files.map((f) => [f.path, f]))
@@ -1096,9 +1111,9 @@ export class ScanIndex {
     const taken: ScanIndexEntry[] = []
     for (const stored of snapshot.entries) {
       if (wanted?.has(stored.sourceId) === false) continue
-      const requiresUsageRescan = reprice && stored.runner === 'codex'
+      const needsRescan = snapshot.format === MODEL_TOTALS_FORMAT || stored.pricingRescanPending === true
       let entry = stored
-      if (requiresUsageRescan) entry = rescanPending(stored)
+      if (needsRescan) entry = pricingRescanPending(stored)
       else if (reprice) entry = repriced(stored)
       else {
         const costEstimate = refreshStoredCostReason(stored.costEstimate)
@@ -1112,7 +1127,7 @@ export class ScanIndex {
           log,
           run: entry.runId,
           isRoot: fp.path === entry.rootFilePath,
-          indexed: !requiresUsageRescan,
+          indexed: !needsRescan,
         })
       }
     }
@@ -1153,7 +1168,7 @@ export class ScanIndex {
     for (const row of snapshot.unfinished?.runs ?? []) this.#layoutRuns.set(row.projectId, row.runs)
     for (const row of [...snapshot.files, ...snapshot.entries]) this.#sources.add(row.sourceId)
     for (const id of this.#unfinished) this.#sources.add(id)
-    if (snapshot.format !== SCAN_INDEX_FORMAT) {
+    if (!readableFormat(snapshot.format)) {
       // Its entries are not read, so every source has yet to answer, but its projects' radii still
       // say how large each hull was.
       for (const id of this.#sources) this.#unfinished.add(id)
@@ -1222,8 +1237,7 @@ export class ScanIndex {
     } catch (thrown) {
       if (options.signal?.aborted === true) this.#forgetUnfinished()
       refreshProjects()
-      // A project first seen before the scan stopped keeps its runs, so it needs its center now,
-      // not at the next scan: `projects()` would put it at the origin until then.
+      // Place the last projects before saving a partial scan.
       this.#place(false)
       throw thrown
     }
@@ -1391,9 +1405,9 @@ export class ScanIndex {
    * Takes the files and runs of sources `ids` from `snapshot`, in place of what this
    * index holds for them; every other source stays as it is. Another reader scanned
    * those sources (the app's WSL reader writes such a snapshot), so this reads no file.
-   * Rows of other sources in `snapshot` are ignored. A snapshot of another `format`
-   * holds nothing usable and changes nothing. One of older prices migrates as on load:
-   * its Codex runs are unmeasured until a scan rereads them. Projects merge: a cwd takes the
+   * Rows of other sources in `snapshot` are ignored. A snapshot of an unsupported `format`
+   * holds nothing usable and changes nothing. Legacy pricing rows are unmeasured
+   * until a scan rereads them. Projects merge: a cwd takes the
    * snapshot's answer and leaves the project that held it; a project keeps its other cwds.
    *
    * Pass `current: false` for a snapshot that may be older than the sources: a project it
@@ -1404,7 +1418,7 @@ export class ScanIndex {
    */
   adoptSources(snapshot: ScanIndexSnapshot, ids: readonly SourceId[], options: AdoptOptions = {}): ScanUpdate {
     const empty: ScanUpdate = { changedRunIds: [], removedRunIds: [], changedProjectIds: [], problems: [] }
-    if (snapshot.format !== SCAN_INDEX_FORMAT) return empty
+    if (!readableFormat(snapshot.format)) return empty
     const wanted = new Set(ids)
     const before = new Map<RunId, ScanIndexEntry>()
     for (const [id, entry] of this.#entries) if (wanted.has(entry.sourceId)) before.set(id, entry)
@@ -1630,26 +1644,24 @@ export class ScanIndex {
   }
 }
 
-/**
- * Every model's tokens priced again at the run's start, session by session and then
- * summed, as the assembler sums a run.
- */
+/** Reprice each session's buckets before rolling up the run. */
 function repriced(entry: ScanIndexEntry): ScanIndexEntry {
-  const sessions = entry.tokensBySession.map((models) =>
-    costEstimateOf(models.map((t) => ({ model: t.model, tokens: t.tokens, at: entry.startedAt }))),
-  )
-  return { ...entry, costEstimate: sumCostEstimates(sessions) }
+  return { ...entry, costEstimate: sumCostEstimates(entry.tokensBySession.map(costEstimateOf)) }
 }
 
-/** A Codex entry of older prices: its token summary may lack the cache-write bucket, so it has no cost until its files are reread. */
-const rescanPending = (entry: ScanIndexEntry): ScanIndexEntry => ({
-  ...entry,
-  costEstimate: {
-    kind: 'unmeasured',
-    priceTableVersion: PRICES_VERSION,
-    why: 'Codex usage rescan pending after pricing migration',
-  },
-})
+/** Keep the run visible while its source is unavailable. Its old estimate is stale. */
+function pricingRescanPending(entry: ScanIndexEntry): ScanIndexEntry {
+  if (entry.pricingRescanPending === true && entry.costEstimate.priceTableVersion === PRICES_VERSION) return entry
+  return {
+    ...entry,
+    pricingRescanPending: true,
+    costEstimate: {
+      kind: 'unmeasured',
+      priceTableVersion: PRICES_VERSION,
+      why: 'pricing rescan pending to recover per-call usage',
+    },
+  }
+}
 
 /** A `LogFile` rebuilt from an entry's fingerprint when the snapshot's `files` lacks it. */
 const logOfFingerprint = (fp: FileFingerprint, entry: Pick<ScanIndexEntry, 'sourceId' | 'runner' | 'rootFilePath' | 'endedAt'>): LogFile => ({
