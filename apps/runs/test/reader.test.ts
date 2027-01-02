@@ -377,7 +377,7 @@ describe('the reader', () => {
   })
 
   it('reads the rows Rust writes, and refuses a reply that does not fit what was asked', () => {
-    const asked = [{ path: '/home/dev/a.jsonl', offset: 0, length: 3 }, { path: '/home/dev/b.jsonl', offset: 0, length: 3 }]
+    const asked = ['/home/dev/a.jsonl', '/home/dev/b.jsonl'].map((path) => ({ path: absPath(path), offset: 0, length: 3 }))
     const error = new TextEncoder().encode('{"reason":"permission-denied","message":"outside the source folders"}')
     const rust = new Uint8Array([0, 2, 0, 0, 0, 104, 105, 1, error.length, 0, 0, 0, ...error])
     expect(decodeReadBatch(rust, asked)).toEqual([
