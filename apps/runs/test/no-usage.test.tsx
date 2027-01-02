@@ -33,7 +33,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-const [unmetered] = UNKNOWN.logs
+const unmetered = UNKNOWN.logs.filter((log) => log.runId === UNKNOWN.unmetered)
 const metered = REFUSED.logs[0]
 
 async function open(logs: readonly MadeLog[], route: Route): Promise<void> {
@@ -55,7 +55,7 @@ const tipOf = (el: HTMLElement): string => {
 }
 
 it('says on a run’s page that its tokens are unmeasured, in the header and for each tool it used', async () => {
-  await open([unmetered], { screen: 'record', runId: UNKNOWN.unmetered })
+  await open(unmetered, { screen: 'record', runId: UNKNOWN.unmetered })
   await waitFor(() => { expect(screen.getByTestId('screen-record').dataset['state']).toBe('view') })
   expect(hero().textContent).toBe('Est. —(unmeasured)tokens unmeasured')
   expect(hero().getAttribute('aria-label')).toBe('Estimated cost Est. — (unmeasured), tokens unmeasured')
@@ -67,12 +67,12 @@ it('says on a run’s page that its tokens are unmeasured, in the header and for
 })
 
 it('says beside the Index’s Est. $ that the tokens are unmeasured when no run in the range has any', async () => {
-  await open([unmetered], { screen: 'index' })
+  await open(unmetered, { screen: 'index' })
   await waitFor(() => { expect(screen.getByTestId('rail-cost').textContent).toBe('Est. —') })
   expect(screen.getByTestId('rail-tokens').textContent).toBe('tokens unmeasured')
 })
 
 it('adds up the tokens it has when one run of two has none', async () => {
-  await open([unmetered, metered], { screen: 'index' })
+  await open([...unmetered, metered], { screen: 'index' })
   await waitFor(() => { expect(screen.getByTestId('rail-tokens').textContent).toBe('450 tok') })
 })
