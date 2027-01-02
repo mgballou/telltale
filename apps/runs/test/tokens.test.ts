@@ -1,11 +1,11 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { describe, expect, it } from 'vitest'
 
-import { hexToOklch, hueGap, isAchromatic } from '../src/tokens/color'
-import { ALL_TOKENS, MODEL_PALETTE, TOOL_PALETTE } from '../src/tokens/tokens'
+import { contrastRatio, hexToOklch, hueGap, isAchromatic } from '../src/tokens/color'
+import { ALL_TOKENS, MODEL_PALETTE, TOOL_PALETTE, tokenValue } from '../src/tokens/tokens'
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -119,6 +119,29 @@ describe('the model and tool palettes', () => {
         }
       }
     }
+  })
+})
+
+describe('text contrast', () => {
+  /** Each color the app writes text in, and each surface it writes on. */
+  const TEXT = ['--rx-fg', '--rx-fg-dim', '--rx-good', '--rx-bad', '--rx-warn', '--rx-wait'] as const
+  const GROUND = ['--rx-bg-bar', '--rx-bg-field', '--rx-bg-panel', '--rx-bg-hover', '--rx-bg-input'] as const
+
+  it('is at least 4.5:1 for every text color on every surface', () => {
+    const low = TEXT.flatMap((text) => GROUND.map((ground) => ({ pair: `${text} on ${ground}`, ratio: Number(contrastRatio(tokenValue(text), tokenValue(ground)).toFixed(2)) }))).filter(({ ratio }) => ratio < 4.5)
+    expect(low).toEqual([])
+  })
+
+  it('keeps the muted gray, which is too dark to read, off text that is not switched off', () => {
+    const files = readdirSync(resolve(APP_ROOT, 'src'), { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.tsx'))
+    const uses = files.flatMap((f) => read(`src/${f}`).split('\n').filter((line) => line.includes('text-rx-muted') && !line.includes('disabled')).map(() => f.replaceAll('\\', '/')))
+    // The record page's loading dashes, which hold a place and give no figure.
+    expect(uses.sort()).toEqual(['components/RecordHeader.tsx', 'components/StatCell.tsx'])
+  })
+
+  it('measures the reference pairs', () => {
+    expect(contrastRatio('#000000', '#FFFFFF')).toBeCloseTo(21, 5)
+    expect(contrastRatio('#777777', '#FFFFFF')).toBeCloseTo(4.48, 2)
   })
 })
 

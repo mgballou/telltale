@@ -165,7 +165,7 @@ describe('from the Share button to the server', () => {
     await press('Share')
     await press('Send to runs.example.com')
     expect(screen.getByText(/^Sending .* KB to runs\.example\.com…$/)).toBeDefined()
-    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Send to runs.example.com' }).disabled).toBe(true)
+    expect(screen.getByRole('button', { name: 'Send to runs.example.com' }).getAttribute('aria-disabled')).toBe('true')
     act(() => { finish() })
     expect((await screen.findByTestId('share-link')).textContent).toBe(LINK)
     expect(screen.getByTestId('share-ends').textContent).toMatch(/^\w{3} \d+, \d{4}, \d\d:\d\d$/)

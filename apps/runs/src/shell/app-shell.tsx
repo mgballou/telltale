@@ -1,22 +1,25 @@
 // `AppShell`: every route mounts inside it. `100vw × 100vh`, the top
 // bar, then the screen. No sidebars and no other navigation.
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 
-import { breadcrumbsFor, goalPageOf, rangeTabsActive } from '../routes'
+import { isMac } from '@/lib/platform'
+
+import { breadcrumbsFor, goalPageOf, hashOf, rangeTabsActive } from '../routes'
 import type { Navigate, RecordNames, Route } from '../routes'
 import type { ReaderClient } from '../reader/api'
 import { TopBar } from './top-bar'
 import type { TimeRangeKey } from './top-bar'
 import { useSourcesSummary } from './use-sources-summary'
 import type { SourcesSummary } from './use-sources-summary'
+import { useScreenFocus } from './use-screen-focus'
 
 /** macOS draws its traffic lights over a framed window's top-left corner; Windows draws its own title bar. */
 const MAC_WINDOW_INSET = 72
 
 function windowInset(): number {
-  return navigator.userAgent.includes('Mac') ? MAC_WINDOW_INSET : 0
+  return isMac() ? MAC_WINDOW_INSET : 0
 }
 
 export interface AppShellProps {
@@ -82,11 +85,16 @@ export function AppShell({ appName, route, navigate, client, sources: sourcesPro
     }
   }, [onProject, backProject, backDelivery, backRun, backList, backCompare, fromProject, route, navigate])
 
+  const mainRef = useRef<HTMLElement>(null)
+  // Compare's address holds its periods too: picking one is not another screen.
+  useScreenFocus(mainRef, hashOf(route).split('?a=')[0] ?? '', route.screen === 'index')
+  const breadcrumbs = breadcrumbsFor(route, navigate, recordNames, projectName, compareProject)
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-rx-bar text-rx-fg" data-testid="app-shell" data-screen={route.screen}>
       <TopBar
         appName={appName}
-        breadcrumbs={breadcrumbsFor(route, navigate, recordNames, projectName, compareProject)}
+        breadcrumbs={breadcrumbs}
         showEscProjectButton={onProject}
         range={range}
         rangeTabsActive={rangeTabsActive(route)}
@@ -103,7 +111,13 @@ export function AppShell({ appName, route, navigate, client, sources: sourcesPro
           navigate({ screen: 'index' })
         }}
       />
-      <main className="min-h-0 flex-1 overflow-auto" data-testid={`route-${route.screen}`}>
+      <main
+        ref={mainRef}
+        tabIndex={-1}
+        aria-label={breadcrumbs.at(-1)?.label}
+        className="min-h-0 flex-1 overflow-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-solid focus-visible:outline-rx-focus"
+        data-testid={`route-${route.screen}`}
+      >
         {children}
       </main>
     </div>

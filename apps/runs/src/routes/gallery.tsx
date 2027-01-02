@@ -14,6 +14,7 @@ import { KeyHint } from '@/components/primitives/key-hint'
 import { Modal, ModalErrorBanner } from '@/components/primitives/modal'
 import { Tabs, type TabItem } from '@/components/primitives/tabs'
 
+import { searchKeys } from '@/lib/platform'
 import { APP_NAME } from '../app-name'
 import { PickerGallery } from '../compare/compare-picker'
 import { CheckboxGallery, RailGallery } from './gallery-rail'
@@ -153,7 +154,7 @@ function BadgeAndKeyHint() {
         <div className="grid grid-cols-[132px_1fr] items-center">
           <Caption>inline</Caption>
           <span className="flex items-center gap-[var(--rx-space-md)]">
-            <KeyHint keys="⌘K" />
+            <KeyHint keys={searchKeys()} />
             <KeyHint keys="↵ open" />
           </span>
         </div>
@@ -176,7 +177,7 @@ function BadgeAndKeyHint() {
             <KeyHint keys="F" label="billing-api · F to snap" variant="snapBadge" />
           </span>
           <KeyHint keys="zoom 3.4×" variant="hud" />
-          <KeyHint keys="" label="scroll to zoom · F snap · ⌘K search" variant="hud" />
+          <KeyHint keys="" label={`scroll to zoom · F snap · ${searchKeys()} search`} variant="hud" />
         </div>
       </div>
     </div>

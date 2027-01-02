@@ -34,7 +34,7 @@ export function Drawer({ view, runs, goals, trends, tabPlace, onCompare }: Drawe
     <aside aria-label="Project details" className="flex h-full w-1/2 min-w-[480px] shrink-0 flex-col overflow-y-auto border-l border-rx-border bg-rx-bar px-4">
       <header className="flex shrink-0 items-center justify-between border-b border-rx-border pt-2">
         <Tabs variant="drawer" ariaLabel="Project views" items={TABS} value={tab} onValueChange={show} />
-        <Button onClick={onCompare}>Compare periods</Button>
+        <Button focusKey="compare" onClick={onCompare}>Compare periods</Button>
       </header>
       {tab === 'totals' ? <TotalsTab view={view} runs={runs} /> : tab === 'goals' ? <GoalsTab {...goals} /> : <TrendsTab {...trends} />}
     </aside>

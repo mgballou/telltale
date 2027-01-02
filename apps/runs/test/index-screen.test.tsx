@@ -324,7 +324,7 @@ describe('IndexScreen', () => {
     })
     expect(f.requests).toHaveLength(2)
     expect(screen.getByTestId('screen-index').dataset['prompt']).toBe('')
-    expect(screen.getByTestId('galaxy-hint').textContent).toBe('scroll to zoom · F snap · ⌘K search')
+    expect(screen.getByTestId('galaxy-hint').textContent).toBe('scroll to zoom · F snap · Ctrl+K search')
   })
 
   it('shows Scanning logs… while a first scan has indexed nothing, then fills in', async () => {

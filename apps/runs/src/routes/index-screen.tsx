@@ -9,7 +9,7 @@
 //   │  ├─ "Scanning logs…" and the count while a scan runs (centered until a dot lands, then in the corner)
 //   │  ├─ the empty prompts: no sources, or no runs match
 //   │  ├─ the error banner
-//   │  ├─ KeyHint, bottom right
+//   │  ├─ the hint for the pointer, or for the keys while they are in use, bottom right
 //   │  └─ the run tooltip on hover, est. $ first
 //   └─ TimeStrip (bottom 72 px): runs per day and the brush
 //
@@ -20,14 +20,15 @@
 import { instant } from 'agent-logs'
 import type { CostEstimate } from 'agent-logs'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { ReactNode, RefObject } from 'react'
 
 import { Button } from '@/components/primitives/button'
-import { KeyHint } from '@/components/primitives/key-hint'
 import { FilterBar, NO_RUNS_TEXT } from '@/components/filter-bar'
 import type { FilterBarChip } from '@/components/filter-bar'
 import { LegendRail, railItemsOf, rangeLabelOf } from '@/components/legend-rail'
 import { ScanCount } from '@/components/scan-count'
+import { failureText } from '@/lib/error-text'
+import { searchKeys } from '@/lib/platform'
 
 import { GalaxyField } from '../galaxy/galaxy-field'
 import type { SearchMatches, ViewMeta } from '../galaxy/galaxy-scene'
@@ -39,7 +40,7 @@ import type { DayPick } from '../strip/strip-layout'
 import type { StripMeta, StripSearch } from '../strip/strip-scene'
 import { TimeStrip } from '../strip/time-strip'
 
-export const INDEX_HINT = 'scroll to zoom · F snap · ⌘K search'
+export const indexHint = (): string => `scroll to zoom · F snap · ${searchKeys()} search`
 export const SCANNING_TEXT = 'Scanning logs…'
 export const NO_SOURCES_TEXT = 'No sources configured — open Sources to add log folders'
 export { NO_RUNS_TEXT }
@@ -253,6 +254,8 @@ export interface IndexScreenProps {
   readonly onHiddenSources?: (labels: readonly string[]) => void
   readonly search?: IndexSearch | null
   readonly onOpenProject?: (id: string) => void
+  /** The project the arrow keys are on, which outlives this screen while a project is open. */
+  readonly cursor?: RefObject<string | null>
   /** Each reply the screen shows and what it was asked with, so the palette can list the newest runs without asking. */
   readonly onView?: (view: IndexView, scope: SearchScope) => void
 }
@@ -272,6 +275,7 @@ export function IndexScreen({
   onHiddenSources,
   search = null,
   onOpenProject,
+  cursor,
   onView,
 }: IndexScreenProps) {
   // The strip's picked days belong to the range they were picked in; a new range shows all of it.
@@ -322,7 +326,7 @@ export function IndexScreen({
   let runs = 0
   for (const g of view?.projectGalaxies ?? []) runs += g.totalRuns
   const projects = view?.projectGalaxies.length ?? 0
-  const ariaLabel = `All projects: ${String(projects)} projects, ${String(runs)} runs. Scroll to zoom and drag to pan; F or a double-click snaps to a project and Esc zooms out; ⌘K searches runs, files and tools.`
+  const ariaLabel = `All projects: ${String(projects)} projects, ${String(runs)} runs`
 
   return (
     <div
@@ -357,6 +361,11 @@ export function IndexScreen({
           search={fieldSearch}
           onHoverRun={onHoverRun}
           onSnapProject={(project) => onOpenProject?.(project.id)}
+          startAt={cursor?.current ?? null}
+          onCursor={(id) => {
+            if (cursor !== undefined) cursor.current = id
+          }}
+          hint={prompt === null ? indexHint() : null}
         >
           {state.error !== null ? (
             <div
@@ -364,7 +373,7 @@ export function IndexScreen({
               role="alert"
               data-testid="galaxy-error"
             >
-              Could not read the index ({state.error.kind}). It will try again when the index changes.
+              {failureText('Your runs did not load.', 'Pick another range to try again, or wait: the next scan tries by itself.', state.error)}
             </div>
           ) : null}
           {/* It stays until the totals of a scan that ended are on screen. */}
@@ -387,11 +396,6 @@ export function IndexScreen({
             <Prompt>
               <span>{NO_RUNS_TEXT}</span>
             </Prompt>
-          ) : null}
-          {prompt === null ? (
-            <div className="pointer-events-none absolute right-[var(--rx-space-md)] bottom-[var(--rx-space-md)]" data-testid="galaxy-hint">
-              <KeyHint variant="hud" keys={INDEX_HINT} />
-            </div>
           ) : null}
         </GalaxyField>
         </div>

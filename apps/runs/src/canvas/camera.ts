@@ -54,11 +54,11 @@ export function isEmptyViewport(viewport: Viewport): boolean {
 }
 
 /**
- * Starts a move from `from` to `to`. Null when either camera is unusable or the duration is not
- * a positive number, so a caller never interpolates toward NaN.
+ * Starts a move from `from` to `to`. A zero duration lands on the first frame. Null when either
+ * camera is unusable or the duration is negative or non-finite.
  */
 export function flyTo(from: Camera2D, to: Camera2D, startMs: number, durationMs: number = SNAP_MS): CameraAnimation | null {
-  if (!isUsableCamera(from) || !isUsableCamera(to) || !(durationMs > 0) || !Number.isFinite(startMs)) return null
+  if (!isUsableCamera(from) || !isUsableCamera(to) || durationMs < 0 || !Number.isFinite(durationMs) || !Number.isFinite(startMs)) return null
   return { from: { ...from }, to: { ...to }, startMs, durationMs }
 }
 
@@ -67,6 +67,7 @@ export function flyTo(from: Camera2D, to: Camera2D, startMs: number, durationMs:
  * `exp(lerp(ln(from.s), ln(to.s), k))`. `done` is true once the move has reached its target.
  */
 export function cameraAt(animation: CameraAnimation, nowMs: number): { readonly camera: Camera2D; readonly done: boolean } {
+  if (animation.durationMs === 0) return { camera: { ...animation.to }, done: true }
   const t = (nowMs - animation.startMs) / animation.durationMs
   if (t >= 1) return { camera: { ...animation.to }, done: true }
   const k = easeInOutCubic(t)

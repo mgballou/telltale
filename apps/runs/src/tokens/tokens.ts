@@ -39,7 +39,7 @@ export const SURFACES = group('surfaces', 'Surfaces, borders and text', [
   { name: '--rx-border', value: '#262A33', usage: '1px hairlines on panels, top bar, table rules, buttons' },
   { name: '--rx-border-strong', value: '#3A3F48', usage: 'Checkbox outline, label tab stroke, axis baseline, hover border' },
   { name: '--rx-fg', value: '#D4D8E0', usage: 'Primary text, headings, active tab, numbers' },
-  { name: '--rx-fg-dim', value: '#7A8190', usage: 'Secondary labels, sources, timestamps, ticks, table headers' },
+  { name: '--rx-fg-dim', value: '#868D9C', usage: 'Secondary labels, sources, timestamps, ticks, table headers', note: 'The first gray on this hue that reads at 4.5:1 on a hovered row, the lightest surface.' },
   { name: '--rx-fg-muted', value: '#4B5260', usage: 'Sub-agent lane stems, inactive axis ticks' },
   { name: '--rx-grid-line', value: 'rgba(255, 255, 255, 0.035)', usage: 'Faint 1px world grid on the galaxy field' },
   { name: '--rx-crosshair', value: 'rgba(255, 255, 255, 0.25)', usage: 'Edge crosshair ticks on the galaxy field' },

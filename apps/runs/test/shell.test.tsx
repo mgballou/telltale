@@ -186,7 +186,7 @@ describe('the shell', () => {
     expect(screen.getAllByRole('banner')).toHaveLength(1)
     expect(within(banner).getByTestId('app-name').textContent).toBe('Telltale')
     expect(within(banner).getByRole('navigation', { name: 'Breadcrumb' }).textContent).toBe('All projects')
-    expect(within(banner).getByTestId('topbar-search').textContent).toBe('⌘KSearch runs, files, tools')
+    expect(within(banner).getByTestId('topbar-search').textContent).toBe('Ctrl+KSearch runs, files, tools')
     expect(within(banner).getAllByRole('tab').map((t) => t.textContent)).toEqual(['24h', '7d', '30d', 'All'])
     // Three sources, two labels: `Sources (n)` counts labels.
     expect(sourcesButton().textContent).toBe('Sources (2)')

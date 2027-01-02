@@ -1,4 +1,5 @@
-// Color math for checking the palettes: sRGB hex to OKLCH (Björn Ottosson's OKLab, 2020).
+// Color math for checking the palettes: sRGB hex to OKLCH (Björn Ottosson's OKLab, 2020), and the
+// contrast between two colors.
 // OKLCH hue is perceptual, so a hue gap here is closer to what the eye sees than an HSL gap.
 
 export interface Oklch {
@@ -20,14 +21,27 @@ function toLinear(channel: number): number {
   return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
 }
 
-/** OKLCH of a `#RRGGBB` color. Throws on anything else. */
-export function hexToOklch(hex: string): Oklch {
+/** Linear red, green and blue of a `#RRGGBB` color. Throws on anything else. */
+function linearOf(hex: string): readonly [number, number, number] {
   const m = HEX.exec(hex)
   if (m === null) throw new Error(`Not a #RRGGBB color: ${hex}`)
   const channel = (part: string | undefined) => toLinear(Number.parseInt(part ?? '0', 16))
-  const r = channel(m[1])
-  const g = channel(m[2])
-  const b = channel(m[3])
+  return [channel(m[1]), channel(m[2]), channel(m[3])]
+}
+
+/** The WCAG 2 contrast ratio of two `#RRGGBB` colors, 1 to 21. Body text needs 4.5. */
+export function contrastRatio(a: string, b: string): number {
+  const luminance = (hex: string): number => {
+    const [r, g, blue] = linearOf(hex)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * blue
+  }
+  const [x, y] = [luminance(a), luminance(b)]
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05)
+}
+
+/** OKLCH of a `#RRGGBB` color. Throws on anything else. */
+export function hexToOklch(hex: string): Oklch {
+  const [r, g, b] = linearOf(hex)
 
   const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
   const mm = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)

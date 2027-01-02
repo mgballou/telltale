@@ -72,7 +72,7 @@ export function Tabs<T extends string>({ value, items, variant = 'topbar', ariaL
         {items.map((item, i) => (
           <Fragment key={item.value}>
             {v === 'inline' && i > 0 ? (
-              <span aria-hidden="true" className="font-mono text-data text-rx-muted select-none">
+              <span aria-hidden="true" className="font-mono text-data text-rx-dim select-none">
                 |
               </span>
             ) : null}

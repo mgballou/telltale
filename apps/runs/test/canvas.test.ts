@@ -77,12 +77,19 @@ describe('flyTo', () => {
     expect(anim?.from.s).toBe(1)
   })
 
-  it('refuses a move that would go NaN: a zero, negative or non-finite scale, or no duration', () => {
+  it('lands a zero-duration move even on a frame stamped before the move started', () => {
+    const anim = flyTo(from, to, 1000, 0)
+    if (anim === null) throw new Error('no animation')
+    expect(cameraAt(anim, 999)).toEqual({ camera: to, done: true })
+  })
+
+  it('refuses unusable cameras and invalid durations', () => {
     expect(flyTo(from, { x: 0, y: 0, s: 0 }, 0)).toBeNull()
     expect(flyTo({ x: 0, y: 0, s: -1 }, to, 0)).toBeNull()
     expect(flyTo(from, { x: Number.NaN, y: 0, s: 1 }, 0)).toBeNull()
     expect(flyTo(from, { x: 0, y: 0, s: Number.POSITIVE_INFINITY }, 0)).toBeNull()
-    expect(flyTo(from, to, 0, 0)).toBeNull()
+    expect(flyTo(from, to, 0, -1)).toBeNull()
+    expect(flyTo(from, to, 0, Number.POSITIVE_INFINITY)).toBeNull()
   })
 })
 

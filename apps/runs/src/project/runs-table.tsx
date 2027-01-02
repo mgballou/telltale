@@ -124,6 +124,7 @@ function LoadedRuns({ view, place, narrowing, onHoverRun, onOpenRun }: RunsTable
   return (
     <Table
       columns={COLUMNS}
+      focusKey="runs"
       rows={rows}
       getRowId={runIdOf}
       sort={sort}

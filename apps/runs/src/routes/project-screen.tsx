@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from 'react'
 import type { ReactNode, RefObject } from 'react'
 
 import type { Narrowing } from '@/components/filter-bar'
+import { failureText } from '@/lib/error-text'
+import { searchKeys } from '@/lib/platform'
 
 import { GalaxyField } from '../galaxy/galaxy-field'
 import type { ViewMeta } from '../galaxy/galaxy-scene'
@@ -31,6 +33,8 @@ interface ProjectProps {
   /** The same for the list of goals, and for the tab they are on. */
   readonly goalsPlace: RefObject<GoalsPlace | null>
   readonly tabPlace: RefObject<DrawerTab>
+  /** The run the arrow keys are on, or the one last opened here. */
+  readonly cursor: RefObject<{ readonly projectId: string; readonly runId: string } | null>
 }
 
 interface Shown {
@@ -41,13 +45,14 @@ interface Shown {
   readonly meta: ViewMeta
 }
 
-export function ProjectScreen({ client, id, range, narrowing, filterBar, navigate, onProject, runsPlace, goalsPlace, tabPlace }: ProjectProps) {
+export function ProjectScreen({ client, id, range, narrowing, filterBar, navigate, onProject, runsPlace, goalsPlace, tabPlace, cursor }: ProjectProps) {
   const [shown, setShown] = useState<Shown | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [bucketRuns, setBucketRuns] = useState<ReadonlySet<string> | null>(null)
   const [hoveredRunId, setHoveredRunId] = useState<string | null>(null)
   const { onHoverRun, tooltip } = useRunTooltip()
   const openRun = (runId: string): void => {
+    cursor.current = { projectId: id, runId }
     navigate({ screen: 'record', runId, returnProjectId: id })
   }
 
@@ -73,7 +78,7 @@ export function ProjectScreen({ client, id, range, narrowing, filterBar, navigat
       void reader.getProjectView(request, { signal }).then((reply) => {
         if (signal.aborted) return
         if (!reply.ok) {
-          setError(reply.error.kind === 'not-found' ? 'Project not found.' : `Could not open project (${reply.error.kind}).`)
+          setError(reply.error.kind === 'not-found' ? 'Project not found.' : failureText('This project did not open.', 'Go back to all projects and open it again.', reply.error))
           onProject(null)
           return
         }
@@ -121,12 +126,16 @@ export function ProjectScreen({ client, id, range, narrowing, filterBar, navigat
                 view={galaxy}
                 meta={shown?.meta ?? { range, indexVersion: 0, scanning: false }}
                 fitKey={range}
-                ariaLabel={`${view?.project.name ?? 'Project'} · ${String(view?.totals.runCount ?? 0)} runs · Ctrl+K to search`}
+                ariaLabel={`${view?.project.name ?? 'Project'} · ${String(view?.totals.runCount ?? 0)} runs · ${searchKeys()} to search`}
                 matched={bucketRuns}
                 hoveredRunId={hoveredRunId}
                 onHoverRun={onHoverRun}
                 onClickRun={(row) => {
                   openRun(row.runId)
+                }}
+                startAt={cursor.current?.projectId === id ? cursor.current.runId : null}
+                onCursor={(runId) => {
+                  cursor.current = { projectId: id, runId }
                 }}
               >
                 {view === null || view.totals.runCount === 0 ? (

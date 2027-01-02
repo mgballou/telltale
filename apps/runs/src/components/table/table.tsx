@@ -70,6 +70,8 @@ export interface TableProps<Row> {
   /** Where a virtual table starts, read once as it mounts: a scroll offset `onScroll` gave. */
   readonly initialScrollTop?: number;
   readonly onScroll?: (scrollTop: number) => void;
+  /** Names the grid, so the shell can give it focus again on the way back to its screen. */
+  readonly focusKey?: string;
 }
 
 /** The smallest row: 12px type at 1.4 line height, 5px padding above and below, one hairline. */
@@ -177,7 +179,7 @@ function SortMark({ direction, sortable }: { direction: SortDirection | false; s
   if (!sortable) return null
   if (direction === false) {
     return (
-      <span aria-hidden className="text-rx-muted" data-slot="sort-mark">
+      <span aria-hidden className="text-rx-dim" data-slot="sort-mark">
         ↕
       </span>
     )
@@ -409,6 +411,7 @@ export function Table<Row extends RowData>(props: TableProps<Row>) {
         aria-busy={loading ? true : undefined}
         aria-activedescendant={showRows && activeIndex >= 0 ? `${uid}-r${String(activeIndex)}` : undefined}
         tabIndex={showRows ? 0 : -1}
+        data-focus-key={showRows ? props.focusKey : undefined}
         className="outline-none"
         data-virtual={virtualize ? 'true' : undefined}
         onKeyDown={onKeyDown}
