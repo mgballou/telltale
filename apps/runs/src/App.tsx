@@ -208,15 +208,14 @@ export function App({ reader }: { readonly reader: StartedReader | null }) {
   const [range, setRange] = useState<TimeRangeKey>('30d')
   const [project, setProject] = useState<Project | null>(null)
   const [recordNames, setRecordNames] = useState<RecordNames | null>(null)
-  // Project unmounts while a run is open. Its runs table finds its sort and scroll here on the way
-  // back; any other screen forgets them, so the next visit opens newest first.
+  // Project unmounts while a run or its "Did it ship?" page is open. Its tables find their sort and
+  // scroll here on the way back; any other screen forgets them, so the next visit starts over.
   const runsPlace = useRef<RunsTablePlace | null>(null)
   const goalsPlace = useRef<GoalsPlace | null>(null)
   const tabPlace = useRef<DrawerTab>('totals')
   useEffect(() => {
-    if (route.screen !== 'project' && route.screen !== 'record') runsPlace.current = null
-    // The list of goals keeps its place through a goal's page too.
     if (route.screen !== 'project' && route.screen !== 'record' && route.screen !== 'delivery') {
+      runsPlace.current = null
       goalsPlace.current = null
       tabPlace.current = 'totals'
     }

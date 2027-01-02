@@ -117,6 +117,43 @@ it('opens a goal’s own page, and Escape and Back return to the same groups, sc
   expect(list().querySelector<HTMLElement>('tr[data-selected="true"]')?.dataset['rowId']).toBe(id)
 })
 
+it.each(['Back', 'Escape'] as const)('%s from “Did it ship?” and then from its run returns to the runs table’s sort, scroll and row', async (way) => {
+  const { client } = await app([...REFUSED.logs, ...UNKNOWN.logs, ...LISTED.logs])
+  await openTab(client)
+  fireEvent.mouseDown(screen.getByRole('tab', { name: 'Totals & runs' }))
+  const runs = (): HTMLElement => screen.getByRole('region', { name: 'Runs' })
+  const rows = (): readonly HTMLElement[] => [...runs().querySelectorAll<HTMLElement>('tr[data-row-id]')]
+  const title = (): HTMLElement => within(runs()).getByRole('columnheader', { name: /^TITLE/ })
+  const viewport = (): Element => runs().querySelector('[data-slot="table-viewport"]') ?? document.body
+  const goBack = async (): Promise<void> => {
+    if (way === 'Escape') {
+      escape()
+      return
+    }
+    await act(async () => new Promise<void>((done) => {
+      window.addEventListener('popstate', () => { done() }, { once: true })
+      window.history.back()
+    }))
+  }
+  await waitFor(() => { expect(rows().length).toBeGreaterThan(0) })
+  fireEvent.click(within(title()).getByRole('button'))
+  act(() => {
+    viewport().scrollTop = 600
+    viewport().dispatchEvent(new Event('scroll'))
+  })
+  const picked = rows()[12]
+  const id = picked?.dataset['rowId']
+  fireEvent.click(picked ?? document.body)
+  fireEvent.click(await screen.findByRole('button', { name: 'Did it ship?' }))
+  await screen.findByTestId('delivery-answer')
+  await goBack()
+  await screen.findByTestId('screen-record')
+  await goBack()
+  await waitFor(() => { expect(rows().length).toBeGreaterThan(0) })
+  expect({ sort: title().getAttribute('aria-sort'), scroll: viewport().scrollTop, row: runs().querySelector<HTMLElement>('tr[aria-selected="true"]')?.dataset['rowId'] })
+    .toEqual({ sort: 'ascending', scroll: 600, row: id })
+})
+
 it('keeps the group being read open, and the goal marked, when a refresh changes the list', async () => {
   const { client } = await app([...REFUSED.logs, ...UNKNOWN.logs])
   const told = new Set<Parameters<ReaderClient['subscribe']>[0]>()
